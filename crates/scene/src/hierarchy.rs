@@ -1,5 +1,6 @@
 use crate::entity::NONE;
 
+#[derive(Clone)]
 pub(crate) struct Hierarchy {
     parent: Vec<u32>,
     first_child: Vec<u32>,

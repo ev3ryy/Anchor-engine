@@ -1,4 +1,5 @@
 mod gizmo;
+mod history;
 mod panels;
 mod pick;
 mod scene_texture;
@@ -58,6 +59,7 @@ pub struct Editor {
     free_ready: Vec<egui::TextureId>,
     viewport_rect: Option<egui::Rect>,
     selection: Selection,
+    history: history::History,
     gizmo: gizmo::ObjectGizmo,
     scene: Option<scene_texture::SceneTexture>,
     pixels_per_point: f32,
@@ -130,6 +132,7 @@ impl Editor {
             free_ready: Vec::new(),
             viewport_rect: None,
             selection: Selection::default(),
+            history: history::History::default(),
             gizmo: gizmo::ObjectGizmo::default(),
             scene: None,
             pixels_per_point: window.scale_factor() as f32,
@@ -155,6 +158,7 @@ impl Editor {
     pub fn begin_frame(&mut self, window: &Window, view: FrameView<'_>) -> Vec<FileAction> {
         let mut dock = self.dock.take().unwrap_or_else(panels::dock_state);
         let mut selection = std::mem::take(&mut self.selection);
+        let mut history = std::mem::take(&mut self.history);
         let mut gizmo = std::mem::take(&mut self.gizmo);
         let mut viewport_rect = None;
         let mut viewport_px = self.viewport_pixels().unwrap_or([0, 0]);
@@ -163,6 +167,17 @@ impl Editor {
         let raw_input = self.winit.take_egui_input(window);
         let mut output = self.context.run_ui(raw_input, |ui| {
             egui::Panel::top("menu").show(ui, |ui| {
+                if !ui.ctx().text_edit_focused() {
+                    match ui.input_mut(history::take_edit_command) {
+                        Some(history::Command::Undo) => {
+                            history.undo(view.scene, &mut selection);
+                        }
+                        Some(history::Command::Redo) => {
+                            history.redo(view.scene, &mut selection);
+                        }
+                        None => {}
+                    }
+                }
                 ui.horizontal(|ui| {
                     ui.menu_button("File", |ui| {
                         if ui.button("Open...").clicked() {
@@ -173,6 +188,30 @@ impl Editor {
                         }
                         if ui.button("Save As...").clicked() {
                             actions.push(FileAction::SaveAs);
+                        }
+                    });
+                    ui.menu_button("Edit", |ui| {
+                        let undo = egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Z);
+                        let redo = egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Y);
+                        if ui
+                            .add_enabled(
+                                history.can_undo(),
+                                egui::Button::new("Undo")
+                                    .shortcut_text(ui.ctx().format_shortcut(&undo)),
+                            )
+                            .clicked()
+                        {
+                            history.undo(view.scene, &mut selection);
+                        }
+                        if ui
+                            .add_enabled(
+                                history.can_redo(),
+                                egui::Button::new("Redo")
+                                    .shortcut_text(ui.ctx().format_shortcut(&redo)),
+                            )
+                            .clicked()
+                        {
+                            history.redo(view.scene, &mut selection);
                         }
                     });
                     if !view.status.is_empty() {
@@ -186,6 +225,7 @@ impl Editor {
                 scene,
                 world: view.scene,
                 selection: &mut selection,
+                history: &mut history,
                 gizmo: &mut gizmo,
                 default_material: view.default_material,
                 camera: view.camera,
@@ -199,8 +239,10 @@ impl Editor {
                 });
         });
         self.dock = Some(dock);
+        history.finish_frame();
         selection.retain_valid(view.scene);
         self.selection = selection;
+        self.history = history;
         self.gizmo = gizmo;
         self.viewport_rect = viewport_rect;
         self.pixels_per_point = output.pixels_per_point;
@@ -225,6 +267,10 @@ impl Editor {
 
     pub fn clear_selection(&mut self) {
         self.selection.clear();
+    }
+
+    pub fn clear_history(&mut self) {
+        self.history = history::History::default();
     }
 
     /// Uploads `set` now and frees the previous frame's ids. This frame's frees wait until the

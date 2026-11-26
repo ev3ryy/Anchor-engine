@@ -1,3 +1,6 @@
+use crate::history::{Gesture, History};
+use crate::selection::Selection;
+
 use transform_gizmo_egui::mint::{Quaternion, RowMatrix4, Vector3};
 use transform_gizmo_egui::{
     Gizmo, GizmoConfig, GizmoInteraction, GizmoMode, GizmoOrientation, math::Transform,
@@ -37,17 +40,24 @@ impl ObjectGizmo {
         viewport: egui::Rect,
         camera: &render::Camera,
         world: &mut scene::Scene,
-        selection: &Option<scene::Entity>,
+        selection: &Selection,
+        history: &mut History,
     ) {
+        let pointer_down = pointer_state(ui).primary;
+        if pointer_down && selection.primary().is_some() {
+            history.keep(gizmo_drag_id());
+        }
         self.shortcuts(ui);
-        let Some(entity) = *selection else {
+        let Some(entity) = selection.primary() else {
             self.dragging = false;
             self.target = None;
             return;
         };
         let toolbar = toolbar_rect(viewport);
         if viewport.width() >= 1.0 && viewport.height() >= 1.0 {
-            self.interact(ui, viewport, toolbar, camera, world, entity);
+            self.interact(
+                ui, viewport, toolbar, camera, world, entity, selection, history,
+            );
         }
         self.toolbar(ui, toolbar);
     }
@@ -114,6 +124,8 @@ impl ObjectGizmo {
         camera: &render::Camera,
         world: &mut scene::Scene,
         entity: scene::Entity,
+        selection: &Selection,
+        history: &mut History,
     ) {
         let switched = self.target != Some(entity);
         if switched {
@@ -153,6 +165,7 @@ impl ObjectGizmo {
         if let Some((_, transforms)) = result
             && let Some(transform) = transforms.first()
         {
+            history.record(world, selection, Some(Gesture::Drag(gizmo_drag_id())));
             apply_world(world, entity, *transform);
         }
     }
@@ -190,6 +203,10 @@ struct Pointer {
     primary: bool,
     pressed: bool,
     snap: bool,
+}
+
+fn gizmo_drag_id() -> egui::Id {
+    egui::Id::new("viewport-gizmo")
 }
 
 fn pointer_state(ui: &egui::Ui) -> Pointer {

@@ -23,6 +23,7 @@ use transform::local_matrix;
 #[cfg(test)]
 mod tests;
 
+#[derive(Clone)]
 pub struct Scene {
     generations: Vec<u32>,
     live: Vec<bool>,
@@ -245,6 +246,36 @@ impl Scene {
 
     pub fn is_empty(&self) -> bool {
         self.dense_to_slot.is_empty()
+    }
+
+    /// Authoritative copy. `world` and `parent_dense` are omitted; [`Self::restore`] rebuilds them.
+    pub fn snapshot(&self) -> Self {
+        Self {
+            generations: self.generations.clone(),
+            live: self.live.clone(),
+            free: self.free.clone(),
+            sparse: self.sparse.clone(),
+            dense_to_slot: self.dense_to_slot.clone(),
+            local: self.local.clone(),
+            world: Vec::new(),
+            parent_dense: Vec::new(),
+            hierarchy: self.hierarchy.clone(),
+            masks: self.masks.clone(),
+            names: self.names.clone(),
+            meshes: self.meshes.clone(),
+            cameras: self.cameras.clone(),
+            lights: self.lights.clone(),
+            structure_dirty: true,
+            transforms_dirty: true,
+        }
+    }
+
+    /// Replace this scene with `snapshot` and rebuild derived transforms before returning.
+    pub fn restore(&mut self, snapshot: Self) {
+        *self = snapshot;
+        self.structure_dirty = true;
+        self.transforms_dirty = true;
+        self.update();
     }
 
     fn alloc_slot(&mut self) -> u32 {

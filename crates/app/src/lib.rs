@@ -94,6 +94,7 @@ impl App {
                 self.scene_path = Some(path.clone());
                 if let Some(editor) = self.editor.as_mut() {
                     editor.clear_selection();
+                    editor.clear_history();
                 }
                 self.scene.update();
                 self.file_status = format!("Opened {}", path.display());

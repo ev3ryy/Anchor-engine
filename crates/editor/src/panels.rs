@@ -1,6 +1,7 @@
 use egui_dock::{DockState, NodeIndex, TabViewer};
 use render::Camera;
 
+use crate::history::{Gesture, History};
 use crate::physical_pixels;
 use crate::selection::Selection;
 
@@ -18,6 +19,7 @@ pub(crate) struct Panels<'a> {
     pub scene: Option<egui::TextureId>,
     pub world: &'a mut scene::Scene,
     pub selection: &'a mut Selection,
+    pub history: &'a mut History,
     pub gizmo: &'a mut crate::gizmo::ObjectGizmo,
     pub default_material: scene::AssetId,
     pub camera: &'a Camera,
@@ -63,7 +65,7 @@ impl TabViewer for Panels<'_> {
         match tab {
             Tab::Hierarchy => {
                 let action = hierarchy_panel(ui, self.world, self.selection);
-                apply_hierarchy(self.world, self.selection, action);
+                apply_hierarchy(self.world, self.selection, self.history, action);
             }
             Tab::Viewport => {
                 let rect = ui.max_rect();
@@ -83,7 +85,7 @@ impl TabViewer for Panels<'_> {
                         input.pointer.latest_pos(),
                     )
                 });
-                let mut primary = self.selection.primary();
+                let primary = self.selection.primary();
                 let claims = self
                     .gizmo
                     .claims_pointer(ui, rect, self.camera, self.world, &primary);
@@ -95,12 +97,24 @@ impl TabViewer for Panels<'_> {
                         Some(entity) => self.selection.select_only(entity),
                         None => self.selection.clear(),
                     }
-                    primary = self.selection.primary();
                 }
-                self.gizmo.show(ui, rect, self.camera, self.world, &primary);
+                self.gizmo.show(
+                    ui,
+                    rect,
+                    self.camera,
+                    self.world,
+                    self.selection,
+                    self.history,
+                );
             }
             Tab::Inspector => {
-                inspector(ui, self.world, self.selection, self.default_material);
+                inspector(
+                    ui,
+                    self.world,
+                    self.selection,
+                    self.history,
+                    self.default_material,
+                );
             }
             Tab::Stats => {
                 let position = self.camera.position();
@@ -287,11 +301,13 @@ fn push_order(world: &scene::Scene, entity: scene::Entity, order: &mut Vec<scene
 fn apply_hierarchy(
     world: &mut scene::Scene,
     selection: &mut Selection,
+    history: &mut History,
     action: Option<HierarchyAction>,
 ) {
     let Some(action) = action else {
         return;
     };
+    history.record(world, selection, None);
     match action {
         HierarchyAction::CreateRoot => {
             let entity = world.spawn();
@@ -427,6 +443,7 @@ fn inspector(
     ui: &mut egui::Ui,
     world: &mut scene::Scene,
     selection: &Selection,
+    history: &mut History,
     default_material: scene::AssetId,
 ) {
     let Some(entity) = selection.primary() else {
@@ -441,7 +458,7 @@ fn inspector(
         ui.label(format!("{} selected", selection.len()));
     }
     ui.label("Transform");
-    edit_transform(ui, world, entity);
+    edit_transform(ui, history, world, selection, entity);
     let ids: Vec<_> = world
         .components(entity)
         .map(|mask| mask.iter().collect())
@@ -454,10 +471,11 @@ fn inspector(
             removed = ui.button("Remove").clicked();
         });
         if removed {
+            history.record(world, selection, None);
             remove_component(world, entity, id);
             continue;
         }
-        edit_component(ui, world, entity, id);
+        edit_component(ui, history, world, selection, entity, id);
     }
     ui.separator();
     let mask = world
@@ -479,6 +497,7 @@ fn inspector(
     ui.menu_button("Add Component", |ui| {
         for id in missing {
             if ui.button(component_label(id)).clicked() {
+                history.record(world, selection, None);
                 add_component(world, entity, id, default_material);
                 ui.close();
             }
@@ -486,17 +505,31 @@ fn inspector(
     });
 }
 
-fn edit_transform(ui: &mut egui::Ui, world: &mut scene::Scene, entity: scene::Entity) {
+fn edit_transform(
+    ui: &mut egui::Ui,
+    history: &mut History,
+    world: &mut scene::Scene,
+    selection: &Selection,
+    entity: scene::Entity,
+) {
     let Ok(local) = world.local(entity) else {
         return;
     };
-    let mut translation = local.translation;
-    if drag_vec3(ui, "Position", &mut translation) {
+    let stored_translation = local.translation;
+    let mut translation = stored_translation;
+    let position = drag_vec3(ui, "Position", &mut translation);
+    if translation != stored_translation {
+        commit_drag(history, world, selection, &position);
         let _ = world.set_local_position(entity, translation);
     }
+    settle_drags(history, &position);
+
     let (yaw, pitch, roll) = local.rotation.to_euler(glam::EulerRot::YXZ);
-    let mut degrees = [yaw.to_degrees(), pitch.to_degrees(), roll.to_degrees()];
-    if drag_euler(ui, &mut degrees) {
+    let stored_degrees = [yaw.to_degrees(), pitch.to_degrees(), roll.to_degrees()];
+    let mut degrees = stored_degrees;
+    let rotation = drag_euler(ui, &mut degrees);
+    if degrees != stored_degrees {
+        commit_drag(history, world, selection, &rotation);
         let rotation = scene::Quat::from_euler(
             glam::EulerRot::YXZ,
             degrees[0].to_radians(),
@@ -505,15 +538,23 @@ fn edit_transform(ui: &mut egui::Ui, world: &mut scene::Scene, entity: scene::En
         );
         let _ = world.set_local_rotation(entity, rotation);
     }
-    let mut scale = local.scale;
-    if drag_vec3(ui, "Scale", &mut scale) {
+    settle_drags(history, &rotation);
+
+    let stored_scale = local.scale;
+    let mut scale = stored_scale;
+    let scale_drag = drag_vec3(ui, "Scale", &mut scale);
+    if scale != stored_scale {
+        commit_drag(history, world, selection, &scale_drag);
         let _ = world.set_local_scale(entity, scale);
     }
+    settle_drags(history, &scale_drag);
 }
 
 fn edit_component(
     ui: &mut egui::Ui,
+    history: &mut History,
     world: &mut scene::Scene,
+    selection: &Selection,
     entity: scene::Entity,
     id: scene::ComponentId,
 ) {
@@ -528,9 +569,14 @@ fn edit_component(
             else {
                 return;
             };
-            let mut text = name;
-            if ui.text_edit_singleline(&mut text).changed() {
+            let mut text = name.clone();
+            let response = ui.text_edit_singleline(&mut text);
+            if text != name {
+                history.record(world, selection, Some(Gesture::Text(response.id)));
                 let _ = world.insert(entity, scene::Name::new(text));
+            }
+            if response.lost_focus() {
+                history.end_text(response.id);
             }
         }
         scene::ComponentId::Mesh => {
@@ -542,17 +588,19 @@ fn edit_component(
             else {
                 return;
             };
-            let mesh = edit_model(ui, world, entity, mesh);
-            edit_material(ui, world, entity, mesh);
+            let mesh = edit_model(ui, history, world, selection, entity, mesh);
+            edit_material(ui, history, world, selection, entity, mesh);
         }
-        scene::ComponentId::Camera => edit_camera(ui, world, entity),
-        scene::ComponentId::Light => edit_light(ui, world, entity),
+        scene::ComponentId::Camera => edit_camera(ui, history, world, selection, entity),
+        scene::ComponentId::Light => edit_light(ui, history, world, selection, entity),
     }
 }
 
 fn edit_model(
     ui: &mut egui::Ui,
+    history: &mut History,
     world: &mut scene::Scene,
+    selection: &Selection,
     entity: scene::Entity,
     mut mesh: scene::MeshRenderer,
 ) -> scene::MeshRenderer {
@@ -566,6 +614,7 @@ fn edit_model(
             }
         });
     if selected != current {
+        history.record(world, selection, None);
         mesh.model = scene::Model::Primitive(selected);
         let _ = world.insert(entity, mesh);
     }
@@ -586,7 +635,9 @@ fn primitive_name(primitive: scene::Primitive) -> &'static str {
 
 fn edit_material(
     ui: &mut egui::Ui,
+    history: &mut History,
     world: &mut scene::Scene,
+    selection: &Selection,
     entity: scene::Entity,
     mesh: scene::MeshRenderer,
 ) {
@@ -595,9 +646,10 @@ fn edit_material(
         .data(|data| data.get_temp::<String>(id))
         .unwrap_or_else(|| mesh.material.canonical());
     let response = ui.text_edit_singleline(&mut text);
-    if response.changed()
-        && let Some(material) = scene::AssetId::parse(&text)
+    if let Some(material) = scene::AssetId::parse(&text)
+        && material != mesh.material
     {
+        history.record(world, selection, Some(Gesture::Text(response.id)));
         let _ = world.insert(
             entity,
             scene::MeshRenderer {
@@ -607,24 +659,27 @@ fn edit_material(
         );
     }
     if response.lost_focus() {
+        history.end_text(response.id);
         ui.data_mut(|data| data.remove::<String>(id));
     } else if response.has_focus() {
         ui.data_mut(|data| data.insert_temp(id, text));
     }
 }
 
-fn edit_camera(ui: &mut egui::Ui, world: &mut scene::Scene, entity: scene::Entity) {
+fn edit_camera(
+    ui: &mut egui::Ui,
+    history: &mut History,
+    world: &mut scene::Scene,
+    selection: &Selection,
+    entity: scene::Entity,
+) {
     let Some(camera) = world.get::<scene::Camera>(entity).ok().flatten().copied() else {
         return;
     };
     let mut fov = camera.fov_y.to_degrees();
     let mut near = camera.near;
     let mut far = camera.far;
-    let clamped = fov < 1.0 || fov > 179.0 || near < 0.01 || far <= near;
-    fov = fov.clamp(1.0, 179.0);
-    near = near.max(0.01);
-    far = far.max(near + 1.0e-3);
-    let fov_changed = ui
+    let fov_drag = ui
         .horizontal(|ui| {
             ui.label("Fov");
             ui.add(
@@ -632,10 +687,9 @@ fn edit_camera(ui: &mut egui::Ui, world: &mut scene::Scene, entity: scene::Entit
                     .range(1.0..=179.0)
                     .suffix("°"),
             )
-            .changed()
         })
         .inner;
-    let near_changed = ui
+    let near_drag = ui
         .horizontal(|ui| {
             ui.label("Near");
             ui.add(
@@ -643,12 +697,9 @@ fn edit_camera(ui: &mut egui::Ui, world: &mut scene::Scene, entity: scene::Entit
                     .range(0.01..=1.0e6 - 1.0e-3)
                     .speed(0.01),
             )
-            .changed()
         })
         .inner;
-    near = near.max(0.01);
-    far = far.max(near + 1.0e-3);
-    let far_changed = ui
+    let far_drag = ui
         .horizontal(|ui| {
             ui.label("Far");
             ui.add(
@@ -656,34 +707,44 @@ fn edit_camera(ui: &mut egui::Ui, world: &mut scene::Scene, entity: scene::Entit
                     .speed(0.1)
                     .range(near + 1.0e-3..=1.0e6),
             )
-            .changed()
         })
         .inner;
-    far = far.max(near + 1.0e-3);
-    if clamped || fov_changed || near_changed || far_changed {
-        let _ = world.insert(
-            entity,
-            scene::Camera {
-                fov_y: fov.to_radians(),
-                near,
-                far,
-            },
+    let next = scene::Camera {
+        fov_y: fov.to_radians(),
+        near,
+        far,
+    };
+    if next != camera {
+        commit_drag(
+            history,
+            world,
+            selection,
+            &[fov_drag.clone(), near_drag.clone(), far_drag.clone()],
         );
+        let _ = world.insert(entity, next);
     }
+    settle_drags(history, &[fov_drag, near_drag, far_drag]);
 }
 
-fn edit_light(ui: &mut egui::Ui, world: &mut scene::Scene, entity: scene::Entity) {
-    let Some(scene::Light::Directional { color, intensity }) =
-        world.get::<scene::Light>(entity).ok().flatten().copied()
+fn edit_light(
+    ui: &mut egui::Ui,
+    history: &mut History,
+    world: &mut scene::Scene,
+    selection: &Selection,
+    entity: scene::Entity,
+) {
+    let Some(scene::Light::Directional {
+        color,
+        intensity: stored_intensity,
+    }) = world.get::<scene::Light>(entity).ok().flatten().copied()
     else {
         return;
     };
     ui.label("Direction is local -Z");
     let mut rgb = [color.x, color.y, color.z];
-    let stored_intensity = intensity;
-    let mut intensity = intensity.max(0.0);
-    let color_changed = ui.color_edit_button_rgb(&mut rgb).changed();
-    let intensity_changed = ui
+    let mut intensity = stored_intensity;
+    let color_drag = ui.color_edit_button_rgb(&mut rgb);
+    let intensity_drag = ui
         .horizontal(|ui| {
             ui.label("Intensity");
             ui.add(
@@ -691,19 +752,25 @@ fn edit_light(ui: &mut egui::Ui, world: &mut scene::Scene, entity: scene::Entity
                     .range(0.0..=1.0e6)
                     .speed(0.05),
             )
-            .changed()
         })
         .inner;
-    intensity = intensity.max(0.0);
-    if color_changed || intensity_changed || intensity != stored_intensity {
+    let next_color = scene::Vec3::new(rgb[0], rgb[1], rgb[2]);
+    if next_color != color || intensity != stored_intensity {
+        commit_drag(
+            history,
+            world,
+            selection,
+            &[color_drag.clone(), intensity_drag.clone()],
+        );
         let _ = world.insert(
             entity,
             scene::Light::Directional {
-                color: scene::Vec3::new(rgb[0], rgb[1], rgb[2]),
+                color: next_color,
                 intensity,
             },
         );
     }
+    settle_drags(history, &[color_drag, intensity_drag]);
 }
 
 fn add_component(
@@ -773,63 +840,75 @@ fn component_label(id: scene::ComponentId) -> &'static str {
     }
 }
 
-fn drag_vec3(ui: &mut egui::Ui, label: &str, value: &mut scene::Vec3) -> bool {
+fn drag_vec3(ui: &mut egui::Ui, label: &str, value: &mut scene::Vec3) -> [egui::Response; 3] {
     ui.horizontal(|ui| {
         ui.label(label);
-        let x = ui
-            .add(
-                egui::DragValue::new(&mut value.x)
-                    .speed(0.05)
-                    .fixed_decimals(2),
-            )
-            .changed();
-        let y = ui
-            .add(
-                egui::DragValue::new(&mut value.y)
-                    .speed(0.05)
-                    .fixed_decimals(2),
-            )
-            .changed();
-        let z = ui
-            .add(
-                egui::DragValue::new(&mut value.z)
-                    .speed(0.05)
-                    .fixed_decimals(2),
-            )
-            .changed();
-        x || y || z
+        let x = ui.add(
+            egui::DragValue::new(&mut value.x)
+                .speed(0.05)
+                .fixed_decimals(2),
+        );
+        let y = ui.add(
+            egui::DragValue::new(&mut value.y)
+                .speed(0.05)
+                .fixed_decimals(2),
+        );
+        let z = ui.add(
+            egui::DragValue::new(&mut value.z)
+                .speed(0.05)
+                .fixed_decimals(2),
+        );
+        [x, y, z]
     })
     .inner
 }
 
-fn drag_euler(ui: &mut egui::Ui, degrees: &mut [f32; 3]) -> bool {
+fn drag_euler(ui: &mut egui::Ui, degrees: &mut [f32; 3]) -> [egui::Response; 3] {
     ui.horizontal(|ui| {
         ui.label("Rotation");
-        let yaw = ui
-            .add(
-                egui::DragValue::new(&mut degrees[0])
-                    .speed(1.0)
-                    .suffix("°")
-                    .fixed_decimals(1),
-            )
-            .changed();
-        let pitch = ui
-            .add(
-                egui::DragValue::new(&mut degrees[1])
-                    .speed(1.0)
-                    .suffix("°")
-                    .fixed_decimals(1),
-            )
-            .changed();
-        let roll = ui
-            .add(
-                egui::DragValue::new(&mut degrees[2])
-                    .speed(1.0)
-                    .suffix("°")
-                    .fixed_decimals(1),
-            )
-            .changed();
-        yaw || pitch || roll
+        let yaw = ui.add(
+            egui::DragValue::new(&mut degrees[0])
+                .speed(1.0)
+                .suffix("°")
+                .fixed_decimals(1),
+        );
+        let pitch = ui.add(
+            egui::DragValue::new(&mut degrees[1])
+                .speed(1.0)
+                .suffix("°")
+                .fixed_decimals(1),
+        );
+        let roll = ui.add(
+            egui::DragValue::new(&mut degrees[2])
+                .speed(1.0)
+                .suffix("°")
+                .fixed_decimals(1),
+        );
+        [yaw, pitch, roll]
     })
     .inner
+}
+
+fn commit_drag(
+    history: &mut History,
+    world: &scene::Scene,
+    selection: &Selection,
+    responses: &[egui::Response],
+) {
+    let id = responses
+        .iter()
+        .find(|response| response.changed())
+        .map(|response| response.id)
+        .unwrap_or_else(|| responses[0].id);
+    history.record(world, selection, Some(Gesture::Drag(id)));
+}
+
+fn settle_drags(history: &mut History, responses: &[egui::Response]) {
+    for response in responses {
+        if response.drag_stopped() {
+            history.end_drag(response.id);
+        } else if response.dragged() {
+            history.keep(response.id);
+        }
+    }
 }

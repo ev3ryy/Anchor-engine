@@ -1,0 +1,345 @@
+use std::collections::VecDeque;
+
+use crate::selection::Selection;
+
+const LIMIT: usize = 128;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Gesture {
+    Drag(egui::Id),
+    Text(egui::Id),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Command {
+    Undo,
+    Redo,
+}
+
+struct Step {
+    scene: scene::Scene,
+    selection: Selection,
+}
+
+#[derive(Default)]
+pub(crate) struct History {
+    undo: VecDeque<Step>,
+    redo: VecDeque<Step>,
+    gesture: Option<Gesture>,
+    kept: bool,
+}
+
+impl History {
+    pub(crate) fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub(crate) fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        scene: &scene::Scene,
+        selection: &Selection,
+        gesture: Option<Gesture>,
+    ) {
+        if gesture.is_some() && self.gesture == gesture {
+            return;
+        }
+        self.gesture = gesture;
+        if matches!(gesture, Some(Gesture::Drag(_))) {
+            self.kept = true;
+        }
+        self.redo.clear();
+        self.undo.push_back(Step {
+            scene: scene.snapshot(),
+            selection: selection.clone(),
+        });
+        while self.undo.len() > LIMIT {
+            self.undo.pop_front();
+        }
+    }
+
+    pub(crate) fn keep(&mut self, id: egui::Id) {
+        if self.gesture == Some(Gesture::Drag(id)) {
+            self.kept = true;
+        }
+    }
+
+    pub(crate) fn end_drag(&mut self, id: egui::Id) {
+        if self.gesture == Some(Gesture::Drag(id)) {
+            self.gesture = None;
+            self.kept = false;
+        }
+    }
+
+    pub(crate) fn end_text(&mut self, id: egui::Id) {
+        if self.gesture == Some(Gesture::Text(id)) {
+            self.gesture = None;
+        }
+    }
+
+    /// Drop a drag that was not confirmed this frame. Text gestures stay open.
+    pub(crate) fn finish_frame(&mut self) {
+        if matches!(self.gesture, Some(Gesture::Drag(_))) && !self.kept {
+            self.gesture = None;
+        }
+        self.kept = false;
+    }
+
+    pub(crate) fn undo(&mut self, scene: &mut scene::Scene, selection: &mut Selection) -> bool {
+        self.gesture = None;
+        self.kept = false;
+        let Some(step) = self.undo.pop_back() else {
+            return false;
+        };
+        push(&mut self.redo, scene, selection);
+        scene.restore(step.scene);
+        *selection = step.selection;
+        true
+    }
+
+    pub(crate) fn redo(&mut self, scene: &mut scene::Scene, selection: &mut Selection) -> bool {
+        self.gesture = None;
+        self.kept = false;
+        let Some(step) = self.redo.pop_back() else {
+            return false;
+        };
+        push(&mut self.undo, scene, selection);
+        scene.restore(step.scene);
+        *selection = step.selection;
+        true
+    }
+}
+
+fn push(stack: &mut VecDeque<Step>, scene: &scene::Scene, selection: &Selection) {
+    stack.push_back(Step {
+        scene: scene.snapshot(),
+        selection: selection.clone(),
+    });
+    while stack.len() > LIMIT {
+        stack.pop_front();
+    }
+}
+
+/// Ctrl+Shift+Z and Ctrl+Y before Ctrl+Z. `consume_shortcut` ignores an extra Shift.
+pub(crate) fn take_edit_command(input: &mut egui::InputState) -> Option<Command> {
+    let redo_shift =
+        egui::KeyboardShortcut::new(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Z);
+    let redo_y = egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Y);
+    let undo = egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Z);
+    if input.consume_shortcut(&redo_shift) || input.consume_shortcut(&redo_y) {
+        Some(Command::Redo)
+    } else if input.consume_shortcut(&undo) {
+        Some(Command::Undo)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn positioned(x: f32) -> scene::Scene {
+        let mut scene = scene::Scene::new();
+        let entity = scene.spawn();
+        scene
+            .set_local_position(entity, scene::Vec3::new(x, 0.0, 0.0))
+            .unwrap();
+        scene.update();
+        scene
+    }
+
+    fn x_of(scene: &scene::Scene) -> f32 {
+        let entity = scene.roots().next().unwrap();
+        scene.local(entity).unwrap().translation.x
+    }
+
+    #[test]
+    fn undo_and_redo_roundtrip_selection() {
+        let mut history = History::default();
+        let mut scene = positioned(0.0);
+        let mut selection = Selection::default();
+        let entity = scene.roots().next().unwrap();
+        history.record(&scene, &selection, None);
+        scene.set_local_position(entity, scene::Vec3::X).unwrap();
+        selection.select_only(entity);
+
+        assert!(history.undo(&mut scene, &mut selection));
+        assert_eq!(x_of(&scene), 0.0);
+        assert!(selection.is_empty());
+        assert!(history.redo(&mut scene, &mut selection));
+        assert_eq!(x_of(&scene), 1.0);
+        assert_eq!(selection.primary(), Some(entity));
+    }
+
+    #[test]
+    fn new_step_clears_redo() {
+        let mut history = History::default();
+        let mut scene = positioned(0.0);
+        let mut selection = Selection::default();
+        let entity = scene.roots().next().unwrap();
+        history.record(&scene, &selection, None);
+        scene.set_local_position(entity, scene::Vec3::X).unwrap();
+        history.undo(&mut scene, &mut selection);
+        history.record(&scene, &selection, None);
+        assert!(!history.can_redo());
+        assert!(!history.redo(&mut scene, &mut selection));
+    }
+
+    #[test]
+    fn same_gesture_does_not_push_another_step() {
+        let mut history = History::default();
+        let mut scene = positioned(0.0);
+        let selection = Selection::default();
+        let id = egui::Id::new("drag");
+        history.record(&scene, &selection, Some(Gesture::Drag(id)));
+        let entity = scene.roots().next().unwrap();
+        scene.set_local_position(entity, scene::Vec3::X).unwrap();
+        history.record(&scene, &selection, Some(Gesture::Drag(id)));
+        let mut selection = Selection::default();
+        assert!(history.undo(&mut scene, &mut selection));
+        assert_eq!(x_of(&scene), 0.0);
+        assert!(!history.undo(&mut scene, &mut selection));
+    }
+
+    #[test]
+    fn undo_clears_gesture_so_the_same_id_records_again() {
+        let mut history = History::default();
+        let mut scene = positioned(0.0);
+        let mut selection = Selection::default();
+        let entity = scene.roots().next().unwrap();
+        let id = egui::Id::new("drag");
+        history.record(&scene, &selection, Some(Gesture::Drag(id)));
+        scene.set_local_position(entity, scene::Vec3::X).unwrap();
+        assert!(history.undo(&mut scene, &mut selection));
+        assert_eq!(x_of(&scene), 0.0);
+        history.record(&scene, &selection, Some(Gesture::Drag(id)));
+        scene
+            .set_local_position(entity, scene::Vec3::new(2.0, 0.0, 0.0))
+            .unwrap();
+        assert!(history.undo(&mut scene, &mut selection));
+        assert_eq!(x_of(&scene), 0.0);
+        assert!(!history.can_undo());
+    }
+
+    #[test]
+    fn unkept_drag_closes_at_end_of_frame() {
+        let mut history = History::default();
+        let mut scene = positioned(0.0);
+        let selection = Selection::default();
+        let id = egui::Id::new("drag");
+        history.record(&scene, &selection, Some(Gesture::Drag(id)));
+        history.finish_frame();
+        history.finish_frame();
+        let entity = scene.roots().next().unwrap();
+        scene.set_local_position(entity, scene::Vec3::X).unwrap();
+        history.record(&scene, &selection, Some(Gesture::Drag(id)));
+        let mut scene = scene;
+        let mut selection = Selection::default();
+        assert!(history.undo(&mut scene, &mut selection));
+        assert_eq!(x_of(&scene), 1.0);
+        assert!(history.undo(&mut scene, &mut selection));
+        assert_eq!(x_of(&scene), 0.0);
+    }
+
+    #[test]
+    fn kept_drag_stays_open_across_a_frame() {
+        let mut history = History::default();
+        let scene = positioned(0.0);
+        let selection = Selection::default();
+        let id = egui::Id::new("drag");
+        history.record(&scene, &selection, Some(Gesture::Drag(id)));
+        history.finish_frame();
+        history.keep(id);
+        history.finish_frame();
+        history.record(&scene, &selection, Some(Gesture::Drag(id)));
+        let mut scene = scene;
+        let mut selection = Selection::default();
+        assert!(history.undo(&mut scene, &mut selection));
+        assert!(!history.can_undo());
+    }
+
+    #[test]
+    fn text_gesture_survives_a_frame_without_keep() {
+        let mut history = History::default();
+        let mut scene = positioned(0.0);
+        let selection = Selection::default();
+        let id = egui::Id::new("name");
+        history.record(&scene, &selection, Some(Gesture::Text(id)));
+        history.finish_frame();
+        history.finish_frame();
+        let entity = scene.roots().next().unwrap();
+        scene.set_local_position(entity, scene::Vec3::X).unwrap();
+        history.record(&scene, &selection, Some(Gesture::Text(id)));
+        let mut selection = Selection::default();
+        assert!(history.undo(&mut scene, &mut selection));
+        assert_eq!(x_of(&scene), 0.0);
+        assert!(!history.can_undo());
+    }
+
+    #[test]
+    fn limit_drops_the_oldest_step() {
+        let mut history = History::default();
+        let mut scene = positioned(0.0);
+        let selection = Selection::default();
+        let entity = scene.roots().next().unwrap();
+        for i in 0..LIMIT + 1 {
+            history.record(&scene, &selection, None);
+            scene
+                .set_local_position(entity, scene::Vec3::new((i + 1) as f32, 0.0, 0.0))
+                .unwrap();
+        }
+        let mut selection = Selection::default();
+        for _ in 0..LIMIT {
+            assert!(history.undo(&mut scene, &mut selection));
+        }
+        assert!(!history.undo(&mut scene, &mut selection));
+        assert_eq!(x_of(&scene), 1.0);
+    }
+
+    #[test]
+    fn undo_rebuilds_world_before_return() {
+        let mut history = History::default();
+        let mut scene = scene::Scene::new();
+        let root = scene.spawn();
+        let child = scene.spawn_child(root).unwrap();
+        scene.set_local_position(root, scene::Vec3::Y).unwrap();
+        scene.set_local_position(child, scene::Vec3::X).unwrap();
+        scene.update();
+        let selection = Selection::default();
+        history.record(&scene, &selection, None);
+        scene.set_local_position(root, scene::Vec3::ZERO).unwrap();
+        scene.update();
+        let mut selection = Selection::default();
+        assert!(history.undo(&mut scene, &mut selection));
+        let world = scene.world(child).unwrap().w_axis.truncate();
+        let delta = world - scene::Vec3::new(1.0, 1.0, 0.0);
+        assert!(delta.length() < 1.0e-4, "world {world}");
+    }
+
+    #[test]
+    fn ctrl_shift_z_is_redo_not_undo() {
+        let found = std::cell::Cell::new(None);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Z,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                found.set(ui.input_mut(take_edit_command));
+            },
+        );
+        output.textures_delta.clear();
+        assert_eq!(found.get(), Some(Command::Redo));
+    }
+}

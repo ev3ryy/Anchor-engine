@@ -628,3 +628,27 @@ fn iter_mut_updates_component_in_place() {
             .is_some_and(|name| name == "Renamed")
     );
 }
+
+#[test]
+fn snapshot_drops_derived_state_and_restore_rebuilds_it() {
+    let mut scene = Scene::new();
+    let root = scene.spawn();
+    let child = scene.spawn_child(root).unwrap();
+    scene.set_local_position(root, Vec3::Y).unwrap();
+    scene.set_local_position(child, Vec3::X).unwrap();
+    scene.update();
+
+    let snap = scene.snapshot();
+    assert!(snap.world.is_empty());
+    assert!(snap.parent_dense.is_empty());
+    assert!(snap.structure_dirty);
+    assert!(snap.transforms_dirty);
+
+    scene.set_local_position(root, Vec3::ZERO).unwrap();
+    scene.update();
+    scene.restore(snap);
+
+    assert!(!scene.structure_dirty);
+    assert!(!scene.transforms_dirty);
+    close(translation(&scene, child), Vec3::new(1.0, 1.0, 0.0));
+}

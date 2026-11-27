@@ -9,3 +9,4 @@ memmap2 = "0.9"
 ron = "0.10"
 scene = { path = "../scene" }
 serde = { version = "1", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga"] }

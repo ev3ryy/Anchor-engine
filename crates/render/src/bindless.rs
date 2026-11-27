@@ -44,6 +44,7 @@ impl Bindless {
         physical_device: vk::PhysicalDevice,
         device: &Device,
         texture_capacity: u32,
+        anisotropy: f32,
     ) -> Result<Self, Error> {
         let set_layout = create_set_layout(device, texture_capacity)?;
         let pipeline_layout = match create_pipeline_layout(device, set_layout) {
@@ -155,12 +156,12 @@ impl Bindless {
         heap.write_buffer(2, header)?;
         heap.write_buffer(3, params)?;
         heap.write_buffer(4, worlds)?;
-        heap.create_samplers()?;
+        heap.create_samplers(anisotropy)?;
         Ok(heap)
     }
 
-    pub fn prepare_white(&mut self) -> Result<(), Error> {
-        self.textures.prepare_white()
+    pub fn prepare_fallbacks(&mut self) -> Result<(), Error> {
+        self.textures.prepare_fallbacks()
     }
 
     pub fn pipeline_layout(&self) -> vk::PipelineLayout {
@@ -179,8 +180,42 @@ impl Bindless {
         self.textures.prepare(width, height, pixels)
     }
 
-    pub fn upload_source(&self) -> (vk::Buffer, vk::Image, vk::Extent2D) {
-        self.textures.upload_source()
+    pub fn prepare_image(
+        &mut self,
+        id: TextureId,
+        source: crate::texture::ImageSource<'_>,
+    ) -> Result<(), Error> {
+        self.textures.prepare_into(id, source)
+    }
+
+    pub fn reserve_texture(
+        &mut self,
+        class: crate::texture::TextureClass,
+    ) -> Result<TextureId, Error> {
+        let id = self.textures.reserve()?;
+        let view = self.textures.class_view(class);
+        if let Err(err) = write_sampled(&self.device, self.set, id.index, view) {
+            let _ = self.textures.free(id);
+            return Err(err);
+        }
+        Ok(id)
+    }
+
+    pub fn show_error(&mut self, id: TextureId) -> Result<(), Error> {
+        let view = self.textures.error_view();
+        self.textures.queue_view(id, view)
+    }
+
+    pub fn fallback_texture(&self, class: crate::texture::TextureClass) -> TextureId {
+        self.textures.fallback(class)
+    }
+
+    pub fn has_pending_upload(&self) -> bool {
+        self.textures.has_pending()
+    }
+
+    pub fn record_upload(&self, device: &Device, command_buffer: vk::CommandBuffer) {
+        self.textures.record(device, command_buffer);
     }
 
     pub fn cancel_upload(&mut self) {
@@ -190,8 +225,14 @@ impl Bindless {
     pub fn finish_upload(&mut self) -> Result<TextureId, Error> {
         let device = &self.device;
         let set = self.set;
-        self.textures
-            .finish_upload(|index, view| write_sampled(device, set, index, view))
+        let published = self
+            .textures
+            .finish_immediate(|index, view| write_sampled(device, set, index, view))?;
+        published.into_iter().next().ok_or(Error::InvalidImage)
+    }
+
+    pub fn finish_upload_deferred(&mut self) -> Result<Vec<TextureId>, Error> {
+        self.textures.finish_deferred()
     }
 
     pub fn free_texture(&mut self, id: TextureId) -> Result<(), Error> {
@@ -229,14 +270,10 @@ impl Bindless {
     pub fn flush(&mut self) {
         self.materials
             .flush(self.headers.mapped(), self.params.mapped());
-        let white_view = self.textures.white_view();
-        for (index, image) in self.textures.flush_retired() {
-            if write_sampled(&self.device, self.set, index, white_view).is_err() {
-                self.textures.defer_retired(index, image);
-                continue;
-            }
-            self.textures.reclaim(index, image);
-        }
+        let device = &self.device;
+        let set = self.set;
+        self.textures
+            .flush(|index, view| write_sampled(device, set, index, view));
     }
 
     fn resolve(&self, desc: MaterialDesc) -> Result<(u32, SamplerId, [f32; 4]), Error> {
@@ -249,7 +286,7 @@ impl Bindless {
         }
     }
 
-    fn create_samplers(&mut self) -> Result<(), Error> {
+    fn create_samplers(&mut self, anisotropy: f32) -> Result<(), Error> {
         let specs = [
             (vk::Filter::LINEAR, vk::SamplerAddressMode::REPEAT),
             (vk::Filter::LINEAR, vk::SamplerAddressMode::CLAMP_TO_EDGE),
@@ -257,7 +294,7 @@ impl Bindless {
             (vk::Filter::NEAREST, vk::SamplerAddressMode::CLAMP_TO_EDGE),
         ];
         for (index, (filter, address)) in specs.into_iter().enumerate() {
-            let sampler = create_sampler(&self.device, filter, address)?;
+            let sampler = create_sampler(&self.device, filter, address, anisotropy)?;
             self.write_sampler(index as u32, sampler);
             self.samplers.push(sampler);
         }
@@ -421,8 +458,10 @@ fn create_sampler(
     device: &Device,
     filter: vk::Filter,
     address: vk::SamplerAddressMode,
+    anisotropy: f32,
 ) -> Result<vk::Sampler, Error> {
-    let mipmap = if filter == vk::Filter::LINEAR {
+    let linear = filter == vk::Filter::LINEAR;
+    let mipmap = if linear {
         vk::SamplerMipmapMode::LINEAR
     } else {
         vk::SamplerMipmapMode::NEAREST
@@ -435,6 +474,8 @@ fn create_sampler(
         .address_mode_v(address)
         .address_mode_w(address)
         .min_lod(0.0)
-        .max_lod(0.0);
+        .max_lod(vk::LOD_CLAMP_NONE)
+        .anisotropy_enable(linear && anisotropy > 1.0)
+        .max_anisotropy(if linear { anisotropy } else { 1.0 });
     unsafe { device.create_sampler(&info, None).map_err(Error::from) }
 }

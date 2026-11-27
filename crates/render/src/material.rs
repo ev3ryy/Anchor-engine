@@ -206,6 +206,15 @@ fn next_generation(generation: u32) -> u32 {
     if next == 0 { 1 } else { next }
 }
 
+/// Signed mip bias in quarter-mip steps, stored in the high byte of `flags`.
+pub fn mip_bias_quarters(flags: u32) -> i8 {
+    (flags >> 24) as u8 as i8
+}
+
+pub fn with_mip_bias(flags: u32, quarters: i8) -> u32 {
+    (flags & 0x00FF_FFFF) | ((quarters as u8 as u32) << 24)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{HEADER_STRIDE, MaterialRef, MaterialStore, PARAM_STRIDE, TYPE_UNLIT, write_color};
@@ -242,6 +251,17 @@ mod tests {
         assert_eq!(slot.header.textures[0], 3);
         assert_eq!(slot.header.param_offset, id.index * PARAM_STRIDE as u32);
         assert_eq!(slot.header.param_size, 16);
+        assert_eq!(std::mem::size_of::<MaterialRef>(), HEADER_STRIDE);
+    }
+
+    #[test]
+    fn mip_bias_lives_in_the_high_byte_of_flags() {
+        use super::{mip_bias_quarters, with_mip_bias};
+        let flags = with_mip_bias(0x0012_3456, -4);
+        assert_eq!(flags & 0x00FF_FFFF, 0x0012_3456);
+        assert_eq!(mip_bias_quarters(flags), -4);
+        assert_eq!(mip_bias_quarters(with_mip_bias(0, 0)), 0);
+        assert_eq!(mip_bias_quarters(with_mip_bias(0, 7)), 7);
         assert_eq!(std::mem::size_of::<MaterialRef>(), HEADER_STRIDE);
     }
 }

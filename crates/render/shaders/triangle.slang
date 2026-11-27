@@ -39,7 +39,8 @@ float4 fragmentMain(Varying input) : SV_Target {
     float4 albedo = sample_texture(
         material.textures[0],
         material.samplers[0],
-        input.uv);
+        input.uv,
+        0.0);
     float4 color = material_params.Load<UnlitParams>(material.param_offset).color;
     precise float3 normal = input.normal;
     precise float keep = dot(normal, normal) * 0.0 + 1.0;

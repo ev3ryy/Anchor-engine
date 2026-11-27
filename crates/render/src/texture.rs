@@ -1,7 +1,9 @@
 use ash::{Device, Instance, vk};
 
 use crate::Error;
-use crate::gpu::{GpuBuffer, GpuImage};
+use crate::gpu::{GpuBuffer, GpuImage, ImageRegion};
+
+pub const FALLBACK_COUNT: u32 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextureId {
@@ -18,21 +20,157 @@ pub enum SamplerId {
     NearestClamp = 3,
 }
 
-struct TextureSlot {
-    generation: u32,
-    image: Option<GpuImage>,
+/// Which 1×1 fallback a missing texture shows until its bytes arrive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextureClass {
+    Color,
+    Normal,
+    Linear,
+    Orm,
 }
 
-struct RetiredTexture {
-    index: u32,
-    image: GpuImage,
+impl TextureClass {
+    pub fn fallback_index(self) -> u32 {
+        match self {
+            Self::Color | Self::Linear => 0,
+            Self::Normal => 2,
+            Self::Orm => 3,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextureFormat {
+    Rgba8Srgb,
+    Rgba8Unorm,
+    Bc7Srgb,
+    Bc7Unorm,
+    Bc5Unorm,
+    Bc4Unorm,
+}
+
+impl TextureFormat {
+    pub fn vulkan(self) -> vk::Format {
+        match self {
+            Self::Rgba8Srgb => vk::Format::R8G8B8A8_SRGB,
+            Self::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
+            Self::Bc7Srgb => vk::Format::BC7_SRGB_BLOCK,
+            Self::Bc7Unorm => vk::Format::BC7_UNORM_BLOCK,
+            Self::Bc5Unorm => vk::Format::BC5_UNORM_BLOCK,
+            Self::Bc4Unorm => vk::Format::BC4_UNORM_BLOCK,
+        }
+    }
+
+    pub fn from_vulkan(format: u32) -> Option<Self> {
+        let format = format as i32;
+        Some(match vk::Format::from_raw(format) {
+            vk::Format::R8G8B8A8_SRGB => Self::Rgba8Srgb,
+            vk::Format::R8G8B8A8_UNORM => Self::Rgba8Unorm,
+            vk::Format::BC7_SRGB_BLOCK => Self::Bc7Srgb,
+            vk::Format::BC7_UNORM_BLOCK => Self::Bc7Unorm,
+            vk::Format::BC5_UNORM_BLOCK => Self::Bc5Unorm,
+            vk::Format::BC4_UNORM_BLOCK => Self::Bc4Unorm,
+            _ => return None,
+        })
+    }
+
+    /// Compressed block size. Uncompressed RGBA8 has no block.
+    pub fn block_bytes(self) -> Option<u32> {
+        match self {
+            Self::Bc4Unorm => Some(8),
+            Self::Bc5Unorm | Self::Bc7Unorm | Self::Bc7Srgb => Some(16),
+            Self::Rgba8Srgb | Self::Rgba8Unorm => None,
+        }
+    }
+
+    fn copy_align(self) -> usize {
+        self.block_bytes().unwrap_or(4) as usize
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageLevel {
+    pub width: u32,
+    pub height: u32,
+    pub offset: usize,
+    pub bytes: usize,
+}
+
+pub struct ImageSource<'a> {
+    pub format: TextureFormat,
+    pub bytes: &'a [u8],
+    pub levels: &'a [ImageLevel],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlannedCopy {
+    pub buffer_offset: u64,
+    pub mip_level: u32,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: usize,
+}
+
+pub fn mip_count(width: u32, height: u32) -> u32 {
+    let extent = width.max(height).max(1);
+    u32::BITS - extent.leading_zeros()
+}
+
+pub fn level_extent(width: u32, height: u32, level: u32) -> (u32, u32) {
+    ((width >> level).max(1), (height >> level).max(1))
+}
+
+pub fn level_byte_count(format: TextureFormat, width: u32, height: u32) -> usize {
+    match format.block_bytes() {
+        Some(block) => {
+            let blocks_x = ((width + 3) / 4) as usize;
+            let blocks_y = ((height + 3) / 4) as usize;
+            blocks_x * blocks_y * block as usize
+        }
+        None => width as usize * height as usize * 4,
+    }
+}
+
+/// Tight mip chain laid out from level 0. Offsets stay aligned to the block size.
+pub fn plan_copies(format: TextureFormat, width: u32, height: u32) -> Vec<PlannedCopy> {
+    let mut offset = 0u64;
+    (0..mip_count(width, height))
+        .map(|level| {
+            let (level_width, level_height) = level_extent(width, height, level);
+            let bytes = level_byte_count(format, level_width, level_height);
+            let copy = PlannedCopy {
+                buffer_offset: offset,
+                mip_level: level,
+                width: level_width,
+                height: level_height,
+                bytes,
+            };
+            offset += bytes as u64;
+            copy
+        })
+        .collect()
+}
+
+struct TextureSlot {
+    generation: u32,
+    live: bool,
+    image: Option<GpuImage>,
+    pending: Option<GpuImage>,
+    pending_view: Option<vk::ImageView>,
 }
 
 struct PendingTexture {
     index: u32,
     generation: u32,
-    extent: vk::Extent2D,
+    mip_levels: u32,
+    regions: Vec<ImageRegion>,
     image: GpuImage,
+}
+
+struct FreedTexture {
+    index: u32,
+    image: Option<GpuImage>,
+    pending: Option<GpuImage>,
 }
 
 pub struct TextureStore {
@@ -40,10 +178,13 @@ pub struct TextureStore {
     instance: Instance,
     physical_device: vk::PhysicalDevice,
     staging: Option<GpuBuffer>,
+    staging_used: usize,
     textures: Vec<TextureSlot>,
     free_textures: Vec<u32>,
-    retired: Vec<RetiredTexture>,
-    pending: Option<PendingTexture>,
+    pending: Vec<PendingTexture>,
+    freed: Vec<FreedTexture>,
+    fallback_views: [vk::ImageView; FALLBACK_COUNT as usize],
+    fallback_ids: [TextureId; FALLBACK_COUNT as usize],
 }
 
 impl TextureStore {
@@ -58,82 +199,224 @@ impl TextureStore {
             instance: instance.clone(),
             physical_device,
             staging: None,
+            staging_used: 0,
             textures: (0..capacity)
                 .map(|_| TextureSlot {
                     generation: 0,
+                    live: false,
                     image: None,
+                    pending: None,
+                    pending_view: None,
                 })
                 .collect(),
-            free_textures: (1..capacity).rev().collect(),
-            retired: Vec::new(),
-            pending: None,
+            free_textures: (FALLBACK_COUNT..capacity).rev().collect(),
+            pending: Vec::new(),
+            freed: Vec::new(),
+            fallback_views: [vk::ImageView::null(); FALLBACK_COUNT as usize],
+            fallback_ids: [TextureId {
+                index: 0,
+                generation: 0,
+            }; FALLBACK_COUNT as usize],
         }
     }
 
-    pub fn prepare_white(&mut self) -> Result<(), Error> {
-        self.prepare_image(0, 1, 1, &[255, 255, 255, 255])
+    pub fn prepare_fallbacks(&mut self) -> Result<(), Error> {
+        let pixels: [([u8; 4], TextureFormat); FALLBACK_COUNT as usize] = [
+            ([255, 255, 255, 255], TextureFormat::Rgba8Srgb),
+            ([0, 0, 0, 255], TextureFormat::Rgba8Srgb),
+            ([128, 128, 255, 255], TextureFormat::Rgba8Unorm),
+            ([255, 255, 0, 255], TextureFormat::Rgba8Unorm),
+            ([255, 0, 255, 255], TextureFormat::Rgba8Srgb),
+        ];
+        for (index, (texel, format)) in pixels.into_iter().enumerate() {
+            let level = ImageLevel {
+                width: 1,
+                height: 1,
+                offset: 0,
+                bytes: 4,
+            };
+            self.prepare_index(
+                index as u32,
+                ImageSource {
+                    format,
+                    bytes: &texel,
+                    levels: &[level],
+                },
+                false,
+            )?;
+        }
+        Ok(())
     }
 
     pub fn prepare(&mut self, width: u32, height: u32, pixels: &[u8]) -> Result<(), Error> {
-        let index = self.free_textures.pop().ok_or(Error::OutOfTextures)?;
-        if let Err(err) = self.prepare_image(index, width, height, pixels) {
+        let index = self.allocate()?;
+        let level = ImageLevel {
+            width,
+            height,
+            offset: 0,
+            bytes: pixels.len(),
+        };
+        if let Err(err) = self.prepare_index(
+            index,
+            ImageSource {
+                format: TextureFormat::Rgba8Srgb,
+                bytes: pixels,
+                levels: std::slice::from_ref(&level),
+            },
+            false,
+        ) {
             self.free_textures.push(index);
             return Err(err);
         }
         Ok(())
     }
 
-    pub fn upload_source(&self) -> (vk::Buffer, vk::Image, vk::Extent2D) {
-        let pending = self.pending.as_ref().expect("texture upload");
-        let staging = self.staging.as_ref().expect("staging buffer");
-        (staging.buffer, pending.image.image(), pending.extent)
+    pub fn prepare_into(&mut self, id: TextureId, source: ImageSource<'_>) -> Result<(), Error> {
+        self.require_live(id)?;
+        if let Some(position) = self.pending.iter().position(|item| item.index == id.index) {
+            self.pending.remove(position);
+        }
+        self.prepare_index(id.index, source, true)
     }
 
-    pub fn cancel_upload(&mut self) {
-        let Some(pending) = self.pending.take() else {
-            return;
-        };
-        if pending.index != 0 {
-            self.free_textures.push(pending.index);
+    pub fn queue_view(&mut self, id: TextureId, view: vk::ImageView) -> Result<(), Error> {
+        self.require_live(id)?;
+        let slot = &mut self.textures[id.index as usize];
+        if let Some(image) = slot.pending.take() {
+            drop(image);
         }
+        slot.pending_view = Some(view);
+        Ok(())
     }
 
-    pub fn finish_upload(
-        &mut self,
-        write_sampled: impl FnOnce(u32, vk::ImageView) -> Result<(), Error>,
-    ) -> Result<TextureId, Error> {
-        let pending = self.pending.take().expect("texture upload");
-        if let Err(err) = write_sampled(pending.index, pending.image.view) {
-            if pending.index != 0 {
-                self.free_textures.push(pending.index);
-            }
-            return Err(err);
-        }
-        let generation = pending.generation;
-        let index = pending.index;
+    pub fn reserve(&mut self) -> Result<TextureId, Error> {
+        let index = self.allocate()?;
         let slot = &mut self.textures[index as usize];
+        let generation = next_generation(slot.generation);
         slot.generation = generation;
-        slot.image = Some(pending.image);
+        slot.live = true;
+        slot.image = None;
+        slot.pending = None;
+        slot.pending_view = None;
         Ok(TextureId { index, generation })
     }
 
+    pub fn fallback(&self, class: TextureClass) -> TextureId {
+        self.fallback_ids[class.fallback_index() as usize]
+    }
+
+    pub fn error_view(&self) -> vk::ImageView {
+        self.fallback_views[4]
+    }
+
+    pub fn class_view(&self, class: TextureClass) -> vk::ImageView {
+        self.fallback_views[class.fallback_index() as usize]
+    }
+
+    pub fn record(&self, device: &Device, command_buffer: vk::CommandBuffer) {
+        let Some(staging) = self.staging.as_ref() else {
+            return;
+        };
+        for item in &self.pending {
+            crate::gpu::record_image_upload(
+                device,
+                command_buffer,
+                staging.buffer,
+                item.image.image(),
+                item.mip_levels,
+                &item.regions,
+            );
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub fn cancel_upload(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        for item in pending {
+            self.release_unused(item.index);
+        }
+        self.staging_used = 0;
+    }
+
+    pub fn finish_immediate(
+        &mut self,
+        mut write_sampled: impl FnMut(u32, vk::ImageView) -> Result<(), Error>,
+    ) -> Result<Vec<TextureId>, Error> {
+        let pending = std::mem::take(&mut self.pending);
+        self.staging_used = 0;
+        let mut published = Vec::with_capacity(pending.len());
+        for item in pending {
+            let view = item.image.view;
+            if let Err(err) = write_sampled(item.index, view) {
+                self.release_unused(item.index);
+                drop(item.image);
+                for rest in published {
+                    let _ = self.free(rest);
+                }
+                return Err(err);
+            }
+            let id = TextureId {
+                index: item.index,
+                generation: item.generation,
+            };
+            let slot = &mut self.textures[item.index as usize];
+            slot.generation = item.generation;
+            slot.live = true;
+            slot.image = Some(item.image);
+            if item.index < FALLBACK_COUNT {
+                self.fallback_views[item.index as usize] = view;
+                self.fallback_ids[item.index as usize] = id;
+            }
+            published.push(id);
+        }
+        Ok(published)
+    }
+
+    /// Keeps the current descriptor until [`flush`] after the frame fence.
+    pub fn finish_deferred(&mut self) -> Result<Vec<TextureId>, Error> {
+        let pending = std::mem::take(&mut self.pending);
+        self.staging_used = 0;
+        let mut ids = Vec::with_capacity(pending.len());
+        for item in pending {
+            let slot = &mut self.textures[item.index as usize];
+            if !slot.live || slot.generation != item.generation {
+                drop(item.image);
+                continue;
+            }
+            if let Some(previous) = slot.pending.replace(item.image) {
+                drop(previous);
+            }
+            slot.pending_view = None;
+            ids.push(TextureId {
+                index: item.index,
+                generation: item.generation,
+            });
+        }
+        Ok(ids)
+    }
+
     pub fn free(&mut self, id: TextureId) -> Result<(), Error> {
-        if id.index == 0 {
+        if id.index < FALLBACK_COUNT {
             return Err(Error::StaleTexture);
         }
         let slot = self
             .textures
             .get_mut(id.index as usize)
             .ok_or(Error::StaleTexture)?;
-        if slot.generation != id.generation || slot.image.is_none() {
+        if !slot.live || slot.generation != id.generation {
             return Err(Error::StaleTexture);
         }
-        let image = slot.image.take().expect("live texture");
+        slot.live = false;
         slot.generation = next_generation(slot.generation);
-        self.retired.push(RetiredTexture {
+        self.freed.push(FreedTexture {
             index: id.index,
-            image,
+            image: slot.image.take(),
+            pending: slot.pending.take(),
         });
+        slot.pending_view = None;
         Ok(())
     }
 
@@ -142,66 +425,151 @@ impl TextureStore {
             .textures
             .get(id.index as usize)
             .ok_or(Error::StaleTexture)?;
-        if slot.generation != id.generation || slot.image.is_none() {
+        if !slot.live || slot.generation != id.generation {
             return Err(Error::StaleTexture);
         }
         Ok(id.index)
     }
 
-    pub fn white_view(&self) -> vk::ImageView {
-        self.textures[0].image.as_ref().expect("white texture").view
+    pub fn flush(&mut self, mut write_sampled: impl FnMut(u32, vk::ImageView) -> Result<(), Error>) {
+        let freed = std::mem::take(&mut self.freed);
+        let mut retry_free = Vec::new();
+        for item in freed {
+            if write_sampled(item.index, self.fallback_views[0]).is_err() {
+                retry_free.push(item);
+                continue;
+            }
+            drop(item.image);
+            drop(item.pending);
+            self.free_textures.push(item.index);
+        }
+        self.freed = retry_free;
+
+        let mut updates = Vec::new();
+        for (index, slot) in self.textures.iter().enumerate() {
+            if !slot.live {
+                continue;
+            }
+            if let Some(view) = slot.pending.as_ref().map(|image| image.view).or(slot.pending_view)
+            {
+                updates.push((index as u32, view));
+            }
+        }
+        for (index, view) in updates {
+            if write_sampled(index, view).is_err() {
+                continue;
+            }
+            let slot = &mut self.textures[index as usize];
+            let old = slot.image.take();
+            if let Some(image) = slot.pending.take() {
+                slot.image = Some(image);
+            }
+            slot.pending_view = None;
+            drop(old);
+        }
     }
 
-    pub fn flush_retired(&mut self) -> Vec<(u32, GpuImage)> {
-        std::mem::take(&mut self.retired)
-            .into_iter()
-            .map(|retired| (retired.index, retired.image))
-            .collect()
+    fn allocate(&mut self) -> Result<u32, Error> {
+        self.free_textures.pop().ok_or(Error::OutOfTextures)
     }
 
-    pub fn reclaim(&mut self, index: u32, image: GpuImage) {
-        drop(image);
+    fn require_live(&self, id: TextureId) -> Result<(), Error> {
+        let slot = self
+            .textures
+            .get(id.index as usize)
+            .ok_or(Error::StaleTexture)?;
+        if !slot.live || slot.generation != id.generation {
+            return Err(Error::StaleTexture);
+        }
+        Ok(())
+    }
+
+    fn release_unused(&mut self, index: u32) {
+        if index < FALLBACK_COUNT {
+            return;
+        }
+        let slot = &self.textures[index as usize];
+        if slot.live {
+            return;
+        }
         self.free_textures.push(index);
     }
 
-    pub fn defer_retired(&mut self, index: u32, image: GpuImage) {
-        self.retired.push(RetiredTexture { index, image });
-    }
-
-    fn prepare_image(
+    fn prepare_index(
         &mut self,
         index: u32,
-        width: u32,
-        height: u32,
-        pixels: &[u8],
+        source: ImageSource<'_>,
+        keep_generation: bool,
     ) -> Result<(), Error> {
-        let byte_count = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|texels| texels.checked_mul(4))
-            .ok_or(Error::InvalidImage)?;
-        if width == 0 || height == 0 || pixels.len() != byte_count {
+        if source.levels.is_empty() || source.bytes.is_empty() {
             return Err(Error::InvalidImage);
         }
-        self.ensure_staging(byte_count)?;
-        let staging = self.staging.as_ref().expect("staging buffer");
-        unsafe {
-            std::ptr::copy_nonoverlapping(pixels.as_ptr(), staging.mapped(), pixels.len());
+        let align = source.format.copy_align();
+        for level in source.levels {
+            if level.width == 0 || level.height == 0 {
+                return Err(Error::InvalidImage);
+            }
+            let expected = level_byte_count(source.format, level.width, level.height);
+            if level.bytes != expected
+                || level.offset % align != 0
+                || level.offset.checked_add(level.bytes).is_none_or(|end| end > source.bytes.len())
+            {
+                return Err(Error::InvalidImage);
+            }
         }
-        let generation = next_generation(self.textures[index as usize].generation);
+        let base = self.stage_bytes(source.bytes, align.max(16))?;
+        let regions = source
+            .levels
+            .iter()
+            .enumerate()
+            .map(|(level_index, level)| ImageRegion {
+                buffer_offset: base + level.offset as vk::DeviceSize,
+                mip_level: level_index as u32,
+                extent: vk::Extent2D {
+                    width: level.width,
+                    height: level.height,
+                },
+            })
+            .collect();
+        let base_level = source.levels[0];
+        let generation = if keep_generation {
+            self.textures[index as usize].generation
+        } else {
+            next_generation(self.textures[index as usize].generation)
+        };
         let image = GpuImage::sampled(
             &self.instance,
             self.physical_device,
             &self.device,
-            vk::Extent2D { width, height },
-            vk::Format::R8G8B8A8_SRGB,
+            vk::Extent2D {
+                width: base_level.width,
+                height: base_level.height,
+            },
+            source.format.vulkan(),
+            source.levels.len() as u32,
         )?;
-        self.pending = Some(PendingTexture {
+        self.pending.push(PendingTexture {
             index,
             generation,
-            extent: vk::Extent2D { width, height },
+            mip_levels: source.levels.len() as u32,
+            regions,
             image,
         });
         Ok(())
+    }
+
+    fn stage_bytes(&mut self, bytes: &[u8], align: usize) -> Result<vk::DeviceSize, Error> {
+        let start = align_up(self.staging_used, align);
+        let end = start
+            .checked_add(bytes.len())
+            .ok_or(Error::InvalidImage)?;
+        self.ensure_staging(end)?;
+        let staging = self.staging.as_ref().expect("staging buffer");
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), staging.mapped().add(start), bytes.len());
+        }
+        self.staging_used = end;
+        Ok(start as vk::DeviceSize)
     }
 
     fn ensure_staging(&mut self, bytes: usize) -> Result<(), Error> {
@@ -213,18 +581,86 @@ impl TextureStore {
         {
             return Ok(());
         }
-        self.staging = Some(GpuBuffer::host_visible(
+        let replacement = GpuBuffer::host_visible(
             &self.instance,
             self.physical_device,
             &self.device,
             size.max(4),
             vk::BufferUsageFlags::TRANSFER_SRC,
-        )?);
+        )?;
+        if let Some(previous) = self.staging.take() {
+            if self.staging_used > 0 {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        previous.mapped(),
+                        replacement.mapped(),
+                        self.staging_used,
+                    );
+                }
+            }
+        }
+        self.staging = Some(replacement);
         Ok(())
     }
+}
+
+fn align_up(value: usize, align: usize) -> usize {
+    debug_assert!(align.is_power_of_two());
+    (value + align - 1) & !(align - 1)
 }
 
 fn next_generation(generation: u32) -> u32 {
     let next = generation.wrapping_add(1);
     if next == 0 { 1 } else { next }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PlannedCopy, TextureFormat, level_byte_count, mip_count, plan_copies};
+
+    fn bytes(copies: &[PlannedCopy]) -> Vec<usize> {
+        copies.iter().map(|copy| copy.bytes).collect()
+    }
+
+    #[test]
+    fn pot_chain_is_four_levels_for_bc7_and_bc5() {
+        assert_eq!(mip_count(8, 8), 4);
+        let bc7 = plan_copies(TextureFormat::Bc7Srgb, 8, 8);
+        let bc5 = plan_copies(TextureFormat::Bc5Unorm, 8, 8);
+        assert_eq!(
+            bc7.iter()
+                .map(|copy| (copy.width, copy.height))
+                .collect::<Vec<_>>(),
+            [(8, 8), (4, 4), (2, 2), (1, 1)]
+        );
+        assert_eq!(bytes(&bc7), vec![64, 16, 16, 16]);
+        assert_eq!(bytes(&bc5), bytes(&bc7));
+        assert_eq!(
+            bc7.iter().map(|copy| copy.buffer_offset).collect::<Vec<_>>(),
+            vec![0, 64, 80, 96]
+        );
+        assert!(bc7.iter().all(|copy| copy.buffer_offset % 16 == 0));
+    }
+
+    #[test]
+    fn bc4_chain_is_half_the_bc5_payload() {
+        let bc4 = plan_copies(TextureFormat::Bc4Unorm, 8, 8);
+        assert_eq!(bytes(&bc4), vec![32, 8, 8, 8]);
+        assert!(bc4.iter().all(|copy| copy.buffer_offset % 8 == 0));
+        assert_eq!(level_byte_count(TextureFormat::Bc4Unorm, 1, 1), 8);
+        assert_eq!(level_byte_count(TextureFormat::Bc5Unorm, 1, 1), 16);
+    }
+
+    #[test]
+    fn odd_extent_keeps_texel_size_and_one_block() {
+        assert_eq!(mip_count(5, 3), 3);
+        let copies = plan_copies(TextureFormat::Bc7Unorm, 5, 3);
+        assert_eq!(
+            copies
+                .iter()
+                .map(|copy| (copy.width, copy.height, copy.bytes))
+                .collect::<Vec<_>>(),
+            [(5, 3, 32), (2, 1, 16), (1, 1, 16)]
+        );
+    }
 }

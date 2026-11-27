@@ -36,8 +36,22 @@ struct UnlitParams {
 
 static const uint MATERIAL_UNLIT = 1;
 
-float4 sample_texture(uint texture_index, uint sampler_index, float2 uv) {
+float mip_bias_from_flags(uint flags) {
+    int quarters = int((flags >> 24) & 0xFF);
+    if (quarters >= 128) {
+        quarters -= 256;
+    }
+    return float(quarters) * 0.25;
+}
+
+float4 sample_texture(uint texture_index, uint sampler_index, float2 uv, float mip_bias) {
     uint texture = NonUniformResourceIndex(texture_index);
     uint sampler = NonUniformResourceIndex(sampler_index);
-    return textures[texture].Sample(samplers[sampler], uv);
+    return textures[texture].SampleBias(samplers[sampler], uv, mip_bias);
+}
+
+float3 sample_normal(uint texture_index, uint sampler_index, float2 uv, float mip_bias) {
+    float2 xy = sample_texture(texture_index, sampler_index, uv, mip_bias).rg * 2.0 - 1.0;
+    float z = sqrt(saturate(1.0 - dot(xy, xy)));
+    return float3(xy, z);
 }

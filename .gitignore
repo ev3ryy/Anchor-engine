@@ -29,6 +29,9 @@ $RECYCLE.BIN/
 .env.*
 !.env.example
 
+# Cooked textures
+cooked/
+
 # Logs / profiling
 *.log
 perf.data

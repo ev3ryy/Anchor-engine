@@ -7,6 +7,8 @@ pub struct DeviceBundle {
     pub device: Device,
     pub graphics: queue::Queue,
     pub texture_capacity: u32,
+    /// `1.0` when the device has no sampler anisotropy. Otherwise at most 8.
+    pub anisotropy: f32,
 }
 
 impl Drop for DeviceBundle {
@@ -22,7 +24,7 @@ pub fn create(
     surface_loader: &surface::Instance,
     surface: vk::SurfaceKHR,
 ) -> Result<DeviceBundle, Error> {
-    let (physical_device, texture_capacity) =
+    let (physical_device, texture_capacity, anisotropy) =
         pick_physical_device(instance, surface_loader, surface)?;
     let family =
         queue::find_graphics_present_family(instance, physical_device, surface_loader, surface)?;
@@ -49,12 +51,18 @@ pub fn create(
         ash::khr::swapchain::NAME.as_ptr(),
         ash::khr::maintenance5::NAME.as_ptr(),
     ];
+    let mut features = vk::PhysicalDeviceFeatures2::default().features(
+        vk::PhysicalDeviceFeatures::default()
+            .texture_compression_bc(true)
+            .sampler_anisotropy(anisotropy > 1.0),
+    );
     let create_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(std::slice::from_ref(&queue_info))
         .enabled_extension_names(&extension_names)
         .push_next(&mut vulkan12)
         .push_next(&mut vulkan13)
-        .push_next(&mut maintenance5);
+        .push_next(&mut maintenance5)
+        .push_next(&mut features);
 
     let device = unsafe { instance.create_device(physical_device, &create_info, None) }?;
     let graphics = queue::get(&device, family);
@@ -64,6 +72,7 @@ pub fn create(
         device,
         graphics,
         texture_capacity,
+        anisotropy,
     })
 }
 
@@ -100,10 +109,21 @@ pub(crate) fn texture_capacity(
         .min(MAX_TEXTURE_CAPACITY)
 }
 
-fn bindless_capacity(instance: &Instance, device: vk::PhysicalDevice) -> Option<u32> {
+enum CapsError {
+    Bindless,
+    Compression,
+}
+
+fn device_caps(instance: &Instance, device: vk::PhysicalDevice) -> Result<(u32, f32), CapsError> {
     let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
-    let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut features12);
-    unsafe { instance.get_physical_device_features2(device, &mut features) };
+    let (compression, anisotropy_feature) = {
+        let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut features12);
+        unsafe { instance.get_physical_device_features2(device, &mut features) };
+        (
+            features.features.texture_compression_bc,
+            features.features.sampler_anisotropy,
+        )
+    };
     if features12.descriptor_indexing == 0
         || features12.runtime_descriptor_array == 0
         || features12.descriptor_binding_partially_bound == 0
@@ -113,30 +133,45 @@ fn bindless_capacity(instance: &Instance, device: vk::PhysicalDevice) -> Option<
         || features12.scalar_block_layout == 0
         || features12.buffer_device_address == 0
     {
-        return None;
+        return Err(CapsError::Bindless);
+    }
+    if compression == 0 {
+        return Err(CapsError::Compression);
     }
 
     let mut properties12 = vk::PhysicalDeviceVulkan12Properties::default();
-    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut properties12);
-    unsafe { instance.get_physical_device_properties2(device, &mut properties) };
+    let limits = {
+        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut properties12);
+        unsafe { instance.get_physical_device_properties2(device, &mut properties) };
+        properties.properties.limits
+    };
     let capacity = texture_capacity(
         properties12.max_per_stage_descriptor_update_after_bind_sampled_images,
         properties12.max_descriptor_set_update_after_bind_sampled_images,
         properties12.max_per_stage_update_after_bind_resources,
     );
-    (capacity >= MIN_TEXTURE_CAPACITY).then_some(capacity)
+    if capacity < MIN_TEXTURE_CAPACITY {
+        return Err(CapsError::Bindless);
+    }
+    let anisotropy = if anisotropy_feature == 0 {
+        1.0
+    } else {
+        limits.max_sampler_anisotropy.min(8.0)
+    };
+    Ok((capacity, anisotropy))
 }
 
 fn pick_physical_device(
     instance: &Instance,
     surface_loader: &surface::Instance,
     surface: vk::SurfaceKHR,
-) -> Result<(vk::PhysicalDevice, u32), Error> {
+) -> Result<(vk::PhysicalDevice, u32, f32), Error> {
     let devices = unsafe { instance.enumerate_physical_devices() }?;
-    let mut best: Option<(u8, vk::PhysicalDevice, u32)> = None;
+    let mut best: Option<(u8, vk::PhysicalDevice, u32, f32)> = None;
     let mut present_unsupported = false;
     let mut maintenance5_missing = false;
     let mut bindless_missing = false;
+    let mut compression_missing = false;
 
     for &device in &devices {
         let props = unsafe { instance.get_physical_device_properties(device) };
@@ -162,20 +197,23 @@ fn pick_physical_device(
             Err(err) => return Err(err),
         }
 
-        let Some(capacity) = bindless_capacity(instance, device) else {
-            bindless_missing = true;
-            continue;
-        };
-
-        let rank = device_type_rank(props.device_type);
-        if best.is_none_or(|(best_rank, _, _)| rank < best_rank) {
-            best = Some((rank, device, capacity));
+        match device_caps(instance, device) {
+            Ok((capacity, anisotropy)) => {
+                let rank = device_type_rank(props.device_type);
+                if best.is_none_or(|(best_rank, _, _, _)| rank < best_rank) {
+                    best = Some((rank, device, capacity, anisotropy));
+                }
+            }
+            Err(CapsError::Bindless) => bindless_missing = true,
+            Err(CapsError::Compression) => compression_missing = true,
         }
     }
 
-    let Some((_, physical, capacity)) = best else {
+    let Some((_, physical, capacity, anisotropy)) = best else {
         return Err(if present_unsupported {
             Error::NoPresentQueue
+        } else if compression_missing && !bindless_missing {
+            Error::NoTextureCompression
         } else if bindless_missing {
             Error::NoBindless
         } else if maintenance5_missing {
@@ -191,7 +229,7 @@ fn pick_physical_device(
         Err(_) => eprintln!("Using GPU: <invalid name> ({capacity} bindless textures)"),
     }
 
-    Ok((physical, capacity))
+    Ok((physical, capacity, anisotropy))
 }
 
 #[cfg(test)]

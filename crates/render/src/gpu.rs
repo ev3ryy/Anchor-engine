@@ -74,6 +74,7 @@ impl GpuImage {
         device: &Device,
         extent: vk::Extent2D,
         format: vk::Format,
+        mip_levels: u32,
     ) -> Result<Self, Error> {
         Self::create(
             instance,
@@ -81,6 +82,7 @@ impl GpuImage {
             device,
             extent,
             format,
+            mip_levels,
             vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
             vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_DST,
         )
@@ -99,6 +101,7 @@ impl GpuImage {
             device,
             extent,
             format,
+            1,
             vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
             vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::SAMPLED_IMAGE,
         )
@@ -110,6 +113,7 @@ impl GpuImage {
         device: &Device,
         extent: vk::Extent2D,
         format: vk::Format,
+        mip_levels: u32,
         usage: vk::ImageUsageFlags,
         features: vk::FormatFeatureFlags,
     ) -> Result<Self, Error> {
@@ -127,7 +131,7 @@ impl GpuImage {
                 height: extent.height,
                 depth: 1,
             })
-            .mip_levels(1)
+            .mip_levels(mip_levels.max(1))
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
@@ -160,7 +164,7 @@ impl GpuImage {
             .image(image)
             .view_type(vk::ImageViewType::TYPE_2D)
             .format(format)
-            .subresource_range(color_range());
+            .subresource_range(color_range(mip_levels.max(1)));
         let view = match unsafe { device.create_image_view(&view_info, None) } {
             Ok(view) => view,
             Err(err) => {
@@ -184,14 +188,21 @@ impl GpuImage {
     }
 }
 
+pub struct ImageRegion {
+    pub buffer_offset: vk::DeviceSize,
+    pub mip_level: u32,
+    pub extent: vk::Extent2D,
+}
+
 pub fn record_image_upload(
     device: &Device,
     command_buffer: vk::CommandBuffer,
     staging: vk::Buffer,
     image: vk::Image,
-    extent: vk::Extent2D,
+    mip_levels: u32,
+    regions: &[ImageRegion],
 ) {
-    let range = color_range();
+    let range = color_range(mip_levels.max(1));
     let to_copy = vk::ImageMemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::NONE)
         .src_access_mask(vk::AccessFlags2::NONE)
@@ -207,25 +218,31 @@ pub fn record_image_upload(
         vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_copy));
     unsafe { device.cmd_pipeline_barrier2(command_buffer, &prepare) };
 
-    let region = vk::BufferImageCopy::default()
-        .image_subresource(vk::ImageSubresourceLayers {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            mip_level: 0,
-            base_array_layer: 0,
-            layer_count: 1,
+    let copies: Vec<vk::BufferImageCopy> = regions
+        .iter()
+        .map(|region| {
+            vk::BufferImageCopy::default()
+                .buffer_offset(region.buffer_offset)
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: region.mip_level,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: region.extent.width,
+                    height: region.extent.height,
+                    depth: 1,
+                })
         })
-        .image_extent(vk::Extent3D {
-            width: extent.width,
-            height: extent.height,
-            depth: 1,
-        });
+        .collect();
     unsafe {
         device.cmd_copy_buffer_to_image(
             command_buffer,
             staging,
             image,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            &[region],
+            &copies,
         );
     }
 
@@ -339,11 +356,11 @@ fn memory_type_index(
         .ok_or(Error::NoMemoryType)
 }
 
-fn color_range() -> vk::ImageSubresourceRange {
+fn color_range(level_count: u32) -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange {
         aspect_mask: vk::ImageAspectFlags::COLOR,
         base_mip_level: 0,
-        level_count: 1,
+        level_count,
         base_array_layer: 0,
         layer_count: 1,
     }

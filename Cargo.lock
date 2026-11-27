@@ -176,6 +176,7 @@ name = "asset"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "image",
  "memmap2",
  "ron",
  "scene",
@@ -1419,6 +1420,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2514,6 +2517,7 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "ash-window",
+ "asset",
  "glam 0.30.10",
  "notify",
  "raw-window-handle",

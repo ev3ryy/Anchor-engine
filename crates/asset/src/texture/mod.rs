@@ -1,0 +1,417 @@
+mod bcn;
+mod color;
+mod ktx2;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::Error;
+use scene::AssetId;
+
+pub use ktx2::Decoded as CookedImage;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CookedTexture {
+    pub id: AssetId,
+    pub ktx2: PathBuf,
+    pub thumb: PathBuf,
+    pub rebuilt: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ImportSettings {
+    pub guid: String,
+    pub usage: TextureUsage,
+    pub max_extent: u32,
+    #[serde(default)]
+    pub mip_filter: MipFilter,
+    #[serde(default)]
+    pub ao: Option<String>,
+    #[serde(default)]
+    pub roughness: Option<String>,
+    #[serde(default)]
+    pub metallic: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Default)]
+pub enum MipFilter {
+    #[default]
+    Box,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum TextureUsage {
+    Color,
+    Normal,
+    Linear,
+    Orm,
+}
+
+pub fn ensure_cooked(source: &Path) -> Result<CookedTexture, Error> {
+    let settings = read_settings(source)?;
+    let id = AssetId::parse(&settings.guid).ok_or_else(|| Error::Guid(settings.guid.clone()))?;
+    let directory = source
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("cooked");
+    let stem = id.canonical();
+    let ktx2 = directory.join(format!("{stem}.ktx2"));
+    let thumb = directory.join(format!("{stem}.thumb"));
+    let inputs = input_paths(source, &settings);
+    let rebuilt = stale(&ktx2, &inputs)?;
+    if rebuilt {
+        let (file, preview) = cook_files(source, &settings)?;
+        fs::create_dir_all(&directory).map_err(|err| Error::Texture(err.to_string()))?;
+        fs::write(&ktx2, file).map_err(|err| Error::Texture(err.to_string()))?;
+        fs::write(&thumb, preview).map_err(|err| Error::Texture(err.to_string()))?;
+    }
+    Ok(CookedTexture {
+        id,
+        ktx2,
+        thumb,
+        rebuilt,
+    })
+}
+
+pub fn thumbnail(source: &Path) -> Result<Vec<u8>, Error> {
+    let cooked = ensure_cooked(source)?;
+    fs::read(&cooked.thumb).map_err(|err| Error::Texture(err.to_string()))
+}
+
+pub fn parse_ktx2(bytes: &[u8]) -> Result<CookedImage, Error> {
+    ktx2::read(bytes)
+}
+
+pub fn load_ktx2(path: &Path) -> Result<CookedImage, Error> {
+    let bytes = fs::read(path).map_err(|err| Error::Texture(err.to_string()))?;
+    parse_ktx2(&bytes)
+}
+
+fn read_settings(source: &Path) -> Result<ImportSettings, Error> {
+    let sidecar = import_path(source);
+    let text = fs::read_to_string(&sidecar).map_err(|err| Error::Texture(err.to_string()))?;
+    ron::Options::default()
+        .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
+        .from_str(&text)
+        .map_err(|err| Error::Texture(err.to_string()))
+}
+
+fn import_path(source: &Path) -> PathBuf {
+    let name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("texture");
+    source.with_file_name(format!("{name}.import.ron"))
+}
+
+fn input_paths(source: &Path, settings: &ImportSettings) -> Vec<PathBuf> {
+    let mut paths = vec![source.to_path_buf(), import_path(source)];
+    if settings.usage == TextureUsage::Orm {
+        for extra in [&settings.ao, &settings.roughness, &settings.metallic]
+            .into_iter()
+            .flatten()
+        {
+            paths.push(resolve(source, extra));
+        }
+    }
+    paths
+}
+
+fn stale(output: &Path, inputs: &[PathBuf]) -> Result<bool, Error> {
+    let Ok(metadata) = fs::metadata(output) else {
+        return Ok(true);
+    };
+    let cooked = metadata
+        .modified()
+        .map_err(|err| Error::Texture(err.to_string()))?;
+    for input in inputs {
+        let modified = fs::metadata(input)
+            .and_then(|metadata| metadata.modified())
+            .map_err(|err| Error::Texture(err.to_string()))?;
+        if modified > cooked {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn cook_files(source: &Path, settings: &ImportSettings) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    let _ = settings.mip_filter;
+    let (space, format, _single) = match settings.usage {
+        TextureUsage::Color => (color::WorkingSpace::Srgb, ktx2::BC7_SRGB, false),
+        TextureUsage::Normal => (color::WorkingSpace::Normal, ktx2::BC5_UNORM, false),
+        TextureUsage::Linear => {
+            let single = is_single_channel(source)?;
+            (
+                color::WorkingSpace::Linear,
+                if single { ktx2::BC4_UNORM } else { ktx2::BC7_UNORM },
+                single,
+            )
+        }
+        TextureUsage::Orm => (color::WorkingSpace::Linear, ktx2::BC7_UNORM, false),
+    };
+    let (width, height, rgba) = if settings.usage == TextureUsage::Orm {
+        load_orm(source, settings)?
+    } else {
+        load_rgba(source)?
+    };
+    let image = color::from_rgba8(width, height, &rgba, space);
+    let image = color::fit(image, settings.max_extent, space);
+    let levels = color::chain(image, space);
+    let encoded = levels
+        .iter()
+        .map(|level| encode_level(format, level, space))
+        .collect::<Vec<_>>();
+    let file = ktx2::write(format, levels[0].width, levels[0].height, &encoded)?;
+    let preview = color::resize(&levels[0], 128, 128, space);
+    let thumb = color::to_rgba8(&preview, space);
+    let mut bytes = Vec::with_capacity(thumb.len() * 4);
+    for pixel in thumb {
+        bytes.extend_from_slice(&pixel);
+    }
+    Ok((file, bytes))
+}
+
+fn encode_level(format: u32, level: &color::Image, space: color::WorkingSpace) -> Vec<u8> {
+    let rgba = color::to_rgba8(level, space);
+    let blocks = pad_blocks(level.width, level.height, &rgba);
+    match format {
+        ktx2::BC4_UNORM => bcn::encode_bc4(&blocks),
+        ktx2::BC5_UNORM => bcn::encode_bc5(&blocks),
+        _ => bcn::encode_bc7(&blocks),
+    }
+}
+
+fn pad_blocks(width: u32, height: u32, pixels: &[[u8; 4]]) -> Vec<[u8; 4]> {
+    let blocks_x = (width + 3) / 4;
+    let blocks_y = (height + 3) / 4;
+    let mut out = Vec::with_capacity((blocks_x * blocks_y * 16) as usize);
+    for block_y in 0..blocks_y {
+        for block_x in 0..blocks_x {
+            for local_y in 0..4 {
+                for local_x in 0..4 {
+                    let x = (block_x * 4 + local_x).min(width - 1);
+                    let y = (block_y * 4 + local_y).min(height - 1);
+                    out.push(pixels[(y * width + x) as usize]);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn load_rgba(path: &Path) -> Result<(u32, u32, Vec<[u8; 4]>), Error> {
+    let image = image::open(path).map_err(|err| Error::Texture(err.to_string()))?;
+    let rgba = image.to_rgba8();
+    let pixels = rgba
+        .pixels()
+        .map(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]])
+        .collect();
+    Ok((rgba.width(), rgba.height(), pixels))
+}
+
+fn is_single_channel(path: &Path) -> Result<bool, Error> {
+    let image = image::open(path).map_err(|err| Error::Texture(err.to_string()))?;
+    Ok(matches!(
+        image.color(),
+        image::ColorType::L8 | image::ColorType::L16 | image::ColorType::La8 | image::ColorType::La16
+    ))
+}
+
+fn load_orm(source: &Path, settings: &ImportSettings) -> Result<(u32, u32, Vec<[u8; 4]>), Error> {
+    let ao = channel(source, settings.ao.as_deref(), 0)?;
+    let roughness = channel(source, settings.roughness.as_deref(), 1)?;
+    let metallic = channel(source, settings.metallic.as_deref(), 2)?;
+    if ao.1 != roughness.1 || ao.1 != metallic.1 || ao.2 != roughness.2 || ao.2 != metallic.2 {
+        return Err(Error::Texture(
+            "orm channels must share one extent".into(),
+        ));
+    }
+    let pixels = ao
+        .0
+        .into_iter()
+        .zip(roughness.0)
+        .zip(metallic.0)
+        .map(|((ao, roughness), metallic)| [ao, roughness, metallic, 255])
+        .collect();
+    Ok((ao.1, ao.2, pixels))
+}
+
+fn channel(
+    source: &Path,
+    relative: Option<&str>,
+    component: usize,
+) -> Result<(Vec<u8>, u32, u32), Error> {
+    let Some(relative) = relative else {
+        return Err(Error::Texture(
+            "orm import needs ao, roughness and metallic".into(),
+        ));
+    };
+    let (width, height, pixels) = load_rgba(&resolve(source, relative))?;
+    let _ = component;
+    Ok((
+        pixels.into_iter().map(|pixel| pixel[0]).collect(),
+        width,
+        height,
+    ))
+}
+
+fn resolve(source: &Path, relative: &str) -> PathBuf {
+    source
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(relative)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::Instant;
+
+    use scene::AssetId;
+
+    use super::{ensure_cooked, thumbnail};
+    use crate::pak::{self, Kind};
+    use crate::texture::bcn::encode_bc7;
+    use crate::texture::ktx2::{self, read};
+
+    const GUID: &str = "00112233-4455-6677-8899-aabbccddeeff";
+
+    #[test]
+    fn cook_writes_ktx2_thumb_and_skips_a_fresh_file() {
+        let root = std::env::temp_dir().join(format!("engine-tex-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("wood.png");
+        write_png(&source, 8, 8, |x, _| if x < 4 { [0, 0, 0, 255] } else { [255, 255, 255, 255] });
+        fs::write(
+            root.join("wood.png.import.ron"),
+            format!(
+                r#"(
+                    guid: "{GUID}",
+                    usage: Color,
+                    max_extent: 2048,
+                    mip_filter: Box,
+                )"#
+            ),
+        )
+        .unwrap();
+
+        let first = ensure_cooked(&source).expect("cook");
+        assert!(first.rebuilt);
+        let file = fs::read(&first.ktx2).unwrap();
+        assert_eq!(u32::from_le_bytes(file[12..16].try_into().unwrap()), ktx2::BC7_SRGB);
+        let decoded = read(&file).expect("ktx");
+        assert_eq!(decoded.levels.len(), 4);
+        assert_eq!(
+            decoded.levels.iter().map(|level| level.bytes).collect::<Vec<_>>(),
+            vec![64, 16, 16, 16]
+        );
+        let preview = thumbnail(&source).expect("thumb");
+        assert_eq!(preview.len(), 128 * 128 * 4);
+        let second = ensure_cooked(&source).expect("cached");
+        assert!(!second.rebuilt);
+
+        let id = AssetId::parse(GUID).unwrap();
+        let packed = pak::write(&[pak::Entry {
+            id,
+            kind: Kind::Texture,
+            bytes: &file,
+        }])
+        .expect("pak");
+        let archive = pak::Pak::parse(packed.as_slice()).expect("parse");
+        assert_eq!(archive.get(id).unwrap().0, Kind::Texture);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn orm_packs_three_channels_into_bc7_unorm() {
+        let root = std::env::temp_dir().join(format!("engine-orm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("orm.png");
+        write_png(&source, 4, 4, |_, _| [255, 0, 0, 255]);
+        write_png(&root.join("ao.png"), 4, 4, |_, _| [255, 0, 0, 255]);
+        write_png(&root.join("rough.png"), 4, 4, |_, _| [128, 0, 0, 255]);
+        write_png(&root.join("metal.png"), 4, 4, |_, _| [0, 0, 0, 255]);
+        fs::write(
+            root.join("orm.png.import.ron"),
+            r#"(
+                guid: "00112233-4455-6677-8899-aabbccddeeff",
+                usage: Orm,
+                max_extent: 2048,
+                mip_filter: Box,
+                ao: "ao.png",
+                roughness: "rough.png",
+                metallic: "metal.png",
+            )"#,
+        )
+        .unwrap();
+        let cooked = ensure_cooked(&source).expect("orm");
+        let file = fs::read(cooked.ktx2).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(file[12..16].try_into().unwrap()),
+            ktx2::BC7_UNORM
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn single_channel_linear_cooks_bc4() {
+        let root = std::env::temp_dir().join(format!("engine-bc4-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("mask.png");
+        let gray = image::GrayImage::from_raw(8, 8, vec![200; 64]).expect("gray");
+        gray.save(&source).expect("png");
+        fs::write(
+            root.join("mask.png.import.ron"),
+            r#"(
+                guid: "ffeeddcc-bbaa-9988-7766-554433221100",
+                usage: Linear,
+                max_extent: 2048,
+                mip_filter: Box,
+            )"#,
+        )
+        .unwrap();
+        let cooked = ensure_cooked(&source).expect("bc4");
+        let file = fs::read(cooked.ktx2).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(file[12..16].try_into().unwrap()),
+            ktx2::BC4_UNORM
+        );
+        let decoded = read(&file).expect("ktx");
+        assert_eq!(
+            decoded.levels.iter().map(|level| level.bytes).collect::<Vec<_>>(),
+            vec![32, 8, 8, 8]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mode6_megapixel_stays_offline() {
+        let pixels = vec![[180, 40, 20, 255]; 1024 * 1024];
+        let started = Instant::now();
+        let encoded = encode_bc7(&pixels);
+        let elapsed = started.elapsed();
+        assert_eq!(encoded.len(), 1024 * 1024);
+        assert!(
+            elapsed.as_secs() < 15,
+            "bc7 mode 6 took {elapsed:?} for 1024²"
+        );
+        eprintln!("bc7 mode 6 1024²: {elapsed:?}");
+    }
+
+    fn write_png(path: &std::path::Path, width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) {
+        let mut bytes = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                bytes.extend_from_slice(&pixel(x, y));
+            }
+        }
+        let image = image::RgbaImage::from_raw(width, height, bytes).expect("image");
+        image.save(path).expect("png");
+    }
+}

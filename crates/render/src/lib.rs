@@ -15,11 +15,15 @@ mod surface;
 mod swapchain;
 mod sync;
 mod texture;
+mod texture_cache;
 mod viewport;
 
 pub use camera::Camera;
-pub use material::{MaterialDesc, MaterialId};
-pub use texture::{SamplerId, TextureId};
+pub use material::{MaterialDesc, MaterialId, mip_bias_quarters, with_mip_bias};
+pub use texture::{
+    ImageLevel, PlannedCopy, SamplerId, TextureClass, TextureFormat, TextureId, level_extent,
+    mip_count, plan_copies,
+};
 
 pub use ash;
 
@@ -37,6 +41,7 @@ pub enum Error {
     NoPresentQueue,
     NoMaintenance5,
     NoBindless,
+    NoTextureCompression,
     NoSurfaceFormat,
     NoDepthFormat,
     NoMemoryType,
@@ -52,6 +57,7 @@ pub enum Error {
     ShaderInterface(String),
     UnknownShader(String),
     Overlay(String),
+    TextureLoad(String),
 }
 
 impl From<vk::Result> for Error {
@@ -76,6 +82,7 @@ impl std::fmt::Display for Error {
             Self::NoPresentQueue => write!(f, "no graphics queue supports presentation"),
             Self::NoMaintenance5 => write!(f, "no device supports VK_KHR_maintenance5"),
             Self::NoBindless => write!(f, "no device supports bindless materials"),
+            Self::NoTextureCompression => write!(f, "no device supports BC texture compression"),
             Self::NoSurfaceFormat => write!(f, "no surface format found"),
             Self::NoDepthFormat => write!(f, "no supported depth format found"),
             Self::NoMemoryType => write!(f, "no suitable device memory type found"),
@@ -93,6 +100,7 @@ impl std::fmt::Display for Error {
             Self::ShaderInterface(message) => write!(f, "{message}"),
             Self::UnknownShader(name) => write!(f, "unknown shader {name}"),
             Self::Overlay(message) => write!(f, "{message}"),
+            Self::TextureLoad(message) => write!(f, "failed to load texture: {message}"),
         }
     }
 }
@@ -110,6 +118,7 @@ impl std::error::Error for Error {
             | Self::NoPresentQueue
             | Self::NoMaintenance5
             | Self::NoBindless
+            | Self::NoTextureCompression
             | Self::NoSurfaceFormat
             | Self::NoDepthFormat
             | Self::NoMemoryType
@@ -123,7 +132,8 @@ impl std::error::Error for Error {
             | Self::ShaderCompile { .. }
             | Self::ShaderInterface(_)
             | Self::UnknownShader(_)
-            | Self::Overlay(_) => None,
+            | Self::Overlay(_)
+            | Self::TextureLoad(_) => None,
         }
     }
 }
@@ -166,6 +176,7 @@ pub struct Context {
     // and before the shared bindless pipeline layout.
     shaders: shader::ShaderSet,
     bindless: bindless::Bindless,
+    textures: texture_cache::TextureCache,
     sync: sync::FrameSync,
     commands: commands::CommandBundle,
     swapchain: swapchain::SwapchainBundle,
@@ -215,17 +226,17 @@ impl Context {
             device.physical_device,
             &device.device,
             device.texture_capacity,
+            device.anisotropy,
         )?;
-        bindless.prepare_white()?;
-        let (staging, image, upload_extent) = bindless.upload_source();
-        if let Err(err) = commands.submit(device.graphics.handle, move |device, command_buffer| {
-            gpu::record_image_upload(device, command_buffer, staging, image, upload_extent);
+        bindless.prepare_fallbacks()?;
+        if let Err(err) = commands.submit(device.graphics.handle, |device, command_buffer| {
+            bindless.record_upload(device, command_buffer);
             Ok(())
         }) {
             bindless.cancel_upload();
             return Err(err);
         }
-        let _white = bindless.finish_upload()?;
+        bindless.finish_upload()?;
         let primitives =
             primitive::Cache::create(&instance.instance, device.physical_device, &device.device)?;
         let shaders = shader::ShaderSet::new(
@@ -239,6 +250,7 @@ impl Context {
         Ok(Self {
             shaders,
             bindless,
+            textures: texture_cache::TextureCache::new(),
             sync,
             commands,
             swapchain,
@@ -303,11 +315,10 @@ impl Context {
         self.shaders.flush_retired();
         self.bindless.flush();
         self.bindless.prepare_texture(width, height, pixels)?;
-        let (staging, image, extent) = self.bindless.upload_source();
         if let Err(err) = self.commands.submit(
             self.device.graphics.handle,
-            move |device, command_buffer| {
-                gpu::record_image_upload(device, command_buffer, staging, image, extent);
+            |device, command_buffer| {
+                self.bindless.record_upload(device, command_buffer);
                 Ok(())
             },
         ) {
@@ -315,6 +326,30 @@ impl Context {
             return Err(err);
         }
         self.bindless.finish_upload()
+    }
+
+    pub fn fallback_texture(&self, class: TextureClass) -> TextureId {
+        self.bindless.fallback_texture(class)
+    }
+
+    pub fn request_texture(
+        &mut self,
+        id: scene::AssetId,
+        class: TextureClass,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<TextureId, Error> {
+        self.textures
+            .request(&mut self.bindless, id, class, path.as_ref())
+    }
+
+    pub fn release_texture(&mut self, id: scene::AssetId) -> Result<(), Error> {
+        self.textures.release(&mut self.bindless, id)
+    }
+
+    pub fn reload_texture(&mut self, id: scene::AssetId, ktx2: &[u8]) -> Result<(), Error> {
+        let queue = self.device.graphics.handle;
+        self.textures
+            .reload(&mut self.bindless, &self.commands, queue, id, ktx2)
     }
 
     pub fn free_texture(&mut self, id: TextureId) -> Result<(), Error> {
@@ -378,6 +413,7 @@ impl Context {
         });
 
         self.shaders.flush_retired();
+        self.poll_textures()?;
         self.bindless.flush();
         self.shaders.poll();
         if draws_scene {
@@ -583,6 +619,12 @@ impl Context {
             format,
         )?;
         Ok(())
+    }
+
+    fn poll_textures(&mut self) -> Result<(), Error> {
+        let queue = self.device.graphics.handle;
+        self.textures
+            .poll(&mut self.bindless, &self.commands, queue)
     }
 
     fn wait_frame(&self) -> Result<(), Error> {

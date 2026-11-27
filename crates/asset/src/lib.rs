@@ -3,6 +3,7 @@ mod cook;
 mod document;
 mod pak;
 mod resolve;
+mod texture;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -11,6 +12,7 @@ pub use convert::{document_to_scene, scene_to_document};
 pub use cook::cook;
 pub use document::{Document, Node};
 pub use pak::{Entry, Kind, Pak, PakFile};
+pub use texture::{CookedImage, CookedTexture, ensure_cooked, load_ktx2, parse_ktx2, thumbnail};
 use scene::AssetId;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +30,7 @@ pub enum Error {
     PrefabChildren(u32),
     Cook(scene::cooked::Error),
     Pak(&'static str),
+    Texture(String),
 }
 
 impl std::fmt::Display for Error {
@@ -46,6 +49,7 @@ impl std::fmt::Display for Error {
             Self::PrefabChildren(id) => write!(f, "prefab instance {id} has children"),
             Self::Cook(err) => write!(f, "{err}"),
             Self::Pak(message) => write!(f, "pak: {message}"),
+            Self::Texture(message) => write!(f, "texture: {message}"),
         }
     }
 }

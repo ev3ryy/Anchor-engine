@@ -16,6 +16,7 @@ const VERSION: u32 = 1;
 pub enum Kind {
     Scene = 1,
     Prefab = 2,
+    Texture = 3,
 }
 
 impl Kind {
@@ -23,6 +24,7 @@ impl Kind {
         match value {
             1 => Ok(Self::Scene),
             2 => Ok(Self::Prefab),
+            3 => Ok(Self::Texture),
             _ => Err(Error::Pak("unknown asset kind")),
         }
     }

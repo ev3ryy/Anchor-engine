@@ -1,9 +1,13 @@
 use egui_dock::{DockState, NodeIndex, TabViewer};
 use render::Camera;
+use window::winit::window::Window;
 
 use crate::history::{Gesture, History};
 use crate::physical_pixels;
 use crate::selection::Selection;
+use crate::{EditorAction, MaterialBinding};
+
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tab {
@@ -22,6 +26,9 @@ pub(crate) struct Panels<'a> {
     pub history: &'a mut History,
     pub gizmo: &'a mut crate::gizmo::ObjectGizmo,
     pub default_material: scene::AssetId,
+    pub materials: &'a [MaterialBinding],
+    pub actions: &'a mut Vec<EditorAction>,
+    pub window: &'a Window,
     pub camera: &'a Camera,
     pub dt: f32,
     pub extent: [u32; 2],
@@ -114,6 +121,9 @@ impl TabViewer for Panels<'_> {
                     self.selection,
                     self.history,
                     self.default_material,
+                    self.materials,
+                    self.actions,
+                    self.window,
                 );
             }
             Tab::Stats => {
@@ -445,6 +455,9 @@ fn inspector(
     selection: &Selection,
     history: &mut History,
     default_material: scene::AssetId,
+    materials: &[MaterialBinding],
+    actions: &mut Vec<EditorAction>,
+    window: &Window,
 ) {
     let Some(entity) = selection.primary() else {
         ui.label("No selection");
@@ -475,7 +488,18 @@ fn inspector(
             remove_component(world, entity, id);
             continue;
         }
-        edit_component(ui, history, world, selection, entity, id);
+        edit_component(
+            ui,
+            history,
+            world,
+            selection,
+            entity,
+            id,
+            default_material,
+            materials,
+            actions,
+            window,
+        );
     }
     ui.separator();
     let mask = world
@@ -557,6 +581,10 @@ fn edit_component(
     selection: &Selection,
     entity: scene::Entity,
     id: scene::ComponentId,
+    default_material: scene::AssetId,
+    materials: &[MaterialBinding],
+    actions: &mut Vec<EditorAction>,
+    window: &Window,
 ) {
     match id {
         scene::ComponentId::Name => {
@@ -589,7 +617,18 @@ fn edit_component(
                 return;
             };
             let mesh = edit_model(ui, history, world, selection, entity, mesh);
-            edit_material(ui, history, world, selection, entity, mesh);
+            edit_material(
+                ui,
+                history,
+                world,
+                selection,
+                entity,
+                mesh,
+                default_material,
+                materials,
+                actions,
+                window,
+            );
         }
         scene::ComponentId::Camera => edit_camera(ui, history, world, selection, entity),
         scene::ComponentId::Light => edit_light(ui, history, world, selection, entity),
@@ -640,29 +679,186 @@ fn edit_material(
     selection: &Selection,
     entity: scene::Entity,
     mesh: scene::MeshRenderer,
+    default_material: scene::AssetId,
+    materials: &[MaterialBinding],
+    actions: &mut Vec<EditorAction>,
+    window: &Window,
 ) {
-    let id = egui::Id::new(("mesh-material", entity));
-    let mut text = ui
-        .data(|data| data.get_temp::<String>(id))
-        .unwrap_or_else(|| mesh.material.canonical());
-    let response = ui.text_edit_singleline(&mut text);
-    if let Some(material) = scene::AssetId::parse(&text)
-        && material != mesh.material
-    {
-        history.record(world, selection, Some(Gesture::Text(response.id)));
-        let _ = world.insert(
-            entity,
-            scene::MeshRenderer {
-                model: mesh.model,
-                material,
-            },
-        );
+    let binding = materials
+        .iter()
+        .find(|material| material.id == mesh.material);
+    ui.horizontal(|ui| {
+        if mesh.material == default_material {
+            ui.label("Checker");
+        } else if let Some(binding) = binding {
+            ui.label(binding.path.display().to_string());
+        } else {
+            ui.label(mesh.material.canonical());
+        }
+        if ui.button("Open...").clicked()
+            && let Some(path) = material_dialog(window).pick_file()
+        {
+            match asset::load_material(&path) {
+                Ok(document) => assign_material(
+                    history, world, selection, entity, mesh, path, document, actions,
+                ),
+                Err(err) => actions.push(EditorAction::Status(err.to_string())),
+            }
+        }
+        if ui.button("New...").clicked()
+            && let Some(path) = material_dialog(window).save_file().map(ensure_mat_ron)
+        {
+            let document = asset::Material::white(asset::new_guid());
+            match asset::save_material(&path, &document) {
+                Ok(()) => assign_material(
+                    history, world, selection, entity, mesh, path, document, actions,
+                ),
+                Err(err) => actions.push(EditorAction::Status(err.to_string())),
+            }
+        }
+    });
+    if let Some(error) = binding.and_then(|binding| binding.error.as_ref()) {
+        ui.colored_label(egui::Color32::from_rgb(220, 60, 140), error);
     }
-    if response.lost_focus() {
-        history.end_text(response.id);
-        ui.data_mut(|data| data.remove::<String>(id));
-    } else if response.has_focus() {
-        ui.data_mut(|data| data.insert_temp(id, text));
+    let Some(binding) = binding.filter(|binding| binding.error.is_none()) else {
+        return;
+    };
+
+    let mut color = binding.document.color;
+    let response = ui.color_edit_button_rgba_unmultiplied(&mut color);
+    let changed = color != binding.document.color;
+    let drag = egui::Id::new(("mat-color", entity));
+    let was_dirty = ui.data(|data| data.get_temp::<bool>(drag).unwrap_or(false));
+    if changed {
+        history.record(world, selection, Some(Gesture::Drag(drag)));
+        ui.data_mut(|data| data.insert_temp(drag, true));
+        let mut document = binding.document.clone();
+        document.color = color;
+        actions.push(EditorAction::MaterialEdited {
+            path: binding.path.clone(),
+            document,
+            write_disk: false,
+        });
+    }
+    let dirty = was_dirty || changed;
+    let pointer_down = ui.input(|input| input.pointer.any_down());
+    let released = ui.input(|input| input.pointer.any_released());
+    if dirty && (response.dragged() || changed || pointer_down) {
+        history.keep(drag);
+    }
+    if dirty && (released || (response.lost_focus() && !pointer_down)) {
+        history.end_drag(drag);
+        ui.data_mut(|data| data.remove::<bool>(drag));
+        let mut document = binding.document.clone();
+        document.color = color;
+        actions.push(EditorAction::MaterialEdited {
+            path: binding.path.clone(),
+            document,
+            write_disk: true,
+        });
+    }
+
+    ui.horizontal(|ui| {
+        ui.label("Albedo");
+        ui.label(binding.document.albedo.as_deref().unwrap_or("white"));
+        if ui.button("Open...").clicked()
+            && let Some(file) = rfd::FileDialog::new()
+                .set_parent(window)
+                .add_filter("Image", &["png", "jpg", "jpeg", "tga"])
+                .pick_file()
+        {
+            match asset::prepare_color_texture(&file) {
+                Ok(_) => {
+                    let directory = binding.path.parent().unwrap_or_else(|| Path::new("."));
+                    let mut document = binding.document.clone();
+                    document.albedo = Some(asset::relative_to(&file, directory));
+                    history.record(world, selection, None);
+                    actions.push(EditorAction::MaterialEdited {
+                        path: binding.path.clone(),
+                        document,
+                        write_disk: true,
+                    });
+                }
+                Err(err) => actions.push(EditorAction::Status(err.to_string())),
+            }
+        }
+        if binding.document.albedo.is_some() && ui.button("Clear").clicked() {
+            let mut document = binding.document.clone();
+            document.albedo = None;
+            history.record(world, selection, None);
+            actions.push(EditorAction::MaterialEdited {
+                path: binding.path.clone(),
+                document,
+                write_disk: true,
+            });
+        }
+    });
+
+    let mut sampler = binding.document.sampler;
+    egui::ComboBox::from_id_salt(("mat-sampler", entity))
+        .selected_text(sampler.label())
+        .show_ui(ui, |ui| {
+            for value in asset::MaterialSampler::ALL {
+                ui.selectable_value(&mut sampler, value, value.label());
+            }
+        });
+    if sampler != binding.document.sampler {
+        let mut document = binding.document.clone();
+        document.sampler = sampler;
+        history.record(world, selection, None);
+        actions.push(EditorAction::MaterialEdited {
+            path: binding.path.clone(),
+            document,
+            write_disk: true,
+        });
+    }
+}
+
+fn assign_material(
+    history: &mut History,
+    world: &mut scene::Scene,
+    selection: &Selection,
+    entity: scene::Entity,
+    mesh: scene::MeshRenderer,
+    path: PathBuf,
+    document: asset::Material,
+    actions: &mut Vec<EditorAction>,
+) {
+    let Some(id) = scene::AssetId::parse(&document.guid) else {
+        actions.push(EditorAction::Status(format!(
+            "asset guid: {}",
+            document.guid
+        )));
+        return;
+    };
+    history.record(world, selection, None);
+    let _ = world.insert(
+        entity,
+        scene::MeshRenderer {
+            model: mesh.model,
+            material: id,
+        },
+    );
+    actions.push(EditorAction::AssignMaterial {
+        entity,
+        path: asset::absolute_path(&path),
+    });
+}
+
+fn material_dialog(window: &Window) -> rfd::FileDialog {
+    rfd::FileDialog::new()
+        .set_parent(window)
+        .add_filter("Material", &["ron"])
+}
+
+fn ensure_mat_ron(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    if text.ends_with(".mat.ron") {
+        path
+    } else if let Some(stem) = text.strip_suffix(".ron") {
+        PathBuf::from(format!("{stem}.mat.ron"))
+    } else {
+        PathBuf::from(format!("{text}.mat.ron"))
     }
 }
 

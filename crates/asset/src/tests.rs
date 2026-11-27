@@ -201,6 +201,7 @@ fn prefab_override_replaces_nested_translation() {
                     },
                     plain(2, Some(1), "Lid", [0.0, 1.0, 0.0]),
                 ],
+                materials: std::collections::BTreeMap::new(),
             },
         )
         .unwrap();
@@ -229,6 +230,7 @@ fn prefab_override_replaces_nested_translation() {
                 }),
             },
         ],
+        materials: std::collections::BTreeMap::new(),
     };
     let scene = document_to_scene(&document, &assets).unwrap();
     let root = scene.roots().next().unwrap();
@@ -265,6 +267,7 @@ fn prefab_cycle_and_unknown_material_fail() {
             }),
             ..plain(1, None, "Loop", [0.0, 0.0, 0.0])
         }],
+        materials: std::collections::BTreeMap::new(),
     };
     assets.insert_scene("loop.prefab", looping.clone()).unwrap();
     assert!(matches!(
@@ -282,6 +285,7 @@ fn prefab_cycle_and_unknown_material_fail() {
             }),
             ..plain(1, None, "Root", [0.0, 0.0, 0.0])
         }],
+        materials: std::collections::BTreeMap::new(),
     };
     assert!(matches!(
         document_to_scene(&document, &assets),
@@ -304,6 +308,7 @@ fn cook_is_stable_and_matches_scene_worlds() {
                 ..plain(2, Some(1), "Child", [1.0, 0.0, 0.0])
             },
         ],
+        materials: std::collections::BTreeMap::new(),
     };
     let first = cook::cook(&document, &assets, Some("demo.scene")).unwrap();
     let second = cook::cook(&document, &assets, Some("demo.scene")).unwrap();
@@ -336,6 +341,7 @@ fn pak_roundtrip_rejects_a_bad_checksum_and_offset() {
     let document = Document {
         guid: SCENE_GUID.to_string(),
         nodes: vec![plain(1, None, "Root", [0.0, 0.0, 0.0])],
+        materials: std::collections::BTreeMap::new(),
     };
     let blob = cook::cook(&document, &assets, None).unwrap();
     let id = AssetId::parse(SCENE_GUID).unwrap();
@@ -385,6 +391,7 @@ fn parent_cycles_are_rejected() {
             plain(1, Some(2), "A", [0.0, 0.0, 0.0]),
             plain(2, Some(1), "B", [0.0, 0.0, 0.0]),
         ],
+        materials: std::collections::BTreeMap::new(),
     };
     assert!(matches!(
         document_to_scene(&mutual, &Assets::default()),
@@ -393,6 +400,7 @@ fn parent_cycles_are_rejected() {
     let itself = Document {
         guid: SCENE_GUID.to_string(),
         nodes: vec![plain(7, Some(7), "Self", [0.0, 0.0, 0.0])],
+        materials: std::collections::BTreeMap::new(),
     };
     assert!(matches!(
         document_to_scene(&itself, &Assets::default()),
@@ -412,6 +420,7 @@ fn unnormalized_rotation_is_rejected_before_cooking() {
                 },
                 ..plain(4, None, "Root", [0.0, 0.0, 0.0])
             }],
+            materials: std::collections::BTreeMap::new(),
         };
         let assets = Assets::default();
         assert!(matches!(
@@ -426,6 +435,7 @@ fn unnormalized_rotation_is_rejected_before_cooking() {
     let identity = Document {
         guid: SCENE_GUID.to_string(),
         nodes: vec![plain(1, None, "Root", [0.0, 0.0, 0.0])],
+        materials: std::collections::BTreeMap::new(),
     };
     assert!(cook::cook(&identity, &Assets::default(), None).is_ok());
 }
@@ -437,6 +447,7 @@ fn pak_rejects_a_duplicate_guid_and_finds_either_entry() {
         &Document {
             guid: SCENE_GUID.to_string(),
             nodes: vec![plain(1, None, "Root", [0.0, 0.0, 0.0])],
+            materials: std::collections::BTreeMap::new(),
         },
         &assets,
         None,
@@ -504,6 +515,7 @@ fn named(left: &str, right: &str) -> Document {
             plain(1, None, left, [0.0, 0.0, 0.0]),
             plain(2, Some(1), right, [0.0, 0.0, 0.0]),
         ],
+        materials: std::collections::BTreeMap::new(),
     }
 }
 

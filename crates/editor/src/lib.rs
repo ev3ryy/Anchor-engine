@@ -14,20 +14,41 @@ use window::winit::window::Window;
 
 type GpuRenderer = egui_ash_renderer::Renderer<egui_ash_renderer::allocator::DefaultAllocator>;
 
+pub struct MaterialBinding {
+    pub id: scene::AssetId,
+    pub path: std::path::PathBuf,
+    pub document: asset::Material,
+    pub error: Option<String>,
+}
+
 pub struct FrameView<'a> {
     pub camera: &'a render::Camera,
     pub scene: &'a mut scene::Scene,
     pub default_material: scene::AssetId,
+    pub materials: &'a [MaterialBinding],
     pub dt: f32,
     pub extent: [u32; 2],
     pub status: &'a str,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileAction {
+#[derive(Clone, Debug)]
+pub enum EditorAction {
     Open,
     Save,
     SaveAs,
+    AssignMaterial {
+        entity: scene::Entity,
+        path: std::path::PathBuf,
+    },
+    MaterialEdited {
+        path: std::path::PathBuf,
+        document: asset::Material,
+        write_disk: bool,
+    },
+    RestoreMaterials {
+        entries: Vec<(std::path::PathBuf, asset::Material)>,
+    },
+    Status(String),
 }
 
 #[derive(Debug)]
@@ -46,6 +67,28 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+fn apply_history(
+    history: &mut history::History,
+    scene: &mut scene::Scene,
+    selection: &mut Selection,
+    actions: &mut Vec<EditorAction>,
+    undo: bool,
+) {
+    let changed = if undo {
+        history.undo(scene, selection)
+    } else {
+        history.redo(scene, selection)
+    };
+    if !changed {
+        return;
+    }
+    if let Some(entries) = history.take_materials()
+        && !entries.is_empty()
+    {
+        actions.push(EditorAction::RestoreMaterials { entries });
+    }
+}
 
 pub struct Editor {
     // Drop fields after `Drop::drop`: the renderer while `device` is alive, then the pool handle.
@@ -155,10 +198,17 @@ impl Editor {
         self.winit.on_window_event(window, event).repaint
     }
 
-    pub fn begin_frame(&mut self, window: &Window, view: FrameView<'_>) -> Vec<FileAction> {
+    pub fn begin_frame(&mut self, window: &Window, view: FrameView<'_>) -> Vec<EditorAction> {
         let mut dock = self.dock.take().unwrap_or_else(panels::dock_state);
         let mut selection = std::mem::take(&mut self.selection);
         let mut history = std::mem::take(&mut self.history);
+        history.set_materials(
+            view.materials
+                .iter()
+                .filter(|material| material.error.is_none())
+                .map(|material| (material.path.clone(), material.document.clone()))
+                .collect(),
+        );
         let mut gizmo = std::mem::take(&mut self.gizmo);
         let mut viewport_rect = None;
         let mut viewport_px = self.viewport_pixels().unwrap_or([0, 0]);
@@ -170,10 +220,10 @@ impl Editor {
                 if !ui.ctx().text_edit_focused() {
                     match ui.input_mut(history::take_edit_command) {
                         Some(history::Command::Undo) => {
-                            history.undo(view.scene, &mut selection);
+                            apply_history(&mut history, view.scene, &mut selection, &mut actions, true);
                         }
                         Some(history::Command::Redo) => {
-                            history.redo(view.scene, &mut selection);
+                            apply_history(&mut history, view.scene, &mut selection, &mut actions, false);
                         }
                         None => {}
                     }
@@ -181,13 +231,13 @@ impl Editor {
                 ui.horizontal(|ui| {
                     ui.menu_button("File", |ui| {
                         if ui.button("Open...").clicked() {
-                            actions.push(FileAction::Open);
+                            actions.push(EditorAction::Open);
                         }
                         if ui.button("Save").clicked() {
-                            actions.push(FileAction::Save);
+                            actions.push(EditorAction::Save);
                         }
                         if ui.button("Save As...").clicked() {
-                            actions.push(FileAction::SaveAs);
+                            actions.push(EditorAction::SaveAs);
                         }
                     });
                     ui.menu_button("Edit", |ui| {
@@ -201,7 +251,7 @@ impl Editor {
                             )
                             .clicked()
                         {
-                            history.undo(view.scene, &mut selection);
+                            apply_history(&mut history, view.scene, &mut selection, &mut actions, true);
                         }
                         if ui
                             .add_enabled(
@@ -211,7 +261,7 @@ impl Editor {
                             )
                             .clicked()
                         {
-                            history.redo(view.scene, &mut selection);
+                            apply_history(&mut history, view.scene, &mut selection, &mut actions, false);
                         }
                     });
                     if !view.status.is_empty() {
@@ -228,6 +278,9 @@ impl Editor {
                 history: &mut history,
                 gizmo: &mut gizmo,
                 default_material: view.default_material,
+                materials: view.materials,
+                actions: &mut actions,
+                window,
                 camera: view.camera,
                 dt: view.dt,
                 extent: view.extent,

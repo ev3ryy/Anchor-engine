@@ -332,6 +332,10 @@ impl Context {
         self.bindless.fallback_texture(class)
     }
 
+    pub fn error_texture(&self) -> TextureId {
+        self.bindless.error_texture()
+    }
+
     pub fn request_texture(
         &mut self,
         id: scene::AssetId,

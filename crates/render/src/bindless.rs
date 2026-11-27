@@ -210,6 +210,10 @@ impl Bindless {
         self.textures.fallback(class)
     }
 
+    pub fn error_texture(&self) -> TextureId {
+        self.textures.error_texture()
+    }
+
     pub fn has_pending_upload(&self) -> bool {
         self.textures.has_pending()
     }

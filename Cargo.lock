@@ -761,12 +761,14 @@ dependencies = [
 name = "editor"
 version = "0.1.0"
 dependencies = [
+ "asset",
  "egui",
  "egui-ash-renderer",
  "egui-winit",
  "egui_dock",
  "glam 0.30.10",
  "render",
+ "rfd",
  "scene",
  "transform-gizmo-egui",
  "window",

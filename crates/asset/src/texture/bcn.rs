@@ -135,15 +135,18 @@ fn encode_bc7_mode6(pixels: &[[u8; 4]; 16]) -> [u8; 16] {
         (q0, p0, q1, p1, indices)
     };
 
+    debug_assert!(indices[0] < 8, "mode 6 anchor index must fit in 3 bits");
     let mut block = [0u8; 16];
     let mut bit = 0usize;
-    write_bits(&mut block, bit, 0b1111110, 7);
+    // Mode 6 occupies bits 0..6 as 0b1000000 (1 << 6). Bit 0 set would be mode 0.
+    write_bits(&mut block, bit, MODE6, 7);
     bit += 7;
-    for quant in [q0, q1] {
-        for channel in quant {
-            write_bits(&mut block, bit, channel as u32, 7);
-            bit += 7;
-        }
+    // LSB-first: R0 R1 G0 G1 B0 B1 A0 A1, then P0 P1, then indices.
+    for channel in 0..4 {
+        write_bits(&mut block, bit, q0[channel] as u32, 7);
+        bit += 7;
+        write_bits(&mut block, bit, q1[channel] as u32, 7);
+        bit += 7;
     }
     write_bits(&mut block, bit, p0 as u32, 1);
     bit += 1;
@@ -158,6 +161,9 @@ fn encode_bc7_mode6(pixels: &[[u8; 4]; 16]) -> [u8; 16] {
     debug_assert_eq!(bit, 128);
     block
 }
+
+/// Unary mode field, LSB at bit 0 of the block: six zeros, then a one.
+const MODE6: u32 = 1 << 6;
 
 fn quantize_endpoint(value: [u8; 4]) -> ([u8; 4], u8) {
     let mut best_p = 0u8;
@@ -239,13 +245,12 @@ fn write_bits(bytes: &mut [u8], mut bit: usize, value: u32, count: usize) {
 pub fn decode_bc7_mode6(block: &[u8; 16]) -> [[u8; 4]; 16] {
     let mut bit = 0usize;
     let mode = read_bits(block, &mut bit, 7);
-    assert_eq!(mode, 0b1111110);
+    assert_eq!(mode, MODE6);
     let mut q0 = [0u8; 4];
     let mut q1 = [0u8; 4];
-    for quant in [&mut q0, &mut q1] {
-        for channel in quant.iter_mut() {
-            *channel = read_bits(block, &mut bit, 7) as u8;
-        }
+    for channel in 0..4 {
+        q0[channel] = read_bits(block, &mut bit, 7) as u8;
+        q1[channel] = read_bits(block, &mut bit, 7) as u8;
     }
     let p0 = read_bits(block, &mut bit, 1) as u8;
     let p1 = read_bits(block, &mut bit, 1) as u8;
@@ -288,6 +293,54 @@ mod tests {
         for pixel in decoded {
             for channel in 0..4 {
                 assert!((pixel[channel] as i32 - color[channel] as i32).abs() <= 1);
+            }
+        }
+    }
+
+    #[test]
+    fn mode6_bit_layout_matches_the_bc7_spec() {
+        let block = encode_bc7_mode6(&[[32, 64, 96, 255]; 16]);
+        // R0 of 32 quantizes to an even endpoint, so bit 7 is clear and byte 0 is the mode alone.
+        assert_eq!(block[0], 0x40);
+        let mut bit = 0usize;
+        assert_eq!(super::read_bits(&block, &mut bit, 7), 0b1000000);
+        let mut q0 = [0u8; 4];
+        let mut q1 = [0u8; 4];
+        for channel in 0..4 {
+            q0[channel] = super::read_bits(&block, &mut bit, 7) as u8;
+            q1[channel] = super::read_bits(&block, &mut bit, 7) as u8;
+        }
+        let p0 = super::read_bits(&block, &mut bit, 1) as u8;
+        let p1 = super::read_bits(&block, &mut bit, 1) as u8;
+        let e0 = super::decode_endpoint(q0, p0);
+        let e1 = super::decode_endpoint(q1, p1);
+        for channel in 0..4 {
+            assert!((e0[channel] as i32 - [32, 64, 96, 255][channel] as i32).abs() <= 1);
+            assert!((e1[channel] as i32 - [32, 64, 96, 255][channel] as i32).abs() <= 1);
+        }
+    }
+
+    #[test]
+    fn mode6_anchor_index_is_three_bits_and_does_not_shift_the_tail() {
+        let mut pixels = [[0, 0, 0, 0]; 16];
+        pixels[0] = [255, 255, 255, 255];
+        let block = encode_bc7_mode6(&pixels);
+        assert_eq!(block[0] & 0x7F, 0x40);
+        let mut bit = 7 + 56 + 2;
+        let anchor = super::read_bits(&block, &mut bit, 3);
+        assert!(anchor < 8, "anchor {anchor} does not fit in 3 bits");
+        let mut indices = [anchor as u8; 16];
+        for index in &mut indices[1..] {
+            *index = super::read_bits(&block, &mut bit, 4) as u8;
+        }
+        assert_eq!(bit, 128);
+        assert_eq!(indices[0], 0);
+        assert!(indices[1..].iter().all(|index| *index == 15));
+        let decoded = decode_bc7_mode6(&block);
+        for channel in 0..4 {
+            assert!((decoded[0][channel] as i32 - 255).abs() <= 1);
+            for pixel in &decoded[1..] {
+                assert!((pixel[channel] as i32).abs() <= 1);
             }
         }
     }

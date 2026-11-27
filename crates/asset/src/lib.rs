@@ -1,6 +1,7 @@
 mod convert;
 mod cook;
 mod document;
+mod material;
 mod pak;
 mod resolve;
 mod texture;
@@ -11,8 +12,15 @@ use std::path::Path;
 pub use convert::{document_to_scene, scene_to_document};
 pub use cook::cook;
 pub use document::{Document, Node};
+pub use material::{
+    Material, MaterialSampler, absolute_path, load_material, new_guid, parse_material, relative_to,
+    resolve_stored, save_material, scene_material_path,
+};
 pub use pak::{Entry, Kind, Pak, PakFile};
-pub use texture::{CookedImage, CookedTexture, ensure_cooked, load_ktx2, parse_ktx2, thumbnail};
+pub use texture::{
+    CookedImage, CookedTexture, ensure_cooked, load_ktx2, parse_ktx2, prepare_color_texture,
+    thumbnail,
+};
 use scene::AssetId;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +39,7 @@ pub enum Error {
     Cook(scene::cooked::Error),
     Pak(&'static str),
     Texture(String),
+    Material(String),
 }
 
 impl std::fmt::Display for Error {
@@ -50,8 +59,26 @@ impl std::fmt::Display for Error {
             Self::Cook(err) => write!(f, "{err}"),
             Self::Pak(message) => write!(f, "pak: {message}"),
             Self::Texture(message) => write!(f, "texture: {message}"),
+            Self::Material(message) => write!(f, "material: {message}"),
         }
     }
+}
+
+pub(crate) fn fresh_guid() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let ticks = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&ticks.to_le_bytes());
+    bytes[8..].copy_from_slice(&n.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    scene::AssetId(bytes).canonical()
 }
 
 impl std::error::Error for Error {}

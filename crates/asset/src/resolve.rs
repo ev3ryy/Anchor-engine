@@ -133,6 +133,7 @@ fn place(
         let nested = Document {
             guid: source.guid.clone(),
             nodes: inner,
+            materials: std::collections::BTreeMap::new(),
         };
         expand(&nested, assets, parent, stack, output)?;
         stack.pop();

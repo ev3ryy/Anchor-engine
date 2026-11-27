@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::path::PathBuf;
 
 use crate::selection::Selection;
 
@@ -19,6 +20,7 @@ pub(crate) enum Command {
 struct Step {
     scene: scene::Scene,
     selection: Selection,
+    materials: Vec<(PathBuf, asset::Material)>,
 }
 
 #[derive(Default)]
@@ -27,6 +29,8 @@ pub(crate) struct History {
     redo: VecDeque<Step>,
     gesture: Option<Gesture>,
     kept: bool,
+    library: Vec<(PathBuf, asset::Material)>,
+    restored: Option<Vec<(PathBuf, asset::Material)>>,
 }
 
 impl History {
@@ -36,6 +40,14 @@ impl History {
 
     pub(crate) fn can_redo(&self) -> bool {
         !self.redo.is_empty()
+    }
+
+    pub(crate) fn set_materials(&mut self, materials: Vec<(PathBuf, asset::Material)>) {
+        self.library = materials;
+    }
+
+    pub(crate) fn take_materials(&mut self) -> Option<Vec<(PathBuf, asset::Material)>> {
+        self.restored.take()
     }
 
     pub(crate) fn record(
@@ -55,6 +67,7 @@ impl History {
         self.undo.push_back(Step {
             scene: scene.snapshot(),
             selection: selection.clone(),
+            materials: self.library.clone(),
         });
         while self.undo.len() > LIMIT {
             self.undo.pop_front();
@@ -94,9 +107,12 @@ impl History {
         let Some(step) = self.undo.pop_back() else {
             return false;
         };
-        push(&mut self.redo, scene, selection);
+        let library = self.library.clone();
+        push(&mut self.redo, &library, scene, selection);
         scene.restore(step.scene);
         *selection = step.selection;
+        self.library = step.materials.clone();
+        self.restored = Some(step.materials);
         true
     }
 
@@ -106,17 +122,26 @@ impl History {
         let Some(step) = self.redo.pop_back() else {
             return false;
         };
-        push(&mut self.undo, scene, selection);
+        let library = self.library.clone();
+        push(&mut self.undo, &library, scene, selection);
         scene.restore(step.scene);
         *selection = step.selection;
+        self.library = step.materials.clone();
+        self.restored = Some(step.materials);
         true
     }
 }
 
-fn push(stack: &mut VecDeque<Step>, scene: &scene::Scene, selection: &Selection) {
+fn push(
+    stack: &mut VecDeque<Step>,
+    library: &[(PathBuf, asset::Material)],
+    scene: &scene::Scene,
+    selection: &Selection,
+) {
     stack.push_back(Step {
         scene: scene.snapshot(),
         selection: selection.clone(),
+        materials: library.to_vec(),
     });
     while stack.len() > LIMIT {
         stack.pop_front();
@@ -341,5 +366,26 @@ mod tests {
         );
         output.textures_delta.clear();
         assert_eq!(found.get(), Some(Command::Redo));
+    }
+
+    #[test]
+    fn color_drag_is_one_undo_step() {
+        let mut history = History::default();
+        let scene = positioned(0.0);
+        let mut selection = Selection::default();
+        let path = PathBuf::from("wood.mat.ron");
+        let before = asset::Material::white(asset::new_guid());
+        let mut after = before.clone();
+        after.color = [0.2, 0.3, 0.4, 1.0];
+        history.set_materials(vec![(path.clone(), before.clone())]);
+        let id = egui::Id::new("albedo-color");
+        history.record(&scene, &selection, Some(Gesture::Drag(id)));
+        history.set_materials(vec![(path, after)]);
+        history.record(&scene, &selection, Some(Gesture::Drag(id)));
+        assert!(history.undo(&mut scene.clone(), &mut selection));
+        let restored = history.take_materials().unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].1.color, before.color);
+        assert!(!history.can_undo());
     }
 }

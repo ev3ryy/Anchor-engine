@@ -1,5 +1,7 @@
 mod map;
+mod materials;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use window::winit::application::ApplicationHandler;
@@ -21,7 +23,10 @@ pub struct App {
     input: input::Input,
     camera: render::Camera,
     scene: scene::Scene,
-    material: Option<scene::MaterialRef>,
+    checker: scene::MaterialRef,
+    error_material: scene::MaterialRef,
+    materials: materials::MaterialTable,
+    gpu: HashMap<scene::AssetId, materials::GpuSlot>,
     extract: scene::Extract,
     last_frame: Option<std::time::Instant>,
     looking: bool,
@@ -57,12 +62,34 @@ impl App {
         Ok(())
     }
 
-    fn apply_file_actions(&mut self, actions: Vec<editor::FileAction>) {
+    fn apply_actions(&mut self, actions: Vec<editor::EditorAction>) {
         for action in actions {
             match action {
-                editor::FileAction::Open => self.open_scene(),
-                editor::FileAction::Save => self.save_scene(false),
-                editor::FileAction::SaveAs => self.save_scene(true),
+                editor::EditorAction::Open => self.open_scene(),
+                editor::EditorAction::Save => self.save_scene(false),
+                editor::EditorAction::SaveAs => self.save_scene(true),
+                editor::EditorAction::AssignMaterial { path, .. } => {
+                    if let Err(err) = self.materials.load(&path) {
+                        self.materials.note(err);
+                    }
+                }
+                editor::EditorAction::MaterialEdited {
+                    path,
+                    document,
+                    write_disk,
+                } => {
+                    if let Err(err) = self.materials.edit(&path, &document, write_disk) {
+                        self.materials.note(err);
+                    }
+                }
+                editor::EditorAction::RestoreMaterials { entries } => {
+                    for (path, document) in entries {
+                        if let Err(err) = self.materials.edit(&path, &document, true) {
+                            self.materials.note(err);
+                        }
+                    }
+                }
+                editor::EditorAction::Status(message) => self.file_status = message,
             }
         }
     }
@@ -71,9 +98,12 @@ impl App {
         let Some(path) = self.pick_save_path(save_as) else {
             return;
         };
-        match write_scene(&self.scene, &self.scene_guid, &path) {
-            Ok(()) => {
-                self.file_status = format!("Saved {}", path.display());
+        match write_scene(&self.scene, &self.scene_guid, &path, &self.materials) {
+            Ok(warning) => {
+                self.file_status = match warning {
+                    Some(warning) => format!("Saved {} ({warning})", path.display()),
+                    None => format!("Saved {}", path.display()),
+                };
                 self.scene_path = Some(path);
             }
             Err(err) => {
@@ -88,9 +118,23 @@ impl App {
             return;
         };
         match read_scene(&path) {
-            Ok((scene, guid)) => {
-                self.scene = scene;
-                self.scene_guid = guid;
+            Ok(loaded) => {
+                if let Some(render) = self.render.as_mut() {
+                    materials::release_all(render, &mut self.gpu);
+                }
+                self.gpu.clear();
+                self.materials.clear();
+                let directory = path.parent().unwrap_or_else(|| Path::new("."));
+                for (guid, stored) in loaded.materials {
+                    let Some(id) = scene::AssetId::parse(&guid) else {
+                        self.materials.note(format!("asset guid: {guid}"));
+                        continue;
+                    };
+                    let absolute = asset::resolve_stored(&stored, directory);
+                    let _ = self.materials.load_if_absent(id, &absolute);
+                }
+                self.scene = loaded.scene;
+                self.scene_guid = loaded.guid;
                 self.scene_path = Some(path.clone());
                 if let Some(editor) = self.editor.as_mut() {
                     editor.clear_selection();
@@ -117,6 +161,10 @@ impl App {
 
     fn pick_open_path(&self) -> Option<PathBuf> {
         file_dialog(self.window.as_ref()).pick_file()
+    }
+
+    fn sync_materials(&mut self) {
+        sync_materials_of(self);
     }
 }
 
@@ -164,6 +212,18 @@ impl ApplicationHandler for App {
                 return;
             }
         };
+        let error = match render.create_material(render::MaterialDesc::Unlit {
+            color: [1.0, 0.0, 1.0, 1.0],
+            albedo: render.error_texture(),
+            sampler: render::SamplerId::LinearRepeat,
+        }) {
+            Ok(material) => material,
+            Err(err) => {
+                eprintln!("failed to create material: {err}");
+                event_loop.exit();
+                return;
+            }
+        };
 
         let editor = match editor::Editor::new(&mut render, &window) {
             Ok(editor) => editor,
@@ -179,7 +239,11 @@ impl ApplicationHandler for App {
             generation: material.generation,
         };
         attach_child_mesh(&mut self.scene, CHECKER);
-        self.material = Some(material);
+        self.checker = material;
+        self.error_material = scene::MaterialRef {
+            index: error.index,
+            generation: error.generation,
+        };
         window.request_redraw();
         self.editor = Some(editor);
         self.render = Some(render);
@@ -236,25 +300,24 @@ impl ApplicationHandler for App {
                     .as_ref()
                     .map(|window| window.inner_size())
                     .unwrap_or_default();
+                let views = material_bindings(&self.materials);
                 let actions = {
                     let App {
                         editor,
                         camera,
                         scene,
-                        material,
                         window,
                         file_status,
                         ..
                     } = self;
-                    if let (Some(editor), Some(window), Some(_)) =
-                        (editor.as_mut(), window.as_ref(), material.as_ref())
-                    {
+                    if let (Some(editor), Some(window)) = (editor.as_mut(), window.as_ref()) {
                         editor.begin_frame(
                             window,
                             editor::FrameView {
                                 camera,
                                 scene,
                                 default_material: CHECKER,
+                                materials: &views,
                                 dt,
                                 extent: [extent.width, extent.height],
                                 status: file_status,
@@ -265,13 +328,31 @@ impl ApplicationHandler for App {
                     }
                 };
                 if !actions.is_empty() {
-                    self.apply_file_actions(actions);
+                    self.apply_actions(actions);
                     self.request_redraw();
                 }
                 self.scene.update();
-                let gpu_material = self.material;
+                self.sync_materials();
+                let error_material = self.error_material;
+                let mut refs = HashMap::new();
+                refs.insert(CHECKER, self.checker);
+                for (id, slot) in &self.gpu {
+                    if self
+                        .materials
+                        .get(*id)
+                        .is_some_and(|entry| entry.error.is_none())
+                    {
+                        refs.insert(
+                            *id,
+                            scene::MaterialRef {
+                                index: slot.id.index,
+                                generation: slot.id.generation,
+                            },
+                        );
+                    }
+                }
                 self.scene.extract_into(&mut self.extract, |asset| {
-                    if asset == CHECKER { gpu_material } else { None }
+                    Some(refs.get(&asset).copied().unwrap_or(error_material))
                 });
                 let target = self
                     .editor
@@ -452,7 +533,16 @@ pub fn run() -> Result<(), window::winit::error::EventLoopError> {
         input: input::Input::default(),
         camera: render::Camera::new(),
         scene: demo_scene(),
-        material: None,
+        checker: scene::MaterialRef {
+            index: 0,
+            generation: 0,
+        },
+        error_material: scene::MaterialRef {
+            index: 0,
+            generation: 0,
+        },
+        materials: materials::MaterialTable::default(),
+        gpu: HashMap::new(),
         extract: scene::Extract::default(),
         last_frame: None,
         looking: false,
@@ -481,23 +571,89 @@ fn ensure_ron(path: PathBuf) -> PathBuf {
     }
 }
 
-fn write_scene(scene: &scene::Scene, guid: &str, path: &Path) -> Result<(), String> {
-    let document = asset::scene_to_document(scene, guid, &asset::Assets::default())
+fn write_scene(
+    scene: &scene::Scene,
+    guid: &str,
+    path: &Path,
+    materials: &materials::MaterialTable,
+) -> Result<Option<String>, String> {
+    let mut document = asset::scene_to_document(scene, guid, &asset::Assets::default())
         .map_err(|err| err.to_string())?;
+    let mut outside = false;
+    for (id, material_path) in materials.files() {
+        if id == CHECKER {
+            continue;
+        }
+        let referenced = scene
+            .iter::<scene::MeshRenderer>()
+            .any(|(_, mesh)| mesh.material == id);
+        if !referenced {
+            continue;
+        }
+        let (stored, is_outside) = asset::scene_material_path(&material_path, path);
+        outside |= is_outside;
+        document.materials.insert(id.canonical(), stored);
+    }
     let text = asset::format_document(&document).map_err(|err| err.to_string())?;
-    std::fs::write(path, text).map_err(|err| err.to_string())
+    std::fs::write(path, text).map_err(|err| err.to_string())?;
+    Ok(outside.then(|| {
+        "a material is outside the scene folder and was saved with an absolute path".to_string()
+    }))
 }
 
-fn read_scene(path: &Path) -> Result<(scene::Scene, String), String> {
+struct LoadedScene {
+    scene: scene::Scene,
+    guid: String,
+    materials: std::collections::BTreeMap<String, String>,
+}
+
+fn read_scene(path: &Path) -> Result<LoadedScene, String> {
     let text = std::fs::read_to_string(path).map_err(|err| err.to_string())?;
     let document = asset::parse_document(&text).map_err(|err| err.to_string())?;
     if scene::AssetId::parse(&document.guid).is_none() {
         return Err(format!("asset guid: {}", document.guid));
     }
     let guid = document.guid.clone();
+    let materials = document.materials.clone();
     let scene = asset::document_to_scene(&document, &asset::Assets::default())
         .map_err(|err| err.to_string())?;
-    Ok((scene, guid))
+    Ok(LoadedScene {
+        scene,
+        guid,
+        materials,
+    })
+}
+
+fn material_bindings(table: &materials::MaterialTable) -> Vec<editor::MaterialBinding> {
+    table
+        .views()
+        .into_iter()
+        .map(|view| editor::MaterialBinding {
+            id: view.id,
+            path: view.path,
+            document: view.document,
+            error: view.error,
+        })
+        .collect()
+}
+
+fn sync_materials_of(app: &mut App) {
+    if let Some(render) = app.render.as_mut() {
+        app.materials.sync(render, &mut app.gpu);
+    }
+    let ids: Vec<_> = app
+        .scene
+        .iter::<scene::MeshRenderer>()
+        .map(|(_, mesh)| mesh.material)
+        .collect();
+    for id in ids {
+        if id != CHECKER {
+            app.materials.mark_missing(id);
+        }
+    }
+    if let Some(status) = app.materials.take_status() {
+        app.file_status = status;
+    }
 }
 
 fn demo_scene() -> scene::Scene {

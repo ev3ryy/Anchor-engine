@@ -123,5 +123,6 @@ pub fn scene_to_document(scene: &Scene, guid: &str, assets: &Assets) -> Result<D
     Ok(Document {
         guid: guid.canonical(),
         nodes,
+        materials: std::collections::BTreeMap::new(),
     })
 }

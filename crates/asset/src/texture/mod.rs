@@ -49,6 +49,9 @@ pub enum TextureUsage {
     Orm,
 }
 
+/// Bump when the cook output format changes so mtime-fresh KTX2 files are rebuilt.
+const COOK_REVISION: &str = "bc7-mode6-v3";
+
 pub fn ensure_cooked(source: &Path) -> Result<CookedTexture, Error> {
     let settings = read_settings(source)?;
     let id = AssetId::parse(&settings.guid).ok_or_else(|| Error::Guid(settings.guid.clone()))?;
@@ -59,13 +62,15 @@ pub fn ensure_cooked(source: &Path) -> Result<CookedTexture, Error> {
     let stem = id.canonical();
     let ktx2 = directory.join(format!("{stem}.ktx2"));
     let thumb = directory.join(format!("{stem}.thumb"));
+    let revision = directory.join(format!("{stem}.rev"));
     let inputs = input_paths(source, &settings);
-    let rebuilt = stale(&ktx2, &inputs)?;
+    let rebuilt = stale(&ktx2, &inputs)? || revision_stale(&revision)?;
     if rebuilt {
         let (file, preview) = cook_files(source, &settings)?;
         fs::create_dir_all(&directory).map_err(|err| Error::Texture(err.to_string()))?;
         fs::write(&ktx2, file).map_err(|err| Error::Texture(err.to_string()))?;
         fs::write(&thumb, preview).map_err(|err| Error::Texture(err.to_string()))?;
+        fs::write(&revision, COOK_REVISION).map_err(|err| Error::Texture(err.to_string()))?;
     }
     Ok(CookedTexture {
         id,
@@ -75,9 +80,36 @@ pub fn ensure_cooked(source: &Path) -> Result<CookedTexture, Error> {
     })
 }
 
+fn revision_stale(path: &Path) -> Result<bool, Error> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text.trim() != COOK_REVISION),
+        Err(_) => Ok(true),
+    }
+}
+
 pub fn thumbnail(source: &Path) -> Result<Vec<u8>, Error> {
     let cooked = ensure_cooked(source)?;
     fs::read(&cooked.thumb).map_err(|err| Error::Texture(err.to_string()))
+}
+
+/// Writes a Color import sidecar when the image has none, then cooks it.
+pub fn prepare_color_texture(source: &Path) -> Result<CookedTexture, Error> {
+    let sidecar = import_path(source);
+    if !sidecar.exists() {
+        let settings = ImportSettings {
+            guid: crate::fresh_guid(),
+            usage: TextureUsage::Color,
+            max_extent: 2048,
+            mip_filter: MipFilter::Box,
+            ao: None,
+            roughness: None,
+            metallic: None,
+        };
+        let text = ron::ser::to_string_pretty(&settings, ron::ser::PrettyConfig::default())
+            .map_err(|err| Error::Texture(err.to_string()))?;
+        fs::write(&sidecar, text).map_err(|err| Error::Texture(err.to_string()))?;
+    }
+    ensure_cooked(source)
 }
 
 pub fn parse_ktx2(bytes: &[u8]) -> Result<CookedImage, Error> {
@@ -387,6 +419,23 @@ mod tests {
             decoded.levels.iter().map(|level| level.bytes).collect::<Vec<_>>(),
             vec![32, 8, 8, 8]
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rgb_png_reaches_bc7_as_rgba8() {
+        let root = std::env::temp_dir().join(format!("engine-rgb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("rubber_tiles_diff_1k.png");
+        let rgb = image::RgbImage::from_raw(4, 4, [32, 64, 96].repeat(16)).expect("rgb");
+        rgb.save(&source).expect("png");
+        let (width, height, pixels) = super::load_rgba(&source).expect("rgba");
+        assert_eq!((width, height), (4, 4));
+        assert!(pixels.iter().all(|pixel| *pixel == [32, 64, 96, 255]));
+        let encoded = encode_bc7(&pixels);
+        assert_eq!(encoded.len(), 16);
+        assert_eq!(encoded[0] & 0x7F, 0x40);
         let _ = fs::remove_dir_all(&root);
     }
 

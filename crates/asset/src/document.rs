@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use scene::Primitive;
@@ -6,6 +8,9 @@ use scene::Primitive;
 pub struct Document {
     pub guid: String,
     pub nodes: Vec<Node>,
+    /// Material guid → path relative to the scene file. Omitted when empty so older scenes stay valid.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub materials: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

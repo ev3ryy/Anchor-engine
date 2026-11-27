@@ -305,6 +305,10 @@ impl TextureStore {
         self.fallback_ids[class.fallback_index() as usize]
     }
 
+    pub fn error_texture(&self) -> TextureId {
+        self.fallback_ids[4]
+    }
+
     pub fn error_view(&self) -> vk::ImageView {
         self.fallback_views[4]
     }

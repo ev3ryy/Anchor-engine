@@ -35,7 +35,7 @@ pub struct PushContract {
     pub size: u32,
 }
 
-pub const FRAME_PUSH_BYTES: u32 = 80;
+pub const FRAME_PUSH_BYTES: u32 = 96;
 
 pub fn frame_push_stages() -> vk::ShaderStageFlags {
     vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT

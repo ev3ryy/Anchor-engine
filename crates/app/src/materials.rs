@@ -10,6 +10,8 @@ pub struct Entry {
     pub error: Option<String>,
     pub gpu_dirty: bool,
     pub albedo_dirty: bool,
+    pub normal_dirty: bool,
+    pub orm_dirty: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -24,6 +26,10 @@ pub struct GpuSlot {
     pub id: render::MaterialId,
     pub albedo_asset: Option<AssetId>,
     pub albedo_tex: render::TextureId,
+    pub normal_asset: Option<AssetId>,
+    pub normal_tex: render::TextureId,
+    pub orm_asset: Option<AssetId>,
+    pub orm_tex: render::TextureId,
 }
 
 #[derive(Default)]
@@ -123,11 +129,17 @@ impl MaterialTable {
         if write_disk {
             asset::save_material(path, document).map_err(|err| err.to_string())?;
         }
-        let albedo_changed = self
+        let (albedo_changed, normal_changed, orm_changed) = self
             .entries
             .get(&id)
-            .map(|entry| entry.document.albedo != document.albedo)
-            .unwrap_or(true);
+            .map(|entry| {
+                (
+                    entry.document.albedo != document.albedo,
+                    entry.document.normal != document.normal,
+                    entry.document.orm != document.orm,
+                )
+            })
+            .unwrap_or((true, true, true));
         let path = asset::absolute_path(path);
         match self.entries.get_mut(&id) {
             Some(entry) => {
@@ -136,6 +148,8 @@ impl MaterialTable {
                 entry.error = None;
                 entry.gpu_dirty = true;
                 entry.albedo_dirty |= albedo_changed;
+                entry.normal_dirty |= normal_changed;
+                entry.orm_dirty |= orm_changed;
             }
             None => {
                 self.entries.insert(
@@ -146,6 +160,8 @@ impl MaterialTable {
                         error: None,
                         gpu_dirty: true,
                         albedo_dirty: true,
+                        normal_dirty: true,
+                        orm_dirty: true,
                     },
                 );
             }
@@ -178,6 +194,8 @@ impl MaterialTable {
                     entry.error = Some(err);
                     entry.gpu_dirty = false;
                     entry.albedo_dirty = false;
+                    entry.normal_dirty = false;
+                    entry.orm_dirty = false;
                 }
                 release_slot(render, gpu.remove(&id));
             }
@@ -193,6 +211,8 @@ impl MaterialTable {
                 error: None,
                 gpu_dirty: true,
                 albedo_dirty: true,
+                normal_dirty: true,
+                orm_dirty: true,
             },
         );
     }
@@ -211,9 +231,16 @@ impl MaterialTable {
                 error: Some(message),
                 gpu_dirty: false,
                 albedo_dirty: false,
+                normal_dirty: false,
+                orm_dirty: false,
             },
         );
     }
+}
+
+struct MapRef {
+    asset: Option<AssetId>,
+    texture: render::TextureId,
 }
 
 fn upload(
@@ -229,41 +256,69 @@ fn upload(
     let document = entry.document.clone();
     let mat_path = entry.path.clone();
     let albedo_dirty = entry.albedo_dirty;
-    let existing = gpu
-        .get(&id)
-        .map(|slot| (slot.albedo_asset, slot.albedo_tex, slot.id));
+    let normal_dirty = entry.normal_dirty;
+    let orm_dirty = entry.orm_dirty;
+    let existing = gpu.get(&id).map(|slot| {
+        (
+            slot.id,
+            MapRef {
+                asset: slot.albedo_asset,
+                texture: slot.albedo_tex,
+            },
+            MapRef {
+                asset: slot.normal_asset,
+                texture: slot.normal_tex,
+            },
+            MapRef {
+                asset: slot.orm_asset,
+                texture: slot.orm_tex,
+            },
+        )
+    });
 
-    let (albedo, albedo_asset, warning) = match resolve_albedo(
+    let albedo = load_map(
+        table,
         render,
         &mat_path,
         &document.albedo,
+        render::TextureClass::Color,
         albedo_dirty,
-        existing.map(|(asset, tex, _)| (asset, tex)),
-    ) {
-        Ok(resolved) => resolved,
-        Err(err) => {
-            table.note(err);
-            let fallback = render.fallback_texture(render::TextureClass::Color);
-            match existing {
-                Some((asset, tex, _)) => (tex, asset, None),
-                None => (fallback, None, None),
-            }
-        }
-    };
-    if let Some(warning) = warning {
-        table.note(warning);
-    }
+        existing.as_ref().map(|(_, map, _, _)| map),
+    );
+    let normal = load_map(
+        table,
+        render,
+        &mat_path,
+        &document.normal,
+        render::TextureClass::Normal,
+        normal_dirty,
+        existing.as_ref().map(|(_, _, map, _)| map),
+    );
+    let orm = load_map(
+        table,
+        render,
+        &mat_path,
+        &document.orm,
+        render::TextureClass::Orm,
+        orm_dirty,
+        existing.as_ref().map(|(_, _, _, map)| map),
+    );
 
-    let desc = render::MaterialDesc::Unlit {
+    let desc = render::MaterialDesc::Pbr {
         color: document.color,
-        albedo,
+        metallic: document.metallic,
+        roughness: document.roughness,
+        alpha_cutoff: document.alpha_cutoff,
+        albedo: albedo.texture,
+        normal: normal.texture,
+        orm: orm.texture,
         sampler: sampler(document.sampler),
     };
-    let material_id = if let Some((_, _, current)) = existing {
+    let material_id = if let Some((current, _, _, _)) = existing {
         match render.update_material(current, desc) {
             Ok(()) => current,
             Err(err) => {
-                abandon_albedo(render, existing, albedo_asset);
+                abandon_maps(render, existing.as_ref(), &albedo, &normal, &orm);
                 return Err(err.to_string());
             }
         }
@@ -271,48 +326,83 @@ fn upload(
         match render.create_material(desc) {
             Ok(id) => id,
             Err(err) => {
-                abandon_albedo(render, existing, albedo_asset);
+                abandon_maps(render, existing.as_ref(), &albedo, &normal, &orm);
                 return Err(err.to_string());
             }
         }
     };
-    if let Some(previous) = existing.and_then(|(asset, _, _)| asset)
-        && Some(previous) != albedo_asset
-    {
-        let _ = render.release_texture(previous);
+    if let Some((_, previous_albedo, previous_normal, previous_orm)) = &existing {
+        release_replaced(render, previous_albedo.asset, albedo.asset);
+        release_replaced(render, previous_normal.asset, normal.asset);
+        release_replaced(render, previous_orm.asset, orm.asset);
     }
     gpu.insert(
         id,
         GpuSlot {
             id: material_id,
-            albedo_asset,
-            albedo_tex: albedo,
+            albedo_asset: albedo.asset,
+            albedo_tex: albedo.texture,
+            normal_asset: normal.asset,
+            normal_tex: normal.texture,
+            orm_asset: orm.asset,
+            orm_tex: orm.texture,
         },
     );
     if let Some(entry) = table.entries.get_mut(&id) {
         entry.gpu_dirty = false;
         entry.albedo_dirty = false;
+        entry.normal_dirty = false;
+        entry.orm_dirty = false;
         entry.error = None;
     }
     Ok(())
 }
 
-fn resolve_albedo(
+fn load_map(
+    table: &mut MaterialTable,
     render: &mut render::Context,
     mat_path: &Path,
-    albedo: &Option<String>,
+    relative_path: &Option<String>,
+    class: render::TextureClass,
     dirty: bool,
-    existing: Option<(Option<AssetId>, render::TextureId)>,
+    existing: Option<&MapRef>,
+) -> MapRef {
+    match resolve_map(render, mat_path, relative_path, class, dirty, existing) {
+        Ok((texture, asset, warning)) => {
+            if let Some(warning) = warning {
+                table.note(warning);
+            }
+            MapRef { asset, texture }
+        }
+        Err(err) => {
+            table.note(err);
+            match existing {
+                Some(map) => MapRef {
+                    asset: map.asset,
+                    texture: map.texture,
+                },
+                None => MapRef {
+                    asset: None,
+                    texture: render.fallback_texture(class),
+                },
+            }
+        }
+    }
+}
+
+fn resolve_map(
+    render: &mut render::Context,
+    mat_path: &Path,
+    relative_path: &Option<String>,
+    class: render::TextureClass,
+    dirty: bool,
+    existing: Option<&MapRef>,
 ) -> Result<(render::TextureId, Option<AssetId>, Option<String>), String> {
-    let Some(relative) = albedo else {
-        return Ok((
-            render.fallback_texture(render::TextureClass::Color),
-            None,
-            None,
-        ));
+    let Some(relative) = relative_path else {
+        return Ok((render.fallback_texture(class), None, None));
     };
-    if !dirty && let Some((asset, texture)) = existing {
-        return Ok((texture, asset, None));
+    if !dirty && let Some(map) = existing {
+        return Ok((map.texture, map.asset, None));
     }
     let directory = mat_path.parent().unwrap_or_else(|| Path::new("."));
     let source = asset::resolve_stored(relative, directory);
@@ -320,8 +410,8 @@ fn resolve_albedo(
         Ok(cooked) => cooked,
         Err(err) => return Err(err.to_string()),
     };
-    if let Some((Some(asset), texture)) = existing
-        && asset == cooked.id
+    if let Some(map) = existing
+        && map.asset == Some(cooked.id)
     {
         if cooked.rebuilt {
             let bytes = std::fs::read(&cooked.ktx2).map_err(|err| err.to_string())?;
@@ -329,21 +419,41 @@ fn resolve_albedo(
                 .reload_texture(cooked.id, &bytes)
                 .map_err(|err| err.to_string())?;
         }
-        return Ok((texture, Some(cooked.id), None));
+        return Ok((map.texture, Some(cooked.id), None));
     }
     let texture = render
-        .request_texture(cooked.id, render::TextureClass::Color, &cooked.ktx2)
+        .request_texture(cooked.id, class, &cooked.ktx2)
         .map_err(|err| err.to_string())?;
     Ok((texture, Some(cooked.id), None))
 }
 
-fn abandon_albedo(
+fn abandon_maps(
     render: &mut render::Context,
-    existing: Option<(Option<AssetId>, render::TextureId, render::MaterialId)>,
-    albedo_asset: Option<AssetId>,
+    existing: Option<&(render::MaterialId, MapRef, MapRef, MapRef)>,
+    albedo: &MapRef,
+    normal: &MapRef,
+    orm: &MapRef,
 ) {
-    if let Some(asset) = albedo_asset
-        && existing.and_then(|(previous, _, _)| previous) != Some(asset)
+    release_new(render, existing.and_then(|slot| slot.1.asset), albedo.asset);
+    release_new(render, existing.and_then(|slot| slot.2.asset), normal.asset);
+    release_new(render, existing.and_then(|slot| slot.3.asset), orm.asset);
+}
+
+fn release_new(render: &mut render::Context, previous: Option<AssetId>, current: Option<AssetId>) {
+    if let Some(asset) = current
+        && previous != Some(asset)
+    {
+        let _ = render.release_texture(asset);
+    }
+}
+
+fn release_replaced(
+    render: &mut render::Context,
+    previous: Option<AssetId>,
+    current: Option<AssetId>,
+) {
+    if let Some(asset) = previous
+        && current != Some(asset)
     {
         let _ = render.release_texture(asset);
     }
@@ -370,6 +480,12 @@ fn release_slot(render: &mut render::Context, slot: Option<GpuSlot>) {
         return;
     };
     if let Some(asset) = slot.albedo_asset {
+        let _ = render.release_texture(asset);
+    }
+    if let Some(asset) = slot.normal_asset {
+        let _ = render.release_texture(asset);
+    }
+    if let Some(asset) = slot.orm_asset {
         let _ = render.release_texture(asset);
     }
     let _ = render.free_material(slot.id);

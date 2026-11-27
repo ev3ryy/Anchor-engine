@@ -1,5 +1,6 @@
 module pbr;
-import common;
+
+public static const float PI = 3.14159265359;
 
 // Trowbridge-Reitz GGX
 public float distribution_ggx(float NdotH, float roughness) {

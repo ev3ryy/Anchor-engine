@@ -23,9 +23,26 @@ struct FramePush {
     column_major float4x4 view_proj;
     uint material_index;
     uint instance_base;
-    uint pad1;
+    uint light_count;
     uint pad2;
+    float4 view_position;
 };
+
+struct Light {
+    float3 position;
+    uint light_type;
+    float3 color;
+    float intensity;
+    float3 direction;
+    float range;
+    float inner_cone_cos;
+    float outer_cone_cos;
+    int shadow_index;
+    float shadow_bias;
+};
+
+[[vk::binding(5, 0)]]
+StructuredBuffer<Light> lights;
 
 [[vk::push_constant]]
 FramePush frame;
@@ -34,7 +51,16 @@ struct UnlitParams {
     float4 color;
 };
 
+struct PbrParams {
+    float4 base_color;
+    float metallic;
+    float roughness;
+    float alpha_cutoff;
+    float _padding;
+};
+
 static const uint MATERIAL_UNLIT = 1;
+static const uint MATERIAL_PBR = 2;
 
 float mip_bias_from_flags(uint flags) {
     int quarters = int((flags >> 24) & 0xFF);

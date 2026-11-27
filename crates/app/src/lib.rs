@@ -486,6 +486,7 @@ impl ApplicationHandler for App {
                     render.draw(
                         &self.camera,
                         &self.extract.draws,
+                        &self.extract.lights,
                         target,
                         |queue| {
                             editor

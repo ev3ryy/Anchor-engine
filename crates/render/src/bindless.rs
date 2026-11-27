@@ -4,10 +4,29 @@ use crate::Error;
 use crate::gpu::GpuBuffer;
 use crate::instances;
 use crate::material::{
-    HEADER_STRIDE, MATERIAL_CAPACITY, MaterialDesc, MaterialId, MaterialStore, PARAM_STRIDE,
+    GpuLight, HEADER_STRIDE, LIGHT_CAPACITY, LIGHT_DIRECTIONAL, LIGHT_STRIDE, MATERIAL_CAPACITY,
+    MaterialDesc, MaterialId, MaterialStore, PARAM_STRIDE,
 };
 use crate::shader::layout::{FRAME_PUSH_BYTES, frame_push_stages};
 use crate::texture::{SamplerId, TextureId, TextureStore};
+
+enum Resolved {
+    Unlit {
+        albedo: u32,
+        sampler: SamplerId,
+        color: [f32; 4],
+    },
+    Pbr {
+        albedo: u32,
+        normal: u32,
+        orm: u32,
+        sampler: SamplerId,
+        color: [f32; 4],
+        metallic: f32,
+        roughness: f32,
+        alpha_cutoff: f32,
+    },
+}
 
 pub struct Bindless {
     device: Device,
@@ -19,6 +38,7 @@ pub struct Bindless {
     headers: GpuBuffer,
     params: GpuBuffer,
     worlds: GpuBuffer,
+    lights: GpuBuffer,
     textures: TextureStore,
     materials: MaterialStore,
 }
@@ -137,6 +157,28 @@ impl Bindless {
             }
         };
 
+        let light_bytes = LIGHT_CAPACITY as vk::DeviceSize * LIGHT_STRIDE as vk::DeviceSize;
+        let lights = match GpuBuffer::host_visible(
+            instance,
+            physical_device,
+            device,
+            light_bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+        ) {
+            Ok(buffer) => buffer,
+            Err(err) => {
+                drop(worlds);
+                drop(params);
+                drop(headers);
+                unsafe {
+                    device.destroy_descriptor_pool(pool, None);
+                    device.destroy_pipeline_layout(pipeline_layout, None);
+                    device.destroy_descriptor_set_layout(set_layout, None);
+                }
+                return Err(err);
+            }
+        };
+
         let mut heap = Self {
             device: device.clone(),
             set_layout,
@@ -147,15 +189,18 @@ impl Bindless {
             headers,
             params,
             worlds,
+            lights,
             textures: TextureStore::new(instance, physical_device, device, texture_capacity),
             materials: MaterialStore::new(MATERIAL_CAPACITY),
         };
         let header = heap.headers.buffer;
         let params = heap.params.buffer;
         let worlds = heap.worlds.buffer;
+        let lights = heap.lights.buffer;
         heap.write_buffer(2, header)?;
         heap.write_buffer(3, params)?;
         heap.write_buffer(4, worlds)?;
+        heap.write_buffer(5, lights)?;
         heap.create_samplers(anisotropy)?;
         Ok(heap)
     }
@@ -244,13 +289,62 @@ impl Bindless {
     }
 
     pub fn create_material(&mut self, desc: MaterialDesc) -> Result<MaterialId, Error> {
-        let (albedo, sampler, color) = self.resolve(desc)?;
-        self.materials.create(albedo, sampler, color)
+        match self.resolve(desc)? {
+            Resolved::Unlit {
+                albedo,
+                sampler,
+                color,
+            } => self.materials.create(albedo, sampler, color),
+            Resolved::Pbr {
+                albedo,
+                normal,
+                orm,
+                sampler,
+                color,
+                metallic,
+                roughness,
+                alpha_cutoff,
+            } => self.materials.create_pbr(
+                albedo,
+                normal,
+                orm,
+                sampler,
+                color,
+                metallic,
+                roughness,
+                alpha_cutoff,
+            ),
+        }
     }
 
     pub fn update_material(&mut self, id: MaterialId, desc: MaterialDesc) -> Result<(), Error> {
-        let (albedo, sampler, color) = self.resolve(desc)?;
-        self.materials.update(id, albedo, sampler, color)
+        match self.resolve(desc)? {
+            Resolved::Unlit {
+                albedo,
+                sampler,
+                color,
+            } => self.materials.update(id, albedo, sampler, color),
+            Resolved::Pbr {
+                albedo,
+                normal,
+                orm,
+                sampler,
+                color,
+                metallic,
+                roughness,
+                alpha_cutoff,
+            } => self.materials.update_pbr(
+                id,
+                albedo,
+                normal,
+                orm,
+                sampler,
+                color,
+                metallic,
+                roughness,
+                alpha_cutoff,
+            ),
+        }
     }
 
     pub fn free_material(&mut self, id: MaterialId) -> Result<(), Error> {
@@ -259,6 +353,28 @@ impl Bindless {
 
     pub fn material_index(&self, id: MaterialId) -> Result<u32, Error> {
         self.materials.index(id)
+    }
+
+    pub fn write_lights(&mut self, lights: &[scene::ExtractedLight]) -> u32 {
+        let count = lights.len().min(LIGHT_CAPACITY as usize);
+        let mapped = self.lights.mapped().cast::<GpuLight>();
+        for (slot, light) in lights.iter().take(count).enumerate() {
+            unsafe {
+                mapped.add(slot).write(GpuLight {
+                    position: light.position.to_array(),
+                    light_type: LIGHT_DIRECTIONAL,
+                    color: light.color.to_array(),
+                    intensity: light.intensity,
+                    direction: light.direction.to_array(),
+                    range: 0.0,
+                    inner_cone_cos: 0.0,
+                    outer_cone_cos: 0.0,
+                    shadow_index: -1,
+                    shadow_bias: 0.0,
+                });
+            }
+        }
+        count as u32
     }
 
     pub fn write_worlds(&mut self, draws: &[scene::Draw], order: &[usize]) {
@@ -280,13 +396,36 @@ impl Bindless {
             .flush(|index, view| write_sampled(device, set, index, view));
     }
 
-    fn resolve(&self, desc: MaterialDesc) -> Result<(u32, SamplerId, [f32; 4]), Error> {
+    fn resolve(&self, desc: MaterialDesc) -> Result<Resolved, Error> {
         match desc {
             MaterialDesc::Unlit {
                 color,
                 albedo,
                 sampler,
-            } => Ok((self.textures.index(albedo)?, sampler, color)),
+            } => Ok(Resolved::Unlit {
+                albedo: self.textures.index(albedo)?,
+                sampler,
+                color,
+            }),
+            MaterialDesc::Pbr {
+                color,
+                metallic,
+                roughness,
+                alpha_cutoff,
+                albedo,
+                normal,
+                orm,
+                sampler,
+            } => Ok(Resolved::Pbr {
+                albedo: self.textures.index(albedo)?,
+                normal: self.textures.index(normal)?,
+                orm: self.textures.index(orm)?,
+                sampler,
+                color,
+                metallic,
+                roughness,
+                alpha_cutoff,
+            }),
         }
     }
 
@@ -381,9 +520,15 @@ fn create_set_layout(
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(1)
             .stage_flags(vk::ShaderStageFlags::VERTEX),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(5)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(stages),
     ];
     let flags = [
         vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND,
+        vk::DescriptorBindingFlags::empty(),
         vk::DescriptorBindingFlags::empty(),
         vk::DescriptorBindingFlags::empty(),
         vk::DescriptorBindingFlags::empty(),
@@ -432,7 +577,7 @@ fn create_pool(device: &Device, texture_capacity: u32) -> Result<vk::DescriptorP
         },
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_BUFFER,
-            descriptor_count: 3,
+            descriptor_count: 4,
         },
     ];
     let info = vk::DescriptorPoolCreateInfo::default()

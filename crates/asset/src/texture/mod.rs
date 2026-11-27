@@ -92,13 +92,13 @@ pub fn thumbnail(source: &Path) -> Result<Vec<u8>, Error> {
     fs::read(&cooked.thumb).map_err(|err| Error::Texture(err.to_string()))
 }
 
-/// Writes a Color import sidecar when the image has none, then cooks it.
-pub fn prepare_color_texture(source: &Path) -> Result<CookedTexture, Error> {
+/// Writes an import sidecar when the image has none, then cooks it.
+pub fn prepare_texture(source: &Path, usage: TextureUsage) -> Result<CookedTexture, Error> {
     let sidecar = import_path(source);
     if !sidecar.exists() {
         let settings = ImportSettings {
             guid: crate::fresh_guid(),
-            usage: TextureUsage::Color,
+            usage,
             max_extent: 2048,
             mip_filter: MipFilter::Box,
             ao: None,
@@ -110,6 +110,11 @@ pub fn prepare_color_texture(source: &Path) -> Result<CookedTexture, Error> {
         fs::write(&sidecar, text).map_err(|err| Error::Texture(err.to_string()))?;
     }
     ensure_cooked(source)
+}
+
+/// Writes a Color import sidecar when the image has none, then cooks it.
+pub fn prepare_color_texture(source: &Path) -> Result<CookedTexture, Error> {
+    prepare_texture(source, TextureUsage::Color)
 }
 
 pub fn parse_ktx2(bytes: &[u8]) -> Result<CookedImage, Error> {
@@ -178,7 +183,11 @@ fn cook_files(source: &Path, settings: &ImportSettings) -> Result<(Vec<u8>, Vec<
             let single = is_single_channel(source)?;
             (
                 color::WorkingSpace::Linear,
-                if single { ktx2::BC4_UNORM } else { ktx2::BC7_UNORM },
+                if single {
+                    ktx2::BC4_UNORM
+                } else {
+                    ktx2::BC7_UNORM
+                },
                 single,
             )
         }
@@ -248,7 +257,10 @@ fn is_single_channel(path: &Path) -> Result<bool, Error> {
     let image = image::open(path).map_err(|err| Error::Texture(err.to_string()))?;
     Ok(matches!(
         image.color(),
-        image::ColorType::L8 | image::ColorType::L16 | image::ColorType::La8 | image::ColorType::La16
+        image::ColorType::L8
+            | image::ColorType::L16
+            | image::ColorType::La8
+            | image::ColorType::La16
     ))
 }
 
@@ -257,17 +269,14 @@ fn load_orm(source: &Path, settings: &ImportSettings) -> Result<(u32, u32, Vec<[
     let roughness = channel(source, settings.roughness.as_deref(), 1)?;
     let metallic = channel(source, settings.metallic.as_deref(), 2)?;
     if ao.1 != roughness.1 || ao.1 != metallic.1 || ao.2 != roughness.2 || ao.2 != metallic.2 {
-        return Err(Error::Texture(
-            "orm channels must share one extent".into(),
-        ));
+        return Err(Error::Texture("orm channels must share one extent".into()));
     }
-    let pixels = ao
-        .0
-        .into_iter()
-        .zip(roughness.0)
-        .zip(metallic.0)
-        .map(|((ao, roughness), metallic)| [ao, roughness, metallic, 255])
-        .collect();
+    let pixels =
+        ao.0.into_iter()
+            .zip(roughness.0)
+            .zip(metallic.0)
+            .map(|((ao, roughness), metallic)| [ao, roughness, metallic, 255])
+            .collect();
     Ok((ao.1, ao.2, pixels))
 }
 
@@ -276,15 +285,13 @@ fn channel(
     relative: Option<&str>,
     component: usize,
 ) -> Result<(Vec<u8>, u32, u32), Error> {
-    let Some(relative) = relative else {
-        return Err(Error::Texture(
-            "orm import needs ao, roughness and metallic".into(),
-        ));
+    let (sample, path) = match relative {
+        Some(relative) => (0, resolve(source, relative)),
+        None => (component, source.to_path_buf()),
     };
-    let (width, height, pixels) = load_rgba(&resolve(source, relative))?;
-    let _ = component;
+    let (width, height, pixels) = load_rgba(&path)?;
     Ok((
-        pixels.into_iter().map(|pixel| pixel[0]).collect(),
+        pixels.into_iter().map(|pixel| pixel[sample]).collect(),
         width,
         height,
     ))
@@ -317,7 +324,13 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let source = root.join("wood.png");
-        write_png(&source, 8, 8, |x, _| if x < 4 { [0, 0, 0, 255] } else { [255, 255, 255, 255] });
+        write_png(&source, 8, 8, |x, _| {
+            if x < 4 {
+                [0, 0, 0, 255]
+            } else {
+                [255, 255, 255, 255]
+            }
+        });
         fs::write(
             root.join("wood.png.import.ron"),
             format!(
@@ -334,11 +347,18 @@ mod tests {
         let first = ensure_cooked(&source).expect("cook");
         assert!(first.rebuilt);
         let file = fs::read(&first.ktx2).unwrap();
-        assert_eq!(u32::from_le_bytes(file[12..16].try_into().unwrap()), ktx2::BC7_SRGB);
+        assert_eq!(
+            u32::from_le_bytes(file[12..16].try_into().unwrap()),
+            ktx2::BC7_SRGB
+        );
         let decoded = read(&file).expect("ktx");
         assert_eq!(decoded.levels.len(), 4);
         assert_eq!(
-            decoded.levels.iter().map(|level| level.bytes).collect::<Vec<_>>(),
+            decoded
+                .levels
+                .iter()
+                .map(|level| level.bytes)
+                .collect::<Vec<_>>(),
             vec![64, 16, 16, 16]
         );
         let preview = thumbnail(&source).expect("thumb");
@@ -391,6 +411,39 @@ mod tests {
     }
 
     #[test]
+    fn orm_without_channel_files_reads_rgb_from_the_source() {
+        let root = std::env::temp_dir().join(format!("engine-orm-packed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("packed.png");
+        write_png(&source, 4, 4, |_, _| [40, 180, 90, 255]);
+        fs::write(
+            root.join("packed.png.import.ron"),
+            r#"(
+                guid: "00112233-4455-6677-8899-aabbccddeeff",
+                usage: Orm,
+                max_extent: 2048,
+                mip_filter: Box,
+            )"#,
+        )
+        .unwrap();
+        let cooked = ensure_cooked(&source).expect("packed orm");
+        let file = fs::read(cooked.ktx2).unwrap();
+        let decoded = read(&file).expect("ktx");
+        assert_eq!(decoded.format, ktx2::BC7_UNORM);
+        let block: [u8; 16] = decoded.bytes[decoded.levels[0].offset..][..16]
+            .try_into()
+            .unwrap();
+        let pixels = crate::texture::bcn::decode_bc7_mode6(&block);
+        for pixel in pixels {
+            assert!((pixel[0] as i32 - 40).abs() <= 2, "{pixel:?}");
+            assert!((pixel[1] as i32 - 180).abs() <= 2, "{pixel:?}");
+            assert!((pixel[2] as i32 - 90).abs() <= 2, "{pixel:?}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn single_channel_linear_cooks_bc4() {
         let root = std::env::temp_dir().join(format!("engine-bc4-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -416,7 +469,11 @@ mod tests {
         );
         let decoded = read(&file).expect("ktx");
         assert_eq!(
-            decoded.levels.iter().map(|level| level.bytes).collect::<Vec<_>>(),
+            decoded
+                .levels
+                .iter()
+                .map(|level| level.bytes)
+                .collect::<Vec<_>>(),
             vec![32, 8, 8, 8]
         );
         let _ = fs::remove_dir_all(&root);
@@ -453,7 +510,12 @@ mod tests {
         eprintln!("bc7 mode 6 1024²: {elapsed:?}");
     }
 
-    fn write_png(path: &std::path::Path, width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) {
+    fn write_png(
+        path: &std::path::Path,
+        width: u32,
+        height: u32,
+        pixel: impl Fn(u32, u32) -> [u8; 4],
+    ) {
         let mut bytes = Vec::with_capacity((width * height * 4) as usize);
         for y in 0..height {
             for x in 0..width {

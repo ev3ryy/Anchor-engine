@@ -14,6 +14,7 @@ const BINDLESS_SAMPLERS: u32 = 1;
 const BINDLESS_MATERIALS: u32 = 2;
 const BINDLESS_PARAMS: u32 = 3;
 const BINDLESS_WORLDS: u32 = 4;
+const BINDLESS_LIGHTS: u32 = 5;
 const SAMPLER_COUNT: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,7 +198,7 @@ fn canonical(binding: &Binding) -> Result<(), String> {
     let (ty, runtime_array, count) = match binding.binding {
         BINDLESS_TEXTURES => (vk::DescriptorType::SAMPLED_IMAGE, true, 0),
         BINDLESS_SAMPLERS => (vk::DescriptorType::SAMPLER, false, SAMPLER_COUNT),
-        BINDLESS_MATERIALS | BINDLESS_PARAMS | BINDLESS_WORLDS => {
+        BINDLESS_MATERIALS | BINDLESS_PARAMS | BINDLESS_WORLDS | BINDLESS_LIGHTS => {
             (vk::DescriptorType::STORAGE_BUFFER, false, 1)
         }
         other => {
@@ -329,6 +330,8 @@ mod tests {
         assert_eq!(find_binding(set, 3).count, 1);
         assert_eq!(find_binding(set, 4).ty, vk::DescriptorType::STORAGE_BUFFER);
         assert_eq!(find_binding(set, 4).count, 1);
+        assert_eq!(find_binding(set, 5).ty, vk::DescriptorType::STORAGE_BUFFER);
+        assert_eq!(find_binding(set, 5).count, 1);
         assert!(
             interface
                 .push

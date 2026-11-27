@@ -5,6 +5,10 @@ pub const MATERIAL_CAPACITY: u32 = 256;
 pub const PARAM_STRIDE: usize = 256;
 pub const HEADER_STRIDE: usize = 80;
 pub const TYPE_UNLIT: u32 = 1;
+pub const TYPE_PBR: u32 = 2;
+pub const LIGHT_CAPACITY: u32 = 16;
+pub const LIGHT_STRIDE: usize = 64;
+pub const LIGHT_DIRECTIONAL: u32 = 0;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -18,7 +22,8 @@ struct MaterialRef {
 }
 
 const _: () = assert!(std::mem::size_of::<MaterialRef>() == HEADER_STRIDE);
-const _: () = assert!(std::mem::size_of::<FramePush>() == 80);
+const _: () = assert!(std::mem::size_of::<FramePush>() == 96);
+const _: () = assert!(std::mem::size_of::<GpuLight>() == LIGHT_STRIDE);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -26,12 +31,31 @@ pub struct FramePush {
     pub view_proj: [f32; 16],
     pub material_index: u32,
     pub instance_base: u32,
-    pub pad1: u32,
+    pub light_count: u32,
     pub pad2: u32,
+    pub view_position: [f32; 4],
 }
 
 const _: () = assert!(std::mem::offset_of!(FramePush, material_index) == 64);
 const _: () = assert!(std::mem::offset_of!(FramePush, instance_base) == 68);
+const _: () = assert!(std::mem::offset_of!(FramePush, light_count) == 72);
+const _: () = assert!(std::mem::offset_of!(FramePush, view_position) == 80);
+
+/// Matches the scalar-layout `Light` block in `bindless.slang` (64 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GpuLight {
+    pub position: [f32; 3],
+    pub light_type: u32,
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub direction: [f32; 3],
+    pub range: f32,
+    pub inner_cone_cos: f32,
+    pub outer_cone_cos: f32,
+    pub shadow_index: i32,
+    pub shadow_bias: f32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaterialId {
@@ -44,6 +68,16 @@ pub enum MaterialDesc {
     Unlit {
         color: [f32; 4],
         albedo: TextureId,
+        sampler: SamplerId,
+    },
+    Pbr {
+        color: [f32; 4],
+        metallic: f32,
+        roughness: f32,
+        alpha_cutoff: f32,
+        albedo: TextureId,
+        normal: TextureId,
+        orm: TextureId,
         sampler: SamplerId,
     },
 }
@@ -109,6 +143,68 @@ impl MaterialStore {
     ) -> Result<(), Error> {
         let slot = self.slot_mut(id)?;
         write_unlit(slot, id.index, albedo, sampler, color);
+        Ok(())
+    }
+
+    pub fn create_pbr(
+        &mut self,
+        albedo: u32,
+        normal: u32,
+        orm: u32,
+        sampler: SamplerId,
+        color: [f32; 4],
+        metallic: f32,
+        roughness: f32,
+        alpha_cutoff: f32,
+    ) -> Result<MaterialId, Error> {
+        let index = self.free.pop().ok_or(Error::OutOfMaterials)?;
+        let slot = &mut self.slots[index as usize];
+        slot.generation = next_generation(slot.generation);
+        slot.live = true;
+        write_pbr(
+            slot,
+            index,
+            albedo,
+            normal,
+            orm,
+            sampler,
+            color,
+            metallic,
+            roughness,
+            alpha_cutoff,
+        );
+        Ok(MaterialId {
+            index,
+            generation: slot.generation,
+        })
+    }
+
+    pub fn update_pbr(
+        &mut self,
+        id: MaterialId,
+        albedo: u32,
+        normal: u32,
+        orm: u32,
+        sampler: SamplerId,
+        color: [f32; 4],
+        metallic: f32,
+        roughness: f32,
+        alpha_cutoff: f32,
+    ) -> Result<(), Error> {
+        let index = id.index;
+        let slot = self.slot_mut(id)?;
+        write_pbr(
+            slot,
+            index,
+            albedo,
+            normal,
+            orm,
+            sampler,
+            color,
+            metallic,
+            roughness,
+            alpha_cutoff,
+        );
         Ok(())
     }
 
@@ -194,11 +290,49 @@ fn write_unlit(slot: &mut Slot, index: u32, albedo: u32, sampler: SamplerId, col
     slot.dirty = true;
 }
 
+fn write_pbr(
+    slot: &mut Slot,
+    index: u32,
+    albedo: u32,
+    normal: u32,
+    orm: u32,
+    sampler: SamplerId,
+    color: [f32; 4],
+    metallic: f32,
+    roughness: f32,
+    alpha_cutoff: f32,
+) {
+    let mut textures = [0; 8];
+    let mut samplers = [0; 8];
+    textures[0] = albedo;
+    textures[1] = normal;
+    textures[2] = orm;
+    samplers[0] = sampler as u32;
+    slot.header = MaterialRef {
+        type_id: TYPE_PBR,
+        flags: 0,
+        param_offset: index * PARAM_STRIDE as u32,
+        param_size: 32,
+        textures,
+        samplers,
+    };
+    slot.params = [0; PARAM_STRIDE];
+    write_color(&mut slot.params, color);
+    write_f32(&mut slot.params, 16, metallic);
+    write_f32(&mut slot.params, 20, roughness);
+    write_f32(&mut slot.params, 24, alpha_cutoff);
+    slot.dirty = true;
+}
+
 fn write_color(params: &mut [u8], color: [f32; 4]) {
     for (index, channel) in color.into_iter().enumerate() {
         let start = index * 4;
         params[start..start + 4].copy_from_slice(&channel.to_le_bytes());
     }
+}
+
+fn write_f32(params: &mut [u8], offset: usize, value: f32) {
+    params[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
 fn next_generation(generation: u32) -> u32 {
@@ -217,14 +351,48 @@ pub fn with_mip_bias(flags: u32, quarters: i8) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{HEADER_STRIDE, MaterialRef, MaterialStore, PARAM_STRIDE, TYPE_UNLIT, write_color};
+    use super::{
+        HEADER_STRIDE, LIGHT_STRIDE, MaterialRef, MaterialStore, PARAM_STRIDE, TYPE_PBR,
+        TYPE_UNLIT, write_color,
+    };
     use crate::texture::SamplerId;
 
     #[test]
     fn frame_push_tail_starts_at_byte_64() {
-        assert_eq!(std::mem::size_of::<super::FramePush>(), 80);
+        assert_eq!(std::mem::size_of::<super::FramePush>(), 96);
         assert_eq!(std::mem::offset_of!(super::FramePush, material_index), 64);
         assert_eq!(std::mem::offset_of!(super::FramePush, instance_base), 68);
+        assert_eq!(std::mem::offset_of!(super::FramePush, view_position), 80);
+    }
+
+    #[test]
+    fn pbr_params_pack_factors_after_the_color() {
+        let mut store = MaterialStore::new(2);
+        let id = store
+            .create_pbr(
+                4,
+                5,
+                6,
+                SamplerId::LinearClamp,
+                [0.2, 0.4, 0.6, 0.8],
+                0.25,
+                0.75,
+                0.1,
+            )
+            .expect("pbr");
+        let slot = &store.slots[id.index as usize];
+        assert_eq!(slot.header.type_id, TYPE_PBR);
+        assert_eq!(slot.header.textures[0], 4);
+        assert_eq!(slot.header.textures[1], 5);
+        assert_eq!(slot.header.textures[2], 6);
+        assert_eq!(slot.header.samplers[0], SamplerId::LinearClamp as u32);
+        assert_eq!(slot.header.param_size, 32);
+        assert_eq!(&slot.params[0..4], &0.2f32.to_le_bytes());
+        assert_eq!(&slot.params[16..20], &0.25f32.to_le_bytes());
+        assert_eq!(&slot.params[20..24], &0.75f32.to_le_bytes());
+        assert_eq!(&slot.params[24..28], &0.1f32.to_le_bytes());
+        assert!(slot.params[28..].iter().all(|byte| *byte == 0));
+        assert_eq!(std::mem::size_of::<super::GpuLight>(), LIGHT_STRIDE);
     }
 
     #[test]

@@ -814,6 +814,160 @@ fn edit_material(
             write_disk: true,
         });
     }
+
+    edit_pbr_factors(ui, history, world, selection, entity, binding, actions);
+    edit_texture_map(
+        ui,
+        history,
+        world,
+        selection,
+        binding,
+        window,
+        actions,
+        "Normal",
+        "flat",
+        asset::TextureUsage::Normal,
+        |document| document.normal.as_deref(),
+        |document, path| document.normal = path,
+    );
+    edit_texture_map(
+        ui,
+        history,
+        world,
+        selection,
+        binding,
+        window,
+        actions,
+        "ORM",
+        "default",
+        asset::TextureUsage::Orm,
+        |document| document.orm.as_deref(),
+        |document, path| document.orm = path,
+    );
+}
+
+fn edit_pbr_factors(
+    ui: &mut egui::Ui,
+    history: &mut History,
+    world: &scene::Scene,
+    selection: &Selection,
+    entity: scene::Entity,
+    binding: &MaterialBinding,
+    actions: &mut Vec<EditorAction>,
+) {
+    let mut metallic = binding.document.metallic;
+    let mut roughness = binding.document.roughness;
+    let mut cutoff = binding.document.alpha_cutoff;
+    let metallic_drag = factor_row(ui, "Metallic", &mut metallic);
+    let roughness_drag = factor_row(ui, "Roughness", &mut roughness);
+    let cutoff_drag = factor_row(ui, "Alpha Cutoff", &mut cutoff);
+    let changed = metallic != binding.document.metallic
+        || roughness != binding.document.roughness
+        || cutoff != binding.document.alpha_cutoff;
+    let drag = egui::Id::new(("mat-factors", entity));
+    let was_dirty = ui.data(|data| data.get_temp::<bool>(drag).unwrap_or(false));
+    if changed {
+        history.record(world, selection, Some(Gesture::Drag(drag)));
+        ui.data_mut(|data| data.insert_temp(drag, true));
+        let mut document = binding.document.clone();
+        document.metallic = metallic;
+        document.roughness = roughness;
+        document.alpha_cutoff = cutoff;
+        actions.push(EditorAction::MaterialEdited {
+            path: binding.path.clone(),
+            document,
+            write_disk: false,
+        });
+    }
+    let dirty = was_dirty || changed;
+    let pointer_down = ui.input(|input| input.pointer.any_down());
+    let released = ui.input(|input| input.pointer.any_released());
+    let active = metallic_drag.dragged()
+        || roughness_drag.dragged()
+        || cutoff_drag.dragged()
+        || changed
+        || pointer_down;
+    if dirty && active {
+        history.keep(drag);
+    }
+    let lost_focus =
+        (metallic_drag.lost_focus() || roughness_drag.lost_focus() || cutoff_drag.lost_focus())
+            && !pointer_down;
+    if dirty && (released || lost_focus) {
+        history.end_drag(drag);
+        ui.data_mut(|data| data.remove::<bool>(drag));
+        let mut document = binding.document.clone();
+        document.metallic = metallic;
+        document.roughness = roughness;
+        document.alpha_cutoff = cutoff;
+        actions.push(EditorAction::MaterialEdited {
+            path: binding.path.clone(),
+            document,
+            write_disk: true,
+        });
+    }
+}
+
+fn factor_row(ui: &mut egui::Ui, label: &str, value: &mut f32) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.add(egui::DragValue::new(value).speed(0.01).range(0.0..=1.0))
+    })
+    .inner
+}
+
+fn edit_texture_map(
+    ui: &mut egui::Ui,
+    history: &mut History,
+    world: &mut scene::Scene,
+    selection: &Selection,
+    binding: &MaterialBinding,
+    window: &Window,
+    actions: &mut Vec<EditorAction>,
+    label: &str,
+    empty: &str,
+    usage: asset::TextureUsage,
+    current: impl Fn(&asset::Material) -> Option<&str>,
+    assign: impl Fn(&mut asset::Material, Option<String>),
+) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.label(current(&binding.document).unwrap_or(empty));
+        if ui.button("Open...").clicked()
+            && let Some(file) = image_dialog(window).pick_file()
+        {
+            match asset::prepare_texture(&file, usage) {
+                Ok(_) => {
+                    let directory = binding.path.parent().unwrap_or_else(|| Path::new("."));
+                    let mut document = binding.document.clone();
+                    assign(&mut document, Some(asset::relative_to(&file, directory)));
+                    history.record(world, selection, None);
+                    actions.push(EditorAction::MaterialEdited {
+                        path: binding.path.clone(),
+                        document,
+                        write_disk: true,
+                    });
+                }
+                Err(err) => actions.push(EditorAction::Status(err.to_string())),
+            }
+        }
+        if current(&binding.document).is_some() && ui.button("Clear").clicked() {
+            let mut document = binding.document.clone();
+            assign(&mut document, None);
+            history.record(world, selection, None);
+            actions.push(EditorAction::MaterialEdited {
+                path: binding.path.clone(),
+                document,
+                write_disk: true,
+            });
+        }
+    });
+}
+
+fn image_dialog(window: &Window) -> rfd::FileDialog {
+    rfd::FileDialog::new()
+        .set_parent(window)
+        .add_filter("Image", &["png", "jpg", "jpeg", "tga"])
 }
 
 fn assign_material(

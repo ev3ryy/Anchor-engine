@@ -17,11 +17,11 @@ pub use material::{
     resolve_stored, save_material, scene_material_path,
 };
 pub use pak::{Entry, Kind, Pak, PakFile};
-pub use texture::{
-    CookedImage, CookedTexture, ensure_cooked, load_ktx2, parse_ktx2, prepare_color_texture,
-    thumbnail,
-};
 use scene::AssetId;
+pub use texture::{
+    CookedImage, CookedTexture, TextureUsage, ensure_cooked, load_ktx2, parse_ktx2,
+    prepare_color_texture, prepare_texture, thumbnail,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {

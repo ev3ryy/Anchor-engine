@@ -315,13 +315,13 @@ impl Context {
         self.shaders.flush_retired();
         self.bindless.flush();
         self.bindless.prepare_texture(width, height, pixels)?;
-        if let Err(err) = self.commands.submit(
-            self.device.graphics.handle,
-            |device, command_buffer| {
-                self.bindless.record_upload(device, command_buffer);
-                Ok(())
-            },
-        ) {
+        if let Err(err) =
+            self.commands
+                .submit(self.device.graphics.handle, |device, command_buffer| {
+                    self.bindless.record_upload(device, command_buffer);
+                    Ok(())
+                })
+        {
             self.bindless.cancel_upload();
             return Err(err);
         }
@@ -376,6 +376,7 @@ impl Context {
         &mut self,
         camera: &Camera,
         draws: &[scene::Draw],
+        lights: &[scene::ExtractedLight],
         target: RenderTarget,
         prepare: impl FnOnce(vk::Queue) -> Result<(), Error>,
         overlay: impl FnOnce(Overlay<'_>) -> Result<(), Error>,
@@ -487,12 +488,15 @@ impl Context {
             .as_ref()
             .map(|scene| scene.extent)
             .unwrap_or(swapchain_extent);
+        let light_count = self.bindless.write_lights(lights);
+        let position = camera.position();
         let mut frame = material::FramePush {
             view_proj: camera.view_proj(frame_extent).to_cols_array(),
             material_index: 0,
             instance_base: 0,
-            pad1: 0,
+            light_count,
             pad2: 0,
+            view_position: [position.x, position.y, position.z, 1.0],
         };
         let batches = std::mem::take(&mut self.draw_batches);
         let meshes = self.primitives.draw_meshes();

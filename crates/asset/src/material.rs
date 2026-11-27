@@ -32,6 +32,10 @@ impl MaterialSampler {
     }
 }
 
+fn default_roughness() -> f32 {
+    1.0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Material {
     pub guid: String,
@@ -40,6 +44,16 @@ pub struct Material {
     pub albedo: Option<String>,
     #[serde(default)]
     pub sampler: MaterialSampler,
+    #[serde(default)]
+    pub metallic: f32,
+    #[serde(default = "default_roughness")]
+    pub roughness: f32,
+    #[serde(default)]
+    pub alpha_cutoff: f32,
+    #[serde(default)]
+    pub normal: Option<String>,
+    #[serde(default)]
+    pub orm: Option<String>,
 }
 
 impl Material {
@@ -49,6 +63,11 @@ impl Material {
             color: [1.0, 1.0, 1.0, 1.0],
             albedo: None,
             sampler: MaterialSampler::LinearRepeat,
+            metallic: 0.0,
+            roughness: default_roughness(),
+            alpha_cutoff: 0.0,
+            normal: None,
+            orm: None,
         }
     }
 }
@@ -128,9 +147,8 @@ pub fn relative_to(path: &Path, base: &Path) -> String {
 pub fn scene_material_path(material: &Path, scene_file: &Path) -> (String, bool) {
     let directory = scene_file.parent().unwrap_or_else(|| Path::new("."));
     let relative = relative_to(material, directory);
-    let outside = relative == "."
-        || relative.starts_with("../")
-        || Path::new(&relative).is_absolute();
+    let outside =
+        relative == "." || relative.starts_with("../") || Path::new(&relative).is_absolute();
     if outside {
         (display(&absolute_path(material)), true)
     } else {
@@ -181,7 +199,7 @@ fn lexical(path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{format_document, parse_document, Document};
+    use crate::{Document, format_document, parse_document};
 
     #[test]
     fn old_scene_without_materials_parses_and_empty_map_is_omitted() {
@@ -199,7 +217,8 @@ mod tests {
 
     #[test]
     fn absolute_and_albedo_paths_roundtrip_relative_to_their_directories() {
-        let directory = std::env::temp_dir().join(format!("engine-mat-paths-{}", std::process::id()));
+        let directory =
+            std::env::temp_dir().join(format!("engine-mat-paths-{}", std::process::id()));
         let materials = directory.join("materials");
         fs::create_dir_all(&materials).unwrap();
         let scene = directory.join("room.ron");
@@ -233,7 +252,8 @@ mod tests {
 
     #[test]
     fn material_file_keeps_albedo_relative() {
-        let directory = std::env::temp_dir().join(format!("engine-mat-file-{}", std::process::id()));
+        let directory =
+            std::env::temp_dir().join(format!("engine-mat-file-{}", std::process::id()));
         fs::create_dir_all(&directory).unwrap();
         let path = directory.join("white.mat.ron");
         let mut material = Material::white(new_guid());
@@ -243,5 +263,19 @@ mod tests {
         let loaded = load_material(&path).unwrap();
         assert_eq!(loaded, material);
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn material_without_pbr_fields_defaults_to_a_rough_dielectric() {
+        let text = r#"(
+            guid: "c0ffee00-0000-4000-8000-000000000009",
+            color: (1.0, 1.0, 1.0, 1.0),
+        )"#;
+        let material = parse_material(text).unwrap();
+        assert_eq!(material.metallic, 0.0);
+        assert_eq!(material.roughness, 1.0);
+        assert_eq!(material.alpha_cutoff, 0.0);
+        assert!(material.normal.is_none());
+        assert!(material.orm.is_none());
     }
 }

@@ -157,14 +157,14 @@ impl MaterialTable {
         if self.entries.contains_key(&id) {
             return;
         }
-        self.fail(id, Path::new(""), format!("missing path {}", id.canonical()));
+        self.fail(
+            id,
+            Path::new(""),
+            format!("missing path {}", id.canonical()),
+        );
     }
 
-    pub fn sync(
-        &mut self,
-        render: &mut render::Context,
-        gpu: &mut HashMap<AssetId, GpuSlot>,
-    ) {
+    pub fn sync(&mut self, render: &mut render::Context, gpu: &mut HashMap<AssetId, GpuSlot>) {
         let dirty: Vec<AssetId> = self
             .entries
             .iter()
@@ -229,7 +229,9 @@ fn upload(
     let document = entry.document.clone();
     let mat_path = entry.path.clone();
     let albedo_dirty = entry.albedo_dirty;
-    let existing = gpu.get(&id).map(|slot| (slot.albedo_asset, slot.albedo_tex, slot.id));
+    let existing = gpu
+        .get(&id)
+        .map(|slot| (slot.albedo_asset, slot.albedo_tex, slot.id));
 
     let (albedo, albedo_asset, warning) = match resolve_albedo(
         render,

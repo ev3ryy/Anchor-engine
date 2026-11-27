@@ -9,5 +9,7 @@ editor = { path = "../editor" }
 input = { path = "../input" }
 render = { path = "../render" }
 rfd = "0.15"
+ron = "0.10"
 scene = { path = "../scene" }
+serde = { version = "1", features = ["derive"] }
 window = { path = "../window" }

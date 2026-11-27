@@ -1,0 +1,111 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+pub const VERSION: u32 = 1;
+pub const DEFAULT_EDITOR: &str = "editor.ron";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Anchor {
+    pub name: String,
+    pub version: u32,
+    pub editor: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Session {
+    pub anchor_path: PathBuf,
+    pub editor_path: PathBuf,
+    pub persist_editor: bool,
+}
+
+pub fn parse(text: &str) -> Result<Anchor, String> {
+    let anchor: Anchor = ron::from_str(text).map_err(|err| err.to_string())?;
+    if anchor.version != VERSION {
+        return Err(format!("unsupported workspace version {}", anchor.version));
+    }
+    if anchor.editor.is_empty() {
+        return Err("editor settings path is empty".to_string());
+    }
+    Ok(anchor)
+}
+
+pub fn format_anchor(anchor: &Anchor) -> Result<String, String> {
+    ron::ser::to_string_pretty(anchor, ron::ser::PrettyConfig::default())
+        .map_err(|err| err.to_string())
+}
+
+pub fn load(path: &Path) -> Result<Anchor, String> {
+    let text = fs::read_to_string(path).map_err(|err| err.to_string())?;
+    parse(&text)
+}
+
+pub fn save(path: &Path, anchor: &Anchor) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    let text = format_anchor(anchor)?;
+    fs::write(path, text).map_err(|err| err.to_string())
+}
+
+/// Resolves `editor` against the directory that contains `anchor_file`.
+/// An absolute `editor` path is kept as written.
+pub fn editor_path(anchor_file: &Path, editor: &str) -> PathBuf {
+    let path = PathBuf::from(editor);
+    if path.is_absolute() {
+        path
+    } else {
+        anchor_file
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(path)
+    }
+}
+
+pub fn ensure_anchor(path: PathBuf) -> PathBuf {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("anchor"))
+    {
+        path
+    } else {
+        path.with_extension("anchor")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip() {
+        let anchor = Anchor {
+            name: "demo".to_string(),
+            version: VERSION,
+            editor: DEFAULT_EDITOR.to_string(),
+        };
+        let text = format_anchor(&anchor).unwrap();
+        assert_eq!(parse(&text).unwrap(), anchor);
+    }
+
+    #[test]
+    fn rejects_other_version() {
+        let text = "(name: \"demo\", version: 2, editor: \"editor.ron\")";
+        assert!(parse(text).unwrap_err().contains("version 2"));
+    }
+
+    #[test]
+    fn editor_path_is_relative_to_the_anchor_file() {
+        let anchor = Path::new("C:/work/demo.anchor");
+        assert_eq!(
+            editor_path(anchor, "editor.ron"),
+            PathBuf::from("C:/work/editor.ron")
+        );
+        let absolute = std::env::temp_dir().join("editor.ron");
+        let stored = absolute.to_str().expect("temp path is utf-8");
+        assert_eq!(editor_path(anchor, stored), absolute);
+    }
+}

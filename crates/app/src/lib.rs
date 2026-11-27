@@ -1,5 +1,6 @@
 mod map;
 mod materials;
+mod workspace;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -33,6 +34,8 @@ pub struct App {
     scene_path: Option<PathBuf>,
     scene_guid: String,
     file_status: String,
+    workspace: Option<workspace::Session>,
+    pending_workspace: Option<PathBuf>,
 }
 
 impl App {
@@ -89,8 +92,119 @@ impl App {
                         }
                     }
                 }
+                editor::EditorAction::NewWorkspace => self.new_workspace(),
+                editor::EditorAction::OpenWorkspace => self.open_workspace(),
                 editor::EditorAction::Status(message) => self.file_status = message,
             }
+        }
+    }
+
+    fn new_workspace(&mut self) {
+        let Some(path) = workspace_dialog(self.window.as_ref())
+            .save_file()
+            .map(workspace::ensure_anchor)
+        else {
+            return;
+        };
+        let name = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("workspace")
+            .to_string();
+        let anchor = workspace::Anchor {
+            name,
+            version: workspace::VERSION,
+            editor: workspace::DEFAULT_EDITOR.to_string(),
+        };
+        self.persist_editor_settings();
+        if let Err(err) = workspace::save(&path, &anchor) {
+            eprintln!("failed to create workspace: {err}");
+            self.file_status = format!("Workspace failed: {err}");
+            return;
+        }
+        self.activate_workspace(path, anchor);
+    }
+
+    fn open_workspace(&mut self) {
+        let Some(path) = workspace_dialog(self.window.as_ref()).pick_file() else {
+            return;
+        };
+        self.open_workspace_at(path);
+    }
+
+    fn open_workspace_at(&mut self, path: PathBuf) {
+        self.persist_editor_settings();
+        match workspace::load(&path) {
+            Ok(anchor) => self.activate_workspace(path, anchor),
+            Err(err) => {
+                eprintln!("failed to open workspace: {err}");
+                self.file_status = format!("Workspace failed: {err}");
+            }
+        }
+    }
+
+    fn activate_workspace(&mut self, anchor_path: PathBuf, anchor: workspace::Anchor) {
+        let editor_path = workspace::editor_path(&anchor_path, &anchor.editor);
+        let name = anchor.name;
+        let mut persist_editor = true;
+        let mut note = None;
+        match editor::load_settings(&editor_path) {
+            Ok(settings) => {
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.apply_settings(settings);
+                }
+            }
+            Err(editor::SettingsError::Missing) => {
+                let Some(settings) = self.editor.as_ref().map(|editor| editor.export_settings())
+                else {
+                    self.file_status = "Workspace failed: editor is not ready".to_string();
+                    return;
+                };
+                if let Err(err) = editor::save_settings(&editor_path, &settings) {
+                    eprintln!("failed to create editor settings: {err}");
+                    note = Some(err);
+                }
+            }
+            Err(editor::SettingsError::Invalid(err)) => {
+                eprintln!("failed to read editor settings: {err}");
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.apply_settings(editor::EditorSettings::fallback());
+                }
+                persist_editor = false;
+                note = Some(err);
+            }
+        }
+        self.workspace = Some(workspace::Session {
+            anchor_path,
+            editor_path,
+            persist_editor,
+        });
+        let opened = self
+            .workspace
+            .as_ref()
+            .map(|session| session.anchor_path.display().to_string())
+            .unwrap_or_default();
+        self.file_status = match note {
+            Some(err) if persist_editor => format!("Workspace failed: {err}"),
+            Some(err) => format!("Workspace {name} ({err})"),
+            None => format!("Workspace {name} ({opened})"),
+        };
+    }
+
+    fn persist_editor_settings(&mut self) {
+        let Some(session) = self.workspace.as_ref() else {
+            return;
+        };
+        if !session.persist_editor {
+            return;
+        }
+        let path = session.editor_path.clone();
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        let settings = editor.export_settings();
+        if let Err(err) = editor::save_settings(&path, &settings) {
+            eprintln!("failed to save editor settings: {err}");
         }
     }
 
@@ -248,6 +362,9 @@ impl ApplicationHandler for App {
         self.editor = Some(editor);
         self.render = Some(render);
         self.window = Some(window);
+        if let Some(path) = self.pending_workspace.take() {
+            self.open_workspace_at(path);
+        }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -521,9 +638,14 @@ impl ApplicationHandler for App {
             self.request_redraw();
         }
     }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.persist_editor_settings();
+    }
 }
 
 pub fn run() -> Result<(), window::winit::error::EventLoopError> {
+    let pending_workspace = std::env::args_os().nth(1).map(PathBuf::from);
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     event_loop.run_app(&mut App {
@@ -549,11 +671,21 @@ pub fn run() -> Result<(), window::winit::error::EventLoopError> {
         scene_path: None,
         scene_guid: SCENE_GUID.to_string(),
         file_status: String::new(),
+        workspace: None,
+        pending_workspace,
     })
 }
 
 fn file_dialog(window: Option<&Window>) -> rfd::FileDialog {
     let dialog = rfd::FileDialog::new().add_filter("Scene", &["ron"]);
+    match window {
+        Some(window) => dialog.set_parent(window),
+        None => dialog,
+    }
+}
+
+fn workspace_dialog(window: Option<&Window>) -> rfd::FileDialog {
+    let dialog = rfd::FileDialog::new().add_filter("Workspace", &["anchor"]);
     match window {
         Some(window) => dialog.set_parent(window),
         None => dialog,

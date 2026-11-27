@@ -4,6 +4,9 @@ mod panels;
 mod pick;
 mod scene_texture;
 mod selection;
+mod settings;
+
+pub use settings::{EditorSettings, SettingsError, load_settings, save_settings};
 
 use selection::Selection;
 
@@ -48,6 +51,8 @@ pub enum EditorAction {
     RestoreMaterials {
         entries: Vec<(std::path::PathBuf, asset::Material)>,
     },
+    NewWorkspace,
+    OpenWorkspace,
     Status(String),
 }
 
@@ -190,6 +195,17 @@ impl Editor {
         Ok(editor)
     }
 
+    pub fn apply_settings(&mut self, settings: EditorSettings) {
+        self.dock = Some(settings.layout());
+    }
+
+    pub fn export_settings(&self) -> EditorSettings {
+        match self.dock.clone() {
+            Some(layout) => EditorSettings::from_layout(layout),
+            None => EditorSettings::fallback(),
+        }
+    }
+
     pub fn on_window_event(
         &mut self,
         window: &Window,
@@ -220,16 +236,35 @@ impl Editor {
                 if !ui.ctx().text_edit_focused() {
                     match ui.input_mut(history::take_edit_command) {
                         Some(history::Command::Undo) => {
-                            apply_history(&mut history, view.scene, &mut selection, &mut actions, true);
+                            apply_history(
+                                &mut history,
+                                view.scene,
+                                &mut selection,
+                                &mut actions,
+                                true,
+                            );
                         }
                         Some(history::Command::Redo) => {
-                            apply_history(&mut history, view.scene, &mut selection, &mut actions, false);
+                            apply_history(
+                                &mut history,
+                                view.scene,
+                                &mut selection,
+                                &mut actions,
+                                false,
+                            );
                         }
                         None => {}
                     }
                 }
                 ui.horizontal(|ui| {
                     ui.menu_button("File", |ui| {
+                        if ui.button("New Workspace...").clicked() {
+                            actions.push(EditorAction::NewWorkspace);
+                        }
+                        if ui.button("Open Workspace...").clicked() {
+                            actions.push(EditorAction::OpenWorkspace);
+                        }
+                        ui.separator();
                         if ui.button("Open...").clicked() {
                             actions.push(EditorAction::Open);
                         }
@@ -251,7 +286,13 @@ impl Editor {
                             )
                             .clicked()
                         {
-                            apply_history(&mut history, view.scene, &mut selection, &mut actions, true);
+                            apply_history(
+                                &mut history,
+                                view.scene,
+                                &mut selection,
+                                &mut actions,
+                                true,
+                            );
                         }
                         if ui
                             .add_enabled(
@@ -261,7 +302,13 @@ impl Editor {
                             )
                             .clicked()
                         {
-                            apply_history(&mut history, view.scene, &mut selection, &mut actions, false);
+                            apply_history(
+                                &mut history,
+                                view.scene,
+                                &mut selection,
+                                &mut actions,
+                                false,
+                            );
                         }
                     });
                     if !view.status.is_empty() {

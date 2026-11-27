@@ -1,5 +1,6 @@
 use egui_dock::{DockState, NodeIndex, TabViewer};
 use render::Camera;
+use serde::{Deserialize, Serialize};
 use window::winit::window::Window;
 
 use crate::history::{Gesture, History};
@@ -9,7 +10,8 @@ use crate::{EditorAction, MaterialBinding};
 
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Tab {
     Hierarchy,
     Viewport,

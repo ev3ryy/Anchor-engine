@@ -41,6 +41,13 @@ struct Light {
     float shadow_bias;
 };
 
+struct WorldMatrix {
+    column_major float4x4 value;
+};
+
+[[vk::binding(4, 0)]]
+StructuredBuffer<WorldMatrix> worlds;
+
 [[vk::binding(5, 0)]]
 StructuredBuffer<Light> lights;
 
@@ -76,8 +83,35 @@ float4 sample_texture(uint texture_index, uint sampler_index, float2 uv, float m
     return textures[texture].SampleBias(samplers[sampler], uv, mip_bias);
 }
 
+float4 sample_texture_grad(
+    uint texture_index,
+    uint sampler_index,
+    float2 uv,
+    float2 ddx,
+    float2 ddy,
+    float mip_bias
+) {
+    uint texture = NonUniformResourceIndex(texture_index);
+    uint sampler = NonUniformResourceIndex(sampler_index);
+    float scale = exp2(mip_bias);
+    return textures[texture].SampleGrad(samplers[sampler], uv, ddx * scale, ddy * scale);
+}
+
 float3 sample_normal(uint texture_index, uint sampler_index, float2 uv, float mip_bias) {
     float2 xy = sample_texture(texture_index, sampler_index, uv, mip_bias).rg * 2.0 - 1.0;
+    float z = sqrt(saturate(1.0 - dot(xy, xy)));
+    return float3(xy, z);
+}
+
+float3 sample_normal_grad(
+    uint texture_index,
+    uint sampler_index,
+    float2 uv,
+    float2 ddx,
+    float2 ddy,
+    float mip_bias
+) {
+    float2 xy = sample_texture_grad(texture_index, sampler_index, uv, ddx, ddy, mip_bias).rg * 2.0 - 1.0;
     float z = sqrt(saturate(1.0 - dot(xy, xy)));
     return float3(xy, z);
 }

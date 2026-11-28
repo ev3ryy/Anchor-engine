@@ -27,29 +27,38 @@ pub struct Interface {
 pub fn reflect_graphics(
     vertex: &[u32],
     vertex_entry: &str,
-    fragment: &[u32],
-    fragment_entry: &str,
+    fragment: Option<&[u32]>,
+    fragment_entry: Option<&str>,
     limits: &Limits,
 ) -> Result<Interface, String> {
     let vertex_stage = reflect_stage(vertex, vertex_entry, vk::ShaderStageFlags::VERTEX)?;
-    let fragment_stage = reflect_stage(fragment, fragment_entry, vk::ShaderStageFlags::FRAGMENT)?;
     if vertex_stage.execution != ExecutionModel::Vertex {
         return Err(format!(
             "{vertex_entry} is {:?}, expected a vertex shader",
             vertex_stage.execution
         ));
     }
-    if fragment_stage.execution != ExecutionModel::Fragment {
-        return Err(format!(
-            "{fragment_entry} is {:?}, expected a fragment shader",
-            fragment_stage.execution
-        ));
-    }
+    let fragment_stage = match (fragment, fragment_entry) {
+        (Some(fragment), Some(entry)) => {
+            let stage = reflect_stage(fragment, entry, vk::ShaderStageFlags::FRAGMENT)?;
+            if stage.execution != ExecutionModel::Fragment {
+                return Err(format!(
+                    "{entry} is {:?}, expected a fragment shader",
+                    stage.execution
+                ));
+            }
+            Some(stage)
+        }
+        (None, None) => None,
+        _ => return Err("fragment words and entry must be provided together".into()),
+    };
 
     let mut intervals = vertex_stage.intervals;
-    intervals.extend(fragment_stage.intervals);
     let mut bindings = vertex_stage.bindings;
-    bindings.extend(fragment_stage.bindings);
+    if let Some(stage) = &fragment_stage {
+        intervals.extend(stage.intervals.clone());
+        bindings.extend(stage.bindings.clone());
+    }
     let push = merge_push_ranges(&intervals, limits.max_push_constants_size)?;
     let SetPlan { sets } = plan_sets(&bindings, limits.max_bound_descriptor_sets)?;
     let mut vertex_inputs = vertex_stage.inputs;
@@ -59,6 +68,23 @@ pub fn reflect_graphics(
         push,
         sets,
         vertex_inputs,
+    })
+}
+
+pub fn reflect_compute(code: &[u32], entry: &str, limits: &Limits) -> Result<Interface, String> {
+    let stage = reflect_stage(code, entry, vk::ShaderStageFlags::COMPUTE)?;
+    if stage.execution != ExecutionModel::GLCompute {
+        return Err(format!(
+            "{entry} is {:?}, expected a compute shader",
+            stage.execution
+        ));
+    }
+    let push = merge_push_ranges(&stage.intervals, limits.max_push_constants_size)?;
+    let SetPlan { sets } = plan_sets(&stage.bindings, limits.max_bound_descriptor_sets)?;
+    Ok(Interface {
+        push,
+        sets,
+        vertex_inputs: Vec::new(),
     })
 }
 
@@ -165,9 +191,9 @@ fn push_span(ty: &Type) -> Result<(u32, u32), String> {
 }
 
 pub fn validate_bindless(interface: &Interface) -> Result<(), String> {
-    if interface.sets.len() > 1 {
+    if interface.sets.len() > 2 {
         return Err(format!(
-            "shader declares descriptor set {}; only bindless set 0 is available",
+            "shader declares descriptor set {}; only bindless set 0 and frame set 1 are available",
             interface.sets.len() - 1
         ));
     }
@@ -261,7 +287,7 @@ mod tests {
 
     use ash::vk;
 
-    use super::{reflect_graphics, validate_bindless};
+    use super::{reflect_compute, reflect_graphics, validate_bindless};
     use crate::shader::compile::{self, Optimize};
     use crate::shader::layout::{Binding, Limits};
     use crate::shader::words;
@@ -276,7 +302,7 @@ mod tests {
         let mut debug_interface = None;
         for optimize in [Optimize::Debug, Optimize::Release] {
             compile::compile_stage(
-                &dir.join("triangle.slang"),
+                &dir.join("visibility_cutout.slang"),
                 "vertexMain",
                 "vertex",
                 &dir,
@@ -285,7 +311,7 @@ mod tests {
             )
             .expect("vertex slangc");
             compile::compile_stage(
-                &dir.join("triangle.slang"),
+                &dir.join("visibility_cutout.slang"),
                 "fragmentMain",
                 "fragment",
                 &dir,
@@ -300,21 +326,51 @@ mod tests {
             let interface = reflect_graphics(
                 &vertex,
                 "vertexMain",
-                &fragment,
-                "fragmentMain",
+                Some(&fragment),
+                Some("fragmentMain"),
                 &Limits {
                     max_push_constants_size: 128,
                     max_bound_descriptor_sets: 4,
                 },
             )
             .expect("reflect");
-            assert_eq!(interface.vertex_inputs, vec![0, 1, 2], "{optimize:?}");
+            assert_eq!(interface.vertex_inputs, vec![0, 2], "{optimize:?}");
             if matches!(optimize, Optimize::Debug) {
                 debug_interface = Some(interface);
             }
         }
-        let interface = debug_interface.expect("debug reflect");
+        let visibility = debug_interface.expect("debug reflect");
+        validate_bindless(&visibility).expect("visibility contract");
+        assert!(
+            visibility
+                .push
+                .iter()
+                .any(|range| range.offset == 0 && range.size >= 64),
+            "{:?}",
+            visibility.push
+        );
+        let compute_path = temp.join("shade.comp.spv");
+        compile::compile_stage(
+            &dir.join("shade.slang"),
+            "shadeMain",
+            "compute",
+            &dir,
+            Optimize::Debug,
+            &compute_path,
+        )
+        .expect("shade slangc");
+        let compute = words::spirv_words(&fs::read(&compute_path).expect("read shade")).expect("shade words");
+        let interface = reflect_compute(
+            &compute,
+            "shadeMain",
+            &Limits {
+                max_push_constants_size: 128,
+                max_bound_descriptor_sets: 4,
+            },
+        )
+        .expect("reflect shade");
         validate_bindless(&interface).expect("bindless contract");
+        assert!(interface.sets.len() <= 2);
         let set = interface.sets.first().expect("set 0");
         let textures = find_binding(set, 0);
         assert_eq!(textures.ty, vk::DescriptorType::SAMPLED_IMAGE);
@@ -332,14 +388,6 @@ mod tests {
         assert_eq!(find_binding(set, 4).count, 1);
         assert_eq!(find_binding(set, 5).ty, vk::DescriptorType::STORAGE_BUFFER);
         assert_eq!(find_binding(set, 5).count, 1);
-        assert!(
-            interface
-                .push
-                .iter()
-                .any(|range| range.offset == 0 && range.size >= 64),
-            "{:?}",
-            interface.push
-        );
     }
 
     fn find_binding(set: &[Binding], binding: u32) -> &Binding {

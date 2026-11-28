@@ -91,13 +91,39 @@ fn emit(nodes: &[ResolvedNode]) -> Result<cooked::AlignedBytes, Error> {
             });
         }
         if let Some(light) = node.light {
-            let scene::Light::Directional { color, intensity } = light;
+            let (kind, color, intensity, range, inner_cone_cos, outer_cone_cos) = match light {
+                scene::Light::Directional { color, intensity } => {
+                    (cooked::LIGHT_DIRECTIONAL, color, intensity, 0.0, 0.0, 0.0)
+                }
+                scene::Light::Point {
+                    color,
+                    intensity,
+                    range,
+                } => (cooked::LIGHT_POINT, color, intensity, range, 0.0, 0.0),
+                scene::Light::Spot {
+                    color,
+                    intensity,
+                    range,
+                    inner_cone_cos,
+                    outer_cone_cos,
+                } => (
+                    cooked::LIGHT_SPOT,
+                    color,
+                    intensity,
+                    range,
+                    inner_cone_cos,
+                    outer_cone_cos,
+                ),
+            };
             lights.push(CookedLight {
                 entity: index as u32,
-                kind: cooked::LIGHT_DIRECTIONAL,
+                kind,
                 color: color.to_array(),
                 intensity,
-                _pad: [0.0; 2],
+                range,
+                inner_cone_cos,
+                outer_cone_cos,
+                _pad: [0.0; 3],
             });
         }
     }

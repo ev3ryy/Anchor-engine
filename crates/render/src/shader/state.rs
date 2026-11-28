@@ -4,6 +4,7 @@ use ash::vk;
 pub enum BlendMode {
     Opaque,
     Alpha,
+    Add,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -21,6 +22,7 @@ impl GraphicsState {
     pub fn opaque_mesh() -> Self {
         Self {
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            // view_proj flips Y; viewport flips again, so CCW world faces stay CCW in the framebuffer.
             cull: vk::CullModeFlags::BACK,
             front_face: vk::FrontFace::COUNTER_CLOCKWISE,
             depth_test: true,
@@ -31,6 +33,40 @@ impl GraphicsState {
     }
 }
 
-pub fn description(_name: &str) -> GraphicsState {
-    GraphicsState::opaque_mesh()
+pub fn description(name: &str) -> GraphicsState {
+    match name {
+        // Point-cube faces have no Y-flip; CSM/spot do. Skip cull so both stay valid.
+        "shadow" | "shadow_cutout" => GraphicsState {
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            cull: vk::CullModeFlags::NONE,
+            front_face: vk::FrontFace::COUNTER_CLOCKWISE,
+            depth_test: true,
+            depth_write: true,
+            depth_compare: vk::CompareOp::LESS,
+            blend: BlendMode::Opaque,
+        },
+        "bloom_up" => GraphicsState {
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            cull: vk::CullModeFlags::NONE,
+            front_face: vk::FrontFace::COUNTER_CLOCKWISE,
+            depth_test: false,
+            depth_write: false,
+            depth_compare: vk::CompareOp::ALWAYS,
+            blend: BlendMode::Add,
+        },
+        "bloom_down" | "post" => GraphicsState {
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            cull: vk::CullModeFlags::NONE,
+            front_face: vk::FrontFace::COUNTER_CLOCKWISE,
+            depth_test: false,
+            depth_write: false,
+            depth_compare: vk::CompareOp::ALWAYS,
+            blend: BlendMode::Opaque,
+        },
+        _ => GraphicsState::opaque_mesh(),
+    }
+}
+
+pub fn is_fullscreen(name: &str) -> bool {
+    matches!(name, "bloom_down" | "bloom_up" | "post")
 }

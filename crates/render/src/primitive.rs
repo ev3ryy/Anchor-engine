@@ -49,6 +49,8 @@ pub(crate) fn slot(model: Model) -> u32 {
 pub(crate) struct DrawMesh {
     pub vertex: vk::Buffer,
     pub index: vk::Buffer,
+    pub vertex_address: u64,
+    pub index_address: u64,
 }
 
 struct Slot {
@@ -81,10 +83,12 @@ impl Cache {
         std::array::from_fn(|index| self.slots[index].index_count)
     }
 
-    pub(crate) fn draw_meshes(&self) -> [DrawMesh; 7] {
+    pub(crate) fn draw_meshes(&self, device: &ash::Device) -> [DrawMesh; 7] {
         std::array::from_fn(|index| DrawMesh {
             vertex: self.slots[index].vertices.buffer,
             index: self.slots[index].indices.buffer,
+            vertex_address: self.slots[index].vertices.device_address(device),
+            index_address: self.slots[index].indices.device_address(device),
         })
     }
 }
@@ -104,14 +108,14 @@ impl Slot {
             physical_device,
             device,
             vertex_bytes.len() as vk::DeviceSize,
-            vk::BufferUsageFlags::VERTEX_BUFFER,
+            vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
         )?;
         let indices = GpuBuffer::host_visible(
             instance,
             physical_device,
             device,
             index_bytes.len() as vk::DeviceSize,
-            vk::BufferUsageFlags::INDEX_BUFFER,
+            vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
         )?;
         unsafe {
             std::ptr::copy_nonoverlapping(

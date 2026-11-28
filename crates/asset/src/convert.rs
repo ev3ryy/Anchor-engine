@@ -1,6 +1,8 @@
 use scene::{AssetId, Camera, Light, MeshRenderer, Model, Name, Scene};
 
-use crate::document::{CameraValue, Document, LightValue, MeshValue, Node, PrimitiveValue};
+use crate::document::{
+    CameraValue, Document, LightKind, LightValue, MeshValue, Node, PrimitiveValue,
+};
 use crate::resolve::{self, from_transform};
 use crate::{Assets, Error};
 
@@ -100,10 +102,49 @@ pub fn scene_to_document(scene: &Scene, guid: &str, assets: &Assets) -> Result<D
             .expect("live entity")
             .copied()
             .map(|light| {
-                let Light::Directional { color, intensity } = light;
+                let (kind, color, intensity, range, inner_cone_cos, outer_cone_cos) = match light {
+                    Light::Directional { color, intensity } => (
+                        LightKind::Directional,
+                        color,
+                        intensity,
+                        default_range(),
+                        default_inner(),
+                        default_outer(),
+                    ),
+                    Light::Point {
+                        color,
+                        intensity,
+                        range,
+                    } => (
+                        LightKind::Point,
+                        color,
+                        intensity,
+                        range,
+                        default_inner(),
+                        default_outer(),
+                    ),
+                    Light::Spot {
+                        color,
+                        intensity,
+                        range,
+                        inner_cone_cos,
+                        outer_cone_cos,
+                    } => (
+                        LightKind::Spot,
+                        color,
+                        intensity,
+                        range,
+                        inner_cone_cos,
+                        outer_cone_cos,
+                    ),
+                };
                 LightValue {
                     color: color.to_array(),
                     intensity,
+                    kind,
+                    range,
+                    inner_cone_cos,
+                    outer_cone_cos,
                 }
             });
         nodes.push(Node {
@@ -125,4 +166,16 @@ pub fn scene_to_document(scene: &Scene, guid: &str, assets: &Assets) -> Result<D
         nodes,
         materials: std::collections::BTreeMap::new(),
     })
+}
+
+fn default_range() -> f32 {
+    8.0
+}
+
+fn default_inner() -> f32 {
+    0.93969262
+}
+
+fn default_outer() -> f32 {
+    0.81915206
 }

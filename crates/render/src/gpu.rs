@@ -23,6 +23,11 @@ impl Drop for GpuBuffer {
 }
 
 impl GpuBuffer {
+    pub fn device_address(&self, device: &Device) -> u64 {
+        let info = vk::BufferDeviceAddressInfo::default().buffer(self.buffer);
+        unsafe { device.get_buffer_device_address(&info) }
+    }
+
     pub fn mapped(&self) -> *mut u8 {
         self.mapped
     }
@@ -146,6 +151,7 @@ impl GpuImage {
             device,
             requirements,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            false,
         ) {
             Ok(memory) => memory,
             Err(err) => {
@@ -278,7 +284,15 @@ impl GpuBuffer {
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let buffer = unsafe { device.create_buffer(&info, None)? };
         let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
-        let memory = match allocate(instance, physical_device, device, requirements, properties) {
+        let device_address = usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS);
+        let memory = match allocate(
+            instance,
+            physical_device,
+            device,
+            requirements,
+            properties,
+            device_address,
+        ) {
             Ok(memory) => memory,
             Err(err) => {
                 unsafe { device.destroy_buffer(buffer, None) };
@@ -326,6 +340,7 @@ fn allocate(
     device: &Device,
     requirements: vk::MemoryRequirements,
     properties: vk::MemoryPropertyFlags,
+    device_address: bool,
 ) -> Result<vk::DeviceMemory, Error> {
     let type_index = memory_type_index(
         instance,
@@ -333,9 +348,14 @@ fn allocate(
         requirements.memory_type_bits,
         properties,
     )?;
-    let info = vk::MemoryAllocateInfo::default()
+    let mut flags = vk::MemoryAllocateFlagsInfo::default()
+        .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+    let mut info = vk::MemoryAllocateInfo::default()
         .allocation_size(requirements.size)
         .memory_type_index(type_index);
+    if device_address {
+        info = info.push_next(&mut flags);
+    }
     unsafe { device.allocate_memory(&info, None).map_err(Error::from) }
 }
 

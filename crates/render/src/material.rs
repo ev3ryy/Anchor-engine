@@ -6,9 +6,11 @@ pub const PARAM_STRIDE: usize = 256;
 pub const HEADER_STRIDE: usize = 80;
 pub const TYPE_UNLIT: u32 = 1;
 pub const TYPE_PBR: u32 = 2;
-pub const LIGHT_CAPACITY: u32 = 16;
+pub const LIGHT_CAPACITY: u32 = 128;
 pub const LIGHT_STRIDE: usize = 64;
 pub const LIGHT_DIRECTIONAL: u32 = 0;
+pub const LIGHT_POINT: u32 = 1;
+pub const LIGHT_SPOT: u32 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -226,6 +228,17 @@ impl MaterialStore {
         }
         self.free.push(id.index);
         Ok(())
+    }
+
+    pub fn is_cutout(&self, index: u32) -> bool {
+        let Some(slot) = self.slots.get(index as usize) else {
+            return false;
+        };
+        if !slot.live || slot.header.type_id != TYPE_PBR {
+            return false;
+        }
+        let bytes: [u8; 4] = slot.params[24..28].try_into().unwrap_or([0; 4]);
+        f32::from_le_bytes(bytes) > 0.0
     }
 
     pub fn index(&self, id: MaterialId) -> Result<u32, Error> {

@@ -4,21 +4,23 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, PartialEq, Eq)]
 pub struct GraphicsEntries {
     pub vertex: String,
-    pub fragment: String,
+    pub fragment: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProgramKind {
     Module,
     Graphics(GraphicsEntries),
+    Compute(String),
 }
 
 #[derive(Debug)]
 pub struct SourceFile {
     pub name: String,
     pub path: PathBuf,
-    pub vertex: String,
-    pub fragment: String,
+    pub vertex: Option<String>,
+    pub fragment: Option<String>,
+    pub compute: Option<String>,
 }
 
 #[derive(Debug)]
@@ -31,24 +33,26 @@ pub fn scan(source: &str) -> Result<ProgramKind, String> {
     let cleaned = strip_comments(source);
     let mut vertex = None;
     let mut fragment = None;
+    let mut compute = None;
     let mut rest = cleaned.as_str();
     while let Some((stage, after_attr)) = next_attribute(rest)? {
         let (name, after_name) = function_name(after_attr)?;
         match stage {
             "vertex" => assign_stage(&mut vertex, name, "vertex")?,
             "fragment" => assign_stage(&mut fragment, name, "fragment")?,
-            "compute" => return Err("compute shaders are not supported".into()),
+            "compute" => assign_stage(&mut compute, name, "compute")?,
             other => return Err(format!("unsupported shader stage {other}")),
         }
         rest = after_name;
     }
-    match (vertex, fragment) {
-        (None, None) => Ok(ProgramKind::Module),
-        (Some(vertex), Some(fragment)) => {
+    match (vertex, fragment, compute) {
+        (None, None, None) => Ok(ProgramKind::Module),
+        (Some(vertex), fragment, None) => {
             Ok(ProgramKind::Graphics(GraphicsEntries { vertex, fragment }))
         }
-        (Some(_), None) => Err("missing fragment entry point".into()),
-        (None, Some(_)) => Err("missing vertex entry point".into()),
+        (None, None, Some(compute)) => Ok(ProgramKind::Compute(compute)),
+        (None, Some(_), _) => Err("missing vertex entry point".into()),
+        _ => Err("a shader file cannot mix compute with graphics stages".into()),
     }
 }
 
@@ -104,8 +108,19 @@ pub fn list_graphics(dir: &Path) -> Result<Vec<Listed>, String> {
                 listed.push(Listed::Program(SourceFile {
                     name,
                     path,
-                    vertex: entries.vertex,
+                    vertex: Some(entries.vertex),
                     fragment: entries.fragment,
+                    compute: None,
+                }));
+            }
+            Ok(ProgramKind::Compute(entry)) => {
+                seen.push(name.clone());
+                listed.push(Listed::Program(SourceFile {
+                    name,
+                    path,
+                    vertex: None,
+                    fragment: None,
+                    compute: Some(entry),
                 }));
             }
             Err(message) => listed.push(Listed::Failed { name, message }),
@@ -263,13 +278,13 @@ mod tests {
 
     #[test]
     fn scans_triangle_entries() {
-        let source = include_str!("../../shaders/triangle.slang");
+        let source = include_str!("../../shaders/visibility.slang");
         match scan(source).expect("scan") {
             ProgramKind::Graphics(entries) => {
                 assert_eq!(entries.vertex, "vertexMain");
-                assert_eq!(entries.fragment, "fragmentMain");
+                assert_eq!(entries.fragment.as_deref(), Some("fragmentMain"));
             }
-            ProgramKind::Module => panic!("triangle.slang has entry points"),
+            other => panic!("visibility.slang has graphics entry points, got {other:?}"),
         }
     }
 
@@ -290,20 +305,25 @@ mod tests {
         match scan(source).expect("scan") {
             ProgramKind::Graphics(entries) => {
                 assert_eq!(entries.vertex, "vertexMain");
-                assert_eq!(entries.fragment, "fragmentMain");
+                assert_eq!(entries.fragment.as_deref(), Some("fragmentMain"));
             }
-            ProgramKind::Module => panic!("expected graphics program"),
+            other => panic!("expected graphics program, got {other:?}"),
         }
     }
 
     #[test]
-    fn reports_a_missing_stage() {
+    fn accepts_a_vertex_only_shadow_program() {
         let source = r#"
             [shader("vertex")]
             void vertexMain(uint id : SV_VertexID) {}
         "#;
-        let error = scan(source).expect_err("missing fragment");
-        assert!(error.contains("fragment"), "{error}");
+        match scan(source).expect("vertex-only") {
+            ProgramKind::Graphics(entries) => {
+                assert_eq!(entries.vertex, "vertexMain");
+                assert!(entries.fragment.is_none());
+            }
+            other => panic!("expected vertex-only graphics, got {other:?}"),
+        }
     }
 
     #[test]

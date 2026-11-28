@@ -45,16 +45,27 @@ pub const MESH_VERTEX: VertexLayout = VertexLayout {
 };
 
 pub fn mesh_vertex_layout(name: &str) -> Option<VertexLayout> {
-    if name == "triangle" {
-        Some(MESH_VERTEX)
-    } else {
-        None
+    match name {
+        "visibility" | "visibility_cutout" | "shadow" | "shadow_cutout" => {
+            Some(MESH_VERTEX)
+        }
+        _ => None,
     }
 }
 
-pub fn create_modules(device: &Device, vertex: &[u32], fragment: &[u32]) -> Result<Modules, Error> {
+pub fn create_modules(
+    device: &Device,
+    vertex: &[u32],
+    fragment: Option<&[u32]>,
+) -> Result<Modules, Error> {
     let vertex_info = vk::ShaderModuleCreateInfo::default().code(vertex);
     let vertex = unsafe { device.create_shader_module(&vertex_info, None)? };
+    let Some(fragment) = fragment else {
+        return Ok(Modules {
+            vertex,
+            fragment: vk::ShaderModule::null(),
+        });
+    };
     let fragment_info = vk::ShaderModuleCreateInfo::default().code(fragment);
     let fragment = match unsafe { device.create_shader_module(&fragment_info, None) } {
         Ok(fragment) => fragment,
@@ -64,6 +75,11 @@ pub fn create_modules(device: &Device, vertex: &[u32], fragment: &[u32]) -> Resu
         }
     };
     Ok(Modules { vertex, fragment })
+}
+
+pub fn create_compute_module(device: &Device, code: &[u32]) -> Result<vk::ShaderModule, Error> {
+    let info = vk::ShaderModuleCreateInfo::default().code(code);
+    unsafe { device.create_shader_module(&info, None).map_err(Error::from) }
 }
 
 fn vertex_input(
@@ -96,7 +112,9 @@ fn vertex_input(
 }
 
 pub fn destroy_module(device: &Device, module: vk::ShaderModule) {
-    unsafe { device.destroy_shader_module(module, None) };
+    if module != vk::ShaderModule::null() {
+        unsafe { device.destroy_shader_module(module, None) };
+    }
 }
 
 pub fn create_graphics(
@@ -104,11 +122,11 @@ pub fn create_graphics(
     cache: vk::PipelineCache,
     modules: &Modules,
     vertex_entry: &CStr,
-    fragment_entry: &CStr,
+    fragment_entry: Option<&CStr>,
     layout: vk::PipelineLayout,
     state: &GraphicsState,
     vertex_layout: Option<&VertexLayout>,
-    color_format: vk::Format,
+    color_format: Option<vk::Format>,
     depth_format: vk::Format,
     spec: &[(u32, u32)],
 ) -> Result<vk::Pipeline, Error> {
@@ -135,15 +153,22 @@ pub fn create_graphics(
         .stage(vk::ShaderStageFlags::VERTEX)
         .module(modules.vertex)
         .name(vertex_entry);
-    let mut fragment_stage = vk::PipelineShaderStageCreateInfo::default()
-        .stage(vk::ShaderStageFlags::FRAGMENT)
-        .module(modules.fragment)
-        .name(fragment_entry);
+    let mut fragment_stage = fragment_entry.map(|name| {
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(modules.fragment)
+            .name(name)
+    });
     if let Some(spec_info) = spec_info.as_ref() {
         vertex_stage = vertex_stage.specialization_info(spec_info);
-        fragment_stage = fragment_stage.specialization_info(spec_info);
+        if let Some(stage) = fragment_stage.as_mut() {
+            *stage = stage.specialization_info(spec_info);
+        }
     }
-    let stages = [vertex_stage, fragment_stage];
+    let mut stages = vec![vertex_stage];
+    if let Some(stage) = fragment_stage {
+        stages.push(stage);
+    }
 
     let (bindings, attributes) = vertex_input(vertex_layout);
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
@@ -177,18 +202,32 @@ pub fn create_graphics(
             .src_alpha_blend_factor(vk::BlendFactor::ONE)
             .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
             .alpha_blend_op(vk::BlendOp::ADD);
+    } else if state.blend == BlendMode::Add {
+        color_attachment = color_attachment
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::ONE)
+            .dst_color_blend_factor(vk::BlendFactor::ONE)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+            .alpha_blend_op(vk::BlendOp::ADD);
     }
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(state.depth_test)
         .depth_write_enable(state.depth_write)
         .depth_compare_op(state.depth_compare);
-    let color_blend = vk::PipelineColorBlendStateCreateInfo::default()
-        .attachments(std::slice::from_ref(&color_attachment));
+    let color_formats = color_format.into_iter().collect::<Vec<_>>();
+    let color_attachments = if color_formats.is_empty() {
+        Vec::new()
+    } else {
+        vec![color_attachment]
+    };
+    let color_blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&color_attachments);
     let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
     let dynamic_state =
         vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
     let mut rendering = vk::PipelineRenderingCreateInfo::default()
-        .color_attachment_formats(std::slice::from_ref(&color_format))
+        .color_attachment_formats(&color_formats)
         .depth_attachment_format(depth_format);
     let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
         .stages(&stages)

@@ -213,19 +213,38 @@ impl Scene {
             });
         }
         for (entity, light) in self.lights.iter() {
-            let Light::Directional { color, intensity } = light;
             let Some(world) = self.world_matrix(entity) else {
                 continue;
             };
             let Some((_, _, z_axis)) = basis(world) else {
                 continue;
             };
+            let (light_type, color, intensity, range, inner_cone_cos, outer_cone_cos) = match *light
+            {
+                Light::Directional { color, intensity } => (0, color, intensity, 0.0, 0.0, 0.0),
+                Light::Point {
+                    color,
+                    intensity,
+                    range,
+                } => (1, color, intensity, range, 0.0, 0.0),
+                Light::Spot {
+                    color,
+                    intensity,
+                    range,
+                    inner_cone_cos,
+                    outer_cone_cos,
+                } => (2, color, intensity, range, inner_cone_cos, outer_cone_cos),
+            };
             out.lights.push(components::ExtractedLight {
                 entity,
                 position: world.w_axis.truncate(),
                 direction: -z_axis,
-                color: *color,
-                intensity: *intensity,
+                color,
+                intensity,
+                light_type,
+                range,
+                inner_cone_cos,
+                outer_cone_cos,
             });
         }
     }

@@ -124,7 +124,22 @@ pub struct Camera {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Light {
-    Directional { color: Vec3, intensity: f32 },
+    Directional {
+        color: Vec3,
+        intensity: f32,
+    },
+    Point {
+        color: Vec3,
+        intensity: f32,
+        range: f32,
+    },
+    Spot {
+        color: Vec3,
+        intensity: f32,
+        range: f32,
+        inner_cone_cos: f32,
+        outer_cone_cos: f32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -484,6 +499,10 @@ pub struct ExtractedLight {
     pub direction: Vec3,
     pub color: Vec3,
     pub intensity: f32,
+    pub light_type: u32,
+    pub range: f32,
+    pub inner_cone_cos: f32,
+    pub outer_cone_cos: f32,
 }
 
 #[derive(Clone, Debug, Default)]

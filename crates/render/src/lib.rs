@@ -2,10 +2,12 @@ mod bindless;
 mod camera;
 mod commands;
 mod depth;
+mod frame;
 mod device;
 mod gpu;
 mod instance;
 mod instances;
+mod lighting;
 mod material;
 mod pipeline;
 pub mod primitive;
@@ -176,6 +178,7 @@ pub struct Context {
     // and before the shared bindless pipeline layout.
     shaders: shader::ShaderSet,
     bindless: bindless::Bindless,
+    frame: frame::FrameTargets,
     textures: texture_cache::TextureCache,
     sync: sync::FrameSync,
     commands: commands::CommandBundle,
@@ -221,13 +224,21 @@ impl Context {
         )?;
         let sync = sync::create(&device.device)?;
         let depth_format = depth::choose_format(&instance.instance, device.physical_device)?;
-        let mut bindless = bindless::Bindless::allocate(
+        let frame_layout = frame::FrameTargets::set_layout(&device.device)?;
+        let mut bindless = match bindless::Bindless::allocate(
             &instance.instance,
             device.physical_device,
             &device.device,
             device.texture_capacity,
             device.anisotropy,
-        )?;
+            frame_layout,
+        ) {
+            Ok(bindless) => bindless,
+            Err(err) => {
+                unsafe { device.device.destroy_descriptor_set_layout(frame_layout, None) };
+                return Err(err);
+            }
+        };
         bindless.prepare_fallbacks()?;
         if let Err(err) = commands.submit(device.graphics.handle, |device, command_buffer| {
             bindless.record_upload(device, command_buffer);
@@ -239,17 +250,32 @@ impl Context {
         bindless.finish_upload()?;
         let primitives =
             primitive::Cache::create(&instance.instance, device.physical_device, &device.device)?;
-        let shaders = shader::ShaderSet::new(
+        let fullscreen_layout = frame::FrameTargets::fullscreen_layout(&device.device)?;
+        let shaders = match shader::ShaderSet::new(
             &instance.instance,
             device.physical_device,
             &device.device,
             swapchain.format,
             depth_format,
             bindless.pipeline_layout(),
+            fullscreen_layout,
+        ) {
+            Ok(shaders) => shaders,
+            Err(err) => {
+                unsafe { device.device.destroy_pipeline_layout(fullscreen_layout, None) };
+                return Err(err);
+            }
+        };
+        let frame = frame::FrameTargets::create(
+            &instance.instance,
+            device.physical_device,
+            &device.device,
+            frame_layout,
         )?;
         Ok(Self {
             shaders,
             bindless,
+            frame,
             textures: texture_cache::TextureCache::new(),
             sync,
             commands,
@@ -410,6 +436,11 @@ impl Context {
         };
         if draws_scene {
             self.ensure_depth(scene_extent)?;
+            self.frame.ensure(
+                &self.instance.instance,
+                self.device.physical_device,
+                scene_extent,
+            )?;
         }
         let depth = self.depth.as_ref().map(|depth| DepthPass {
             image: depth.image,
@@ -479,36 +510,84 @@ impl Context {
             SceneKind::Viewport(scene) => Some(scene),
             SceneKind::None => None,
         };
-        let drawn = if scene.is_some() {
-            Some(self.shaders.pipeline("triangle", &[])?)
-        } else {
-            None
-        };
         let frame_extent = scene
             .as_ref()
             .map(|scene| scene.extent)
             .unwrap_or(swapchain_extent);
-        let light_count = self.bindless.write_lights(lights);
+        let prepared = lighting::prepare(lights, camera, frame_extent);
+        self.bindless
+            .write_lights(&prepared.lights, prepared.count);
         let position = camera.position();
-        let mut frame = material::FramePush {
+        let mut push = material::FramePush {
             view_proj: camera.view_proj(frame_extent).to_cols_array(),
             material_index: 0,
             instance_base: 0,
-            light_count,
+            light_count: prepared.count,
             pad2: 0,
             view_position: [position.x, position.y, position.z, 1.0],
         };
         let batches = std::mem::take(&mut self.draw_batches);
-        let meshes = self.primitives.draw_meshes();
+        let meshes = self.primitives.draw_meshes(&self.device.device);
         let descriptor_set = self.bindless.descriptor_set();
-        let material_buffers = self.bindless.material_buffers();
+        let material_buffers = self.bindless.host_buffers();
+        let cutout: Vec<bool> = batches
+            .iter()
+            .map(|batch| self.bindless.material_cutout(batch.material_index))
+            .collect();
+        let mut records = vec![
+            frame::InstanceData {
+                vertex_address: 0,
+                index_address: 0,
+                material_index: 0,
+                index_offset: 0,
+                pad0: 0,
+                pad1: 0,
+            };
+            self.draw_order.len()
+        ];
+        for batch in &batches {
+            let mesh = meshes[batch.slot as usize];
+            for slot in 0..batch.count {
+                let index = (batch.begin + slot) as usize;
+                if let Some(record) = records.get_mut(index) {
+                    *record = frame::InstanceData {
+                        vertex_address: mesh.vertex_address,
+                        index_address: mesh.index_address,
+                        material_index: batch.material_index,
+                        index_offset: 0,
+                        pad0: 0,
+                        pad1: 0,
+                    };
+                }
+            }
+        }
+        if scene.is_some() {
+            self.frame.write_frame(camera, frame_extent, &prepared);
+            self.frame.write_instances(&records);
+        }
+        let drawn = if scene.is_some() {
+            Some(FrameShaders {
+                cull: self.shaders.compute("cull")?,
+                shade: self.shaders.compute("shade")?,
+                visibility: self.shaders.pipeline("visibility", &[])?,
+                visibility_cutout: self.shaders.pipeline("visibility_cutout", &[])?,
+                shadow: self.shaders.pipeline("shadow", &[])?,
+                shadow_cutout: self.shaders.pipeline("shadow_cutout", &[])?,
+                bloom_down: self.shaders.pipeline("bloom_down", &[])?,
+                bloom_up: self.shaders.pipeline("bloom_up", &[])?,
+                post: self.shaders.pipeline("post", &[])?,
+            })
+        } else {
+            None
+        };
         let image_available = self.sync.image_available;
         let in_flight = self.sync.in_flight;
         let queue = self.device.graphics.handle;
         let offscreen = scene.as_ref().is_some_and(|scene| scene.offscreen);
 
+        let targets = &mut self.frame;
         let recorded = self.commands.record(|device, command_buffer| {
-            record_material_visibility(device, command_buffer, material_buffers);
+            record_material_visibility(device, command_buffer, &material_buffers);
             record_frame(
                 device,
                 command_buffer,
@@ -520,9 +599,12 @@ impl Context {
                 depth,
                 drawn,
                 descriptor_set,
+                targets,
+                &prepared,
                 &batches,
+                &cutout,
                 &meshes,
-                &mut frame,
+                &mut push,
                 overlay,
             )
         });
@@ -539,7 +621,7 @@ impl Context {
             viewport.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
         }
         if draws_scene && let Some(depth) = self.depth.as_mut() {
-            depth.layout = vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL;
+            depth.layout = vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL;
         }
 
         let wait_semaphores = [signal];
@@ -660,6 +742,19 @@ enum SceneKind {
 }
 
 #[derive(Clone, Copy)]
+struct FrameShaders {
+    cull: shader::DrawBinding,
+    shade: shader::DrawBinding,
+    visibility: shader::DrawBinding,
+    visibility_cutout: shader::DrawBinding,
+    shadow: shader::DrawBinding,
+    shadow_cutout: shader::DrawBinding,
+    bloom_down: shader::DrawBinding,
+    bloom_up: shader::DrawBinding,
+    post: shader::DrawBinding,
+}
+
+#[derive(Clone, Copy)]
 struct ScenePass {
     image: vk::Image,
     view: vk::ImageView,
@@ -707,9 +802,14 @@ fn record_geometry_visibility(
             vk::BufferMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::HOST)
                 .src_access_mask(vk::AccessFlags2::HOST_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::VERTEX_ATTRIBUTE_INPUT)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::VERTEX_ATTRIBUTE_INPUT
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                )
                 .dst_access_mask(
-                    vk::AccessFlags2::VERTEX_ATTRIBUTE_READ | vk::AccessFlags2::INDEX_READ,
+                    vk::AccessFlags2::VERTEX_ATTRIBUTE_READ
+                        | vk::AccessFlags2::INDEX_READ
+                        | vk::AccessFlags2::SHADER_READ,
                 )
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
@@ -725,22 +825,24 @@ fn record_geometry_visibility(
 fn record_material_visibility(
     device: &ash::Device,
     command_buffer: vk::CommandBuffer,
-    buffers: [vk::Buffer; 2],
+    buffers: &[vk::Buffer],
 ) {
-    let barriers = buffers.map(|buffer| {
+    let barriers: Vec<_> = buffers.iter().map(|buffer| {
         vk::BufferMemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::HOST)
             .src_access_mask(vk::AccessFlags2::HOST_WRITE)
             .dst_stage_mask(
-                vk::PipelineStageFlags2::VERTEX_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::PipelineStageFlags2::VERTEX_SHADER
+                    | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags2::COMPUTE_SHADER,
             )
             .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .buffer(buffer)
+            .buffer(*buffer)
             .offset(0)
             .size(vk::WHOLE_SIZE)
-    });
+    }).collect();
     let dependency = vk::DependencyInfo::default().buffer_memory_barriers(&barriers);
     unsafe { device.cmd_pipeline_barrier2(command_buffer, &dependency) };
 }
@@ -754,9 +856,12 @@ fn record_frame(
     swapchain_layout: vk::ImageLayout,
     scene: Option<ScenePass>,
     depth: Option<DepthPass>,
-    drawn: Option<shader::DrawBinding>,
+    drawn: Option<FrameShaders>,
     descriptor_set: vk::DescriptorSet,
+    targets: &mut frame::FrameTargets,
+    prepared: &lighting::PreparedLights,
     batches: &[instances::Batch],
+    cutout: &[bool],
     meshes: &[primitive::DrawMesh],
     frame: &mut material::FramePush,
     overlay: impl FnOnce(Overlay<'_>) -> Result<(), Error>,
@@ -767,41 +872,19 @@ fn record_frame(
             return Err(Error::NoDepthFormat);
         };
         let Some(drawn) = drawn else {
-            return Err(Error::UnknownShader("triangle".to_string()));
+            return Err(Error::UnknownShader("shade".to_string()));
         };
-        let (src_stage, src_access) = color_source(scene.layout);
-        let to_color = image_barrier(
-            scene.image,
-            color_range,
-            src_stage,
-            src_access,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            scene.layout,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-        );
-        let (depth_stage, depth_access) = depth_source(depth.layout);
-        let to_depth = image_barrier(
-            depth.image,
-            depth_range(),
-            depth_stage,
-            depth_access,
-            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
-                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-            depth.layout,
-            vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-        );
-        cmd_barriers(device, command_buffer, &[to_color, to_depth]);
-        record_scene(
+        record_passes(
             device,
             command_buffer,
             scene,
-            depth.view,
+            depth,
             drawn,
             descriptor_set,
+            targets,
+            prepared,
             batches,
+            cutout,
             meshes,
             frame,
         )?;
@@ -874,122 +957,408 @@ fn record_frame(
     Ok(())
 }
 
-fn record_scene(
+fn record_passes(
     device: &ash::Device,
     command_buffer: vk::CommandBuffer,
     scene: ScenePass,
-    depth_view: vk::ImageView,
-    drawn: shader::DrawBinding,
+    depth: DepthPass,
+    drawn: FrameShaders,
     descriptor_set: vk::DescriptorSet,
+    targets: &mut frame::FrameTargets,
+    prepared: &lighting::PreparedLights,
     batches: &[instances::Batch],
+    cutout: &[bool],
     meshes: &[primitive::DrawMesh],
     frame: &mut material::FramePush,
 ) -> Result<(), Error> {
-    if drawn.push_size as usize != std::mem::size_of::<material::FramePush>() {
-        return Err(Error::ShaderInterface(format!(
-            "frame push is {} bytes, shader contract is {}",
-            std::mem::size_of::<material::FramePush>(),
-            drawn.push_size
-        )));
-    }
-    let frame_bytes = unsafe {
-        std::slice::from_raw_parts(
-            (frame as *const material::FramePush).cast::<u8>(),
-            std::mem::size_of::<material::FramePush>(),
+    record_geometry_visibility(device, command_buffer, meshes);
+    let mut host = Vec::new();
+    host.push(targets.frame_buffer());
+    host.push(targets.instance_buffer());
+    record_material_visibility(device, command_buffer, &host);
+    record_shadows(device, command_buffer, targets, prepared, drawn, descriptor_set, batches, cutout, meshes, frame);
+    record_visibility(device, command_buffer, scene.extent, depth, targets, drawn, descriptor_set, batches, cutout, meshes, frame);
+    record_shade(device, command_buffer, scene.extent, targets, drawn, descriptor_set);
+    record_bloom(device, command_buffer, scene, targets, drawn)?;
+    Ok(())
+}
+
+fn record_shadows(
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
+    targets: &mut frame::FrameTargets,
+    prepared: &lighting::PreparedLights,
+    drawn: FrameShaders,
+    descriptor_set: vk::DescriptorSet,
+    batches: &[instances::Batch],
+    cutout: &[bool],
+    meshes: &[primitive::DrawMesh],
+    frame: &mut material::FramePush,
+) {
+    let (csm_image, csm_layers, csm_layout) = {
+        let (image, layers, layout) = targets.csm_target();
+        (image, layers.to_vec(), layout)
+    };
+    let (spot_image, spot_layers, spot_layout) = {
+        let (image, layers, layout) = targets.spot_target();
+        (image, layers.to_vec(), layout)
+    };
+    let (point_image, point_layers, point_layout) = {
+        let (image, layers, layout) = targets.point_target();
+        (image, layers.to_vec(), layout)
+    };
+    let to_depth = |image, layout| {
+        let (stage, access) = depth_source(layout);
+        image_barrier(
+            image,
+            depth_range_layers(if image == point_image { point_layers.len() as u32 } else if image == spot_image { spot_layers.len() as u32 } else { csm_layers.len() as u32 }),
+            stage,
+            access,
+            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            layout,
+            vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
         )
     };
-    let attachment = vk::RenderingAttachmentInfo::default()
-        .image_view(scene.view)
+    cmd_barriers(device, command_buffer, &[to_depth(csm_image, csm_layout), to_depth(spot_image, spot_layout), to_depth(point_image, point_layout)]);
+    let mut jobs = Vec::new();
+    for light in prepared.lights.iter().take(prepared.count as usize) {
+        if light.shadow_index < 0 {
+            continue;
+        }
+        let index = light.shadow_index as u32;
+        match light.light_type {
+            material::LIGHT_DIRECTIONAL => {
+                for cascade in 0..lighting::CASCADE_COUNT as u32 {
+                    jobs.push((0u8, cascade, cascade));
+                }
+            }
+            material::LIGHT_SPOT => jobs.push((1, index, lighting::CASCADE_COUNT as u32 + index)),
+            material::LIGHT_POINT => {
+                for face in 0..6 {
+                    jobs.push((2, index * 6 + face, (lighting::CASCADE_COUNT + lighting::SPOT_CAPACITY) as u32 + index * 6 + face));
+                }
+            }
+            _ => {}
+        }
+    }
+    let frame_set = targets.descriptor_set();
+    let mut draw_layer = |view: vk::ImageView, extent: u32, matrix: Option<u32>| {
+        if let Some(matrix) = matrix {
+            frame.pad2 = matrix;
+        }
+        let attachment = vk::RenderingAttachmentInfo::default()
+            .image_view(view)
+            .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } });
+        let rendering = vk::RenderingInfo::default()
+            .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: extent, height: extent } })
+            .layer_count(1)
+            .depth_attachment(&attachment);
+        unsafe { device.cmd_begin_rendering(command_buffer, &rendering) };
+        if matrix.is_some() {
+            draw_geometry(device, command_buffer, drawn.shadow, drawn.shadow_cutout, descriptor_set, frame_set, batches, cutout, meshes, frame, vk::Extent2D { width: extent, height: extent }, true);
+        }
+        unsafe { device.cmd_end_rendering(command_buffer) };
+    };
+    for (layer, view) in csm_layers.iter().enumerate() {
+        let matrix = jobs.iter().find(|job| job.0 == 0 && job.1 == layer as u32).map(|job| job.2);
+        draw_layer(*view, lighting::CSM_SIZE as u32, matrix);
+    }
+    for (layer, view) in spot_layers.iter().enumerate() {
+        let matrix = jobs.iter().find(|job| job.0 == 1 && job.1 == layer as u32).map(|job| job.2);
+        draw_layer(*view, lighting::SPOT_SIZE as u32, matrix);
+    }
+    for (layer, view) in point_layers.iter().enumerate() {
+        let matrix = jobs.iter().find(|job| job.0 == 2 && job.1 == layer as u32).map(|job| job.2);
+        draw_layer(*view, lighting::POINT_SIZE as u32, matrix);
+    }
+    let to_sample = |image, layers: u32| image_barrier(
+        image,
+        depth_range_layers(layers),
+        vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+        vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+        vk::PipelineStageFlags2::COMPUTE_SHADER,
+        vk::AccessFlags2::SHADER_SAMPLED_READ,
+        vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+        vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL,
+    );
+    cmd_barriers(device, command_buffer, &[
+        to_sample(csm_image, csm_layers.len() as u32),
+        to_sample(spot_image, spot_layers.len() as u32),
+        to_sample(point_image, point_layers.len() as u32),
+    ]);
+    targets.set_shadow_layouts(vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL);
+}
+
+fn record_visibility(
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
+    extent: vk::Extent2D,
+    depth: DepthPass,
+    targets: &mut frame::FrameTargets,
+    drawn: FrameShaders,
+    descriptor_set: vk::DescriptorSet,
+    batches: &[instances::Batch],
+    cutout: &[bool],
+    meshes: &[primitive::DrawMesh],
+    frame: &mut material::FramePush,
+) {
+    let (image, view, layout, _) = targets.visibility();
+    let (src_stage, src_access) = if layout == vk::ImageLayout::UNDEFINED {
+        (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE)
+    } else {
+        (vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_SAMPLED_READ)
+    };
+    let to_color = image_barrier(image, color_range(), src_stage, src_access, vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE, layout, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+    let (depth_stage, depth_access) = depth_source(depth.layout);
+    let to_depth = image_barrier(depth.image, depth_range(), depth_stage, depth_access, vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS, vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE, depth.layout, vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL);
+    cmd_barriers(device, command_buffer, &[to_color, to_depth]);
+    let color = vk::RenderingAttachmentInfo::default()
+        .image_view(view)
         .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
         .load_op(vk::AttachmentLoadOp::CLEAR)
         .store_op(vk::AttachmentStoreOp::STORE)
-        .clear_value(vk::ClearValue {
-            color: vk::ClearColorValue {
-                float32: [0.02, 0.02, 0.02, 1.0],
-            },
-        });
+        .clear_value(vk::ClearValue { color: vk::ClearColorValue { uint32: [u32::MAX, u32::MAX, 0, 0] } });
     let depth_attachment = vk::RenderingAttachmentInfo::default()
-        .image_view(depth_view)
+        .image_view(depth.view)
         .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
         .load_op(vk::AttachmentLoadOp::CLEAR)
-        .store_op(vk::AttachmentStoreOp::DONT_CARE)
-        .clear_value(vk::ClearValue {
-            depth_stencil: vk::ClearDepthStencilValue {
-                depth: 1.0,
-                stencil: 0,
-            },
-        });
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } });
     let rendering = vk::RenderingInfo::default()
-        .render_area(vk::Rect2D {
-            offset: vk::Offset2D::default(),
-            extent: scene.extent,
-        })
+        .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent })
         .layer_count(1)
-        .color_attachments(std::slice::from_ref(&attachment))
+        .color_attachments(std::slice::from_ref(&color))
         .depth_attachment(&depth_attachment);
-    record_geometry_visibility(device, command_buffer, meshes);
+    unsafe { device.cmd_begin_rendering(command_buffer, &rendering) };
+    draw_geometry(device, command_buffer, drawn.visibility, drawn.visibility_cutout, descriptor_set, targets.descriptor_set(), batches, cutout, meshes, frame, extent, true);
+    unsafe { device.cmd_end_rendering(command_buffer) };
+    let to_read = image_barrier(image, color_range(), vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_SAMPLED_READ, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    let depth_done = image_barrier(depth.image, depth_range(), vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS, vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_SAMPLED_READ, vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL, vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL);
+    cmd_barriers(device, command_buffer, &[to_read, depth_done]);
+    targets.set_visibility_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+}
+
+fn record_shade(
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
+    extent: vk::Extent2D,
+    targets: &mut frame::FrameTargets,
+    drawn: FrameShaders,
+    descriptor_set: vk::DescriptorSet,
+) {
+    let (gx, gy, gz) = targets.grid;
+    let clusters = targets.cluster_buffers();
+    let cluster_barriers = clusters.map(|buffer| {
+        vk::BufferMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(buffer)
+            .offset(0)
+            .size(vk::WHOLE_SIZE)
+    });
+    unsafe {
+        device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::COMPUTE, drawn.cull.pipeline);
+        device.cmd_bind_descriptor_sets(command_buffer, vk::PipelineBindPoint::COMPUTE, drawn.cull.layout, 0, &[descriptor_set, targets.descriptor_set()], &[]);
+        device.cmd_dispatch(command_buffer, gx.div_ceil(8), gy.div_ceil(8), gz);
+        let dependency = vk::DependencyInfo::default().buffer_memory_barriers(&cluster_barriers);
+        device.cmd_pipeline_barrier2(command_buffer, &dependency);
+    }
+    let (image, _, layout) = targets.hdr();
+    let (src_stage, src_access) = if layout == vk::ImageLayout::UNDEFINED {
+        (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE)
+    } else {
+        (vk::PipelineStageFlags2::FRAGMENT_SHADER, vk::AccessFlags2::SHADER_SAMPLED_READ)
+    };
+    let to_clear = image_barrier(image, color_range(), src_stage, src_access, vk::PipelineStageFlags2::TRANSFER, vk::AccessFlags2::TRANSFER_WRITE, layout, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+    cmd_barriers(device, command_buffer, &[to_clear]);
+    unsafe {
+        device.cmd_clear_color_image(
+            command_buffer,
+            image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &vk::ClearColorValue { float32: [0.02, 0.02, 0.02, 1.0] },
+            &[color_range()],
+        );
+    }
+    let to_general = image_barrier(image, color_range(), vk::PipelineStageFlags2::TRANSFER, vk::AccessFlags2::TRANSFER_WRITE, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_STORAGE_WRITE, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
+    cmd_barriers(device, command_buffer, &[to_general]);
+    unsafe {
+        device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::COMPUTE, drawn.shade.pipeline);
+        device.cmd_bind_descriptor_sets(command_buffer, vk::PipelineBindPoint::COMPUTE, drawn.shade.layout, 0, &[descriptor_set, targets.descriptor_set()], &[]);
+        device.cmd_dispatch(command_buffer, extent.width.div_ceil(8), extent.height.div_ceil(8), 1);
+    }
+    let to_sample = image_barrier(image, color_range(), vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_STORAGE_WRITE, vk::PipelineStageFlags2::FRAGMENT_SHADER, vk::AccessFlags2::SHADER_SAMPLED_READ, vk::ImageLayout::GENERAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    cmd_barriers(device, command_buffer, &[to_sample]);
+    targets.set_hdr_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+}
+
+fn record_bloom(
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
+    scene: ScenePass,
+    targets: &mut frame::FrameTargets,
+    drawn: FrameShaders,
+) -> Result<(), Error> {
+    let mips = targets.bloom_views().len();
+    for index in 0..mips {
+        let source_extent = if index == 0 { scene.extent } else { targets.bloom_extent(index - 1) };
+        let dest = targets.bloom_extent(index);
+        let layout = targets.bloom_layout(index);
+        transition_mip(device, command_buffer, targets.bloom_image(), index as u32, layout, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        targets.set_bloom_layout(index, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        let mut push = bloom_push(source_extent, index == 0);
+        draw_fullscreen(device, command_buffer, drawn.bloom_down, targets.down_set(index), dest, &mut push, targets.bloom_views()[index], vk::AttachmentLoadOp::DONT_CARE)?;
+        transition_mip(device, command_buffer, targets.bloom_image(), index as u32, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        targets.set_bloom_layout(index, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    }
+    if mips > 1 {
+        for index in (0..mips - 1).rev() {
+            let source = targets.bloom_extent(index + 1);
+            let dest = targets.bloom_extent(index);
+            transition_mip(device, command_buffer, targets.bloom_image(), index as u32, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+            targets.set_bloom_layout(index, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+            let mut push = bloom_push(source, false);
+            draw_fullscreen(device, command_buffer, drawn.bloom_up, targets.up_set(index), dest, &mut push, targets.bloom_views()[index], vk::AttachmentLoadOp::LOAD)?;
+            transition_mip(device, command_buffer, targets.bloom_image(), index as u32, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            targets.set_bloom_layout(index, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        }
+    }
+    let mut push = bloom_push(scene.extent, false);
+    push.exposure = 1.0;
+    push.bloom_intensity = 0.04;
+    push.tonemap_mode = 1;
+    let (src_stage, src_access) = color_source(scene.layout);
+    let to_color = image_barrier(scene.image, color_range(), src_stage, src_access, vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE, scene.layout, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+    cmd_barriers(device, command_buffer, &[to_color]);
+    draw_fullscreen(device, command_buffer, drawn.post, targets.post_set(), scene.extent, &mut push, scene.view, vk::AttachmentLoadOp::CLEAR)?;
+    Ok(())
+}
+
+fn bloom_push(extent: vk::Extent2D, first: bool) -> frame::BloomPush {
+    frame::BloomPush {
+        texel: [1.0 / extent.width.max(1) as f32, 1.0 / extent.height.max(1) as f32],
+        threshold: 1.0,
+        knee: 0.5,
+        first: u32::from(first),
+        radius: 1.0,
+        exposure: 1.0,
+        contrast: 1.0,
+        saturation: 1.0,
+        bloom_intensity: 0.04,
+        vignette_intensity: 0.0,
+        vignette_radius: 0.8,
+        vignette_smoothness: 0.4,
+        grain_intensity: 0.0,
+        grain_time: 0.0,
+        tonemap_mode: 1,
+        flags: 0,
+    }
+}
+
+fn transition_mip(device: &ash::Device, command_buffer: vk::CommandBuffer, image: vk::Image, mip: u32, old: vk::ImageLayout, new: vk::ImageLayout) {
+    let (src_stage, src_access) = if old == vk::ImageLayout::UNDEFINED {
+        (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE)
+    } else if old == vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL {
+        (vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+    } else {
+        (vk::PipelineStageFlags2::FRAGMENT_SHADER, vk::AccessFlags2::SHADER_SAMPLED_READ)
+    };
+    let (dst_stage, dst_access) = if new == vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL {
+        (vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+    } else {
+        (vk::PipelineStageFlags2::FRAGMENT_SHADER, vk::AccessFlags2::SHADER_SAMPLED_READ)
+    };
+    let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: mip, level_count: 1, base_array_layer: 0, layer_count: 1 };
+    cmd_barriers(device, command_buffer, &[image_barrier(image, range, src_stage, src_access, dst_stage, dst_access, old, new)]);
+}
+
+fn draw_fullscreen(
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
+    drawn: shader::DrawBinding,
+    set: vk::DescriptorSet,
+    extent: vk::Extent2D,
+    push: &frame::BloomPush,
+    view: vk::ImageView,
+    load: vk::AttachmentLoadOp,
+) -> Result<(), Error> {
+    let bytes = unsafe { std::slice::from_raw_parts((push as *const frame::BloomPush).cast::<u8>(), std::mem::size_of::<frame::BloomPush>()) };
+    let attachment = vk::RenderingAttachmentInfo::default()
+        .image_view(view)
+        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .load_op(load)
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] } });
+    let rendering = vk::RenderingInfo::default()
+        .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent })
+        .layer_count(1)
+        .color_attachments(std::slice::from_ref(&attachment));
     unsafe {
         device.cmd_begin_rendering(command_buffer, &rendering);
-        device.cmd_bind_pipeline(
-            command_buffer,
-            vk::PipelineBindPoint::GRAPHICS,
-            drawn.pipeline,
-        );
-        device.cmd_bind_descriptor_sets(
-            command_buffer,
-            vk::PipelineBindPoint::GRAPHICS,
-            drawn.layout,
-            0,
-            &[descriptor_set],
-            &[],
-        );
-        device.cmd_push_constants(
-            command_buffer,
-            drawn.layout,
-            drawn.push_stages,
-            drawn.push_offset,
-            frame_bytes,
-        );
-        device.cmd_set_viewport(
-            command_buffer,
-            0,
-            &[vk::Viewport {
-                x: 0.0,
-                y: 0.0,
-                width: scene.extent.width as f32,
-                height: scene.extent.height as f32,
-                min_depth: 0.0,
-                max_depth: 1.0,
-            }],
-        );
-        device.cmd_set_scissor(
-            command_buffer,
-            0,
-            &[vk::Rect2D {
-                offset: vk::Offset2D::default(),
-                extent: scene.extent,
-            }],
-        );
-        for batch in batches {
-            let mesh = meshes[batch.slot as usize];
-            frame.material_index = batch.material_index;
-            frame.instance_base = batch.begin;
-            let tail =
-                std::slice::from_raw_parts((&frame.material_index as *const u32).cast::<u8>(), 8);
-            device.cmd_bind_vertex_buffers(command_buffer, 0, &[mesh.vertex], &[0]);
-            device.cmd_bind_index_buffer(command_buffer, mesh.index, 0, vk::IndexType::UINT32);
-            device.cmd_push_constants(
-                command_buffer,
-                drawn.layout,
-                drawn.push_stages,
-                drawn.push_offset + 64,
-                tail,
-            );
-            device.cmd_draw_indexed(command_buffer, batch.index_count, batch.count, 0, 0, 0);
-        }
+        device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, drawn.pipeline);
+        device.cmd_bind_descriptor_sets(command_buffer, vk::PipelineBindPoint::GRAPHICS, drawn.layout, 0, &[set], &[]);
+        device.cmd_push_constants(command_buffer, drawn.layout, drawn.push_stages, drawn.push_offset, bytes);
+        device.cmd_set_viewport(command_buffer, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: extent.width as f32, height: extent.height as f32, min_depth: 0.0, max_depth: 1.0 }]);
+        device.cmd_set_scissor(command_buffer, 0, &[vk::Rect2D { offset: vk::Offset2D::default(), extent }]);
+        device.cmd_draw(command_buffer, 3, 1, 0, 0);
         device.cmd_end_rendering(command_buffer);
     }
     Ok(())
+}
+
+fn draw_geometry(
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
+    opaque: shader::DrawBinding,
+    cutout_pipeline: shader::DrawBinding,
+    bindless: vk::DescriptorSet,
+    frame_set: vk::DescriptorSet,
+    batches: &[instances::Batch],
+    cutout: &[bool],
+    meshes: &[primitive::DrawMesh],
+    frame: &mut material::FramePush,
+    extent: vk::Extent2D,
+    split: bool,
+) {
+    let bytes = unsafe { std::slice::from_raw_parts((frame as *const material::FramePush).cast::<u8>(), std::mem::size_of::<material::FramePush>()) };
+    unsafe {
+        device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, opaque.pipeline);
+        device.cmd_bind_descriptor_sets(command_buffer, vk::PipelineBindPoint::GRAPHICS, opaque.layout, 0, &[bindless, frame_set], &[]);
+        device.cmd_push_constants(command_buffer, opaque.layout, opaque.push_stages, opaque.push_offset, bytes);
+        device.cmd_set_viewport(command_buffer, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: extent.width as f32, height: extent.height as f32, min_depth: 0.0, max_depth: 1.0 }]);
+        device.cmd_set_scissor(command_buffer, 0, &[vk::Rect2D { offset: vk::Offset2D::default(), extent }]);
+    }
+    let mut bound_cutout = false;
+    for (index, batch) in batches.iter().enumerate() {
+        let is_cutout = split && cutout.get(index).copied().unwrap_or(false);
+        if is_cutout != bound_cutout {
+            let pipeline = if is_cutout { cutout_pipeline } else { opaque };
+            unsafe { device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline.pipeline) };
+            bound_cutout = is_cutout;
+        }
+        let mesh = meshes[batch.slot as usize];
+        frame.material_index = batch.material_index;
+        frame.instance_base = batch.begin;
+        let tail = unsafe { std::slice::from_raw_parts((&frame.material_index as *const u32).cast::<u8>(), 8) };
+        unsafe {
+            device.cmd_bind_vertex_buffers(command_buffer, 0, &[mesh.vertex], &[0]);
+            device.cmd_bind_index_buffer(command_buffer, mesh.index, 0, vk::IndexType::UINT32);
+            device.cmd_push_constants(command_buffer, opaque.layout, opaque.push_stages, opaque.push_offset + 64, tail);
+            device.cmd_draw_indexed(command_buffer, batch.index_count, batch.count, 0, 0, 0);
+        }
+    }
+}
+
+fn depth_range_layers(layers: u32) -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::DEPTH, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: layers }
 }
 
 fn swapchain_color_barrier(
@@ -1027,6 +1396,11 @@ fn color_source(layout: vk::ImageLayout) -> (vk::PipelineStageFlags2, vk::Access
 fn depth_source(layout: vk::ImageLayout) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
     if layout == vk::ImageLayout::UNDEFINED {
         (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE)
+    } else if layout == vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL {
+        (
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_SAMPLED_READ,
+        )
     } else {
         (
             vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS

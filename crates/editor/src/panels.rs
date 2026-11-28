@@ -1085,16 +1085,50 @@ fn edit_light(
     selection: &Selection,
     entity: scene::Entity,
 ) {
-    let Some(scene::Light::Directional {
-        color,
-        intensity: stored_intensity,
-    }) = world.get::<scene::Light>(entity).ok().flatten().copied()
-    else {
+    let Some(light) = world.get::<scene::Light>(entity).ok().flatten().copied() else {
         return;
     };
-    ui.label("Direction is local -Z");
+    let (mut kind, color, mut intensity, mut range, mut inner_deg, mut outer_deg) = match light {
+        scene::Light::Directional { color, intensity } => (0, color, intensity, 8.0, 20.0, 35.0),
+        scene::Light::Point {
+            color,
+            intensity,
+            range,
+        } => (1, color, intensity, range, 20.0, 35.0),
+        scene::Light::Spot {
+            color,
+            intensity,
+            range,
+            inner_cone_cos,
+            outer_cone_cos,
+        } => (
+            2,
+            color,
+            intensity,
+            range,
+            inner_cone_cos.clamp(-1.0, 1.0).acos().to_degrees(),
+            outer_cone_cos.clamp(-1.0, 1.0).acos().to_degrees(),
+        ),
+    };
+    let kind_response = ui.horizontal(|ui| {
+        ui.label("Type");
+        egui::ComboBox::from_id_salt("light-kind")
+            .selected_text(match kind {
+                1 => "Point",
+                2 => "Spot",
+                _ => "Directional",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut kind, 0, "Directional");
+                ui.selectable_value(&mut kind, 1, "Point");
+                ui.selectable_value(&mut kind, 2, "Spot");
+            })
+            .response
+    });
+    if kind == 0 || kind == 2 {
+        ui.label("Direction is local -Z");
+    }
     let mut rgb = [color.x, color.y, color.z];
-    let mut intensity = stored_intensity;
     let color_drag = ui.color_edit_button_rgb(&mut rgb);
     let intensity_drag = ui
         .horizontal(|ui| {
@@ -1106,23 +1140,92 @@ fn edit_light(
             )
         })
         .inner;
+    let range_drag = if kind == 0 {
+        None
+    } else {
+        Some(
+            ui.horizontal(|ui| {
+                ui.label("Range");
+                ui.add(
+                    egui::DragValue::new(&mut range)
+                        .range(0.05..=1.0e5)
+                        .speed(0.1),
+                )
+            })
+            .inner,
+        )
+    };
+    let cone_drags = if kind == 2 {
+        let inner = ui
+            .horizontal(|ui| {
+                ui.label("Inner");
+                ui.add(
+                    egui::DragValue::new(&mut inner_deg)
+                        .range(0.0..=89.0)
+                        .suffix("°")
+                        .speed(0.2),
+                )
+            })
+            .inner;
+        let outer = ui
+            .horizontal(|ui| {
+                ui.label("Outer");
+                ui.add(
+                    egui::DragValue::new(&mut outer_deg)
+                        .range(0.0..=89.0)
+                        .suffix("°")
+                        .speed(0.2),
+                )
+            })
+            .inner;
+        Some((inner, outer))
+    } else {
+        None
+    };
     let next_color = scene::Vec3::new(rgb[0], rgb[1], rgb[2]);
-    if next_color != color || intensity != stored_intensity {
-        commit_drag(
-            history,
-            world,
-            selection,
-            &[color_drag.clone(), intensity_drag.clone()],
-        );
-        let _ = world.insert(
-            entity,
-            scene::Light::Directional {
+    let next = match kind {
+        1 => scene::Light::Point {
+            color: next_color,
+            intensity,
+            range,
+        },
+        2 => {
+            let outer = outer_deg.max(inner_deg);
+            scene::Light::Spot {
                 color: next_color,
                 intensity,
-            },
-        );
+                range,
+                inner_cone_cos: inner_deg.to_radians().cos(),
+                outer_cone_cos: outer.to_radians().cos(),
+            }
+        }
+        _ => scene::Light::Directional {
+            color: next_color,
+            intensity,
+        },
+    };
+    if next != light {
+        let mut drags = vec![color_drag.clone(), intensity_drag.clone()];
+        if let Some(range_drag) = range_drag.clone() {
+            drags.push(range_drag);
+        }
+        if let Some((inner, outer)) = cone_drags.clone() {
+            drags.push(inner);
+            drags.push(outer);
+        }
+        drags.push(kind_response.inner.clone());
+        commit_drag(history, world, selection, &drags);
+        let _ = world.insert(entity, next);
     }
-    settle_drags(history, &[color_drag, intensity_drag]);
+    let mut settled = vec![color_drag, intensity_drag, kind_response.inner];
+    if let Some(range_drag) = range_drag {
+        settled.push(range_drag);
+    }
+    if let Some((inner, outer)) = cone_drags {
+        settled.push(inner);
+        settled.push(outer);
+    }
+    settle_drags(history, &settled);
 }
 
 fn add_component(

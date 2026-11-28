@@ -12,12 +12,27 @@ use super::words;
 #[cfg(debug_assertions)]
 use crate::Error;
 
-pub struct Compiled {
-    pub name: String,
-    pub vertex_entry: String,
-    pub fragment_entry: String,
-    pub vertex: Vec<u32>,
-    pub fragment: Vec<u32>,
+pub enum Compiled {
+    Graphics {
+        name: String,
+        vertex_entry: String,
+        fragment_entry: Option<String>,
+        vertex: Vec<u32>,
+        fragment: Option<Vec<u32>>,
+    },
+    Compute {
+        name: String,
+        entry: String,
+        code: Vec<u32>,
+    },
+}
+
+impl Compiled {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Graphics { name, .. } | Self::Compute { name, .. } => name,
+        }
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -47,30 +62,47 @@ fn compile_source(
 ) -> Result<Compiled, Error> {
     let temp = std::env::temp_dir().join("engine-shaders");
     fs::create_dir_all(&temp).map_err(Error::Shader)?;
+    if let Some(entry) = &source.compute {
+        let path = temp.join(format!("{}.comp.spv", source.name));
+        compile_one(source, include_dir, optimize, "compute", entry, &path)?;
+        return Ok(Compiled::Compute {
+            name: source.name.clone(),
+            entry: entry.clone(),
+            code: read_spirv(&path)?,
+        });
+    }
+    let vertex_entry = source.vertex.clone().ok_or_else(|| {
+        Error::ShaderInterface(format!("{} is missing a vertex entry", source.name))
+    })?;
     let vertex_path = temp.join(format!("{}.vert.spv", source.name));
-    let fragment_path = temp.join(format!("{}.frag.spv", source.name));
     compile_one(
         source,
         include_dir,
         optimize,
         "vertex",
-        &source.vertex,
+        &vertex_entry,
         &vertex_path,
     )?;
-    compile_one(
-        source,
-        include_dir,
-        optimize,
-        "fragment",
-        &source.fragment,
-        &fragment_path,
-    )?;
-    Ok(Compiled {
+    let fragment = if let Some(entry) = &source.fragment {
+        let fragment_path = temp.join(format!("{}.frag.spv", source.name));
+        compile_one(
+            source,
+            include_dir,
+            optimize,
+            "fragment",
+            entry,
+            &fragment_path,
+        )?;
+        Some(read_spirv(&fragment_path)?)
+    } else {
+        None
+    };
+    Ok(Compiled::Graphics {
         name: source.name.clone(),
-        vertex_entry: source.vertex.clone(),
+        vertex_entry,
         fragment_entry: source.fragment.clone(),
         vertex: read_spirv(&vertex_path)?,
-        fragment: read_spirv(&fragment_path)?,
+        fragment,
     })
 }
 
@@ -92,6 +124,23 @@ fn compile_one(
 }
 
 #[cfg(debug_assertions)]
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::load_directory;
+    use crate::shader::compile::Optimize;
+
+    #[test]
+    fn frame_shaders_compile() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("shaders");
+        let loaded = load_directory(&dir, Optimize::Debug).expect("list shaders");
+        for shader in loaded {
+            shader.expect("slangc");
+        }
+    }
+}
+
 fn read_spirv(path: &Path) -> Result<Vec<u32>, Error> {
     let bytes = fs::read(path).map_err(Error::Shader)?;
     words::spirv_words(&bytes)

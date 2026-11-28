@@ -62,6 +62,18 @@ impl Camera {
         self.speed = (self.speed * 1.1_f32.powf(lines)).clamp(MIN_SPEED, MAX_SPEED);
     }
 
+    pub fn fov_y(&self) -> f32 {
+        60.0_f32.to_radians()
+    }
+
+    pub fn near(&self) -> f32 {
+        0.1
+    }
+
+    pub fn far(&self) -> f32 {
+        100.0
+    }
+
     pub fn view(&self) -> glam::Mat4 {
         glam::Mat4::look_to_rh(self.position, self.look_direction(), glam::Vec3::Y)
     }
@@ -73,7 +85,7 @@ impl Camera {
         } else {
             1.0
         };
-        glam::Mat4::perspective_rh(60_f32.to_radians(), aspect, 0.1, 100.0)
+        glam::Mat4::perspective_rh(self.fov_y(), aspect, self.near(), self.far())
     }
 
     pub fn view_proj(&self, extent: vk::Extent2D) -> glam::Mat4 {

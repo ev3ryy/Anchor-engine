@@ -23,7 +23,7 @@ use notify as _;
 
 use crate::Error;
 use crate::pipeline::{self, Modules};
-use layout::{FRAME_PUSH_BYTES, Limits, frame_push_stages};
+use layout::{FRAME_PUSH_BYTES, FULLSCREEN_PUSH_BYTES, Limits, frame_push_stages};
 use source::Compiled;
 use state::GraphicsState;
 
@@ -40,11 +40,13 @@ use std::sync::{
 #[cfg(debug_assertions)]
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy)]
 pub struct DrawBinding {
     pub pipeline: vk::Pipeline,
     pub layout: vk::PipelineLayout,
     pub push_stages: vk::ShaderStageFlags,
     pub push_offset: u32,
+    #[allow(dead_code)]
     pub push_size: u32,
 }
 
@@ -70,12 +72,20 @@ struct Retired {
 
 struct Program {
     vertex: Vec<u32>,
-    fragment: Vec<u32>,
+    fragment: Option<Vec<u32>>,
     vertex_entry: String,
-    fragment_entry: String,
+    fragment_entry: Option<String>,
     state: GraphicsState,
     vertex_layout: Option<pipeline::VertexLayout>,
     gpu: Gpu,
+}
+
+struct ComputeProgram {
+    _code: Vec<u32>,
+    _entry: String,
+    module: vk::ShaderModule,
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
 }
 
 #[cfg(debug_assertions)]
@@ -90,7 +100,9 @@ pub struct ShaderSet {
     cache: vk::PipelineCache,
     cache_path: Option<PathBuf>,
     pipeline_layout: vk::PipelineLayout,
+    fullscreen_layout: vk::PipelineLayout,
     programs: HashMap<String, Program>,
+    compute: HashMap<String, ComputeProgram>,
     retired: Vec<Retired>,
     limits: Limits,
     color_format: vk::Format,
@@ -107,8 +119,17 @@ impl Drop for ShaderSet {
         for (_, program) in programs {
             self.destroy_retired(program.gpu.into_retired());
         }
+        let compute = std::mem::take(&mut self.compute);
+        for (_, program) in compute {
+            unsafe {
+                self.device.destroy_pipeline(program.pipeline, None);
+                self.device.destroy_shader_module(program.module, None);
+            }
+        }
         unsafe {
             self.device.destroy_pipeline_cache(self.cache, None);
+            self.device
+                .destroy_pipeline_layout(self.fullscreen_layout, None);
         }
     }
 }
@@ -121,6 +142,7 @@ impl ShaderSet {
         color_format: vk::Format,
         depth_format: vk::Format,
         pipeline_layout: vk::PipelineLayout,
+        fullscreen_layout: vk::PipelineLayout,
     ) -> Result<Self, Error> {
         let properties = unsafe { instance.get_physical_device_properties(physical_device) };
         let limits = Limits {
@@ -133,7 +155,9 @@ impl ShaderSet {
             cache: cache.cache,
             cache_path: cache.path,
             pipeline_layout,
+            fullscreen_layout,
             programs: HashMap::new(),
+            compute: HashMap::new(),
             retired: Vec::new(),
             limits,
             color_format,
@@ -210,6 +234,24 @@ impl ShaderSet {
             layout: program.gpu.layout,
             push_stages: frame_push_stages(),
             push_offset: 0,
+            push_size: if state::is_fullscreen(name) {
+                FULLSCREEN_PUSH_BYTES
+            } else {
+                FRAME_PUSH_BYTES
+            },
+        })
+    }
+
+    pub fn compute(&self, name: &str) -> Result<DrawBinding, Error> {
+        let program = self
+            .compute
+            .get(name)
+            .ok_or_else(|| Error::UnknownShader(name.to_string()))?;
+        Ok(DrawBinding {
+            pipeline: program.pipeline,
+            layout: program.layout,
+            push_stages: frame_push_stages(),
+            push_offset: 0,
             push_size: FRAME_PUSH_BYTES,
         })
     }
@@ -237,33 +279,111 @@ impl ShaderSet {
     }
 
     fn install(&mut self, compiled: Compiled) -> Result<(), Error> {
+        match compiled {
+            Compiled::Compute { name, entry, code } => self.install_compute(name, entry, code),
+            Compiled::Graphics {
+                name,
+                vertex_entry,
+                fragment_entry,
+                vertex,
+                fragment,
+            } => self.install_graphics(name, vertex_entry, fragment_entry, vertex, fragment),
+        }
+    }
+
+    fn install_compute(&mut self, name: String, entry: String, code: Vec<u32>) -> Result<(), Error> {
+        let interface = reflect::reflect_compute(&code, &entry, &self.limits)
+            .map_err(Error::ShaderInterface)?;
+        reflect::validate_bindless(&interface).map_err(Error::ShaderInterface)?;
+        let module = pipeline::create_compute_module(&self.device, &code)?;
+        let entry_name = match CString::new(entry.as_str()) {
+            Ok(entry_name) => entry_name,
+            Err(_) => {
+                unsafe { self.device.destroy_shader_module(module, None) };
+                return Err(Error::ShaderInterface(
+                    "compute entry name contains nul".into(),
+                ));
+            }
+        };
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(module)
+            .name(&entry_name);
+        let info = vk::ComputePipelineCreateInfo::default()
+            .stage(stage)
+            .layout(self.pipeline_layout);
+        let pipeline = match unsafe {
+            self.device
+                .create_compute_pipelines(self.cache, &[info], None)
+        } {
+            Ok(mut pipelines) => pipelines.remove(0),
+            Err((pipelines, err)) => {
+                unsafe {
+                    for pipeline in pipelines {
+                        if pipeline != vk::Pipeline::null() {
+                            self.device.destroy_pipeline(pipeline, None);
+                        }
+                    }
+                    self.device.destroy_shader_module(module, None);
+                }
+                return Err(err.into());
+            }
+        };
+        if let Some(old) = self.compute.insert(
+            name,
+            ComputeProgram {
+                _code: code,
+                _entry: entry,
+                module,
+                pipeline,
+                layout: self.pipeline_layout,
+            },
+        ) {
+            unsafe {
+                self.device.destroy_pipeline(old.pipeline, None);
+                self.device.destroy_shader_module(old.module, None);
+            }
+        }
+        Ok(())
+    }
+
+    fn install_graphics(
+        &mut self,
+        name: String,
+        vertex_entry: String,
+        fragment_entry: Option<String>,
+        vertex: Vec<u32>,
+        fragment: Option<Vec<u32>>,
+    ) -> Result<(), Error> {
         let interface = reflect::reflect_graphics(
-            &compiled.vertex,
-            &compiled.vertex_entry,
-            &compiled.fragment,
-            &compiled.fragment_entry,
+            &vertex,
+            &vertex_entry,
+            fragment.as_deref(),
+            fragment_entry.as_deref(),
             &self.limits,
         )
         .map_err(Error::ShaderInterface)?;
-        reflect::validate_bindless(&interface).map_err(Error::ShaderInterface)?;
-        let vertex_layout = pipeline::mesh_vertex_layout(&compiled.name);
-        check_vertex_inputs(&compiled.name, &interface.vertex_inputs, vertex_layout)?;
-        let state = state::description(&compiled.name);
+        if !state::is_fullscreen(&name) {
+            reflect::validate_bindless(&interface).map_err(Error::ShaderInterface)?;
+        }
+        let vertex_layout = pipeline::mesh_vertex_layout(&name);
+        check_vertex_inputs(&name, &interface.vertex_inputs, vertex_layout)?;
+        let state = state::description(&name);
         let gpu = self.build_gpu(
-            &compiled.vertex,
-            &compiled.fragment,
-            &compiled.vertex_entry,
-            &compiled.fragment_entry,
+            &name,
+            &vertex,
+            fragment.as_deref(),
+            &vertex_entry,
+            fragment_entry.as_deref(),
             state,
             vertex_layout.as_ref(),
             &[Vec::new()],
         )?;
-        let name = compiled.name.clone();
         let program = Program {
-            vertex: compiled.vertex,
-            fragment: compiled.fragment,
-            vertex_entry: compiled.vertex_entry,
-            fragment_entry: compiled.fragment_entry,
+            vertex,
+            fragment,
+            vertex_entry,
+            fragment_entry,
             state,
             vertex_layout,
             gpu,
@@ -291,10 +411,11 @@ impl ShaderSet {
             )
         };
         let gpu = self.build_gpu(
+            name,
             &vertex,
-            &fragment,
+            fragment.as_deref(),
             &vertex_entry,
-            &fragment_entry,
+            fragment_entry.as_deref(),
             state,
             vertex_layout.as_ref(),
             &specs,
@@ -310,18 +431,23 @@ impl ShaderSet {
 
     fn build_gpu(
         &mut self,
+        name: &str,
         vertex: &[u32],
-        fragment: &[u32],
+        fragment: Option<&[u32]>,
         vertex_entry: &str,
-        fragment_entry: &str,
+        fragment_entry: Option<&str>,
         state: GraphicsState,
         vertex_layout: Option<&pipeline::VertexLayout>,
         specs: &[Vec<(u32, u32)>],
     ) -> Result<Gpu, Error> {
         let modules = pipeline::create_modules(&self.device, vertex, fragment)?;
-        let layout = self.pipeline_layout;
+        let layout = if state::is_fullscreen(name) {
+            self.fullscreen_layout
+        } else {
+            self.pipeline_layout
+        };
         let vertex_name = match CString::new(vertex_entry) {
-            Ok(name) => name,
+            Ok(entry) => entry,
             Err(_) => {
                 self.abandon(modules, Vec::new());
                 return Err(Error::ShaderInterface(
@@ -329,14 +455,20 @@ impl ShaderSet {
                 ));
             }
         };
-        let fragment_name = match CString::new(fragment_entry) {
-            Ok(name) => name,
+        let fragment_name = match fragment_entry.map(CString::new).transpose() {
+            Ok(entry) => entry,
             Err(_) => {
                 self.abandon(modules, Vec::new());
                 return Err(Error::ShaderInterface(
                     "fragment entry name contains nul".into(),
                 ));
             }
+        };
+        let color_format = program_color(name, self.color_format);
+        let depth_format = if state::is_fullscreen(name) {
+            vk::Format::UNDEFINED
+        } else {
+            self.depth_format
         };
         let mut pipelines = HashMap::new();
         for spec in specs {
@@ -345,12 +477,12 @@ impl ShaderSet {
                 self.cache,
                 &modules,
                 &vertex_name,
-                &fragment_name,
+                fragment_name.as_deref(),
                 layout,
                 &state,
                 vertex_layout,
-                self.color_format,
-                self.depth_format,
+                color_format,
+                depth_format,
                 spec,
             ) {
                 Ok(pipeline) => {
@@ -378,9 +510,14 @@ impl ShaderSet {
             (
                 CString::new(program.vertex_entry.as_str())
                     .map_err(|_| Error::ShaderInterface("vertex entry name contains nul".into()))?,
-                CString::new(program.fragment_entry.as_str()).map_err(|_| {
-                    Error::ShaderInterface("fragment entry name contains nul".into())
-                })?,
+                program
+                    .fragment_entry
+                    .as_deref()
+                    .map(CString::new)
+                    .transpose()
+                    .map_err(|_| {
+                        Error::ShaderInterface("fragment entry name contains nul".into())
+                    })?,
                 Modules {
                     vertex: program.gpu.modules.vertex,
                     fragment: program.gpu.modules.fragment,
@@ -395,12 +532,16 @@ impl ShaderSet {
             self.cache,
             &modules,
             &vertex_name,
-            &fragment_name,
+            fragment_name.as_deref(),
             layout,
             &state,
             vertex_layout.as_ref(),
-            self.color_format,
-            self.depth_format,
+            program_color(name, self.color_format),
+            if state::is_fullscreen(name) {
+                vk::Format::UNDEFINED
+            } else {
+                self.depth_format
+            },
             spec,
         )?;
         self.programs
@@ -519,7 +660,7 @@ impl ShaderSet {
         for compiled in loaded {
             match compiled {
                 Ok(compiled) => {
-                    let name = compiled.name.clone();
+                    let name = compiled.name().to_string();
                     if let Err(err) = self.install(compiled) {
                         eprintln!("shader {name}: {err}");
                     } else {
@@ -571,9 +712,9 @@ fn check_vertex_inputs(
                 .iter()
                 .map(|attribute| attribute.location)
                 .collect();
-            if inputs != expected {
+            if inputs.iter().any(|location| !expected.contains(location)) {
                 return Err(Error::ShaderInterface(format!(
-                    "{name} vertex inputs {inputs:?} do not match the mesh layout {expected:?}"
+                    "{name} vertex inputs {inputs:?} are outside the mesh layout {expected:?}"
                 )));
             }
         }
@@ -601,15 +742,39 @@ fn load_embedded() -> Result<Vec<Result<Compiled, Error>>, Error> {
 
 #[cfg(not(debug_assertions))]
 fn embedded_program(program: &embedded::EmbeddedProgram) -> Result<Compiled, Error> {
-    Ok(Compiled {
+    if program.compute_entry.is_empty() {
+        let fragment = if program.fragment.is_empty() {
+            None
+        } else {
+            Some(words::spirv_words(program.fragment).map_err(|message| {
+                Error::ShaderInterface(format!("{} fragment: {message}", program.name))
+            })?)
+        };
+        return Ok(Compiled::Graphics {
+            name: program.name.to_string(),
+            vertex_entry: program.vertex_entry.to_string(),
+            fragment_entry: (!program.fragment_entry.is_empty())
+                .then(|| program.fragment_entry.to_string()),
+            vertex: words::spirv_words(program.vertex).map_err(|message| {
+                Error::ShaderInterface(format!("{} vertex: {message}", program.name))
+            })?,
+            fragment,
+        });
+    }
+    Ok(Compiled::Compute {
         name: program.name.to_string(),
-        vertex_entry: program.vertex_entry.to_string(),
-        fragment_entry: program.fragment_entry.to_string(),
-        vertex: words::spirv_words(program.vertex).map_err(|message| {
-            Error::ShaderInterface(format!("{} vertex: {message}", program.name))
-        })?,
-        fragment: words::spirv_words(program.fragment).map_err(|message| {
-            Error::ShaderInterface(format!("{} fragment: {message}", program.name))
+        entry: program.compute_entry.to_string(),
+        code: words::spirv_words(program.compute).map_err(|message| {
+            Error::ShaderInterface(format!("{} compute: {message}", program.name))
         })?,
     })
+}
+
+fn program_color(name: &str, swapchain: vk::Format) -> Option<vk::Format> {
+    match name {
+        "shadow" | "shadow_cutout" => None,
+        "visibility" | "visibility_cutout" => Some(vk::Format::R32G32_UINT),
+        "bloom_down" | "bloom_up" => Some(vk::Format::R16G16B16A16_SFLOAT),
+        _ => Some(swapchain),
+    }
 }

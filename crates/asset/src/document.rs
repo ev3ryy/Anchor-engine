@@ -105,10 +105,39 @@ pub struct CameraValue {
     pub far: f32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LightKind {
+    #[default]
+    Directional,
+    Point,
+    Spot,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LightValue {
     pub color: [f32; 3],
     pub intensity: f32,
+    #[serde(default)]
+    pub kind: LightKind,
+    #[serde(default = "default_light_range")]
+    pub range: f32,
+    #[serde(default = "default_inner_cone")]
+    pub inner_cone_cos: f32,
+    #[serde(default = "default_outer_cone")]
+    pub outer_cone_cos: f32,
+}
+
+fn default_light_range() -> f32 {
+    8.0
+}
+
+fn default_inner_cone() -> f32 {
+    0.93969262
+}
+
+fn default_outer_cone() -> f32 {
+    0.81915206
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

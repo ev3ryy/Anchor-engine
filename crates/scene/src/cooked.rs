@@ -12,7 +12,7 @@ pub const ALIGN: usize = 64;
 pub const HEADER_SIZE: usize = 128;
 pub const NONE: u32 = u32::MAX;
 pub const MAGIC: u32 = u32::from_le_bytes(*b"SCN1");
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const MESH_CUBE: u32 = 0;
 pub const MESH_SPHERE: u32 = 1;
 pub const MESH_CYLINDER: u32 = 2;
@@ -21,6 +21,8 @@ pub const MESH_PLANE: u32 = 4;
 pub const MESH_CONE: u32 = 5;
 pub const MESH_WEDGE: u32 = 6;
 pub const LIGHT_DIRECTIONAL: u32 = 0;
+pub const LIGHT_POINT: u32 = 1;
+pub const LIGHT_SPOT: u32 = 2;
 
 const KNOWN_MASK: u32 = ComponentId::Name as u32
     | ComponentId::Mesh as u32
@@ -131,7 +133,10 @@ pub struct CookedLight {
     pub kind: u32,
     pub color: [f32; 3],
     pub intensity: f32,
-    pub _pad: [f32; 2],
+    pub range: f32,
+    pub inner_cone_cos: f32,
+    pub outer_cone_cos: f32,
+    pub _pad: [f32; 3],
 }
 
 #[repr(C)]
@@ -192,7 +197,7 @@ const _: () = assert!(Primitive::Wedge.kind() == MESH_WEDGE);
 const _: () = assert!(size_of::<CookedMesh>() == 32 && align_of::<CookedMesh>() == 16);
 const _: () = assert!(std::mem::offset_of!(CookedMesh, material) == 16);
 const _: () = assert!(size_of::<CookedCamera>() == 32 && align_of::<CookedCamera>() == 16);
-const _: () = assert!(size_of::<CookedLight>() == 32 && align_of::<CookedLight>() == 16);
+const _: () = assert!(size_of::<CookedLight>() == 48 && align_of::<CookedLight>() == 16);
 const _: () = assert!(size_of::<CookedStr>() == 8 && align_of::<CookedStr>() == 4);
 const _: () = assert!(size_of::<Mat4>() == 64 && align_of::<Mat4>() == 16);
 
@@ -422,7 +427,10 @@ impl<'a> CookedScene<'a> {
             }
         }
         for light in lights {
-            if light.kind != LIGHT_DIRECTIONAL {
+            if light.kind != LIGHT_DIRECTIONAL
+                && light.kind != LIGHT_POINT
+                && light.kind != LIGHT_SPOT
+            {
                 return Err(Error::Kind);
             }
         }
@@ -544,9 +552,23 @@ impl<'a> CookedScene<'a> {
             scene
                 .insert(
                     spawned[light.entity as usize],
-                    Light::Directional {
-                        color: Vec3::new(light.color[0], light.color[1], light.color[2]),
-                        intensity: light.intensity,
+                    match light.kind {
+                        LIGHT_POINT => Light::Point {
+                            color: Vec3::new(light.color[0], light.color[1], light.color[2]),
+                            intensity: light.intensity,
+                            range: light.range,
+                        },
+                        LIGHT_SPOT => Light::Spot {
+                            color: Vec3::new(light.color[0], light.color[1], light.color[2]),
+                            intensity: light.intensity,
+                            range: light.range,
+                            inner_cone_cos: light.inner_cone_cos,
+                            outer_cone_cos: light.outer_cone_cos,
+                        },
+                        _ => Light::Directional {
+                            color: Vec3::new(light.color[0], light.color[1], light.color[2]),
+                            intensity: light.intensity,
+                        },
                     },
                 )
                 .expect("fresh entity");

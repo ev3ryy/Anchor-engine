@@ -54,7 +54,8 @@ pub fn create(
     let mut features = vk::PhysicalDeviceFeatures2::default().features(
         vk::PhysicalDeviceFeatures::default()
             .texture_compression_bc(true)
-            .sampler_anisotropy(anisotropy > 1.0),
+            .sampler_anisotropy(anisotropy > 1.0)
+            .image_cube_array(true),
     );
     let create_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(std::slice::from_ref(&queue_info))
@@ -116,12 +117,13 @@ enum CapsError {
 
 fn device_caps(instance: &Instance, device: vk::PhysicalDevice) -> Result<(u32, f32), CapsError> {
     let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
-    let (compression, anisotropy_feature) = {
+    let (compression, anisotropy_feature, cube_array) = {
         let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut features12);
         unsafe { instance.get_physical_device_features2(device, &mut features) };
         (
             features.features.texture_compression_bc,
             features.features.sampler_anisotropy,
+            features.features.image_cube_array,
         )
     };
     if features12.descriptor_indexing == 0
@@ -132,6 +134,7 @@ fn device_caps(instance: &Instance, device: vk::PhysicalDevice) -> Result<(u32, 
         || features12.shader_sampled_image_array_non_uniform_indexing == 0
         || features12.scalar_block_layout == 0
         || features12.buffer_device_address == 0
+        || cube_array == 0
     {
         return Err(CapsError::Bindless);
     }

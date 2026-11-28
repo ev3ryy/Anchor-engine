@@ -54,9 +54,23 @@ pub fn resolve(
                 near: camera.near,
                 far: camera.far,
             }),
-            light: node.light.map(|light| Light::Directional {
-                color: Vec3::from_array(light.color),
-                intensity: light.intensity,
+            light: node.light.map(|light| match light.kind {
+                crate::document::LightKind::Point => Light::Point {
+                    color: Vec3::from_array(light.color),
+                    intensity: light.intensity,
+                    range: light.range,
+                },
+                crate::document::LightKind::Spot => Light::Spot {
+                    color: Vec3::from_array(light.color),
+                    intensity: light.intensity,
+                    range: light.range,
+                    inner_cone_cos: light.inner_cone_cos,
+                    outer_cone_cos: light.outer_cone_cos,
+                },
+                crate::document::LightKind::Directional => Light::Directional {
+                    color: Vec3::from_array(light.color),
+                    intensity: light.intensity,
+                },
             }),
         });
     }

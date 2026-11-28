@@ -4,7 +4,7 @@ use crate::Error;
 use crate::gpu::GpuBuffer;
 use crate::instances;
 use crate::material::{
-    GpuLight, HEADER_STRIDE, LIGHT_CAPACITY, LIGHT_DIRECTIONAL, LIGHT_STRIDE, MATERIAL_CAPACITY,
+    GpuLight, HEADER_STRIDE, LIGHT_CAPACITY, LIGHT_STRIDE, MATERIAL_CAPACITY,
     MaterialDesc, MaterialId, MaterialStore, PARAM_STRIDE,
 };
 use crate::shader::layout::{FRAME_PUSH_BYTES, frame_push_stages};
@@ -65,9 +65,10 @@ impl Bindless {
         device: &Device,
         texture_capacity: u32,
         anisotropy: f32,
+        frame_layout: vk::DescriptorSetLayout,
     ) -> Result<Self, Error> {
         let set_layout = create_set_layout(device, texture_capacity)?;
-        let pipeline_layout = match create_pipeline_layout(device, set_layout) {
+        let pipeline_layout = match create_pipeline_layout(device, set_layout, frame_layout) {
             Ok(layout) => layout,
             Err(err) => {
                 unsafe { device.destroy_descriptor_set_layout(set_layout, None) };
@@ -217,10 +218,6 @@ impl Bindless {
         self.set
     }
 
-    pub fn material_buffers(&self) -> [vk::Buffer; 2] {
-        [self.headers.buffer, self.params.buffer]
-    }
-
     pub fn prepare_texture(&mut self, width: u32, height: u32, pixels: &[u8]) -> Result<(), Error> {
         self.textures.prepare(width, height, pixels)
     }
@@ -355,26 +352,27 @@ impl Bindless {
         self.materials.index(id)
     }
 
-    pub fn write_lights(&mut self, lights: &[scene::ExtractedLight]) -> u32 {
-        let count = lights.len().min(LIGHT_CAPACITY as usize);
+    pub fn material_cutout(&self, index: u32) -> bool {
+        self.materials.is_cutout(index)
+    }
+
+    pub fn host_buffers(&self) -> [vk::Buffer; 4] {
+        [
+            self.headers.buffer,
+            self.params.buffer,
+            self.worlds.buffer,
+            self.lights.buffer,
+        ]
+    }
+
+    pub fn write_lights(&mut self, lights: &[GpuLight], count: u32) {
+        let count = count.min(LIGHT_CAPACITY) as usize;
         let mapped = self.lights.mapped().cast::<GpuLight>();
         for (slot, light) in lights.iter().take(count).enumerate() {
             unsafe {
-                mapped.add(slot).write(GpuLight {
-                    position: light.position.to_array(),
-                    light_type: LIGHT_DIRECTIONAL,
-                    color: light.color.to_array(),
-                    intensity: light.intensity,
-                    direction: light.direction.to_array(),
-                    range: 0.0,
-                    inner_cone_cos: 0.0,
-                    outer_cone_cos: 0.0,
-                    shadow_index: -1,
-                    shadow_bias: 0.0,
-                });
+                mapped.add(slot).write(*light);
             }
         }
-        count as u32
     }
 
     pub fn write_worlds(&mut self, draws: &[scene::Draw], order: &[usize]) {
@@ -494,6 +492,7 @@ fn create_set_layout(
     texture_capacity: u32,
 ) -> Result<vk::DescriptorSetLayout, Error> {
     let stages = frame_push_stages();
+    let mesh = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::COMPUTE;
     let bindings = [
         vk::DescriptorSetLayoutBinding::default()
             .binding(0)
@@ -519,7 +518,7 @@ fn create_set_layout(
             .binding(4)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::VERTEX),
+            .stage_flags(mesh),
         vk::DescriptorSetLayoutBinding::default()
             .binding(5)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
@@ -550,13 +549,15 @@ fn create_set_layout(
 fn create_pipeline_layout(
     device: &Device,
     set_layout: vk::DescriptorSetLayout,
+    frame_layout: vk::DescriptorSetLayout,
 ) -> Result<vk::PipelineLayout, Error> {
     let push = vk::PushConstantRange::default()
         .stage_flags(frame_push_stages())
         .offset(0)
         .size(FRAME_PUSH_BYTES);
+    let layouts = [set_layout, frame_layout];
     let info = vk::PipelineLayoutCreateInfo::default()
-        .set_layouts(std::slice::from_ref(&set_layout))
+        .set_layouts(&layouts)
         .push_constant_ranges(std::slice::from_ref(&push));
     unsafe {
         device

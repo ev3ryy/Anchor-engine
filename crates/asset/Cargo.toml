@@ -10,3 +10,4 @@ ron = "0.10"
 scene = { path = "../scene" }
 serde = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga"] }
+gltf = { version = "1.4", features = ["import", "names", "extensions", "KHR_texture_transform"] }

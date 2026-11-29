@@ -11,6 +11,9 @@ pub struct Document {
     /// Material guid → path relative to the scene file. Omitted when empty so older scenes stay valid.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub materials: BTreeMap<String, String>,
+    /// Imported mesh guid → path relative to the scene file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub meshes: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -96,6 +99,9 @@ pub struct MeshValue {
     #[serde(default, skip_serializing_if = "is_cube")]
     pub primitive: PrimitiveValue,
     pub material: String,
+    /// Guid of an imported MSH1 mesh. When set, `primitive` is ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

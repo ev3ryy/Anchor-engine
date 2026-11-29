@@ -1,5 +1,6 @@
 mod map;
 mod materials;
+mod meshes;
 mod workspace;
 
 use std::collections::HashMap;
@@ -27,6 +28,7 @@ pub struct App {
     checker: scene::MaterialRef,
     error_material: scene::MaterialRef,
     materials: materials::MaterialTable,
+    meshes: meshes::MeshTable,
     gpu: HashMap<scene::AssetId, materials::GpuSlot>,
     extract: scene::Extract,
     last_frame: Option<std::time::Instant>,
@@ -69,6 +71,7 @@ impl App {
         for action in actions {
             match action {
                 editor::EditorAction::Open => self.open_scene(),
+                editor::EditorAction::ImportModel => self.import_model(),
                 editor::EditorAction::Save => self.save_scene(false),
                 editor::EditorAction::SaveAs => self.save_scene(true),
                 editor::EditorAction::AssignMaterial { path, .. } => {
@@ -212,7 +215,13 @@ impl App {
         let Some(path) = self.pick_save_path(save_as) else {
             return;
         };
-        match write_scene(&self.scene, &self.scene_guid, &path, &self.materials) {
+        match write_scene(
+            &self.scene,
+            &self.scene_guid,
+            &path,
+            &self.materials,
+            &self.meshes,
+        ) {
             Ok(warning) => {
                 self.file_status = match warning {
                     Some(warning) => format!("Saved {} ({warning})", path.display()),
@@ -227,17 +236,52 @@ impl App {
         }
     }
 
+    fn import_model(&mut self) {
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        let Some(source) = model_dialog(window).pick_file() else {
+            return;
+        };
+        let Some(output) = rfd::FileDialog::new()
+            .set_parent(window)
+            .set_title("Import into folder")
+            .pick_folder()
+        else {
+            return;
+        };
+        match asset::import_model(&source, &output) {
+            Ok(report) => {
+                let warnings = report.warnings.join("; ");
+                self.open_scene_at(report.scene);
+                if !warnings.is_empty() {
+                    self.file_status = format!("{} ({warnings})", self.file_status);
+                }
+            }
+            Err(err) => {
+                eprintln!("failed to import model: {err}");
+                self.file_status = format!("Import failed: {err}");
+            }
+        }
+    }
+
     fn open_scene(&mut self) {
         let Some(path) = self.pick_open_path() else {
             return;
         };
+        self.open_scene_at(path);
+    }
+
+    fn open_scene_at(&mut self, path: PathBuf) {
         match read_scene(&path) {
             Ok(loaded) => {
                 if let Some(render) = self.render.as_mut() {
                     materials::release_all(render, &mut self.gpu);
+                    render.clear_meshes();
                 }
                 self.gpu.clear();
                 self.materials.clear();
+                self.meshes.clear();
                 let directory = path.parent().unwrap_or_else(|| Path::new("."));
                 for (guid, stored) in loaded.materials {
                     let Some(id) = scene::AssetId::parse(&guid) else {
@@ -246,6 +290,16 @@ impl App {
                     };
                     let absolute = asset::resolve_stored(&stored, directory);
                     let _ = self.materials.load_if_absent(id, &absolute);
+                }
+                for (guid, stored) in loaded.meshes {
+                    let Some(id) = scene::AssetId::parse(&guid) else {
+                        self.file_status = format!("mesh guid: {guid}");
+                        continue;
+                    };
+                    let absolute = asset::resolve_stored(&stored, directory);
+                    if let Err(err) = self.meshes.load(id, &absolute) {
+                        self.file_status = format!("mesh {guid}: {err}");
+                    }
                 }
                 self.scene = loaded.scene;
                 self.scene_guid = loaded.guid;
@@ -279,6 +333,13 @@ impl App {
 
     fn sync_materials(&mut self) {
         sync_materials_of(self);
+    }
+
+    fn sync_meshes(&mut self) {
+        let Some(render) = self.render.as_mut() else {
+            return;
+        };
+        self.meshes.sync(render);
     }
 }
 
@@ -425,6 +486,7 @@ impl ApplicationHandler for App {
                         scene,
                         window,
                         file_status,
+                        meshes,
                         ..
                     } = self;
                     if let (Some(editor), Some(window)) = (editor.as_mut(), window.as_ref()) {
@@ -438,6 +500,7 @@ impl ApplicationHandler for App {
                                 dt,
                                 extent: [extent.width, extent.height],
                                 status: file_status,
+                                meshes: meshes,
                             },
                         )
                     } else {
@@ -450,6 +513,7 @@ impl ApplicationHandler for App {
                 }
                 self.scene.update();
                 self.sync_materials();
+                self.sync_meshes();
                 let error_material = self.error_material;
                 let mut refs = HashMap::new();
                 refs.insert(CHECKER, self.checker);
@@ -665,6 +729,7 @@ pub fn run() -> Result<(), window::winit::error::EventLoopError> {
             generation: 0,
         },
         materials: materials::MaterialTable::default(),
+        meshes: meshes::MeshTable::default(),
         gpu: HashMap::new(),
         extract: scene::Extract::default(),
         last_frame: None,
@@ -683,6 +748,12 @@ fn file_dialog(window: Option<&Window>) -> rfd::FileDialog {
         Some(window) => dialog.set_parent(window),
         None => dialog,
     }
+}
+
+fn model_dialog(window: &Window) -> rfd::FileDialog {
+    rfd::FileDialog::new()
+        .set_parent(window)
+        .add_filter("glTF", &["gltf", "glb"])
 }
 
 fn workspace_dialog(window: Option<&Window>) -> rfd::FileDialog {
@@ -709,6 +780,7 @@ fn write_scene(
     guid: &str,
     path: &Path,
     materials: &materials::MaterialTable,
+    meshes: &meshes::MeshTable,
 ) -> Result<Option<String>, String> {
     let mut document = asset::scene_to_document(scene, guid, &asset::Assets::default())
         .map_err(|err| err.to_string())?;
@@ -727,10 +799,21 @@ fn write_scene(
         outside |= is_outside;
         document.materials.insert(id.canonical(), stored);
     }
+    for (id, mesh_path) in meshes.files() {
+        let referenced = scene.iter::<scene::MeshRenderer>().any(|(_, mesh)| {
+            matches!(mesh.model, scene::Model::Mesh(source) if source == id)
+        });
+        if !referenced {
+            continue;
+        }
+        let (stored, is_outside) = asset::scene_material_path(&mesh_path, path);
+        outside |= is_outside;
+        document.meshes.insert(id.canonical(), stored);
+    }
     let text = asset::format_document(&document).map_err(|err| err.to_string())?;
     std::fs::write(path, text).map_err(|err| err.to_string())?;
     Ok(outside.then(|| {
-        "a material is outside the scene folder and was saved with an absolute path".to_string()
+        "an asset is outside the scene folder and was saved with an absolute path".to_string()
     }))
 }
 
@@ -738,6 +821,7 @@ struct LoadedScene {
     scene: scene::Scene,
     guid: String,
     materials: std::collections::BTreeMap<String, String>,
+    meshes: std::collections::BTreeMap<String, String>,
 }
 
 fn read_scene(path: &Path) -> Result<LoadedScene, String> {
@@ -748,12 +832,14 @@ fn read_scene(path: &Path) -> Result<LoadedScene, String> {
     }
     let guid = document.guid.clone();
     let materials = document.materials.clone();
+    let meshes = document.meshes.clone();
     let scene = asset::document_to_scene(&document, &asset::Assets::default())
         .map_err(|err| err.to_string())?;
     Ok(LoadedScene {
         scene,
         guid,
         materials,
+        meshes,
     })
 }
 

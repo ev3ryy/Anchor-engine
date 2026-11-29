@@ -6,6 +6,7 @@ mod scene_texture;
 mod selection;
 mod settings;
 
+pub use pick::MeshLookup;
 pub use settings::{EditorSettings, SettingsError, load_settings, save_settings};
 
 use selection::Selection;
@@ -32,11 +33,13 @@ pub struct FrameView<'a> {
     pub dt: f32,
     pub extent: [u32; 2],
     pub status: &'a str,
+    pub meshes: &'a dyn pick::MeshLookup,
 }
 
 #[derive(Clone, Debug)]
 pub enum EditorAction {
     Open,
+    ImportModel,
     Save,
     SaveAs,
     AssignMaterial {
@@ -268,6 +271,9 @@ impl Editor {
                         if ui.button("Open...").clicked() {
                             actions.push(EditorAction::Open);
                         }
+                        if ui.button("Import Model...").clicked() {
+                            actions.push(EditorAction::ImportModel);
+                        }
                         if ui.button("Save").clicked() {
                             actions.push(EditorAction::Save);
                         }
@@ -326,6 +332,7 @@ impl Editor {
                 gizmo: &mut gizmo,
                 default_material: view.default_material,
                 materials: view.materials,
+                meshes: view.meshes,
                 actions: &mut actions,
                 window,
                 camera: view.camera,

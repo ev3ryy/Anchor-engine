@@ -22,7 +22,7 @@ pub(crate) fn plan_draws(
     order.clear();
     batches.clear();
     for (index, draw) in draws.iter().enumerate() {
-        if resolve(draw.material).is_some() {
+        if resolve(draw.material).is_some() && index_count(draw.model) > 0 {
             order.push(index);
         }
     }
@@ -305,5 +305,47 @@ mod tests {
             counts(Model::Primitive(Primitive::Sphere))
         );
         assert_ne!(batches[0].index_count, batches[1].index_count);
+    }
+
+    #[test]
+    fn different_imported_meshes_are_separate_batches() {
+        let mut scene = Scene::new();
+        let first = asset(3, 1);
+        let second = asset(4, 1);
+        let material = asset(1, 1);
+        for id in [first, second] {
+            let entity = scene.spawn();
+            scene
+                .insert(
+                    entity,
+                    MeshRenderer {
+                        model: Model::Mesh(id),
+                        material,
+                    },
+                )
+                .unwrap();
+        }
+        scene.update();
+        let mut extract = Extract::default();
+        scene.extract_into(&mut extract, bind);
+        let mut order = Vec::new();
+        let mut batches = Vec::new();
+        plan_draws(
+            &extract.draws,
+            |material| Some(material.index),
+            |model| match model {
+                Model::Mesh(id) if id == first => 3,
+                Model::Mesh(id) if id == second => 6,
+                _ => 0,
+            },
+            &mut order,
+            &mut batches,
+        )
+        .unwrap();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].index_count, 3);
+        assert_eq!(batches[1].index_count, 6);
+        assert_eq!(batches[0].count, 1);
+        assert_eq!(batches[1].count, 1);
     }
 }

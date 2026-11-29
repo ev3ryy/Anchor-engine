@@ -141,6 +141,7 @@ mod tests {
     }
 }
 
+#[cfg(debug_assertions)]
 fn read_spirv(path: &Path) -> Result<Vec<u32>, Error> {
     let bytes = fs::read(path).map_err(Error::Shader)?;
     words::spirv_words(&bytes)

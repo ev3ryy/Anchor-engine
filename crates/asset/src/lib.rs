@@ -1,7 +1,9 @@
 mod convert;
 mod cook;
 mod document;
+mod gltf;
 mod material;
+mod mesh;
 mod pak;
 mod resolve;
 mod texture;
@@ -12,6 +14,8 @@ use std::path::Path;
 pub use convert::{document_to_scene, scene_to_document};
 pub use cook::cook;
 pub use document::{Document, Node};
+pub use gltf::{ImportReport, import_model};
+pub use mesh::{parse as parse_mesh, read as read_mesh, write as write_mesh};
 pub use material::{
     Material, MaterialSampler, absolute_path, load_material, new_guid, parse_material, relative_to,
     resolve_stored, save_material, scene_material_path,
@@ -40,6 +44,8 @@ pub enum Error {
     Pak(&'static str),
     Texture(String),
     Material(String),
+    Mesh(String),
+    Import(String),
 }
 
 impl std::fmt::Display for Error {
@@ -60,6 +66,8 @@ impl std::fmt::Display for Error {
             Self::Pak(message) => write!(f, "pak: {message}"),
             Self::Texture(message) => write!(f, "texture: {message}"),
             Self::Material(message) => write!(f, "material: {message}"),
+            Self::Mesh(message) => write!(f, "mesh: {message}"),
+            Self::Import(message) => write!(f, "import: {message}"),
         }
     }
 }

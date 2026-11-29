@@ -848,7 +848,9 @@ mod tests {
             ));
             worlds.push(scene.world(*entity).unwrap());
             if let Some(mesh) = scene.get::<MeshRenderer>(*entity).unwrap() {
-                let Model::Primitive(primitive) = mesh.model;
+                let Model::Primitive(primitive) = mesh.model else {
+                    panic!("cooked scenes do not store imported meshes");
+                };
                 meshes.push(CookedMesh {
                     entity: index as u32,
                     kind: primitive.kind(),

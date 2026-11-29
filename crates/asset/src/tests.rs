@@ -110,6 +110,28 @@ fn document_scene_roundtrip_keeps_material() {
 fn omitted_primitive_is_a_cube_and_named_primitives_roundtrip() {
     let omitted: MeshValue = ron::from_str("(material: \"mat\")").unwrap();
     assert_eq!(omitted.primitive, PrimitiveValue::Cube);
+    assert!(omitted.source.is_none());
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene
+        .insert(
+            entity,
+            MeshRenderer {
+                model: Model::Primitive(Primitive::Cube),
+                material: material(),
+            },
+        )
+        .unwrap();
+    scene.update();
+    let text = format_document(&scene_to_document(&scene, SCENE_GUID, &Assets::default()).unwrap())
+        .unwrap();
+    assert!(!text.contains("meshes:"));
+    assert!(!text.contains("source:"));
+    let document = parse_document(&text).unwrap();
+    assert!(document.meshes.is_empty());
+    let loaded = document_to_scene(&document, &Assets::default()).unwrap();
+    let mesh = loaded.iter::<MeshRenderer>().next().unwrap().1;
+    assert_eq!(mesh.model, Model::Primitive(Primitive::Cube));
     let named: MeshValue = ron::from_str("(primitive: wedge, material: \"mat\")").unwrap();
     assert_eq!(named.primitive, PrimitiveValue::Wedge);
 
@@ -196,12 +218,14 @@ fn prefab_override_replaces_nested_translation() {
                         mesh: Some(MeshValue {
                             primitive: PrimitiveValue::Cube,
                             material: "materials/checker.mat".to_string(),
+                            source: None,
                         }),
                         ..plain(1, None, "Crate", [0.0, 0.0, 0.0])
                     },
                     plain(2, Some(1), "Lid", [0.0, 1.0, 0.0]),
                 ],
                 materials: std::collections::BTreeMap::new(),
+        meshes: std::collections::BTreeMap::new(),
             },
         )
         .unwrap();
@@ -231,6 +255,7 @@ fn prefab_override_replaces_nested_translation() {
             },
         ],
         materials: std::collections::BTreeMap::new(),
+        meshes: std::collections::BTreeMap::new(),
     };
     let scene = document_to_scene(&document, &assets).unwrap();
     let root = scene.roots().next().unwrap();
@@ -268,6 +293,7 @@ fn prefab_cycle_and_unknown_material_fail() {
             ..plain(1, None, "Loop", [0.0, 0.0, 0.0])
         }],
         materials: std::collections::BTreeMap::new(),
+        meshes: std::collections::BTreeMap::new(),
     };
     assets.insert_scene("loop.prefab", looping.clone()).unwrap();
     assert!(matches!(
@@ -282,10 +308,12 @@ fn prefab_cycle_and_unknown_material_fail() {
             mesh: Some(MeshValue {
                 primitive: PrimitiveValue::Cube,
                 material: "missing.mat".to_string(),
+                source: None,
             }),
             ..plain(1, None, "Root", [0.0, 0.0, 0.0])
         }],
         materials: std::collections::BTreeMap::new(),
+        meshes: std::collections::BTreeMap::new(),
     };
     assert!(matches!(
         document_to_scene(&document, &assets),
@@ -304,11 +332,13 @@ fn cook_is_stable_and_matches_scene_worlds() {
                 mesh: Some(MeshValue {
                     primitive: PrimitiveValue::Cube,
                     material: "materials/checker.mat".to_string(),
+                    source: None,
                 }),
                 ..plain(2, Some(1), "Child", [1.0, 0.0, 0.0])
             },
         ],
         materials: std::collections::BTreeMap::new(),
+        meshes: std::collections::BTreeMap::new(),
     };
     let first = cook::cook(&document, &assets, Some("demo.scene")).unwrap();
     let second = cook::cook(&document, &assets, Some("demo.scene")).unwrap();
@@ -342,6 +372,7 @@ fn pak_roundtrip_rejects_a_bad_checksum_and_offset() {
         guid: SCENE_GUID.to_string(),
         nodes: vec![plain(1, None, "Root", [0.0, 0.0, 0.0])],
         materials: std::collections::BTreeMap::new(),
+        meshes: std::collections::BTreeMap::new(),
     };
     let blob = cook::cook(&document, &assets, None).unwrap();
     let id = AssetId::parse(SCENE_GUID).unwrap();
@@ -392,6 +423,7 @@ fn parent_cycles_are_rejected() {
             plain(2, Some(1), "B", [0.0, 0.0, 0.0]),
         ],
         materials: std::collections::BTreeMap::new(),
+        meshes: std::collections::BTreeMap::new(),
     };
     assert!(matches!(
         document_to_scene(&mutual, &Assets::default()),
@@ -401,6 +433,7 @@ fn parent_cycles_are_rejected() {
         guid: SCENE_GUID.to_string(),
         nodes: vec![plain(7, Some(7), "Self", [0.0, 0.0, 0.0])],
         materials: std::collections::BTreeMap::new(),
+        meshes: std::collections::BTreeMap::new(),
     };
     assert!(matches!(
         document_to_scene(&itself, &Assets::default()),
@@ -421,6 +454,7 @@ fn unnormalized_rotation_is_rejected_before_cooking() {
                 ..plain(4, None, "Root", [0.0, 0.0, 0.0])
             }],
             materials: std::collections::BTreeMap::new(),
+        meshes: std::collections::BTreeMap::new(),
         };
         let assets = Assets::default();
         assert!(matches!(
@@ -436,6 +470,7 @@ fn unnormalized_rotation_is_rejected_before_cooking() {
         guid: SCENE_GUID.to_string(),
         nodes: vec![plain(1, None, "Root", [0.0, 0.0, 0.0])],
         materials: std::collections::BTreeMap::new(),
+        meshes: std::collections::BTreeMap::new(),
     };
     assert!(cook::cook(&identity, &Assets::default(), None).is_ok());
 }
@@ -448,6 +483,7 @@ fn pak_rejects_a_duplicate_guid_and_finds_either_entry() {
             guid: SCENE_GUID.to_string(),
             nodes: vec![plain(1, None, "Root", [0.0, 0.0, 0.0])],
             materials: std::collections::BTreeMap::new(),
+        meshes: std::collections::BTreeMap::new(),
         },
         &assets,
         None,
@@ -516,6 +552,7 @@ fn named(left: &str, right: &str) -> Document {
             plain(2, Some(1), right, [0.0, 0.0, 0.0]),
         ],
         materials: std::collections::BTreeMap::new(),
+        meshes: std::collections::BTreeMap::new(),
     }
 }
 

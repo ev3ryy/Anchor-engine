@@ -29,6 +29,7 @@ pub(crate) struct Panels<'a> {
     pub gizmo: &'a mut crate::gizmo::ObjectGizmo,
     pub default_material: scene::AssetId,
     pub materials: &'a [MaterialBinding],
+    pub meshes: &'a dyn crate::MeshLookup,
     pub actions: &'a mut Vec<EditorAction>,
     pub window: &'a Window,
     pub camera: &'a Camera,
@@ -102,7 +103,7 @@ impl TabViewer for Panels<'_> {
                     && let Some(pos) = pos.filter(|pos| rect.contains(*pos))
                     && !claims
                 {
-                    match crate::pick::pick(self.camera, rect, pos, self.world) {
+                    match crate::pick::pick(self.camera, rect, pos, self.world, self.meshes) {
                         Some(entity) => self.selection.select_only(entity),
                         None => self.selection.clear(),
                     }
@@ -645,19 +646,25 @@ fn edit_model(
     entity: scene::Entity,
     mut mesh: scene::MeshRenderer,
 ) -> scene::MeshRenderer {
-    let scene::Model::Primitive(current) = mesh.model;
-    let mut selected = current;
-    egui::ComboBox::from_id_salt(("mesh-model", entity))
-        .selected_text(primitive_name(selected))
-        .show_ui(ui, |ui| {
-            for primitive in scene::Primitive::ALL {
-                ui.selectable_value(&mut selected, primitive, primitive_name(primitive));
+    match mesh.model {
+        scene::Model::Mesh(id) => {
+            ui.label(id.canonical());
+        }
+        scene::Model::Primitive(current) => {
+            let mut selected = current;
+            egui::ComboBox::from_id_salt(("mesh-model", entity))
+                .selected_text(primitive_name(selected))
+                .show_ui(ui, |ui| {
+                    for primitive in scene::Primitive::ALL {
+                        ui.selectable_value(&mut selected, primitive, primitive_name(primitive));
+                    }
+                });
+            if selected != current {
+                history.record(world, selection, None);
+                mesh.model = scene::Model::Primitive(selected);
+                let _ = world.insert(entity, mesh);
             }
-        });
-    if selected != current {
-        history.record(world, selection, None);
-        mesh.model = scene::Model::Primitive(selected);
-        let _ = world.insert(entity, mesh);
+        }
     }
     mesh
 }

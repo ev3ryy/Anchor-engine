@@ -241,6 +241,7 @@ mod tests {
             guid: "c0ffee00-0000-4000-8000-000000000002".to_string(),
             nodes: Vec::new(),
             materials: std::collections::BTreeMap::new(),
+            meshes: std::collections::BTreeMap::new(),
         };
         document
             .materials

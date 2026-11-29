@@ -36,7 +36,7 @@ pub fn document_to_scene(document: &Document, assets: &Assets) -> Result<Scene, 
                 .insert(
                     entity,
                     MeshRenderer {
-                        model: Model::Primitive(mesh.primitive),
+                        model: mesh.model,
                         material: mesh.material,
                     },
                 )
@@ -80,12 +80,18 @@ pub fn scene_to_document(scene: &Scene, guid: &str, assets: &Assets) -> Result<D
             .get::<MeshRenderer>(entity)
             .expect("live entity")
             .map(|mesh| {
-                let Model::Primitive(primitive) = mesh.model;
+                let (primitive, source) = match mesh.model {
+                    Model::Primitive(primitive) => {
+                        (PrimitiveValue::from_primitive(primitive), None)
+                    }
+                    Model::Mesh(id) => (PrimitiveValue::Cube, Some(id.canonical())),
+                };
                 MeshValue {
-                    primitive: PrimitiveValue::from_primitive(primitive),
+                    primitive,
                     material: assets
                         .path(mesh.material)
                         .unwrap_or_else(|| mesh.material.canonical()),
+                    source,
                 }
             });
         let camera = scene
@@ -165,6 +171,7 @@ pub fn scene_to_document(scene: &Scene, guid: &str, assets: &Assets) -> Result<D
         guid: guid.canonical(),
         nodes,
         materials: std::collections::BTreeMap::new(),
+        meshes: std::collections::BTreeMap::new(),
     })
 }
 

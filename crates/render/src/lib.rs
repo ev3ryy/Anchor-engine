@@ -9,6 +9,7 @@ mod instance;
 mod instances;
 mod lighting;
 mod material;
+mod meshes;
 mod pipeline;
 pub mod primitive;
 mod queue;
@@ -187,6 +188,7 @@ pub struct Context {
     retired_viewports: Vec<viewport::ViewportTarget>,
     depth: Option<depth::DepthBuffer>,
     primitives: primitive::Cache,
+    meshes: meshes::MeshCache,
     draw_order: Vec<usize>,
     draw_batches: Vec<instances::Batch>,
     device: device::DeviceBundle,
@@ -284,6 +286,7 @@ impl Context {
             retired_viewports: Vec::new(),
             depth: None,
             primitives,
+            meshes: meshes::MeshCache::new(),
             draw_order: Vec::new(),
             draw_batches: Vec::new(),
             device,
@@ -398,6 +401,18 @@ impl Context {
         self.bindless.free_material(id)
     }
 
+    pub fn queue_mesh(&mut self, id: scene::AssetId, mesh: &scene::MeshData) {
+        self.meshes.queue(id, mesh);
+    }
+
+    pub fn free_mesh(&mut self, id: scene::AssetId) {
+        self.meshes.free(id);
+    }
+
+    pub fn clear_meshes(&mut self) {
+        self.meshes.clear();
+    }
+
     pub fn draw(
         &mut self,
         camera: &Camera,
@@ -408,6 +423,7 @@ impl Context {
         overlay: impl FnOnce(Overlay<'_>) -> Result<(), Error>,
     ) -> Result<DrawStatus, Error> {
         self.wait_frame()?;
+        self.meshes.retire();
         prepare(self.device.graphics.handle)?;
 
         if self.swapchain.extent.width == 0 || self.swapchain.extent.height == 0 {
@@ -453,6 +469,11 @@ impl Context {
         self.bindless.flush();
         self.shaders.poll();
         if draws_scene {
+            self.meshes.prepare(
+                &self.instance.instance,
+                self.device.physical_device,
+                &self.device.device,
+            )?;
             let mut order = std::mem::take(&mut self.draw_order);
             let mut batches = std::mem::take(&mut self.draw_batches);
             let index_counts = self.primitives.index_counts();
@@ -466,7 +487,10 @@ impl Context {
                         })
                         .ok()
                 },
-                |model| index_counts[primitive::slot(model) as usize],
+                |model| match model {
+                    scene::Model::Primitive(primitive) => index_counts[primitive.kind() as usize],
+                    scene::Model::Mesh(id) => self.meshes.index_count(id).unwrap_or(0),
+                },
                 &mut order,
                 &mut batches,
             );
@@ -527,7 +551,18 @@ impl Context {
             view_position: [position.x, position.y, position.z, 1.0],
         };
         let batches = std::mem::take(&mut self.draw_batches);
-        let meshes = self.primitives.draw_meshes(&self.device.device);
+        let primitives = self.primitives.draw_meshes(&self.device.device);
+        let mut meshes = Vec::with_capacity(batches.len());
+        for batch in &batches {
+            let model = draws[self.draw_order[batch.begin as usize]].model;
+            meshes.push(match model {
+                scene::Model::Primitive(primitive) => primitives[primitive.kind() as usize],
+                scene::Model::Mesh(id) => self
+                    .meshes
+                    .draw_mesh(&self.device.device, id)
+                    .expect("a planned mesh is resident"),
+            });
+        }
         let descriptor_set = self.bindless.descriptor_set();
         let material_buffers = self.bindless.host_buffers();
         let cutout: Vec<bool> = batches
@@ -545,8 +580,8 @@ impl Context {
             };
             self.draw_order.len()
         ];
-        for batch in &batches {
-            let mesh = meshes[batch.slot as usize];
+        for (batch_index, batch) in batches.iter().enumerate() {
+            let mesh = meshes[batch_index];
             for slot in 0..batch.count {
                 let index = (batch.begin + slot) as usize;
                 if let Some(record) = records.get_mut(index) {
@@ -584,9 +619,21 @@ impl Context {
         let in_flight = self.sync.in_flight;
         let queue = self.device.graphics.handle;
         let offscreen = scene.as_ref().is_some_and(|scene| scene.offscreen);
+        let upload = if scene.is_some() {
+            self.meshes.upload(
+                &self.instance.instance,
+                self.device.physical_device,
+                &self.device.device,
+            )?
+        } else {
+            None
+        };
 
         let targets = &mut self.frame;
         let recorded = self.commands.record(|device, command_buffer| {
+            if let Some(upload) = upload.as_ref() {
+                meshes::record(device, command_buffer, upload);
+            }
             record_material_visibility(device, command_buffer, &material_buffers);
             record_frame(
                 device,
@@ -609,6 +656,11 @@ impl Context {
             )
         });
         self.draw_batches = batches;
+        if recorded.is_ok()
+            && let Some(upload) = upload
+        {
+            self.meshes.finish(upload.staging);
+        }
         recorded?;
         // The overlay rebinds the scene view before sampling it. The previous image can go now.
         self.retired_viewports.clear();
@@ -792,9 +844,16 @@ fn record_geometry_visibility(
         return;
     }
     let mut buffers = Vec::with_capacity(meshes.len() * 2);
-    for mesh in meshes {
-        buffers.push(mesh.vertex);
-        buffers.push(mesh.index);
+    for mesh in meshes.iter().filter(|mesh| mesh.host) {
+        if !buffers.contains(&mesh.vertex) {
+            buffers.push(mesh.vertex);
+        }
+        if !buffers.contains(&mesh.index) {
+            buffers.push(mesh.index);
+        }
+    }
+    if buffers.is_empty() {
+        return;
     }
     let barriers: Vec<_> = buffers
         .iter()
@@ -1344,7 +1403,7 @@ fn draw_geometry(
             unsafe { device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline.pipeline) };
             bound_cutout = is_cutout;
         }
-        let mesh = meshes[batch.slot as usize];
+        let mesh = meshes[index];
         frame.material_index = batch.material_index;
         frame.instance_base = batch.begin;
         let tail = unsafe { std::slice::from_raw_parts((&frame.material_index as *const u32).cast::<u8>(), 8) };

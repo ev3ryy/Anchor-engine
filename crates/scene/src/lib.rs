@@ -4,6 +4,7 @@ mod column;
 mod components;
 mod entity;
 mod hierarchy;
+mod mesh;
 mod transform;
 
 pub(crate) use column::Column;
@@ -11,6 +12,7 @@ pub use components::{
     AssetId, Camera, Component, ComponentId, ComponentMask, ComponentMaskIter, Draw, Extract,
     ExtractedCamera, ExtractedLight, Light, MaterialRef, MeshRenderer, Model, Name, Primitive,
 };
+pub use mesh::{Aabb, MeshData, MeshVertex};
 pub use entity::{Entity, Error};
 pub use glam::{Mat4, Quat, Vec3};
 pub use transform::Transform;

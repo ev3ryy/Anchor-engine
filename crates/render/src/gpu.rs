@@ -53,6 +53,24 @@ impl GpuBuffer {
             true,
         )
     }
+
+    pub fn device_local(
+        instance: &Instance,
+        physical_device: vk::PhysicalDevice,
+        device: &Device,
+        size: vk::DeviceSize,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<Self, Error> {
+        Self::create(
+            instance,
+            physical_device,
+            device,
+            size,
+            usage,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            false,
+        )
+    }
 }
 
 pub struct GpuImage {

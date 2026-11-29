@@ -47,10 +47,12 @@ impl Primitive {
     }
 }
 
-/// What a mesh component draws. An imported asset can join this enum later.
+/// What a mesh component draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Model {
     Primitive(Primitive),
+    /// Imported triangle mesh. The id is the MSH1 asset.
+    Mesh(AssetId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

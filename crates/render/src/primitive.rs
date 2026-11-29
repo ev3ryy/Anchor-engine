@@ -36,13 +36,17 @@ pub fn build(primitive: Primitive) -> CpuMesh {
 
 #[cfg(test)]
 pub(crate) fn index_count(model: Model) -> u32 {
-    let Model::Primitive(primitive) = model;
-    build(primitive).indices.len() as u32
+    match model {
+        Model::Primitive(primitive) => build(primitive).indices.len() as u32,
+        Model::Mesh(_) => 0,
+    }
 }
 
 pub(crate) fn slot(model: Model) -> u32 {
-    let Model::Primitive(primitive) = model;
-    primitive.kind()
+    match model {
+        Model::Primitive(primitive) => primitive.kind(),
+        Model::Mesh(_) => 0,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -51,6 +55,9 @@ pub(crate) struct DrawMesh {
     pub index: vk::Buffer,
     pub vertex_address: u64,
     pub index_address: u64,
+    /// Host-visible primitives are published with a host write barrier.
+    /// Device-local imports are published by the copy that filled them.
+    pub host: bool,
 }
 
 struct Slot {
@@ -89,6 +96,7 @@ impl Cache {
             index: self.slots[index].indices.buffer,
             vertex_address: self.slots[index].vertices.device_address(device),
             index_address: self.slots[index].indices.device_address(device),
+            host: true,
         })
     }
 }

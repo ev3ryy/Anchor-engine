@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 
-use scene::{AssetId, Camera, Light, Primitive, Quat, Transform, Vec3};
+use scene::{AssetId, Camera, Light, Model, Quat, Transform, Vec3};
 
 use crate::document::{Document, Node, Override, TransformValue};
 use crate::{Assets, Error};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResolvedMesh {
-    pub primitive: Primitive,
+    pub model: Model,
     pub material: AssetId,
 }
 
@@ -38,17 +38,13 @@ pub fn resolve(
             parent: node.parent,
             name: node.name,
             transform: to_transform(node.id, &node.transform)?,
-            mesh: node
-                .mesh
-                .map(|mesh| {
-                    assets
-                        .material(&mesh.material)
-                        .map(|material| ResolvedMesh {
-                            primitive: mesh.primitive.to_primitive(),
-                            material,
-                        })
-                })
-                .transpose()?,
+            mesh: match &node.mesh {
+                None => None,
+                Some(mesh) => Some(ResolvedMesh {
+                    model: mesh_model(assets, mesh)?,
+                    material: assets.material(&mesh.material)?,
+                }),
+            },
             camera: node.camera.map(|camera| Camera {
                 fov_y: camera.fov_y,
                 near: camera.near,
@@ -85,6 +81,13 @@ struct Expanded {
     mesh: Option<crate::document::MeshValue>,
     camera: Option<crate::document::CameraValue>,
     light: Option<crate::document::LightValue>,
+}
+
+fn mesh_model(assets: &Assets, mesh: &crate::document::MeshValue) -> Result<Model, Error> {
+    if let Some(source) = &mesh.source {
+        return Ok(Model::Mesh(assets.material(source)?));
+    }
+    Ok(Model::Primitive(mesh.primitive.to_primitive()))
 }
 
 fn expand(
@@ -148,6 +151,7 @@ fn place(
             guid: source.guid.clone(),
             nodes: inner,
             materials: std::collections::BTreeMap::new(),
+            meshes: std::collections::BTreeMap::new(),
         };
         expand(&nested, assets, parent, stack, output)?;
         stack.pop();

@@ -73,9 +73,14 @@ fn emit(nodes: &[ResolvedNode]) -> Result<cooked::AlignedBytes, Error> {
         });
         locals.push(CookedTransform::from_transform(node.transform));
         if let Some(mesh) = node.mesh {
+            let scene::Model::Primitive(primitive) = mesh.model else {
+                return Err(Error::Mesh(
+                    "imported meshes are not in cooked scenes".into(),
+                ));
+            };
             meshes.push(CookedMesh {
                 entity: index as u32,
-                kind: mesh.primitive.kind(),
+                kind: primitive.kind(),
                 _pad: [0; 8],
                 material: mesh.material.0,
             });

@@ -118,6 +118,7 @@ impl App {
             name,
             version: workspace::VERSION,
             editor: workspace::DEFAULT_EDITOR.to_string(),
+            start_scene: String::new(),
         };
         self.persist_editor_settings();
         if let Err(err) = workspace::save(&path, &anchor) {
@@ -177,8 +178,9 @@ impl App {
                 note = Some(err);
             }
         }
+        let start_scene = anchor.start_scene.trim().to_string();
         self.workspace = Some(workspace::Session {
-            anchor_path,
+            anchor_path: anchor_path.clone(),
             editor_path,
             persist_editor,
         });
@@ -192,6 +194,10 @@ impl App {
             Some(err) => format!("Workspace {name} ({err})"),
             None => format!("Workspace {name} ({opened})"),
         };
+        if !start_scene.is_empty() {
+            let scene = workspace::start_scene_path(&anchor_path, &start_scene);
+            self.open_scene_at(scene);
+        }
     }
 
     fn persist_editor_settings(&mut self) {

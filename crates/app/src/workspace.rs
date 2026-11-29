@@ -11,6 +11,10 @@ pub struct Anchor {
     pub name: String,
     pub version: u32,
     pub editor: String,
+    /// Scene opened when the workspace is activated. Relative to the `.anchor` file
+    /// (or absolute). Empty means keep the current scene.
+    #[serde(default)]
+    pub start_scene: String,
 }
 
 #[derive(Clone, Debug)]
@@ -51,10 +55,10 @@ pub fn save(path: &Path, anchor: &Anchor) -> Result<(), String> {
     fs::write(path, text).map_err(|err| err.to_string())
 }
 
-/// Resolves `editor` against the directory that contains `anchor_file`.
-/// An absolute `editor` path is kept as written.
-pub fn editor_path(anchor_file: &Path, editor: &str) -> PathBuf {
-    let path = PathBuf::from(editor);
+/// Resolves a path stored in the anchor against the directory that contains
+/// `anchor_file`. An absolute path is kept as written.
+pub fn resolve_path(anchor_file: &Path, stored: &str) -> PathBuf {
+    let path = PathBuf::from(stored);
     if path.is_absolute() {
         path
     } else {
@@ -63,6 +67,16 @@ pub fn editor_path(anchor_file: &Path, editor: &str) -> PathBuf {
             .unwrap_or_else(|| Path::new("."))
             .join(path)
     }
+}
+
+/// Resolves `editor` against the directory that contains `anchor_file`.
+pub fn editor_path(anchor_file: &Path, editor: &str) -> PathBuf {
+    resolve_path(anchor_file, editor)
+}
+
+/// Resolves `start_scene` against the directory that contains `anchor_file`.
+pub fn start_scene_path(anchor_file: &Path, start_scene: &str) -> PathBuf {
+    resolve_path(anchor_file, start_scene)
 }
 
 pub fn ensure_anchor(path: PathBuf) -> PathBuf {
@@ -86,9 +100,17 @@ mod tests {
             name: "demo".to_string(),
             version: VERSION,
             editor: DEFAULT_EDITOR.to_string(),
+            start_scene: "scenes/main.ron".to_string(),
         };
         let text = format_anchor(&anchor).unwrap();
         assert_eq!(parse(&text).unwrap(), anchor);
+    }
+
+    #[test]
+    fn start_scene_defaults_when_missing() {
+        let text = "(name: \"demo\", version: 1, editor: \"editor.ron\")";
+        let anchor = parse(text).unwrap();
+        assert!(anchor.start_scene.is_empty());
     }
 
     #[test]
@@ -107,5 +129,14 @@ mod tests {
         let absolute = std::env::temp_dir().join("editor.ron");
         let stored = absolute.to_str().expect("temp path is utf-8");
         assert_eq!(editor_path(anchor, stored), absolute);
+    }
+
+    #[test]
+    fn start_scene_path_is_relative_to_the_anchor_file() {
+        let anchor = Path::new("C:/work/demo.anchor");
+        assert_eq!(
+            start_scene_path(anchor, "scenes/main.ron"),
+            PathBuf::from("C:/work/scenes/main.ron")
+        );
     }
 }

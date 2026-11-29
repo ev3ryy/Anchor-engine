@@ -1,3 +1,4 @@
+mod engine_settings;
 mod gizmo;
 mod history;
 mod panels;
@@ -6,6 +7,9 @@ mod scene_texture;
 mod selection;
 mod settings;
 
+pub use engine_settings::{
+    EngineSettings, EngineSettingsError, load_engine_settings, save_engine_settings,
+};
 pub use pick::MeshLookup;
 pub use settings::{EditorSettings, SettingsError, load_settings, save_settings};
 
@@ -116,6 +120,8 @@ pub struct Editor {
     pixels_per_point: f32,
     color_format: vk::Format,
     repaint: bool,
+    engine: EngineSettings,
+    engine_open: bool,
     device: render::ash::Device,
     pool: vk::CommandPool,
 }
@@ -189,6 +195,8 @@ impl Editor {
             pixels_per_point: window.scale_factor() as f32,
             color_format,
             repaint: false,
+            engine: EngineSettings::fallback(),
+            engine_open: false,
             device,
             pool,
         };
@@ -207,6 +215,18 @@ impl Editor {
             Some(layout) => EditorSettings::from_layout(layout),
             None => EditorSettings::fallback(),
         }
+    }
+
+    pub fn apply_engine_settings(&mut self, settings: EngineSettings) {
+        self.engine = settings;
+    }
+
+    pub fn export_engine_settings(&self) -> EngineSettings {
+        self.engine.clone()
+    }
+
+    pub fn render_settings(&self) -> &render::RenderSettings {
+        &self.engine.render
     }
 
     pub fn on_window_event(
@@ -229,6 +249,8 @@ impl Editor {
                 .collect(),
         );
         let mut gizmo = std::mem::take(&mut self.gizmo);
+        let mut engine = std::mem::replace(&mut self.engine, EngineSettings::fallback());
+        let mut engine_open = self.engine_open;
         let mut viewport_rect = None;
         let mut viewport_px = self.viewport_pixels().unwrap_or([0, 0]);
         let mut actions = Vec::new();
@@ -316,12 +338,20 @@ impl Editor {
                                 false,
                             );
                         }
+                        ui.separator();
+                        if ui.button("Engine Settings...").clicked() {
+                            engine_open = true;
+                            ui.close();
+                        }
                     });
                     if !view.status.is_empty() {
                         ui.label(view.status);
                     }
                 });
             });
+            if engine_open {
+                engine_settings::show_window(ui.ctx(), &mut engine_open, &mut engine);
+            }
             let mut panels = Panels {
                 viewport: &mut viewport_rect,
                 viewport_px: &mut viewport_px,
@@ -351,6 +381,8 @@ impl Editor {
         self.selection = selection;
         self.history = history;
         self.gizmo = gizmo;
+        self.engine = engine;
+        self.engine_open = engine_open;
         self.viewport_rect = viewport_rect;
         self.pixels_per_point = output.pixels_per_point;
         self.repaint = output

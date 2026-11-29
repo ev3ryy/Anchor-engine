@@ -2617,6 +2617,7 @@ dependencies = [
  "notify",
  "raw-window-handle",
  "scene",
+ "serde",
  "spirq",
 ]
 

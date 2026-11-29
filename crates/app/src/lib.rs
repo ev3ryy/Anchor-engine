@@ -118,9 +118,11 @@ impl App {
             name,
             version: workspace::VERSION,
             editor: workspace::DEFAULT_EDITOR.to_string(),
+            engine: workspace::DEFAULT_ENGINE.to_string(),
             start_scene: String::new(),
         };
         self.persist_editor_settings();
+        self.persist_engine_settings();
         if let Err(err) = workspace::save(&path, &anchor) {
             eprintln!("failed to create workspace: {err}");
             self.file_status = format!("Workspace failed: {err}");
@@ -138,6 +140,7 @@ impl App {
 
     fn open_workspace_at(&mut self, path: PathBuf) {
         self.persist_editor_settings();
+        self.persist_engine_settings();
         match workspace::load(&path) {
             Ok(anchor) => self.activate_workspace(path, anchor),
             Err(err) => {
@@ -149,8 +152,10 @@ impl App {
 
     fn activate_workspace(&mut self, anchor_path: PathBuf, anchor: workspace::Anchor) {
         let editor_path = workspace::editor_path(&anchor_path, &anchor.editor);
+        let engine_path = workspace::engine_path(&anchor_path, &anchor.engine);
         let name = anchor.name;
         let mut persist_editor = true;
+        let mut persist_engine = true;
         let mut note = None;
         match editor::load_settings(&editor_path) {
             Ok(settings) => {
@@ -178,11 +183,43 @@ impl App {
                 note = Some(err);
             }
         }
+        match editor::load_engine_settings(&engine_path) {
+            Ok(settings) => {
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.apply_engine_settings(settings);
+                }
+            }
+            Err(editor::EngineSettingsError::Missing) => {
+                let Some(settings) = self
+                    .editor
+                    .as_ref()
+                    .map(|editor| editor.export_engine_settings())
+                else {
+                    self.file_status = "Workspace failed: editor is not ready".to_string();
+                    return;
+                };
+                if let Err(err) = editor::save_engine_settings(&engine_path, &settings) {
+                    eprintln!("failed to create engine settings: {err}");
+                    note = Some(err);
+                }
+            }
+            Err(editor::EngineSettingsError::Invalid(err)) => {
+                eprintln!("failed to read engine settings: {err}");
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.apply_engine_settings(editor::EngineSettings::fallback());
+                }
+                persist_engine = false;
+                note = Some(err);
+            }
+        }
+        self.sync_engine_settings();
         let start_scene = anchor.start_scene.trim().to_string();
         self.workspace = Some(workspace::Session {
             anchor_path: anchor_path.clone(),
             editor_path,
+            engine_path,
             persist_editor,
+            persist_engine,
         });
         let opened = self
             .workspace
@@ -190,7 +227,7 @@ impl App {
             .map(|session| session.anchor_path.display().to_string())
             .unwrap_or_default();
         self.file_status = match note {
-            Some(err) if persist_editor => format!("Workspace failed: {err}"),
+            Some(err) if persist_editor && persist_engine => format!("Workspace failed: {err}"),
             Some(err) => format!("Workspace {name} ({err})"),
             None => format!("Workspace {name} ({opened})"),
         };
@@ -214,6 +251,35 @@ impl App {
         let settings = editor.export_settings();
         if let Err(err) = editor::save_settings(&path, &settings) {
             eprintln!("failed to save editor settings: {err}");
+        }
+    }
+
+    fn persist_engine_settings(&mut self) {
+        let Some(session) = self.workspace.as_ref() else {
+            return;
+        };
+        if !session.persist_engine {
+            return;
+        }
+        let path = session.engine_path.clone();
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        let settings = editor.export_engine_settings();
+        if let Err(err) = editor::save_engine_settings(&path, &settings) {
+            eprintln!("failed to save engine settings: {err}");
+        }
+    }
+
+    fn sync_engine_settings(&mut self) {
+        let Some(settings) = self.editor.as_ref().map(|editor| editor.render_settings().clone())
+        else {
+            return;
+        };
+        if let Some(render) = self.render.as_mut()
+            && let Err(err) = render.set_settings(settings)
+        {
+            eprintln!("failed to apply engine settings: {err}");
         }
     }
 
@@ -517,6 +583,7 @@ impl ApplicationHandler for App {
                     self.apply_actions(actions);
                     self.request_redraw();
                 }
+                self.sync_engine_settings();
                 self.scene.update();
                 self.sync_materials();
                 self.sync_meshes();
@@ -712,6 +779,7 @@ impl ApplicationHandler for App {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.persist_editor_settings();
+        self.persist_engine_settings();
     }
 }
 

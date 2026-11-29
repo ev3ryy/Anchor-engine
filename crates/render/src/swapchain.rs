@@ -38,6 +38,7 @@ pub fn create(
     surface: vk::SurfaceKHR,
     width: u32,
     height: u32,
+    vsync: bool,
     old_swapchain: vk::SwapchainKHR,
 ) -> Result<SwapchainBundle, Error> {
     let capabilities = unsafe {
@@ -50,7 +51,7 @@ pub fn create(
     };
 
     let (format, color_space) = choose_format(&formats).ok_or(Error::NoSurfaceFormat)?;
-    let present_mode = choose_present_mode(&present_modes);
+    let present_mode = choose_present_mode(&present_modes, vsync);
     let extent = choose_extent(&capabilities, width, height);
     let composite_alpha = choose_composite_alpha(capabilities.supported_composite_alpha);
 
@@ -169,9 +170,14 @@ fn choose_format(formats: &[vk::SurfaceFormatKHR]) -> Option<(vk::Format, vk::Co
         .map(|format| (format.format, format.color_space))
 }
 
-fn choose_present_mode(modes: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
+fn choose_present_mode(modes: &[vk::PresentModeKHR], vsync: bool) -> vk::PresentModeKHR {
+    if vsync {
+        return vk::PresentModeKHR::FIFO;
+    }
     if modes.contains(&vk::PresentModeKHR::MAILBOX) {
         vk::PresentModeKHR::MAILBOX
+    } else if modes.contains(&vk::PresentModeKHR::IMMEDIATE) {
+        vk::PresentModeKHR::IMMEDIATE
     } else {
         vk::PresentModeKHR::FIFO
     }

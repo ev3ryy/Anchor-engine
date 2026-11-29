@@ -131,7 +131,12 @@ impl TabViewer for Panels<'_> {
             }
             Tab::Stats => {
                 let position = self.camera.position();
-                ui.label(format!("frame     {:>7.2} ms", self.dt * 1000.0));
+                let fps = if self.dt > 0.0 { 1.0 / self.dt } else { 0.0 };
+                ui.label(format!(
+                    "frame     {:>7.2} ms  {:>6.1} fps",
+                    self.dt * 1000.0,
+                    fps
+                ));
                 ui.label(format!(
                     "position  {:>7.2} {:>7.2} {:>7.2}",
                     position.x, position.y, position.z

@@ -1,0 +1,231 @@
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use render::{RenderSettings, TonemapMode};
+use serde::{Deserialize, Serialize};
+
+pub const VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EngineSettings {
+    version: u32,
+    pub render: RenderSettings,
+}
+
+#[derive(Debug)]
+pub enum EngineSettingsError {
+    Missing,
+    Invalid(String),
+}
+
+impl std::fmt::Display for EngineSettingsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => write!(f, "engine settings are missing"),
+            Self::Invalid(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for EngineSettingsError {}
+
+impl EngineSettings {
+    pub fn fallback() -> Self {
+        Self {
+            version: VERSION,
+            render: RenderSettings::default(),
+        }
+    }
+}
+
+pub fn load_engine_settings(path: &Path) -> Result<EngineSettings, EngineSettingsError> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(EngineSettingsError::Missing);
+        }
+        Err(err) => return Err(EngineSettingsError::Invalid(err.to_string())),
+    };
+    parse(&text)
+}
+
+pub fn save_engine_settings(path: &Path, settings: &EngineSettings) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    let text = format_settings(settings)?;
+    fs::write(path, text).map_err(|err| err.to_string())
+}
+
+fn parse(text: &str) -> Result<EngineSettings, EngineSettingsError> {
+    let settings: EngineSettings =
+        ron::from_str(text).map_err(|err| EngineSettingsError::Invalid(err.to_string()))?;
+    if settings.version != VERSION {
+        return Err(EngineSettingsError::Invalid(format!(
+            "unsupported engine settings version {}",
+            settings.version
+        )));
+    }
+    Ok(settings)
+}
+
+fn format_settings(settings: &EngineSettings) -> Result<String, String> {
+    ron::ser::to_string_pretty(settings, ron::ser::PrettyConfig::default())
+        .map_err(|err| err.to_string())
+}
+
+pub(crate) fn show_window(ctx: &egui::Context, open: &mut bool, settings: &mut EngineSettings) {
+    egui::Window::new("Engine Settings")
+        .open(open)
+        .default_width(420.0)
+        .default_height(520.0)
+        .resizable(true)
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.heading("Render");
+                ui.separator();
+                render_section(ui, &mut settings.render);
+            });
+        });
+}
+
+fn render_section(ui: &mut egui::Ui, settings: &mut RenderSettings) {
+    ui.label("Present");
+    ui.checkbox(&mut settings.vsync, "VSync");
+
+    ui.add_space(8.0);
+    ui.label("Tone mapping");
+    egui::ComboBox::from_id_salt("engine-tonemap")
+        .selected_text(settings.tonemap.label())
+        .show_ui(ui, |ui| {
+            for mode in [TonemapMode::None, TonemapMode::Aces, TonemapMode::Reinhard] {
+                ui.selectable_value(&mut settings.tonemap, mode, mode.label());
+            }
+        });
+    ui.add(
+        egui::DragValue::new(&mut settings.exposure)
+            .speed(0.01)
+            .range(0.0..=16.0)
+            .prefix("Exposure: "),
+    );
+    ui.add(
+        egui::DragValue::new(&mut settings.contrast)
+            .speed(0.01)
+            .range(0.0..=4.0)
+            .prefix("Contrast: "),
+    );
+    ui.add(
+        egui::DragValue::new(&mut settings.saturation)
+            .speed(0.01)
+            .range(0.0..=4.0)
+            .prefix("Saturation: "),
+    );
+    ui.checkbox(&mut settings.gamma_correct, "Gamma correct (1/2.2)");
+
+    ui.add_space(8.0);
+    ui.label("Bloom");
+    ui.checkbox(&mut settings.bloom_enabled, "Enabled");
+    ui.add_enabled_ui(settings.bloom_enabled, |ui| {
+        ui.add(
+            egui::DragValue::new(&mut settings.bloom_intensity)
+                .speed(0.001)
+                .range(0.0..=2.0)
+                .prefix("Intensity: "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut settings.bloom_threshold)
+                .speed(0.01)
+                .range(0.0..=10.0)
+                .prefix("Threshold: "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut settings.bloom_knee)
+                .speed(0.01)
+                .range(0.0..=1.0)
+                .prefix("Knee: "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut settings.bloom_radius)
+                .speed(0.01)
+                .range(0.0..=4.0)
+                .prefix("Radius: "),
+        );
+    });
+
+    ui.add_space(8.0);
+    ui.label("Vignette");
+    ui.checkbox(&mut settings.vignette_enabled, "Enabled");
+    ui.add_enabled_ui(settings.vignette_enabled, |ui| {
+        ui.add(
+            egui::DragValue::new(&mut settings.vignette_intensity)
+                .speed(0.01)
+                .range(0.0..=1.0)
+                .prefix("Intensity: "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut settings.vignette_radius)
+                .speed(0.01)
+                .range(0.0..=1.5)
+                .prefix("Radius: "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut settings.vignette_smoothness)
+                .speed(0.01)
+                .range(0.01..=1.0)
+                .prefix("Smoothness: "),
+        );
+    });
+
+    ui.add_space(8.0);
+    ui.label("Film grain");
+    ui.checkbox(&mut settings.grain_enabled, "Enabled");
+    ui.add_enabled_ui(settings.grain_enabled, |ui| {
+        ui.add(
+            egui::DragValue::new(&mut settings.grain_intensity)
+                .speed(0.001)
+                .range(0.0..=0.5)
+                .prefix("Intensity: "),
+        );
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_and_rejects_other_version() {
+        let dir =
+            std::env::temp_dir().join(format!("engine-engine-settings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("engine.ron");
+
+        assert!(matches!(
+            load_engine_settings(&path),
+            Err(EngineSettingsError::Missing)
+        ));
+
+        let settings = EngineSettings::fallback();
+        save_engine_settings(&path, &settings).unwrap();
+        let loaded = load_engine_settings(&path).unwrap();
+        assert_eq!(
+            format_settings(&loaded).unwrap(),
+            format_settings(&settings).unwrap()
+        );
+
+        let text = format_settings(&settings).unwrap();
+        let replaced = text.replacen("version: 1", "version: 9", 1);
+        assert_ne!(text, replaced);
+        fs::write(&path, replaced).unwrap();
+        match load_engine_settings(&path) {
+            Err(EngineSettingsError::Invalid(message)) => assert!(message.contains("version 9")),
+            other => panic!("expected invalid settings, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

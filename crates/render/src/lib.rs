@@ -13,6 +13,7 @@ mod meshes;
 mod pipeline;
 pub mod primitive;
 mod queue;
+mod settings;
 mod shader;
 mod surface;
 mod swapchain;
@@ -23,6 +24,7 @@ mod viewport;
 
 pub use camera::Camera;
 pub use material::{MaterialDesc, MaterialId, mip_bias_quarters, with_mip_bias};
+pub use settings::{RenderSettings, TonemapMode};
 pub use texture::{
     ImageLevel, PlannedCopy, SamplerId, TextureClass, TextureFormat, TextureId, level_extent,
     mip_count, plan_copies,
@@ -191,6 +193,8 @@ pub struct Context {
     meshes: meshes::MeshCache,
     draw_order: Vec<usize>,
     draw_batches: Vec<instances::Batch>,
+    settings: RenderSettings,
+    grain_time: f32,
     device: device::DeviceBundle,
     surface: surface::SurfaceBundle,
     instance: instance::InstanceBundle,
@@ -214,6 +218,7 @@ impl Context {
         let surface = surface::create(&instance.entry, &instance.instance, window)?;
         let device = device::create(&instance.instance, &surface.loader, surface.surface)?;
         let commands = commands::create(&device.device, device.graphics.family)?;
+        let settings = RenderSettings::default();
         let swapchain = swapchain::create(
             &instance.instance,
             &device.device,
@@ -222,6 +227,7 @@ impl Context {
             surface.surface,
             width,
             height,
+            settings.vsync,
             vk::SwapchainKHR::null(),
         )?;
         let sync = sync::create(&device.device)?;
@@ -289,10 +295,26 @@ impl Context {
             meshes: meshes::MeshCache::new(),
             draw_order: Vec::new(),
             draw_batches: Vec::new(),
+            settings,
+            grain_time: 0.0,
             device,
             surface,
             instance,
         })
+    }
+
+    pub fn set_settings(&mut self, settings: RenderSettings) -> Result<(), Error> {
+        let vsync_changed = self.settings.vsync != settings.vsync;
+        self.settings = settings;
+        if vsync_changed {
+            let extent = self.swapchain.extent;
+            self.resize(extent.width, extent.height)?;
+        }
+        Ok(())
+    }
+
+    pub fn settings(&self) -> &RenderSettings {
+        &self.settings
     }
 
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), Error> {
@@ -311,6 +333,7 @@ impl Context {
             self.surface.surface,
             width,
             height,
+            self.settings.vsync,
             self.swapchain.swapchain,
         )?;
         if self.shaders.color_format() != replacement.format {
@@ -629,6 +652,11 @@ impl Context {
             None
         };
 
+        let settings = self.settings.clone();
+        if settings.grain_enabled {
+            self.grain_time += 1.0 / 60.0;
+        }
+        let grain_time = self.grain_time;
         let targets = &mut self.frame;
         let recorded = self.commands.record(|device, command_buffer| {
             if let Some(upload) = upload.as_ref() {
@@ -652,6 +680,8 @@ impl Context {
                 &cutout,
                 &meshes,
                 &mut push,
+                &settings,
+                grain_time,
                 overlay,
             )
         });
@@ -923,6 +953,8 @@ fn record_frame(
     cutout: &[bool],
     meshes: &[primitive::DrawMesh],
     frame: &mut material::FramePush,
+    settings: &RenderSettings,
+    grain_time: f32,
     overlay: impl FnOnce(Overlay<'_>) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let color_range = color_range();
@@ -946,6 +978,8 @@ fn record_frame(
             cutout,
             meshes,
             frame,
+            settings,
+            grain_time,
         )?;
         if scene.offscreen {
             let to_sample = image_barrier(
@@ -1029,6 +1063,8 @@ fn record_passes(
     cutout: &[bool],
     meshes: &[primitive::DrawMesh],
     frame: &mut material::FramePush,
+    settings: &RenderSettings,
+    grain_time: f32,
 ) -> Result<(), Error> {
     record_geometry_visibility(device, command_buffer, meshes);
     let mut host = Vec::new();
@@ -1038,7 +1074,7 @@ fn record_passes(
     record_shadows(device, command_buffer, targets, prepared, drawn, descriptor_set, batches, cutout, meshes, frame);
     record_visibility(device, command_buffer, scene.extent, depth, targets, drawn, descriptor_set, batches, cutout, meshes, frame);
     record_shade(device, command_buffer, scene.extent, targets, drawn, descriptor_set);
-    record_bloom(device, command_buffer, scene, targets, drawn)?;
+    record_bloom(device, command_buffer, scene, targets, drawn, settings, grain_time)?;
     Ok(())
 }
 
@@ -1265,6 +1301,8 @@ fn record_bloom(
     scene: ScenePass,
     targets: &mut frame::FrameTargets,
     drawn: FrameShaders,
+    settings: &RenderSettings,
+    grain_time: f32,
 ) -> Result<(), Error> {
     let mips = targets.bloom_views().len();
     for index in 0..mips {
@@ -1273,7 +1311,7 @@ fn record_bloom(
         let layout = targets.bloom_layout(index);
         transition_mip(device, command_buffer, targets.bloom_image(), index as u32, layout, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
         targets.set_bloom_layout(index, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-        let mut push = bloom_push(source_extent, index == 0);
+        let mut push = bloom_push(source_extent, index == 0, settings, grain_time);
         draw_fullscreen(device, command_buffer, drawn.bloom_down, targets.down_set(index), dest, &mut push, targets.bloom_views()[index], vk::AttachmentLoadOp::DONT_CARE)?;
         transition_mip(device, command_buffer, targets.bloom_image(), index as u32, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         targets.set_bloom_layout(index, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
@@ -1284,16 +1322,13 @@ fn record_bloom(
             let dest = targets.bloom_extent(index);
             transition_mip(device, command_buffer, targets.bloom_image(), index as u32, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
             targets.set_bloom_layout(index, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-            let mut push = bloom_push(source, false);
+            let mut push = bloom_push(source, false, settings, grain_time);
             draw_fullscreen(device, command_buffer, drawn.bloom_up, targets.up_set(index), dest, &mut push, targets.bloom_views()[index], vk::AttachmentLoadOp::LOAD)?;
             transition_mip(device, command_buffer, targets.bloom_image(), index as u32, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
             targets.set_bloom_layout(index, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         }
     }
-    let mut push = bloom_push(scene.extent, false);
-    push.exposure = 1.0;
-    push.bloom_intensity = 0.04;
-    push.tonemap_mode = 1;
+    let mut push = bloom_push(scene.extent, false, settings, grain_time);
     let (src_stage, src_access) = color_source(scene.layout);
     let to_color = image_barrier(scene.image, color_range(), src_stage, src_access, vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE, scene.layout, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
     cmd_barriers(device, command_buffer, &[to_color]);
@@ -1301,24 +1336,29 @@ fn record_bloom(
     Ok(())
 }
 
-fn bloom_push(extent: vk::Extent2D, first: bool) -> frame::BloomPush {
+fn bloom_push(
+    extent: vk::Extent2D,
+    first: bool,
+    settings: &RenderSettings,
+    grain_time: f32,
+) -> frame::BloomPush {
     frame::BloomPush {
         texel: [1.0 / extent.width.max(1) as f32, 1.0 / extent.height.max(1) as f32],
-        threshold: 1.0,
-        knee: 0.5,
+        threshold: settings.bloom_threshold,
+        knee: settings.bloom_knee,
         first: u32::from(first),
-        radius: 1.0,
-        exposure: 1.0,
-        contrast: 1.0,
-        saturation: 1.0,
-        bloom_intensity: 0.04,
-        vignette_intensity: 0.0,
-        vignette_radius: 0.8,
-        vignette_smoothness: 0.4,
-        grain_intensity: 0.0,
-        grain_time: 0.0,
-        tonemap_mode: 1,
-        flags: 0,
+        radius: settings.bloom_radius,
+        exposure: settings.exposure,
+        contrast: settings.contrast,
+        saturation: settings.saturation,
+        bloom_intensity: settings.effective_bloom_intensity(),
+        vignette_intensity: settings.vignette_intensity,
+        vignette_radius: settings.vignette_radius,
+        vignette_smoothness: settings.vignette_smoothness,
+        grain_intensity: settings.grain_intensity,
+        grain_time,
+        tonemap_mode: settings.tonemap.as_u32(),
+        flags: settings.flags(),
     }
 }
 

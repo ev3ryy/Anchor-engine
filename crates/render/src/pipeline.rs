@@ -46,9 +46,7 @@ pub const MESH_VERTEX: VertexLayout = VertexLayout {
 
 pub fn mesh_vertex_layout(name: &str) -> Option<VertexLayout> {
     match name {
-        "visibility" | "visibility_cutout" | "shadow" | "shadow_cutout" => {
-            Some(MESH_VERTEX)
-        }
+        "visibility" | "visibility_cutout" | "shadow" | "shadow_cutout" => Some(MESH_VERTEX),
         _ => None,
     }
 }
@@ -79,7 +77,11 @@ pub fn create_modules(
 
 pub fn create_compute_module(device: &Device, code: &[u32]) -> Result<vk::ShaderModule, Error> {
     let info = vk::ShaderModuleCreateInfo::default().code(code);
-    unsafe { device.create_shader_module(&info, None).map_err(Error::from) }
+    unsafe {
+        device
+            .create_shader_module(&info, None)
+            .map_err(Error::from)
+    }
 }
 
 fn vertex_input(
@@ -222,7 +224,8 @@ pub fn create_graphics(
     } else {
         vec![color_attachment]
     };
-    let color_blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&color_attachments);
+    let color_blend =
+        vk::PipelineColorBlendStateCreateInfo::default().attachments(&color_attachments);
     let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
     let dynamic_state =
         vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);

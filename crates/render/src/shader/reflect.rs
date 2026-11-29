@@ -359,7 +359,8 @@ mod tests {
             &compute_path,
         )
         .expect("shade slangc");
-        let compute = words::spirv_words(&fs::read(&compute_path).expect("read shade")).expect("shade words");
+        let compute =
+            words::spirv_words(&fs::read(&compute_path).expect("read shade")).expect("shade words");
         let interface = reflect_compute(
             &compute,
             "shadeMain",

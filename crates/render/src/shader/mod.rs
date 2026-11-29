@@ -291,7 +291,12 @@ impl ShaderSet {
         }
     }
 
-    fn install_compute(&mut self, name: String, entry: String, code: Vec<u32>) -> Result<(), Error> {
+    fn install_compute(
+        &mut self,
+        name: String,
+        entry: String,
+        code: Vec<u32>,
+    ) -> Result<(), Error> {
         let interface = reflect::reflect_compute(&code, &entry, &self.limits)
             .map_err(Error::ShaderInterface)?;
         reflect::validate_bindless(&interface).map_err(Error::ShaderInterface)?;

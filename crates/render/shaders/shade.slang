@@ -76,9 +76,10 @@ float sample_cascade(float3 world_pos, float3 normal, float3 light_dir, uint cas
     }
     float3 projected = light_space.xyz / light_space.w;
     projected.xy = projected.xy * 0.5 + 0.5;
-    if (any(projected < 0.0) || any(projected > 1.0)) {
-        return 1.0;
+    if (projected.x < 0.0 || projected.y < 0.0 || projected.x > 1.0 || projected.y > 1.0) {
+        return -1.0;
     }
+    float depth = clamp(projected.z, 0.0, 1.0);
     float shadow = 0.0;
     [unroll]
     for (int y = -1; y <= 1; y++) {
@@ -87,7 +88,7 @@ float sample_cascade(float3 world_pos, float3 normal, float3 light_dir, uint cas
             shadow += csm_maps.SampleCmpLevelZero(
                 shadow_sampler,
                 float3(projected.xy + float2(x, y) / 2048.0, cascade),
-                projected.z
+                depth
             );
         }
     }
@@ -108,14 +109,28 @@ float cascaded_shadow(float3 world_pos, float view_z, float3 normal, float3 ligh
         }
     }
     float shadow = sample_cascade(world_pos, normal, light_dir, cascade);
+    if (shadow < 0.0) {
+        shadow = 1.0;
+        [unroll]
+        for (uint next = cascade + 1; next < 4; next++) {
+            float sample = sample_cascade(world_pos, normal, light_dir, next);
+            if (sample >= 0.0) {
+                return sample;
+            }
+        }
+        return shadow;
+    }
     if (cascade < 3) {
         float cascade_far = data.splits[cascade];
-        float cascade_near = cascade > 0 ? data.splits[cascade - 1] : 0.0;
+        float cascade_near = cascade > 0 ? data.splits[cascade - 1] : data.z_near;
         float blend_width = (cascade_far - cascade_near) * 0.15;
         float blend_start = cascade_far - blend_width;
         if (view_z > blend_start) {
-            float blend = smoothstep(blend_start, cascade_far, view_z);
-            shadow = lerp(shadow, sample_cascade(world_pos, normal, light_dir, cascade + 1), blend);
+            float next = sample_cascade(world_pos, normal, light_dir, cascade + 1);
+            if (next >= 0.0) {
+                float blend = smoothstep(blend_start, cascade_far, view_z);
+                shadow = lerp(shadow, next, blend);
+            }
         }
     }
     return shadow;

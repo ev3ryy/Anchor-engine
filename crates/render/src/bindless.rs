@@ -4,8 +4,8 @@ use crate::Error;
 use crate::gpu::GpuBuffer;
 use crate::instances;
 use crate::material::{
-    GpuLight, HEADER_STRIDE, LIGHT_CAPACITY, LIGHT_STRIDE, MATERIAL_CAPACITY,
-    MaterialDesc, MaterialId, MaterialStore, PARAM_STRIDE,
+    GpuLight, HEADER_STRIDE, LIGHT_CAPACITY, LIGHT_STRIDE, MATERIAL_CAPACITY, MaterialDesc,
+    MaterialId, MaterialStore, PARAM_STRIDE,
 };
 use crate::shader::layout::{FRAME_PUSH_BYTES, frame_push_stages};
 use crate::texture::{SamplerId, TextureId, TextureStore};

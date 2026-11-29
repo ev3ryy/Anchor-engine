@@ -3,9 +3,9 @@ use std::collections::HashMap;
 use ash::vk;
 use scene::{AssetId, MeshData};
 
+use crate::Error;
 use crate::gpu::GpuBuffer;
 use crate::primitive::DrawMesh;
-use crate::Error;
 
 struct Live {
     vertices: GpuBuffer,
@@ -246,8 +246,8 @@ pub(crate) fn record(device: &ash::Device, command_buffer: vk::CommandBuffer, up
         .buffer(upload.staging.buffer)
         .offset(0)
         .size(vk::WHOLE_SIZE);
-    let ready =
-        vk::DependencyInfo::default().buffer_memory_barriers(std::slice::from_ref(&staging_barrier));
+    let ready = vk::DependencyInfo::default()
+        .buffer_memory_barriers(std::slice::from_ref(&staging_barrier));
     unsafe { device.cmd_pipeline_barrier2(command_buffer, &ready) };
     for (destination, region) in &upload.copies {
         unsafe {

@@ -435,7 +435,10 @@ impl TextureStore {
         Ok(id.index)
     }
 
-    pub fn flush(&mut self, mut write_sampled: impl FnMut(u32, vk::ImageView) -> Result<(), Error>) {
+    pub fn flush(
+        &mut self,
+        mut write_sampled: impl FnMut(u32, vk::ImageView) -> Result<(), Error>,
+    ) {
         let freed = std::mem::take(&mut self.freed);
         let mut retry_free = Vec::new();
         for item in freed {
@@ -454,7 +457,11 @@ impl TextureStore {
             if !slot.live {
                 continue;
             }
-            if let Some(view) = slot.pending.as_ref().map(|image| image.view).or(slot.pending_view)
+            if let Some(view) = slot
+                .pending
+                .as_ref()
+                .map(|image| image.view)
+                .or(slot.pending_view)
             {
                 updates.push((index as u32, view));
             }
@@ -516,7 +523,10 @@ impl TextureStore {
             let expected = level_byte_count(source.format, level.width, level.height);
             if level.bytes != expected
                 || level.offset % align != 0
-                || level.offset.checked_add(level.bytes).is_none_or(|end| end > source.bytes.len())
+                || level
+                    .offset
+                    .checked_add(level.bytes)
+                    .is_none_or(|end| end > source.bytes.len())
             {
                 return Err(Error::InvalidImage);
             }
@@ -564,9 +574,7 @@ impl TextureStore {
 
     fn stage_bytes(&mut self, bytes: &[u8], align: usize) -> Result<vk::DeviceSize, Error> {
         let start = align_up(self.staging_used, align);
-        let end = start
-            .checked_add(bytes.len())
-            .ok_or(Error::InvalidImage)?;
+        let end = start.checked_add(bytes.len()).ok_or(Error::InvalidImage)?;
         self.ensure_staging(end)?;
         let staging = self.staging.as_ref().expect("staging buffer");
         unsafe {
@@ -640,7 +648,9 @@ mod tests {
         assert_eq!(bytes(&bc7), vec![64, 16, 16, 16]);
         assert_eq!(bytes(&bc5), bytes(&bc7));
         assert_eq!(
-            bc7.iter().map(|copy| copy.buffer_offset).collect::<Vec<_>>(),
+            bc7.iter()
+                .map(|copy| copy.buffer_offset)
+                .collect::<Vec<_>>(),
             vec![0, 64, 80, 96]
         );
         assert!(bc7.iter().all(|copy| copy.buffer_offset % 16 == 0));

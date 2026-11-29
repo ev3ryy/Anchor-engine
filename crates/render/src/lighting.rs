@@ -13,6 +13,10 @@ pub const CSM_SIZE: f32 = 2048.0;
 pub const SPOT_SIZE: f32 = 1024.0;
 pub const POINT_SIZE: f32 = 256.0;
 const POINT_NEAR: f32 = 0.05;
+/// Must match the blend width in `cascaded_shadow`.
+const CASCADE_BLEND: f32 = 0.15;
+/// Extra light-space depth in front of the camera slice, so casters between the light and the view stay in the map.
+const CASTER_PAD: f32 = 64.0;
 
 #[derive(Clone, Copy)]
 pub struct PreparedLights {
@@ -144,7 +148,14 @@ fn fit_cascades(camera: &Camera, aspect: f32, direction: Vec3) -> CascadeFit {
         let split = log_split * 0.5 + uniform_split * 0.5;
         splits[index] = split;
         let split_near = if index == 0 { near } else { splits[index - 1] };
-        let corners = frustum_corners(camera, aspect, split_near, split);
+        let previous_near = if index < 2 { near } else { splits[index - 2] };
+        let overlap = if index == 0 {
+            0.0
+        } else {
+            (split_near - previous_near) * CASCADE_BLEND
+        };
+        let fit_near = (split_near - overlap).max(near);
+        let corners = frustum_corners(camera, aspect, fit_near, split);
         let (matrix, texel) = ortho_fit(direction, &corners);
         matrices[index] = matrix;
         texel_sizes[index] = texel;
@@ -157,7 +168,8 @@ fn fit_cascades(camera: &Camera, aspect: f32, direction: Vec3) -> CascadeFit {
 }
 
 fn frustum_corners(camera: &Camera, aspect: f32, near: f32, far: f32) -> [Vec3; 8] {
-    let inverse = (Mat4::perspective_rh(camera.fov_y(), aspect, near, far) * camera.view()).inverse();
+    let inverse =
+        (Mat4::perspective_rh(camera.fov_y(), aspect, near, far) * camera.view()).inverse();
     let mut corners = [Vec3::ZERO; 8];
     let mut cursor = 0;
     for z in [0.0_f32, 1.0] {
@@ -178,8 +190,7 @@ fn ortho_fit(direction: Vec3, corners: &[Vec3; 8]) -> (Mat4, f32) {
     } else {
         Vec3::Y
     };
-    let center = corners.iter().copied().sum::<Vec3>() / 8.0;
-    let view = Mat4::look_to_rh(center, direction, up);
+    let view = Mat4::look_to_rh(Vec3::ZERO, direction, up);
     let mut minimum = Vec3::splat(f32::MAX);
     let mut maximum = Vec3::splat(f32::MIN);
     for corner in corners {
@@ -187,17 +198,47 @@ fn ortho_fit(direction: Vec3, corners: &[Vec3; 8]) -> (Mat4, f32) {
         minimum = minimum.min(light);
         maximum = maximum.max(light);
     }
-    let z_pad = (maximum.z - minimum.z).max(1.0);
-    let matrix = vulkan_y(Mat4::orthographic_rh(
-        minimum.x,
-        maximum.x,
-        minimum.y,
-        maximum.y,
-        minimum.z - z_pad,
-        maximum.z + z_pad,
-    )) * view;
-    let texel = (maximum.x - minimum.x).abs().max(1.0e-4) / CSM_SIZE;
-    (matrix, texel)
+    // +Z points back toward the light. Keep casters in front of the slice inside the map.
+    maximum.z += CASTER_PAD;
+    minimum.z -= 4.0;
+
+    let texel_x = (maximum.x - minimum.x).max(1.0e-4) / CSM_SIZE;
+    let texel_y = (maximum.y - minimum.y).max(1.0e-4) / CSM_SIZE;
+    let shift_x = snap_center(minimum.x, maximum.x, texel_x);
+    let shift_y = snap_center(minimum.y, maximum.y, texel_y);
+    minimum.x += shift_x - texel_x * 3.0;
+    maximum.x += shift_x + texel_x * 3.0;
+    minimum.y += shift_y - texel_y * 3.0;
+    maximum.y += shift_y + texel_y * 3.0;
+
+    let texel = (maximum.x - minimum.x)
+        .max(maximum.y - minimum.y)
+        .max(1.0e-4)
+        / CSM_SIZE;
+    (light_ortho(minimum, maximum) * view, texel)
+}
+
+fn snap_center(min: f32, max: f32, texel: f32) -> f32 {
+    let mid = (min + max) * 0.5;
+    (mid / texel).floor() * texel - mid
+}
+
+/// Light-view AABB to Vulkan NDC. `max.z` (toward the light) becomes depth 0.
+fn light_ortho(min: Vec3, max: Vec3) -> Mat4 {
+    let sx = 2.0 / (max.x - min.x);
+    let sy = 2.0 / (max.y - min.y);
+    let sz = 1.0 / (min.z - max.z);
+    Mat4::from_cols(
+        Vec4::new(sx, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, -sy, 0.0, 0.0),
+        Vec4::new(0.0, 0.0, sz, 0.0),
+        Vec4::new(
+            -sx * (min.x + max.x) * 0.5,
+            -1.0 + sy * max.y,
+            -sz * max.z,
+            1.0,
+        ),
+    )
 }
 
 fn spot_matrix(light: &ExtractedLight) -> Mat4 {
@@ -235,14 +276,17 @@ fn point_matrices(position: Vec3, far: f32) -> [Mat4; 6] {
 }
 
 fn vulkan_y(mut projection: Mat4) -> Mat4 {
-    projection.y_axis.y *= -1.0;
+    // Flip the whole clip-Y row. Scale alone shifts an off-center window off the map.
+    projection.y_axis.y = -projection.y_axis.y;
+    projection.w_axis.y = -projection.w_axis.y;
     projection
 }
 
 #[cfg(test)]
 mod tests {
-    use super::point_matrices;
-    use glam::{Mat4, Vec3};
+    use super::{fit_cascades, frustum_corners, point_matrices};
+    use crate::camera::Camera;
+    use glam::{Mat4, Vec3, Vec4};
 
     #[test]
     fn point_z_faces_are_not_mirrored() {
@@ -287,7 +331,10 @@ mod tests {
         let camera_look = inverse.transform_vector3(Vec3::NEG_Z).normalize();
         let camera_right = inverse.transform_vector3(Vec3::X).normalize();
         let camera_up = inverse.transform_vector3(Vec3::NEG_Y).normalize();
-        assert!(camera_look.dot(look) > 0.99, "look {camera_look} expected {look}");
+        assert!(
+            camera_look.dot(look) > 0.99,
+            "look {camera_look} expected {look}"
+        );
         assert!(
             camera_right.dot(right) > 0.99,
             "right {camera_right} expected {right}"
@@ -296,6 +343,88 @@ mod tests {
             camera_up.dot(image_up) > 0.99,
             "up {camera_up} expected {image_up}"
         );
-        assert!(projection.y_axis.y > 0.0, "point faces do not flip projection Y");
+        assert!(
+            projection.y_axis.y > 0.0,
+            "point faces do not flip projection Y"
+        );
+    }
+
+    #[test]
+    fn each_cascade_contains_its_frustum_and_the_blend_band() {
+        let camera = Camera::new();
+        let mut pitched = camera;
+        pitched.fly([0.0, 0.0, 0.0], [30.0, -80.0], 0.0, 1.0);
+        let views = [
+            (camera, 16.0 / 9.0, Vec3::new(-0.45, -0.75, -0.35)),
+            (camera, 0.5, Vec3::new(0.05, -0.99, 0.08)),
+            (pitched, 1.6, Vec3::new(0.2, -0.3, 0.9)),
+        ];
+        for (camera, aspect, direction) in views {
+            let direction = direction.normalize();
+            cover_view(
+                &camera,
+                aspect,
+                direction,
+                &fit_cascades(&camera, aspect, direction),
+            );
+        }
+    }
+
+    fn cover_view(camera: &Camera, aspect: f32, direction: Vec3, fit: &super::CascadeFit) {
+        for index in 0..super::CASCADE_COUNT {
+            let split_near = if index == 0 {
+                camera.near()
+            } else {
+                fit.splits[index - 1]
+            };
+            let split_far = fit.splits[index];
+            assert_contained(camera, aspect, fit, direction, index, split_near, split_far);
+            if index + 1 < super::CASCADE_COUNT {
+                let band = split_far - (split_far - split_near) * super::CASCADE_BLEND;
+                assert_contained(camera, aspect, fit, direction, index + 1, band, split_far);
+            }
+        }
+        let center = frustum_corners(camera, aspect, camera.near(), fit.splits[0])
+            .into_iter()
+            .sum::<Vec3>()
+            / 8.0;
+        let caster = center - direction * 20.0;
+        let caster_ndc = project(fit.matrices[0], caster);
+        assert!(
+            caster_ndc.x.abs() <= 1.0
+                && caster_ndc.y.abs() <= 1.0
+                && (0.0..=1.0).contains(&caster_ndc.z),
+            "caster 20m toward the light fell out of cascade 0: {caster_ndc}"
+        );
+    }
+
+    fn assert_contained(
+        camera: &Camera,
+        aspect: f32,
+        fit: &super::CascadeFit,
+        direction: Vec3,
+        cascade: usize,
+        near: f32,
+        far: f32,
+    ) {
+        let corners = frustum_corners(camera, aspect, near, far);
+        for (corner_index, corner) in corners.iter().enumerate() {
+            let ndc = project(fit.matrices[cascade], *corner);
+            assert!(
+                ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0 && (0.0..=1.0).contains(&ndc.z),
+                "cascade {cascade} corner {corner_index} ndc {ndc} near {near} far {far}"
+            );
+        }
+        let before = project(fit.matrices[cascade], corners[4]);
+        let after = project(fit.matrices[cascade], corners[4] + direction);
+        assert!(
+            after.z > before.z,
+            "cascade {cascade} depth does not increase along the light"
+        );
+    }
+
+    fn project(matrix: Mat4, point: Vec3) -> Vec3 {
+        let clip = matrix * Vec4::new(point.x, point.y, point.z, 1.0);
+        clip.truncate() / clip.w
     }
 }

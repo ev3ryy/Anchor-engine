@@ -366,8 +366,8 @@ fn allocate(
         requirements.memory_type_bits,
         properties,
     )?;
-    let mut flags = vk::MemoryAllocateFlagsInfo::default()
-        .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+    let mut flags =
+        vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
     let mut info = vk::MemoryAllocateInfo::default()
         .allocation_size(requirements.size)
         .memory_type_index(type_index);

@@ -1,10 +1,10 @@
-use ash::{Device, Instance, vk};
+use crate::Error;
 use crate::camera::Camera;
 use crate::gpu::GpuBuffer;
 use crate::lighting::{
     CASCADE_COUNT, CSM_SIZE, POINT_CAPACITY, POINT_SIZE, PreparedLights, SPOT_CAPACITY, SPOT_SIZE,
 };
-use crate::Error;
+use ash::{Device, Instance, vk};
 
 pub const TILE: u32 = 64;
 pub const Z_SLICES: u32 = 16;
@@ -127,11 +127,13 @@ pub struct FrameTargets {
 impl Drop for FrameTargets {
     fn drop(&mut self) {
         unsafe {
-            self.device.destroy_descriptor_pool(self.fullscreen_pool, None);
+            self.device
+                .destroy_descriptor_pool(self.fullscreen_pool, None);
             self.device
                 .destroy_descriptor_set_layout(self.fullscreen_set_layout, None);
             self.device.destroy_descriptor_pool(self.pool, None);
-            self.device.destroy_descriptor_set_layout(self.set_layout, None);
+            self.device
+                .destroy_descriptor_set_layout(self.set_layout, None);
             self.device.destroy_sampler(self.sampler, None);
             self.device.destroy_sampler(self.shadow_sampler, None);
             destroy_color(&self.device, &self.visibility);
@@ -162,7 +164,11 @@ impl FrameTargets {
             storage_image(9, vk::ShaderStageFlags::COMPUTE),
         ];
         let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
-        unsafe { device.create_descriptor_set_layout(&info, None).map_err(Error::from) }
+        unsafe {
+            device
+                .create_descriptor_set_layout(&info, None)
+                .map_err(Error::from)
+        }
     }
 
     pub fn fullscreen_layout(device: &Device) -> Result<vk::PipelineLayout, Error> {
@@ -198,7 +204,12 @@ impl FrameTargets {
         let fullscreen_set_layout = fullscreen_set_layout(device)?;
         let shadow_sampler = comparison_sampler(device)?;
         let sampler = linear_sampler(device)?;
-        let frame = host_buffer(instance, physical_device, device, std::mem::size_of::<FrameData>() as u64)?;
+        let frame = host_buffer(
+            instance,
+            physical_device,
+            device,
+            std::mem::size_of::<FrameData>() as u64,
+        )?;
         let clusters = host_buffer(
             instance,
             physical_device,
@@ -217,8 +228,22 @@ impl FrameTargets {
             device,
             (crate::instances::CAPACITY * std::mem::size_of::<InstanceData>()) as u64,
         )?;
-        let csm = depth_array(instance, physical_device, device, CSM_SIZE as u32, CASCADE_COUNT as u32, false)?;
-        let spot = depth_array(instance, physical_device, device, SPOT_SIZE as u32, SPOT_CAPACITY as u32, false)?;
+        let csm = depth_array(
+            instance,
+            physical_device,
+            device,
+            CSM_SIZE as u32,
+            CASCADE_COUNT as u32,
+            false,
+        )?;
+        let spot = depth_array(
+            instance,
+            physical_device,
+            device,
+            SPOT_SIZE as u32,
+            SPOT_CAPACITY as u32,
+            false,
+        )?;
         let point = depth_array(
             instance,
             physical_device,
@@ -231,7 +256,10 @@ impl FrameTargets {
             instance,
             physical_device,
             device,
-            vk::Extent2D { width: 1, height: 1 },
+            vk::Extent2D {
+                width: 1,
+                height: 1,
+            },
             vk::Format::R32G32_UINT,
             vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
             false,
@@ -240,7 +268,10 @@ impl FrameTargets {
             instance,
             physical_device,
             device,
-            vk::Extent2D { width: 1, height: 1 },
+            vk::Extent2D {
+                width: 1,
+                height: 1,
+            },
             vk::Format::R16G16B16A16_SFLOAT,
             vk::ImageUsageFlags::STORAGE
                 | vk::ImageUsageFlags::SAMPLED
@@ -251,7 +282,10 @@ impl FrameTargets {
             instance,
             physical_device,
             device,
-            vk::Extent2D { width: 1, height: 1 },
+            vk::Extent2D {
+                width: 1,
+                height: 1,
+            },
         )?;
         let mut targets = Self {
             device: device.clone(),
@@ -327,7 +361,12 @@ impl FrameTargets {
         Ok(())
     }
 
-    pub fn write_frame(&mut self, camera: &Camera, extent: vk::Extent2D, prepared: &PreparedLights) {
+    pub fn write_frame(
+        &mut self,
+        camera: &Camera,
+        extent: vk::Extent2D,
+        prepared: &PreparedLights,
+    ) {
         let grid_x = extent.width.div_ceil(TILE).clamp(1, MAX_GRID_X);
         let grid_y = extent.height.div_ceil(TILE).clamp(1, MAX_GRID_Y);
         self.grid = (grid_x, grid_y, Z_SLICES);
@@ -492,10 +531,30 @@ impl FrameTargets {
                 .dst_binding(4)
                 .descriptor_type(vk::DescriptorType::SAMPLER)
                 .image_info(&sampler),
-            image_write(self.set, 5, vk::DescriptorType::SAMPLED_IMAGE, &images[0..1]),
-            image_write(self.set, 6, vk::DescriptorType::SAMPLED_IMAGE, &images[1..2]),
-            image_write(self.set, 7, vk::DescriptorType::SAMPLED_IMAGE, &images[2..3]),
-            image_write(self.set, 8, vk::DescriptorType::SAMPLED_IMAGE, &images[3..4]),
+            image_write(
+                self.set,
+                5,
+                vk::DescriptorType::SAMPLED_IMAGE,
+                &images[0..1],
+            ),
+            image_write(
+                self.set,
+                6,
+                vk::DescriptorType::SAMPLED_IMAGE,
+                &images[1..2],
+            ),
+            image_write(
+                self.set,
+                7,
+                vk::DescriptorType::SAMPLED_IMAGE,
+                &images[2..3],
+            ),
+            image_write(
+                self.set,
+                8,
+                vk::DescriptorType::SAMPLED_IMAGE,
+                &images[3..4],
+            ),
             image_write(self.set, 9, vk::DescriptorType::STORAGE_IMAGE, &storage),
         ];
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
@@ -503,7 +562,12 @@ impl FrameTargets {
     }
 
     fn rebuild_fullscreen_sets(&mut self) -> Result<(), Error> {
-        unsafe { self.device.reset_descriptor_pool(self.fullscreen_pool, vk::DescriptorPoolResetFlags::empty())? };
+        unsafe {
+            self.device.reset_descriptor_pool(
+                self.fullscreen_pool,
+                vk::DescriptorPoolResetFlags::empty(),
+            )?
+        };
         let layout = self.fullscreen_set_layout;
         let mips = self.bloom.views.len();
         self.down_sets.clear();
@@ -518,10 +582,18 @@ impl FrameTargets {
                 .push(self.fullscreen_set(layout, source, self.hdr.sampled)?);
         }
         for index in 0..mips.saturating_sub(1) {
-            self.up_sets
-                .push(self.fullscreen_set(layout, self.bloom.views[index + 1], self.hdr.sampled)?);
+            self.up_sets.push(self.fullscreen_set(
+                layout,
+                self.bloom.views[index + 1],
+                self.hdr.sampled,
+            )?);
         }
-        let top = self.bloom.views.first().copied().unwrap_or(self.hdr.sampled);
+        let top = self
+            .bloom
+            .views
+            .first()
+            .copied()
+            .unwrap_or(self.hdr.sampled);
         self.post_set = self.fullscreen_set(layout, self.hdr.sampled, top)?;
         Ok(())
     }
@@ -557,7 +629,11 @@ fn fullscreen_set_layout(device: &Device) -> Result<vk::DescriptorSetLayout, Err
         sampler_binding(2, stages),
     ];
     let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
-    unsafe { device.create_descriptor_set_layout(&info, None).map_err(Error::from) }
+    unsafe {
+        device
+            .create_descriptor_set_layout(&info, None)
+            .map_err(Error::from)
+    }
 }
 
 fn storage(binding: u32, stages: vk::ShaderStageFlags) -> vk::DescriptorSetLayoutBinding<'static> {
@@ -576,7 +652,10 @@ fn sampled(binding: u32, stages: vk::ShaderStageFlags) -> vk::DescriptorSetLayou
         .stage_flags(stages)
 }
 
-fn sampler_binding(binding: u32, stages: vk::ShaderStageFlags) -> vk::DescriptorSetLayoutBinding<'static> {
+fn sampler_binding(
+    binding: u32,
+    stages: vk::ShaderStageFlags,
+) -> vk::DescriptorSetLayoutBinding<'static> {
     vk::DescriptorSetLayoutBinding::default()
         .binding(binding)
         .descriptor_type(vk::DescriptorType::SAMPLER)
@@ -584,7 +663,10 @@ fn sampler_binding(binding: u32, stages: vk::ShaderStageFlags) -> vk::Descriptor
         .stage_flags(stages)
 }
 
-fn storage_image(binding: u32, stages: vk::ShaderStageFlags) -> vk::DescriptorSetLayoutBinding<'static> {
+fn storage_image(
+    binding: u32,
+    stages: vk::ShaderStageFlags,
+) -> vk::DescriptorSetLayoutBinding<'static> {
     vk::DescriptorSetLayoutBinding::default()
         .binding(binding)
         .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
@@ -594,25 +676,53 @@ fn storage_image(binding: u32, stages: vk::ShaderStageFlags) -> vk::DescriptorSe
 
 fn create_frame_pool(device: &Device) -> Result<vk::DescriptorPool, Error> {
     let sizes = [
-        vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 4 },
-        vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: 1 },
-        vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 4 },
-        vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 1 },
+        vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::STORAGE_BUFFER,
+            descriptor_count: 4,
+        },
+        vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::SAMPLER,
+            descriptor_count: 1,
+        },
+        vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::SAMPLED_IMAGE,
+            descriptor_count: 4,
+        },
+        vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::STORAGE_IMAGE,
+            descriptor_count: 1,
+        },
     ];
-    let info = vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes);
-    unsafe { device.create_descriptor_pool(&info, None).map_err(Error::from) }
+    let info = vk::DescriptorPoolCreateInfo::default()
+        .max_sets(1)
+        .pool_sizes(&sizes);
+    unsafe {
+        device
+            .create_descriptor_pool(&info, None)
+            .map_err(Error::from)
+    }
 }
 
 fn create_fullscreen_pool(device: &Device) -> Result<vk::DescriptorPool, Error> {
     let sizes = [
-        vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 64 },
-        vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: 32 },
+        vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::SAMPLED_IMAGE,
+            descriptor_count: 64,
+        },
+        vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::SAMPLER,
+            descriptor_count: 32,
+        },
     ];
     let info = vk::DescriptorPoolCreateInfo::default()
         .flags(vk::DescriptorPoolCreateFlags::empty())
         .max_sets(32)
         .pool_sizes(&sizes);
-    unsafe { device.create_descriptor_pool(&info, None).map_err(Error::from) }
+    unsafe {
+        device
+            .create_descriptor_pool(&info, None)
+            .map_err(Error::from)
+    }
 }
 
 fn allocate_one(
@@ -651,7 +761,7 @@ fn comparison_sampler(device: &Device) -> Result<vk::Sampler, Error> {
         .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
         .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
         .compare_enable(true)
-        .compare_op(vk::CompareOp::LESS)
+        .compare_op(vk::CompareOp::LESS_OR_EQUAL)
         .min_lod(0.0)
         .max_lod(0.0);
     unsafe { device.create_sampler(&info, None).map_err(Error::from) }
@@ -723,7 +833,10 @@ fn depth_array(
     let image = create_image(
         device,
         vk::Format::D32_SFLOAT,
-        vk::Extent2D { width: size, height: size },
+        vk::Extent2D {
+            width: size,
+            height: size,
+        },
         1,
         layers,
         flags,
@@ -733,7 +846,11 @@ fn depth_array(
     let sampled = match image_view(
         device,
         image,
-        if cube { vk::ImageViewType::CUBE_ARRAY } else { vk::ImageViewType::TYPE_2D_ARRAY },
+        if cube {
+            vk::ImageViewType::CUBE_ARRAY
+        } else {
+            vk::ImageViewType::TYPE_2D_ARRAY
+        },
         vk::Format::D32_SFLOAT,
         vk::ImageAspectFlags::DEPTH,
         0,
@@ -795,7 +912,15 @@ fn color_image(
     usage: vk::ImageUsageFlags,
     separate_sampled: bool,
 ) -> Result<ColorImage, Error> {
-    let image = create_image(device, format, extent, 1, 1, vk::ImageCreateFlags::empty(), usage)?;
+    let image = create_image(
+        device,
+        format,
+        extent,
+        1,
+        1,
+        vk::ImageCreateFlags::empty(),
+        usage,
+    )?;
     let memory = bind_image(instance, physical_device, device, image)?;
     let view = match image_view(
         device,
@@ -929,7 +1054,11 @@ fn create_image(
         .flags(flags)
         .image_type(vk::ImageType::TYPE_2D)
         .format(format)
-        .extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 })
+        .extent(vk::Extent3D {
+            width: extent.width,
+            height: extent.height,
+            depth: 1,
+        })
         .mip_levels(mips)
         .array_layers(layers)
         .samples(vk::SampleCountFlags::TYPE_1)

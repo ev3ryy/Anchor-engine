@@ -39,9 +39,7 @@ pub const FRAME_PUSH_BYTES: u32 = 96;
 pub const FULLSCREEN_PUSH_BYTES: u32 = 96;
 
 pub fn frame_push_stages() -> vk::ShaderStageFlags {
-    vk::ShaderStageFlags::VERTEX
-        | vk::ShaderStageFlags::FRAGMENT
-        | vk::ShaderStageFlags::COMPUTE
+    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

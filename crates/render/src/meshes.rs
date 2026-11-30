@@ -4,6 +4,7 @@ use ash::vk;
 use scene::{AssetId, MeshData};
 
 use crate::Error;
+use crate::culling::{self, Bounds};
 use crate::gpu::GpuBuffer;
 use crate::primitive::DrawMesh;
 
@@ -11,6 +12,7 @@ struct Live {
     vertices: GpuBuffer,
     indices: GpuBuffer,
     index_count: u32,
+    bounds: Bounds,
     vertex_bytes: Vec<u8>,
     index_bytes: Vec<u8>,
     copied: bool,
@@ -20,6 +22,7 @@ struct Pending {
     vertex_bytes: Vec<u8>,
     index_bytes: Vec<u8>,
     index_count: u32,
+    bounds: Bounds,
 }
 
 pub(crate) struct Upload {
@@ -52,6 +55,7 @@ impl MeshCache {
                 vertex_bytes: vertex_bytes(&mesh.vertices),
                 index_bytes: index_bytes(&mesh.indices),
                 index_count: mesh.indices.len() as u32,
+                bounds: culling::Bounds::from_min_max(mesh.aabb.min, mesh.aabb.max),
             },
         );
     }
@@ -131,6 +135,7 @@ impl MeshCache {
                     vertices,
                     indices,
                     index_count: pending.index_count,
+                    bounds: pending.bounds,
                     vertex_bytes: pending.vertex_bytes,
                     index_bytes: pending.index_bytes,
                     copied: false,
@@ -218,6 +223,13 @@ impl MeshCache {
             .get(&id)
             .map(|mesh| mesh.index_count)
             .or_else(|| self.pending.get(&id).map(|mesh| mesh.index_count))
+    }
+
+    pub(crate) fn bounds(&self, id: AssetId) -> Option<Bounds> {
+        self.live
+            .get(&id)
+            .map(|mesh| mesh.bounds)
+            .or_else(|| self.pending.get(&id).map(|mesh| mesh.bounds))
     }
 
     pub(crate) fn draw_mesh(&self, device: &ash::Device, id: AssetId) -> Option<DrawMesh> {

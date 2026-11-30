@@ -1,6 +1,7 @@
 mod bindless;
 mod camera;
 mod commands;
+mod culling;
 mod depth;
 mod device;
 mod frame;
@@ -193,6 +194,7 @@ pub struct Context {
     meshes: meshes::MeshCache,
     draw_order: Vec<usize>,
     draw_batches: Vec<instances::Batch>,
+    draw_list: instances::DrawList,
     settings: RenderSettings,
     sample_support: vk::SampleCountFlags,
     current_msaa: vk::SampleCountFlags,
@@ -308,6 +310,7 @@ impl Context {
             meshes: meshes::MeshCache::new(),
             draw_order: Vec::new(),
             draw_batches: Vec::new(),
+            draw_list: instances::DrawList::new(),
             settings,
             sample_support,
             current_msaa: vk::SampleCountFlags::TYPE_1,
@@ -554,6 +557,7 @@ impl Context {
         } else {
             self.draw_order.clear();
             self.draw_batches.clear();
+            self.draw_list.clear();
         }
 
         let acquire = unsafe {
@@ -603,10 +607,37 @@ impl Context {
             pad2: 0,
             view_position: [position.x, position.y, position.z, 1.0],
         };
-        let batches = std::mem::take(&mut self.draw_batches);
+        let mut draw_list = std::mem::take(&mut self.draw_list);
+        if draws_scene {
+            let bounds = instance_bounds(draws, &self.draw_order, &self.meshes);
+            let layers = shadow_layer_culls(&prepared);
+            let index_counts = self.primitives.index_counts();
+            instances::fill_draw_list(
+                draws,
+                &self.draw_order,
+                &bounds,
+                &culling::frustum_from_matrix(camera.view_proj(frame_extent)),
+                &layers,
+                |material| {
+                    self.bindless
+                        .material_index(MaterialId {
+                            index: material.index,
+                            generation: material.generation,
+                        })
+                        .ok()
+                },
+                |model| match model {
+                    scene::Model::Primitive(primitive) => index_counts[primitive.kind() as usize],
+                    scene::Model::Mesh(id) => self.meshes.index_count(id).unwrap_or(0),
+                },
+                &mut draw_list,
+            );
+        } else {
+            draw_list.clear();
+        }
         let primitives = self.primitives.draw_meshes(&self.device.device);
-        let mut meshes = Vec::with_capacity(batches.len());
-        for batch in &batches {
+        let mut meshes = Vec::with_capacity(draw_list.batches.len());
+        for batch in &draw_list.batches {
             let model = draws[self.draw_order[batch.begin as usize]].model;
             meshes.push(match model {
                 scene::Model::Primitive(primitive) => primitives[primitive.kind() as usize],
@@ -618,7 +649,8 @@ impl Context {
         }
         let descriptor_set = self.bindless.descriptor_set();
         let material_buffers = self.bindless.host_buffers();
-        let cutout: Vec<bool> = batches
+        let cutout: Vec<bool> = draw_list
+            .batches
             .iter()
             .map(|batch| self.bindless.material_cutout(batch.material_index))
             .collect();
@@ -633,21 +665,30 @@ impl Context {
             };
             self.draw_order.len()
         ];
-        for (batch_index, batch) in batches.iter().enumerate() {
-            let mesh = meshes[batch_index];
-            for slot in 0..batch.count {
-                let index = (batch.begin + slot) as usize;
-                if let Some(record) = records.get_mut(index) {
-                    *record = frame::InstanceData {
-                        vertex_address: mesh.vertex_address,
-                        index_address: mesh.index_address,
-                        material_index: batch.material_index,
-                        index_offset: 0,
-                        pad0: 0,
-                        pad1: 0,
-                    };
-                }
-            }
+        for (slot, &draw_index) in self.draw_order.iter().enumerate() {
+            let draw = &draws[draw_index];
+            let mesh = match draw.model {
+                scene::Model::Primitive(primitive) => primitives[primitive.kind() as usize],
+                scene::Model::Mesh(id) => self
+                    .meshes
+                    .draw_mesh(&self.device.device, id)
+                    .expect("a planned mesh is resident"),
+            };
+            let material_index = self
+                .bindless
+                .material_index(MaterialId {
+                    index: draw.material.index,
+                    generation: draw.material.generation,
+                })
+                .unwrap_or(0);
+            records[slot] = frame::InstanceData {
+                vertex_address: mesh.vertex_address,
+                index_address: mesh.index_address,
+                material_index,
+                index_offset: 0,
+                pad0: 0,
+                pad1: 0,
+            };
         }
         if scene.is_some() {
             self.frame
@@ -712,7 +753,7 @@ impl Context {
                 descriptor_set,
                 targets,
                 &prepared,
-                &batches,
+                &draw_list,
                 &cutout,
                 &meshes,
                 &mut push,
@@ -721,7 +762,7 @@ impl Context {
                 overlay,
             )
         });
-        self.draw_batches = batches;
+        self.draw_list = draw_list;
         if recorded.is_ok()
             && let Some(upload) = upload
         {
@@ -811,9 +852,11 @@ impl Context {
     }
 
     fn ensure_depth(&mut self, extent: vk::Extent2D) -> Result<(), Error> {
-        if self.depth.as_ref().is_some_and(|depth| {
-            depth.extent == extent && depth.samples == self.current_msaa
-        }) {
+        if self
+            .depth
+            .as_ref()
+            .is_some_and(|depth| depth.extent == extent && depth.samples == self.current_msaa)
+        {
             return Ok(());
         }
         let format = self.shaders.depth_format();
@@ -1027,6 +1070,88 @@ fn record_material_visibility(
     unsafe { device.cmd_pipeline_barrier2(command_buffer, &dependency) };
 }
 
+fn instance_bounds(
+    draws: &[scene::Draw],
+    order: &[usize],
+    meshes: &meshes::MeshCache,
+) -> Vec<culling::Bounds> {
+    order
+        .iter()
+        .map(|&index| {
+            let draw = &draws[index];
+            let local = match draw.model {
+                scene::Model::Primitive(primitive) => primitive::bounds(primitive),
+                scene::Model::Mesh(id) => {
+                    meshes.bounds(id).unwrap_or_else(culling::Bounds::infinite)
+                }
+            };
+            culling::transform_bounds(local, draw.world)
+        })
+        .collect()
+}
+
+fn shadow_layer_culls(
+    prepared: &lighting::PreparedLights,
+) -> [culling::LayerCull; culling::SHADOW_LAYERS] {
+    let mut layers = [culling::LayerCull::none(); culling::SHADOW_LAYERS];
+    for light in prepared.lights.iter().take(prepared.count as usize) {
+        if light.shadow_index < 0 {
+            continue;
+        }
+        let index = light.shadow_index as usize;
+        match light.light_type {
+            material::LIGHT_DIRECTIONAL => {
+                for cascade in 0..lighting::CASCADE_COUNT {
+                    layers[cascade].matrix = Some(prepared.csm[cascade]);
+                }
+            }
+            material::LIGHT_SPOT => {
+                if index < lighting::SPOT_CAPACITY {
+                    layers[lighting::CASCADE_COUNT + index].matrix = Some(prepared.spots[index]);
+                }
+            }
+            material::LIGHT_POINT => {
+                if index < lighting::POINT_CAPACITY {
+                    let position = glam::Vec3::from(light.position);
+                    for face in 0..6 {
+                        let slot =
+                            lighting::CASCADE_COUNT + lighting::SPOT_CAPACITY + index * 6 + face;
+                        layers[slot].matrix = Some(prepared.point_faces[index * 6 + face]);
+                        layers[slot].sphere = Some((position, light.range));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    layers
+}
+
+fn list_range<'a>(
+    list: &'a instances::DrawList,
+    cutout: &'a [bool],
+    meshes: &'a [primitive::DrawMesh],
+    index: usize,
+) -> (
+    &'a [instances::Batch],
+    &'a [bool],
+    &'a [primitive::DrawMesh],
+) {
+    let Some(range) = list.ranges.get(index) else {
+        return (&[], &[], &[]);
+    };
+    let start = range.start as usize;
+    let end = range.end as usize;
+    if start > end || end > list.batches.len() || end > cutout.len() || end > meshes.len() {
+        return (&[], &[], &[]);
+    }
+    (
+        &list.batches[start..end],
+        &cutout[start..end],
+        &meshes[start..end],
+    )
+}
+
 fn record_frame(
     device: &ash::Device,
     command_buffer: vk::CommandBuffer,
@@ -1040,7 +1165,7 @@ fn record_frame(
     descriptor_set: vk::DescriptorSet,
     targets: &mut frame::FrameTargets,
     prepared: &lighting::PreparedLights,
-    batches: &[instances::Batch],
+    list: &instances::DrawList,
     cutout: &[bool],
     meshes: &[primitive::DrawMesh],
     frame: &mut material::FramePush,
@@ -1065,7 +1190,7 @@ fn record_frame(
             descriptor_set,
             targets,
             prepared,
-            batches,
+            list,
             cutout,
             meshes,
             frame,
@@ -1150,7 +1275,7 @@ fn record_passes(
     descriptor_set: vk::DescriptorSet,
     targets: &mut frame::FrameTargets,
     prepared: &lighting::PreparedLights,
-    batches: &[instances::Batch],
+    list: &instances::DrawList,
     cutout: &[bool],
     meshes: &[primitive::DrawMesh],
     frame: &mut material::FramePush,
@@ -1169,7 +1294,7 @@ fn record_passes(
         prepared,
         drawn,
         descriptor_set,
-        batches,
+        list,
         cutout,
         meshes,
         frame,
@@ -1182,7 +1307,7 @@ fn record_passes(
         targets,
         drawn,
         descriptor_set,
-        batches,
+        list,
         cutout,
         meshes,
         frame,
@@ -1214,7 +1339,7 @@ fn record_shadows(
     prepared: &lighting::PreparedLights,
     drawn: FrameShaders,
     descriptor_set: vk::DescriptorSet,
-    batches: &[instances::Batch],
+    list: &instances::DrawList,
     cutout: &[bool],
     meshes: &[primitive::DrawMesh],
     frame: &mut material::FramePush,
@@ -1289,7 +1414,7 @@ fn record_shadows(
         }
     }
     let frame_set = targets.descriptor_set();
-    let mut draw_layer = |view: vk::ImageView, extent: u32, matrix: Option<u32>| {
+    let mut draw_layer = |view: vk::ImageView, extent: u32, matrix: Option<u32>, ordinal: usize| {
         if let Some(matrix) = matrix {
             frame.pad2 = matrix;
         }
@@ -1316,23 +1441,27 @@ fn record_shadows(
             .depth_attachment(&attachment);
         unsafe { device.cmd_begin_rendering(command_buffer, &rendering) };
         if matrix.is_some() {
-            draw_geometry(
-                device,
-                command_buffer,
-                drawn.shadow,
-                drawn.shadow_cutout,
-                descriptor_set,
-                frame_set,
-                batches,
-                cutout,
-                meshes,
-                frame,
-                vk::Extent2D {
-                    width: extent,
-                    height: extent,
-                },
-                true,
-            );
+            let (layer_batches, layer_cutout, layer_meshes) =
+                list_range(list, cutout, meshes, 1 + ordinal);
+            if !layer_batches.is_empty() {
+                draw_geometry(
+                    device,
+                    command_buffer,
+                    drawn.shadow,
+                    drawn.shadow_cutout,
+                    descriptor_set,
+                    frame_set,
+                    layer_batches,
+                    layer_cutout,
+                    layer_meshes,
+                    frame,
+                    vk::Extent2D {
+                        width: extent,
+                        height: extent,
+                    },
+                    true,
+                );
+            }
         }
         unsafe { device.cmd_end_rendering(command_buffer) };
     };
@@ -1341,21 +1470,31 @@ fn record_shadows(
             .iter()
             .find(|job| job.0 == 0 && job.1 == layer as u32)
             .map(|job| job.2);
-        draw_layer(*view, lighting::CSM_SIZE as u32, matrix);
+        draw_layer(*view, lighting::CSM_SIZE as u32, matrix, layer);
     }
     for (layer, view) in spot_layers.iter().enumerate() {
         let matrix = jobs
             .iter()
             .find(|job| job.0 == 1 && job.1 == layer as u32)
             .map(|job| job.2);
-        draw_layer(*view, lighting::SPOT_SIZE as u32, matrix);
+        draw_layer(
+            *view,
+            lighting::SPOT_SIZE as u32,
+            matrix,
+            lighting::CASCADE_COUNT + layer,
+        );
     }
     for (layer, view) in point_layers.iter().enumerate() {
         let matrix = jobs
             .iter()
             .find(|job| job.0 == 2 && job.1 == layer as u32)
             .map(|job| job.2);
-        draw_layer(*view, lighting::POINT_SIZE as u32, matrix);
+        draw_layer(
+            *view,
+            lighting::POINT_SIZE as u32,
+            matrix,
+            lighting::CASCADE_COUNT + lighting::SPOT_CAPACITY + layer,
+        );
     }
     let to_sample = |image, layers: u32| {
         image_barrier(
@@ -1389,7 +1528,7 @@ fn record_visibility(
     targets: &mut frame::FrameTargets,
     drawn: FrameShaders,
     descriptor_set: vk::DescriptorSet,
-    batches: &[instances::Batch],
+    list: &instances::DrawList,
     cutout: &[bool],
     meshes: &[primitive::DrawMesh],
     frame: &mut material::FramePush,
@@ -1457,20 +1596,23 @@ fn record_visibility(
         .color_attachments(std::slice::from_ref(&color))
         .depth_attachment(&depth_attachment);
     unsafe { device.cmd_begin_rendering(command_buffer, &rendering) };
-    draw_geometry(
-        device,
-        command_buffer,
-        drawn.visibility,
-        drawn.visibility_cutout,
-        descriptor_set,
-        targets.descriptor_set(),
-        batches,
-        cutout,
-        meshes,
-        frame,
-        extent,
-        true,
-    );
+    let (visible, visible_cutout, visible_meshes) = list_range(list, cutout, meshes, 0);
+    if !visible.is_empty() {
+        draw_geometry(
+            device,
+            command_buffer,
+            drawn.visibility,
+            drawn.visibility_cutout,
+            descriptor_set,
+            targets.descriptor_set(),
+            visible,
+            visible_cutout,
+            visible_meshes,
+            frame,
+            extent,
+            true,
+        );
+    }
     unsafe { device.cmd_end_rendering(command_buffer) };
     let to_read = image_barrier(
         image,
@@ -1747,7 +1889,7 @@ fn record_bloom(
         vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
     );
     cmd_barriers(device, command_buffer, &[to_color]);
-        if settings.fxaa_enabled {
+    if settings.fxaa_enabled {
         let mut fxaa_push = bloom_push(scene.extent, false, settings, grain_time);
         if scene.fxaa_srgb_attachment {
             fxaa_push.flags |= 8;

@@ -49,6 +49,18 @@ pub(crate) fn slot(model: Model) -> u32 {
     }
 }
 
+pub(crate) fn bounds(primitive: Primitive) -> crate::culling::Bounds {
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<[crate::culling::Bounds; 7]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|kind| {
+            let primitive = Primitive::from_kind(kind as u32).expect("primitive kind");
+            let mesh = build(primitive);
+            crate::culling::Bounds::from_points(mesh.vertices.iter().map(|vertex| vertex.position))
+        })
+    })[primitive.kind() as usize]
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct DrawMesh {
     pub vertex: vk::Buffer,

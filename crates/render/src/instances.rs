@@ -1,5 +1,9 @@
-use crate::Error;
+use std::ops::Range;
+
 use scene::{Draw, Model};
+
+use crate::Error;
+use crate::culling::{self, Bounds, LayerCull};
 
 pub(crate) const CAPACITY: usize = 256;
 
@@ -62,6 +66,144 @@ pub(crate) fn plan_draws(
     Ok(())
 }
 
+/// Flat batch list. `ranges[0]` is the camera visibility pass. Later ranges are shadow
+/// atlas layers, in the same order as [`LayerCull`] slices passed to [`fill_draw_list`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DrawList {
+    pub batches: Vec<Batch>,
+    pub ranges: Vec<Range<u32>>,
+}
+
+impl DrawList {
+    pub(crate) fn new() -> Self {
+        Self {
+            batches: Vec::new(),
+            ranges: Vec::new(),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.batches.clear();
+        self.ranges.clear();
+    }
+}
+
+/// Appends consecutive survivor runs. `begin` is the slot in `order` / `worlds[]`.
+/// A hole, or a model/material change, starts a new batch.
+pub(crate) fn append_runs(
+    draws: &[Draw],
+    order: &[usize],
+    survivors: &[u32],
+    resolve: &mut impl FnMut(scene::MaterialRef) -> Option<u32>,
+    index_count: &mut impl FnMut(Model) -> u32,
+    batches: &mut Vec<Batch>,
+) -> Range<u32> {
+    let start = batches.len() as u32;
+    let mut cursor = 0;
+    while cursor < survivors.len() {
+        let slot = survivors[cursor] as usize;
+        let Some(draw) = order.get(slot).and_then(|&index| draws.get(index)) else {
+            cursor += 1;
+            continue;
+        };
+        let Some(material_index) = resolve(draw.material) else {
+            cursor += 1;
+            continue;
+        };
+        let indices = index_count(draw.model);
+        if indices == 0 {
+            cursor += 1;
+            continue;
+        }
+        let model = draw.model;
+        let material = draw.material;
+        let begin = slot;
+        cursor += 1;
+        let mut end_slot = slot;
+        while cursor < survivors.len() {
+            let next_slot = survivors[cursor] as usize;
+            if next_slot != end_slot + 1 {
+                break;
+            }
+            let Some(next) = order.get(next_slot).and_then(|&index| draws.get(index)) else {
+                break;
+            };
+            if next.model != model || next.material != material {
+                break;
+            }
+            if resolve(next.material) != Some(material_index) || index_count(next.model) == 0 {
+                break;
+            }
+            end_slot = next_slot;
+            cursor += 1;
+        }
+        batches.push(Batch {
+            material_index,
+            begin: begin as u32,
+            count: (end_slot - begin + 1) as u32,
+            slot: crate::primitive::slot(model),
+            index_count: indices,
+        });
+    }
+    start..batches.len() as u32
+}
+
+pub(crate) fn fill_draw_list(
+    draws: &[Draw],
+    order: &[usize],
+    bounds: &[Bounds],
+    camera: &culling::Frustum,
+    layers: &[LayerCull],
+    mut resolve: impl FnMut(scene::MaterialRef) -> Option<u32>,
+    mut index_count: impl FnMut(Model) -> u32,
+    list: &mut DrawList,
+) {
+    list.clear();
+    let mut survivors = Vec::new();
+    collect_slots(
+        bounds,
+        |bounds| culling::intersects_frustum(bounds, camera),
+        &mut survivors,
+    );
+    list.ranges.push(append_runs(
+        draws,
+        order,
+        &survivors,
+        &mut resolve,
+        &mut index_count,
+        &mut list.batches,
+    ));
+    for layer in layers {
+        if layer.matrix.is_none() {
+            let at = list.batches.len() as u32;
+            list.ranges.push(at..at);
+            continue;
+        }
+        collect_slots(
+            bounds,
+            |bounds| culling::visible_to_layer(bounds, layer),
+            &mut survivors,
+        );
+        list.ranges.push(append_runs(
+            draws,
+            order,
+            &survivors,
+            &mut resolve,
+            &mut index_count,
+            &mut list.batches,
+        ));
+    }
+}
+
+fn collect_slots(bounds: &[Bounds], mut keep: impl FnMut(&Bounds) -> bool, slots: &mut Vec<u32>) {
+    slots.clear();
+    for (slot, bounds) in bounds.iter().enumerate() {
+        if keep(bounds) {
+            slots.push(slot as u32);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use scene::{AssetId, Extract, MaterialRef, MeshRenderer, Model, Primitive, Scene, Vec3};
@@ -99,6 +241,30 @@ mod tests {
                     MeshRenderer {
                         model: Model::Primitive(Primitive::Cube),
                         material: asset(index as u32, generation),
+                    },
+                )
+                .unwrap();
+            scene
+                .set_local_position(entity, Vec3::new(index as f32, 0.0, 0.0))
+                .unwrap();
+        }
+        scene.update();
+        let mut extract = Extract::default();
+        scene.extract_into(&mut extract, bind);
+        extract.draws
+    }
+
+    fn same_material(count: usize) -> Vec<scene::Draw> {
+        let mut scene = Scene::new();
+        let material = asset(1, 1);
+        for index in 0..count {
+            let entity = scene.spawn();
+            scene
+                .insert(
+                    entity,
+                    MeshRenderer {
+                        model: Model::Primitive(Primitive::Cube),
+                        material,
                     },
                 )
                 .unwrap();
@@ -347,5 +513,86 @@ mod tests {
         assert_eq!(batches[1].index_count, 6);
         assert_eq!(batches[0].count, 1);
         assert_eq!(batches[1].count, 1);
+    }
+
+    #[test]
+    fn a_hole_splits_the_run_and_begin_is_the_slot() {
+        let draws = same_material(3);
+        let order = vec![0, 1, 2];
+        let mut batches = Vec::new();
+        let mut resolve = |material: MaterialRef| Some(material.index);
+        let mut count = |model| counts(model);
+        let range = super::append_runs(
+            &draws,
+            &order,
+            &[0, 2],
+            &mut resolve,
+            &mut count,
+            &mut batches,
+        );
+        assert_eq!(range, 0..2);
+        assert_eq!(batches[0].begin, 0);
+        assert_eq!(batches[0].count, 1);
+        assert_eq!(batches[1].begin, 2);
+        assert_eq!(batches[1].count, 1);
+    }
+
+    #[test]
+    fn contiguous_survivors_stay_one_batch() {
+        let draws = same_material(3);
+        let order = vec![0, 1, 2];
+        let mut batches = Vec::new();
+        let mut resolve = |material: MaterialRef| Some(material.index);
+        let mut count = |model| counts(model);
+        super::append_runs(
+            &draws,
+            &order,
+            &[0, 1, 2],
+            &mut resolve,
+            &mut count,
+            &mut batches,
+        );
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].begin, 0);
+        assert_eq!(batches[0].count, 3);
+    }
+
+    #[test]
+    fn an_empty_shadow_layer_keeps_a_range_without_batches() {
+        let draws = draws(1, 0);
+        let order = vec![0];
+        let local = crate::primitive::bounds(Primitive::Cube);
+        let bounds = vec![crate::culling::transform_bounds(local, draws[0].world)];
+        let camera = crate::camera::Camera::new();
+        let extent = ash::vk::Extent2D {
+            width: 1280,
+            height: 720,
+        };
+        let view = crate::culling::frustum_from_matrix(camera.view_proj(extent));
+        let miss = crate::culling::LayerCull {
+            matrix: Some(glam::Mat4::from_scale(glam::Vec3::splat(0.001))),
+            sphere: Some((glam::Vec3::new(100.0, 0.0, 0.0), 1.0)),
+        };
+        let mut list = super::DrawList::new();
+        super::fill_draw_list(
+            &draws,
+            &order,
+            &bounds,
+            &view,
+            &[crate::culling::LayerCull::none(), miss],
+            |material| Some(material.index),
+            counts,
+            &mut list,
+        );
+        assert_eq!(list.ranges.len(), 3);
+        assert!(
+            !list.ranges[0].is_empty(),
+            "the cube at the origin is in view"
+        );
+        assert!(list.ranges[1].is_empty());
+        assert!(list.ranges[2].is_empty());
+        assert_eq!(list.batches.len(), list.ranges[0].end as usize);
+        assert_eq!(list.ranges[1].start, list.ranges[1].end);
+        assert_eq!(list.ranges[2].start, list.batches.len() as u32);
     }
 }

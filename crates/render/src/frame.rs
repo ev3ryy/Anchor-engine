@@ -1004,16 +1004,7 @@ fn color_image(
     if unorm.is_some() {
         flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
     }
-    let image = create_image(
-        device,
-        format,
-        extent,
-        1,
-        1,
-        flags,
-        usage,
-        samples,
-    )?;
+    let image = create_image(device, format, extent, 1, 1, flags, usage, samples)?;
     let memory = bind_image(instance, physical_device, device, image)?;
     let view = match image_view(
         device,

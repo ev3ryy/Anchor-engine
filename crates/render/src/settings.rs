@@ -46,7 +46,12 @@ impl MsaaSamples {
 
 /// Largest requested count the device can rasterize for both color and depth.
 pub fn effective_msaa(requested: MsaaSamples, supported: vk::SampleCountFlags) -> MsaaSamples {
-    for candidate in [MsaaSamples::X8, MsaaSamples::X4, MsaaSamples::X2, MsaaSamples::Off] {
+    for candidate in [
+        MsaaSamples::X8,
+        MsaaSamples::X4,
+        MsaaSamples::X2,
+        MsaaSamples::Off,
+    ] {
         if candidate.count() <= requested.count() && supported.contains(candidate.as_vk()) {
             return candidate;
         }
@@ -199,15 +204,12 @@ mod tests {
     #[test]
     fn effective_msaa_clamps_to_supported() {
         let supported = vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4;
+        assert_eq!(effective_msaa(MsaaSamples::X8, supported), MsaaSamples::X4);
+        assert_eq!(effective_msaa(MsaaSamples::X2, supported), MsaaSamples::Off);
         assert_eq!(
-            effective_msaa(MsaaSamples::X8, supported),
-            MsaaSamples::X4
-        );
-        assert_eq!(
-            effective_msaa(MsaaSamples::X2, supported),
+            effective_msaa(MsaaSamples::Off, supported),
             MsaaSamples::Off
         );
-        assert_eq!(effective_msaa(MsaaSamples::Off, supported), MsaaSamples::Off);
     }
 
     #[test]

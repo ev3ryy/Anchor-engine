@@ -188,8 +188,8 @@ pub fn create_graphics(
         .cull_mode(state.cull)
         .front_face(state.front_face)
         .line_width(1.0);
-    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-        .rasterization_samples(samples);
+    let multisample =
+        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples);
     let mut color_attachment = vk::PipelineColorBlendAttachmentState::default().color_write_mask(
         vk::ColorComponentFlags::R
             | vk::ColorComponentFlags::G

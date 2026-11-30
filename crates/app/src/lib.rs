@@ -272,6 +272,13 @@ impl App {
     }
 
     fn sync_engine_settings(&mut self) {
+        let supported = self
+            .render
+            .as_ref()
+            .map(|render| render.supported_msaa());
+        if let (Some(editor), Some(supported)) = (self.editor.as_mut(), supported) {
+            editor.set_msaa_supported(supported);
+        }
         let Some(settings) = self.editor.as_ref().map(|editor| editor.render_settings().clone())
         else {
             return;

@@ -122,6 +122,7 @@ pub struct Editor {
     repaint: bool,
     engine: EngineSettings,
     engine_open: bool,
+    msaa_supported: vk::SampleCountFlags,
     device: render::ash::Device,
     pool: vk::CommandPool,
 }
@@ -197,6 +198,7 @@ impl Editor {
             repaint: false,
             engine: EngineSettings::fallback(),
             engine_open: false,
+            msaa_supported: render.supported_msaa(),
             device,
             pool,
         };
@@ -229,6 +231,10 @@ impl Editor {
         &self.engine.render
     }
 
+    pub fn set_msaa_supported(&mut self, supported: vk::SampleCountFlags) {
+        self.msaa_supported = supported;
+    }
+
     pub fn on_window_event(
         &mut self,
         window: &Window,
@@ -251,6 +257,7 @@ impl Editor {
         let mut gizmo = std::mem::take(&mut self.gizmo);
         let mut engine = std::mem::replace(&mut self.engine, EngineSettings::fallback());
         let mut engine_open = self.engine_open;
+        let msaa_supported = self.msaa_supported;
         let mut viewport_rect = None;
         let mut viewport_px = self.viewport_pixels().unwrap_or([0, 0]);
         let mut actions = Vec::new();
@@ -350,7 +357,12 @@ impl Editor {
                 });
             });
             if engine_open {
-                engine_settings::show_window(ui.ctx(), &mut engine_open, &mut engine);
+                engine_settings::show_window(
+                    ui.ctx(),
+                    &mut engine_open,
+                    &mut engine,
+                    msaa_supported,
+                );
             }
             let mut panels = Panels {
                 viewport: &mut viewport_rect,

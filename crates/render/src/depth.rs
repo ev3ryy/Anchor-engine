@@ -8,6 +8,7 @@ pub struct DepthBuffer {
     pub image: vk::Image,
     pub view: vk::ImageView,
     pub extent: vk::Extent2D,
+    pub samples: vk::SampleCountFlags,
     pub layout: vk::ImageLayout,
 }
 
@@ -47,6 +48,7 @@ pub fn create(
     device: &Device,
     extent: vk::Extent2D,
     format: vk::Format,
+    samples: vk::SampleCountFlags,
 ) -> Result<DepthBuffer, Error> {
     let image_info = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
@@ -58,7 +60,7 @@ pub fn create(
         })
         .mip_levels(1)
         .array_layers(1)
-        .samples(vk::SampleCountFlags::TYPE_1)
+        .samples(samples)
         .tiling(vk::ImageTiling::OPTIMAL)
         .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED)
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
@@ -113,6 +115,7 @@ pub fn create(
         image,
         view,
         extent,
+        samples,
         layout: vk::ImageLayout::UNDEFINED,
     })
 }

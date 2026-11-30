@@ -88,6 +88,8 @@ struct ColorImage {
     sampled: vk::ImageView,
     layout: vk::ImageLayout,
     extent: vk::Extent2D,
+    format: vk::Format,
+    samples: vk::SampleCountFlags,
 }
 
 struct BloomImage {
@@ -118,9 +120,11 @@ pub struct FrameTargets {
     visibility: ColorImage,
     hdr: ColorImage,
     bloom: BloomImage,
+    ldr: ColorImage,
     down_sets: Vec<vk::DescriptorSet>,
     up_sets: Vec<vk::DescriptorSet>,
     post_set: vk::DescriptorSet,
+    fxaa_set: vk::DescriptorSet,
     pub grid: (u32, u32, u32),
 }
 
@@ -138,6 +142,7 @@ impl Drop for FrameTargets {
             self.device.destroy_sampler(self.shadow_sampler, None);
             destroy_color(&self.device, &self.visibility);
             destroy_color(&self.device, &self.hdr);
+            destroy_color(&self.device, &self.ldr);
             destroy_bloom(&self.device, &self.bloom);
             destroy_depth(&self.device, &self.csm);
             destroy_depth(&self.device, &self.spot);
@@ -197,6 +202,7 @@ impl FrameTargets {
         physical_device: vk::PhysicalDevice,
         device: &Device,
         set_layout: vk::DescriptorSetLayout,
+        color_format: vk::Format,
     ) -> Result<Self, Error> {
         let pool = create_frame_pool(device)?;
         let set = allocate_one(device, pool, set_layout)?;
@@ -262,7 +268,9 @@ impl FrameTargets {
             },
             vk::Format::R32G32_UINT,
             vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            vk::SampleCountFlags::TYPE_1,
             false,
+            None,
         )?;
         let hdr = color_image(
             instance,
@@ -276,7 +284,23 @@ impl FrameTargets {
             vk::ImageUsageFlags::STORAGE
                 | vk::ImageUsageFlags::SAMPLED
                 | vk::ImageUsageFlags::TRANSFER_DST,
+            vk::SampleCountFlags::TYPE_1,
             true,
+            None,
+        )?;
+        let ldr = color_image(
+            instance,
+            physical_device,
+            device,
+            vk::Extent2D {
+                width: 1,
+                height: 1,
+            },
+            color_format,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            vk::SampleCountFlags::TYPE_1,
+            false,
+            unorm_view_format(color_format),
         )?;
         let bloom = bloom_image(
             instance,
@@ -307,9 +331,11 @@ impl FrameTargets {
             visibility,
             hdr,
             bloom,
+            ldr,
             down_sets: Vec::new(),
             up_sets: Vec::new(),
             post_set: vk::DescriptorSet::null(),
+            fxaa_set: vk::DescriptorSet::null(),
             grid: (1, 1, Z_SLICES),
         };
         targets.write_set()?;
@@ -322,42 +348,74 @@ impl FrameTargets {
         instance: &Instance,
         physical_device: vk::PhysicalDevice,
         extent: vk::Extent2D,
+        samples: vk::SampleCountFlags,
+        color_format: vk::Format,
     ) -> Result<(), Error> {
         if extent.width == 0 || extent.height == 0 {
             return Ok(());
         }
-        if self.visibility.extent == extent && self.hdr.extent == extent {
+        let visibility_ok = self.visibility.extent == extent && self.visibility.samples == samples;
+        let color_ok = self.hdr.extent == extent;
+        let ldr_ok = self.ldr.extent == extent && self.ldr.format == color_format;
+        if visibility_ok && color_ok && ldr_ok {
             return Ok(());
         }
-        let visibility = color_image(
-            instance,
-            physical_device,
-            &self.device,
-            extent,
-            vk::Format::R32G32_UINT,
-            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
-            false,
-        )?;
-        let hdr = color_image(
-            instance,
-            physical_device,
-            &self.device,
-            extent,
-            vk::Format::R16G16B16A16_SFLOAT,
-            vk::ImageUsageFlags::STORAGE
-                | vk::ImageUsageFlags::SAMPLED
-                | vk::ImageUsageFlags::TRANSFER_DST,
-            true,
-        )?;
-        let bloom = bloom_image(instance, physical_device, &self.device, extent)?;
-        destroy_color(&self.device, &self.visibility);
-        destroy_color(&self.device, &self.hdr);
-        destroy_bloom(&self.device, &self.bloom);
-        self.visibility = visibility;
-        self.hdr = hdr;
-        self.bloom = bloom;
-        self.write_set()?;
-        self.rebuild_fullscreen_sets()?;
+        if !visibility_ok {
+            let visibility = color_image(
+                instance,
+                physical_device,
+                &self.device,
+                extent,
+                vk::Format::R32G32_UINT,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+                samples,
+                false,
+                None,
+            )?;
+            destroy_color(&self.device, &self.visibility);
+            self.visibility = visibility;
+        }
+        if !color_ok {
+            let hdr = color_image(
+                instance,
+                physical_device,
+                &self.device,
+                extent,
+                vk::Format::R16G16B16A16_SFLOAT,
+                vk::ImageUsageFlags::STORAGE
+                    | vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::TRANSFER_DST,
+                vk::SampleCountFlags::TYPE_1,
+                true,
+                None,
+            )?;
+            let bloom = bloom_image(instance, physical_device, &self.device, extent)?;
+            destroy_color(&self.device, &self.hdr);
+            destroy_bloom(&self.device, &self.bloom);
+            self.hdr = hdr;
+            self.bloom = bloom;
+        }
+        if !ldr_ok {
+            let ldr = color_image(
+                instance,
+                physical_device,
+                &self.device,
+                extent,
+                color_format,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+                vk::SampleCountFlags::TYPE_1,
+                false,
+                unorm_view_format(color_format),
+            )?;
+            destroy_color(&self.device, &self.ldr);
+            self.ldr = ldr;
+        }
+        if !visibility_ok || !color_ok {
+            self.write_set()?;
+        }
+        if !ldr_ok || !color_ok {
+            self.rebuild_fullscreen_sets()?;
+        }
         Ok(())
     }
 
@@ -366,6 +424,7 @@ impl FrameTargets {
         camera: &Camera,
         extent: vk::Extent2D,
         prepared: &PreparedLights,
+        msaa_samples: u32,
     ) {
         let grid_x = extent.width.div_ceil(TILE).clamp(1, MAX_GRID_X);
         let grid_y = extent.height.div_ceil(TILE).clamp(1, MAX_GRID_Y);
@@ -396,7 +455,7 @@ impl FrameTargets {
             grid_z: Z_SLICES,
             total_lights: prepared.count,
             dir_light_count: prepared.dir_count,
-            pad0: 0,
+            pad0: msaa_samples,
             pad1: 0,
             pad2: 0,
             matrices,
@@ -504,6 +563,23 @@ impl FrameTargets {
         self.post_set
     }
 
+    pub fn fxaa_set(&self) -> vk::DescriptorSet {
+        self.fxaa_set
+    }
+
+    pub fn ldr(&self) -> (vk::Image, vk::ImageView, vk::ImageView, vk::ImageLayout) {
+        (
+            self.ldr.image,
+            self.ldr.view,
+            self.ldr.sampled,
+            self.ldr.layout,
+        )
+    }
+
+    pub fn set_ldr_layout(&mut self, layout: vk::ImageLayout) {
+        self.ldr.layout = layout;
+    }
+
     fn write_set(&mut self) -> Result<(), Error> {
         let buffers = [
             buffer_info(self.frame.buffer),
@@ -595,6 +671,7 @@ impl FrameTargets {
             .copied()
             .unwrap_or(self.hdr.sampled);
         self.post_set = self.fullscreen_set(layout, self.hdr.sampled, top)?;
+        self.fxaa_set = self.fullscreen_set(layout, self.ldr.sampled, self.hdr.sampled)?;
         Ok(())
     }
 
@@ -841,6 +918,7 @@ fn depth_array(
         layers,
         flags,
         vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+        vk::SampleCountFlags::TYPE_1,
     )?;
     let memory = bind_image(instance, physical_device, device, image)?;
     let sampled = match image_view(
@@ -903,6 +981,14 @@ fn depth_array(
     })
 }
 
+fn unorm_view_format(format: vk::Format) -> Option<vk::Format> {
+    match format {
+        vk::Format::B8G8R8A8_SRGB => Some(vk::Format::B8G8R8A8_UNORM),
+        vk::Format::R8G8B8A8_SRGB => Some(vk::Format::R8G8B8A8_UNORM),
+        _ => None,
+    }
+}
+
 fn color_image(
     instance: &Instance,
     physical_device: vk::PhysicalDevice,
@@ -910,16 +996,23 @@ fn color_image(
     extent: vk::Extent2D,
     format: vk::Format,
     usage: vk::ImageUsageFlags,
+    samples: vk::SampleCountFlags,
     separate_sampled: bool,
+    unorm: Option<vk::Format>,
 ) -> Result<ColorImage, Error> {
+    let mut flags = vk::ImageCreateFlags::empty();
+    if unorm.is_some() {
+        flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
+    }
     let image = create_image(
         device,
         format,
         extent,
         1,
         1,
-        vk::ImageCreateFlags::empty(),
+        flags,
         usage,
+        samples,
     )?;
     let memory = bind_image(instance, physical_device, device, image)?;
     let view = match image_view(
@@ -942,7 +1035,29 @@ fn color_image(
             return Err(err);
         }
     };
-    let sampled = if separate_sampled {
+    let sampled = if let Some(unorm) = unorm {
+        match image_view(
+            device,
+            image,
+            vk::ImageViewType::TYPE_2D,
+            unorm,
+            vk::ImageAspectFlags::COLOR,
+            0,
+            1,
+            0,
+            1,
+        ) {
+            Ok(view) => view,
+            Err(err) => {
+                unsafe {
+                    device.destroy_image_view(view, None);
+                    device.free_memory(memory, None);
+                    device.destroy_image(image, None);
+                }
+                return Err(err);
+            }
+        }
+    } else if separate_sampled {
         match image_view(
             device,
             image,
@@ -974,6 +1089,8 @@ fn color_image(
         sampled,
         layout: vk::ImageLayout::UNDEFINED,
         extent,
+        format,
+        samples,
     })
 }
 
@@ -992,6 +1109,7 @@ fn bloom_image(
         1,
         vk::ImageCreateFlags::empty(),
         vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+        vk::SampleCountFlags::TYPE_1,
     )?;
     let memory = bind_image(instance, physical_device, device, image)?;
     let mut views = Vec::with_capacity(mips as usize);
@@ -1049,6 +1167,7 @@ fn create_image(
     layers: u32,
     flags: vk::ImageCreateFlags,
     usage: vk::ImageUsageFlags,
+    samples: vk::SampleCountFlags,
 ) -> Result<vk::Image, Error> {
     let info = vk::ImageCreateInfo::default()
         .flags(flags)
@@ -1061,7 +1180,7 @@ fn create_image(
         })
         .mip_levels(mips)
         .array_layers(layers)
-        .samples(vk::SampleCountFlags::TYPE_1)
+        .samples(samples)
         .tiling(vk::ImageTiling::OPTIMAL)
         .usage(usage)
         .sharing_mode(vk::SharingMode::EXCLUSIVE)

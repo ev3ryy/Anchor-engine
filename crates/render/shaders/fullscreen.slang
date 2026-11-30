@@ -41,3 +41,12 @@ struct BloomPush {
 
 [[vk::push_constant]]
 BloomPush post_push;
+
+float3 apply_grain(float3 color, float2 uv) {
+    if ((post_push.flags & 2) == 0) {
+        return color;
+    }
+    float2 noise_uv = uv * 1000.0 + post_push.grain_time * float2(12.9898, 78.233);
+    float noise = frac(sin(dot(noise_uv, float2(12.9898, 78.233))) * 43758.5453);
+    return clamp(color + (noise - 0.5) * post_push.grain_intensity, 0.0, 1.0);
+}

@@ -107,6 +107,7 @@ pub struct ShaderSet {
     limits: Limits,
     color_format: vk::Format,
     depth_format: vk::Format,
+    mesh_samples: vk::SampleCountFlags,
     #[cfg(debug_assertions)]
     watch: Option<Watch>,
 }
@@ -162,6 +163,7 @@ impl ShaderSet {
             limits,
             color_format,
             depth_format,
+            mesh_samples: vk::SampleCountFlags::TYPE_1,
             #[cfg(debug_assertions)]
             watch: None,
         };
@@ -177,6 +179,30 @@ impl ShaderSet {
 
     pub fn depth_format(&self) -> vk::Format {
         self.depth_format
+    }
+
+    pub fn set_mesh_samples(&mut self, samples: vk::SampleCountFlags) {
+        if self.mesh_samples == samples {
+            return;
+        }
+        self.mesh_samples = samples;
+        for name in ["visibility", "visibility_cutout"] {
+            let Some(program) = self.programs.get_mut(name) else {
+                continue;
+            };
+            let pipelines = std::mem::take(&mut program.gpu.pipelines);
+            for pipeline in pipelines.into_values() {
+                unsafe { self.device.destroy_pipeline(pipeline, None) };
+            }
+        }
+    }
+
+    fn raster_samples(&self, name: &str) -> vk::SampleCountFlags {
+        if matches!(name, "visibility" | "visibility_cutout") {
+            self.mesh_samples
+        } else {
+            vk::SampleCountFlags::TYPE_1
+        }
     }
 
     pub fn flush_retired(&mut self) {
@@ -488,6 +514,7 @@ impl ShaderSet {
                 vertex_layout,
                 color_format,
                 depth_format,
+                self.raster_samples(name),
                 spec,
             ) {
                 Ok(pipeline) => {
@@ -547,6 +574,7 @@ impl ShaderSet {
             } else {
                 self.depth_format
             },
+            self.raster_samples(name),
             spec,
         )?;
         self.programs

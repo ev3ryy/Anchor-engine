@@ -54,7 +54,7 @@ pub fn description(name: &str) -> GraphicsState {
             depth_compare: vk::CompareOp::ALWAYS,
             blend: BlendMode::Add,
         },
-        "bloom_down" | "post" => GraphicsState {
+        "bloom_down" | "post" | "fxaa" => GraphicsState {
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
             cull: vk::CullModeFlags::NONE,
             front_face: vk::FrontFace::COUNTER_CLOCKWISE,
@@ -68,5 +68,5 @@ pub fn description(name: &str) -> GraphicsState {
 }
 
 pub fn is_fullscreen(name: &str) -> bool {
-    matches!(name, "bloom_down" | "bloom_up" | "post")
+    matches!(name, "bloom_down" | "bloom_up" | "post" | "fxaa")
 }

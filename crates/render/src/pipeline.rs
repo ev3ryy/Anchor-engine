@@ -130,6 +130,7 @@ pub fn create_graphics(
     vertex_layout: Option<&VertexLayout>,
     color_format: Option<vk::Format>,
     depth_format: vk::Format,
+    samples: vk::SampleCountFlags,
     spec: &[(u32, u32)],
 ) -> Result<vk::Pipeline, Error> {
     let spec_entries: Vec<vk::SpecializationMapEntry> = spec
@@ -188,7 +189,7 @@ pub fn create_graphics(
         .front_face(state.front_face)
         .line_width(1.0);
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        .rasterization_samples(samples);
     let mut color_attachment = vk::PipelineColorBlendAttachmentState::default().color_write_mask(
         vk::ColorComponentFlags::R
             | vk::ColorComponentFlags::G

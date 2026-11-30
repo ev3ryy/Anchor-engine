@@ -193,6 +193,7 @@ fn hierarchy_panel(
         if child.clicked()
             && let Some(parent) = selection.primary()
         {
+            expand_hierarchy(ui.ctx(), parent);
             action = Some(HierarchyAction::CreateChild(parent));
         }
         let delete = ui.add_enabled(!selection.is_empty(), egui::Button::new("Delete"));
@@ -243,9 +244,28 @@ fn hierarchy_node(
     entity: scene::Entity,
     depth: usize,
 ) {
+    let children: Vec<_> = world
+        .children(entity)
+        .map(|kids| kids.collect())
+        .unwrap_or_default();
+    let has_children = !children.is_empty();
+    let mut state = has_children.then(|| {
+        egui::collapsing_header::CollapsingState::load_with_default_open(
+            ui.ctx(),
+            hierarchy_collapse_id(entity),
+            true,
+        )
+    });
+
     ui.push_id(entity, |ui| {
         ui.horizontal(|ui| {
             ui.add_space(depth as f32 * 12.0);
+            if let Some(state) = state.as_mut() {
+                state.show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
+            } else {
+                let size = egui::vec2(ui.spacing().indent, ui.spacing().icon_width);
+                ui.allocate_exact_size(size, egui::Sense::hover());
+            }
             let label = world
                 .get::<scene::Name>(entity)
                 .ok()
@@ -261,6 +281,7 @@ fn hierarchy_node(
             }
             response.context_menu(|ui| {
                 if ui.button("Child").clicked() {
+                    expand_hierarchy(ui.ctx(), entity);
                     *action = Some(HierarchyAction::CreateChild(entity));
                     ui.close();
                 }
@@ -271,13 +292,40 @@ fn hierarchy_node(
             });
         });
     });
-    let children: Vec<_> = world
-        .children(entity)
-        .map(|kids| kids.collect())
-        .unwrap_or_default();
+
+    let open = state.as_ref().is_none_or(|state| state.is_open());
+    if let Some(state) = state {
+        state.store(ui.ctx());
+    }
+    if !open {
+        return;
+    }
     for child in children {
         hierarchy_node(ui, world, selection, action, child, depth + 1);
     }
+}
+
+fn hierarchy_collapse_id(entity: scene::Entity) -> egui::Id {
+    egui::Id::new(("hierarchy-open", entity))
+}
+
+fn expand_hierarchy(ctx: &egui::Context, entity: scene::Entity) {
+    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+        ctx,
+        hierarchy_collapse_id(entity),
+        true,
+    );
+    state.set_open(true);
+    state.store(ctx);
+}
+
+fn hierarchy_is_open(ctx: &egui::Context, entity: scene::Entity) -> bool {
+    egui::collapsing_header::CollapsingState::load_with_default_open(
+        ctx,
+        hierarchy_collapse_id(entity),
+        true,
+    )
+    .is_open()
 }
 
 fn hierarchy_click(
@@ -288,7 +336,7 @@ fn hierarchy_click(
 ) {
     let modifiers = ui.input(|input| input.modifiers);
     if modifiers.shift {
-        let order = hierarchy_order(world);
+        let order = hierarchy_order(ui.ctx(), world);
         selection.select_range(&order, entity, modifiers.command);
     } else if modifiers.command {
         selection.toggle(entity);
@@ -297,22 +345,30 @@ fn hierarchy_click(
     }
 }
 
-fn hierarchy_order(world: &scene::Scene) -> Vec<scene::Entity> {
+fn hierarchy_order(ctx: &egui::Context, world: &scene::Scene) -> Vec<scene::Entity> {
     let mut order = Vec::new();
     for root in world.roots() {
-        push_order(world, root, &mut order);
+        push_order(ctx, world, root, &mut order);
     }
     order
 }
 
-fn push_order(world: &scene::Scene, entity: scene::Entity, order: &mut Vec<scene::Entity>) {
+fn push_order(
+    ctx: &egui::Context,
+    world: &scene::Scene,
+    entity: scene::Entity,
+    order: &mut Vec<scene::Entity>,
+) {
     order.push(entity);
     let children: Vec<_> = world
         .children(entity)
         .map(|children| children.collect())
         .unwrap_or_default();
+    if children.is_empty() || !hierarchy_is_open(ctx, entity) {
+        return;
+    }
     for child in children {
-        push_order(world, child, order);
+        push_order(ctx, world, child, order);
     }
 }
 

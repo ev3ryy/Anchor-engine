@@ -106,6 +106,7 @@ impl GpuImage {
             extent,
             format,
             mip_levels,
+            vk::ImageCreateFlags::empty(),
             vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
             vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_DST,
         )
@@ -125,6 +126,7 @@ impl GpuImage {
             extent,
             format,
             1,
+            vk::ImageCreateFlags::empty(),
             vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
             vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::SAMPLED_IMAGE,
         )
@@ -137,6 +139,7 @@ impl GpuImage {
         extent: vk::Extent2D,
         format: vk::Format,
         mip_levels: u32,
+        flags: vk::ImageCreateFlags,
         usage: vk::ImageUsageFlags,
         features: vk::FormatFeatureFlags,
     ) -> Result<Self, Error> {
@@ -147,6 +150,7 @@ impl GpuImage {
         }
 
         let image_info = vk::ImageCreateInfo::default()
+            .flags(flags)
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
             .extent(vk::Extent3D {

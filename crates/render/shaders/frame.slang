@@ -59,9 +59,6 @@ DepthTexture2DArray spot_maps;
 [[vk::binding(7, 1)]]
 DepthTextureCubeArray point_maps;
 
-[[vk::binding(8, 1)]]
-Texture2D<uint2> visibility_ids;
-
 [[vk::binding(9, 1)]]
 [[vk::image_format("rgba16f")]]
 RWTexture2D<float4> hdr_target;

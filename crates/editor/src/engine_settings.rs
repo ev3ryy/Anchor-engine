@@ -2,7 +2,8 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use render::{RenderSettings, TonemapMode};
+use render::ash::vk;
+use render::{MsaaSamples, RenderSettings, TonemapMode};
 use serde::{Deserialize, Serialize};
 
 pub const VERSION: u32 = 1;
@@ -77,7 +78,12 @@ fn format_settings(settings: &EngineSettings) -> Result<String, String> {
         .map_err(|err| err.to_string())
 }
 
-pub(crate) fn show_window(ctx: &egui::Context, open: &mut bool, settings: &mut EngineSettings) {
+pub(crate) fn show_window(
+    ctx: &egui::Context,
+    open: &mut bool,
+    settings: &mut EngineSettings,
+    msaa_supported: vk::SampleCountFlags,
+) {
     egui::Window::new("Engine Settings")
         .open(open)
         .default_width(420.0)
@@ -87,14 +93,30 @@ pub(crate) fn show_window(ctx: &egui::Context, open: &mut bool, settings: &mut E
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.heading("Render");
                 ui.separator();
-                render_section(ui, &mut settings.render);
+                render_section(ui, &mut settings.render, msaa_supported);
             });
         });
 }
 
-fn render_section(ui: &mut egui::Ui, settings: &mut RenderSettings) {
+fn render_section(
+    ui: &mut egui::Ui,
+    settings: &mut RenderSettings,
+    msaa_supported: vk::SampleCountFlags,
+) {
     ui.label("Present");
     ui.checkbox(&mut settings.vsync, "VSync");
+
+    ui.add_space(8.0);
+    ui.label("Anti-aliasing");
+    let choices = msaa_choices(msaa_supported, settings.msaa);
+    egui::ComboBox::from_id_salt("engine-msaa")
+        .selected_text(settings.msaa.label())
+        .show_ui(ui, |ui| {
+            for mode in choices {
+                ui.selectable_value(&mut settings.msaa, mode, mode.label());
+            }
+        });
+    ui.checkbox(&mut settings.fxaa_enabled, "FXAA");
 
     ui.add_space(8.0);
     ui.label("Tone mapping");
@@ -190,6 +212,16 @@ fn render_section(ui: &mut egui::Ui, settings: &mut RenderSettings) {
                 .prefix("Intensity: "),
         );
     });
+}
+
+fn msaa_choices(supported: vk::SampleCountFlags, current: MsaaSamples) -> Vec<MsaaSamples> {
+    let mut choices = Vec::new();
+    for mode in MsaaSamples::all() {
+        if mode == MsaaSamples::Off || supported.contains(mode.as_vk()) || mode == current {
+            choices.push(mode);
+        }
+    }
+    choices
 }
 
 #[cfg(test)]

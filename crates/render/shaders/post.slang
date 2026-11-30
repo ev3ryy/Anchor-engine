@@ -40,11 +40,7 @@ float4 fragmentMain(FullscreenVarying input) : SV_Target {
     } else {
         color = clamp(color, 0.0, 1.0);
     }
-    if ((post_push.flags & 2) != 0) {
-        float2 noise_uv = input.uv * 1000.0 + post_push.grain_time * float2(12.9898, 78.233);
-        float noise = frac(sin(dot(noise_uv, float2(12.9898, 78.233))) * 43758.5453);
-        color = clamp(color + (noise - 0.5) * post_push.grain_intensity, 0.0, 1.0);
-    }
+    color = apply_grain(color, input.uv);
     if ((post_push.flags & 4) != 0) {
         color = pow(max(color, float3(0.0)), 1.0 / 2.2);
     }

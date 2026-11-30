@@ -24,7 +24,7 @@ mod viewport;
 
 pub use camera::Camera;
 pub use material::{MaterialDesc, MaterialId, mip_bias_quarters, with_mip_bias};
-pub use settings::{RenderSettings, TonemapMode};
+pub use settings::{MsaaSamples, RenderSettings, TonemapMode, effective_msaa};
 pub use texture::{
     ImageLevel, PlannedCopy, SamplerId, TextureClass, TextureFormat, TextureId, level_extent,
     mip_count, plan_copies,
@@ -194,6 +194,8 @@ pub struct Context {
     draw_order: Vec<usize>,
     draw_batches: Vec<instances::Batch>,
     settings: RenderSettings,
+    sample_support: vk::SampleCountFlags,
+    current_msaa: vk::SampleCountFlags,
     grain_time: f32,
     device: device::DeviceBundle,
     surface: surface::SurfaceBundle,
@@ -232,6 +234,8 @@ impl Context {
         )?;
         let sync = sync::create(&device.device)?;
         let depth_format = depth::choose_format(&instance.instance, device.physical_device)?;
+        let sample_support =
+            query_sample_support(&instance.instance, device.physical_device, depth_format);
         let frame_layout = frame::FrameTargets::set_layout(&device.device)?;
         let mut bindless = match bindless::Bindless::allocate(
             &instance.instance,
@@ -287,6 +291,7 @@ impl Context {
             device.physical_device,
             &device.device,
             frame_layout,
+            swapchain.format,
         )?;
         Ok(Self {
             shaders,
@@ -304,6 +309,8 @@ impl Context {
             draw_order: Vec::new(),
             draw_batches: Vec::new(),
             settings,
+            sample_support,
+            current_msaa: vk::SampleCountFlags::TYPE_1,
             grain_time: 0.0,
             device,
             surface,
@@ -313,12 +320,24 @@ impl Context {
 
     pub fn set_settings(&mut self, settings: RenderSettings) -> Result<(), Error> {
         let vsync_changed = self.settings.vsync != settings.vsync;
+        let msaa = effective_msaa(settings.msaa, self.sample_support).as_vk();
+        let msaa_changed = self.current_msaa != msaa;
         self.settings = settings;
+        if msaa_changed {
+            unsafe { self.device.device.device_wait_idle() }?;
+            self.current_msaa = msaa;
+            self.shaders.set_mesh_samples(msaa);
+            self.depth = None;
+        }
         if vsync_changed {
             let extent = self.swapchain.extent;
             self.resize(extent.width, extent.height)?;
         }
         Ok(())
+    }
+
+    pub fn supported_msaa(&self) -> vk::SampleCountFlags {
+        self.sample_support
     }
 
     pub fn settings(&self) -> &RenderSettings {
@@ -469,6 +488,7 @@ impl Context {
                 SceneKind::Viewport(ScenePass {
                     image: viewport.image(),
                     view: viewport.view(),
+                    fxaa_srgb_attachment: is_srgb_format(viewport.format),
                     layout: viewport.layout,
                     extent: viewport.extent,
                     offscreen: true,
@@ -487,6 +507,8 @@ impl Context {
                 &self.instance.instance,
                 self.device.physical_device,
                 scene_extent,
+                self.current_msaa,
+                self.swapchain.format,
             )?;
         }
         let depth = self.depth.as_ref().map(|depth| DepthPass {
@@ -558,6 +580,7 @@ impl Context {
             SceneKind::Swapchain => Some(ScenePass {
                 image: swapchain_image,
                 view: swapchain_view,
+                fxaa_srgb_attachment: is_srgb_format(self.swapchain.format),
                 layout: swapchain_layout,
                 extent: swapchain_extent,
                 offscreen: false,
@@ -627,13 +650,18 @@ impl Context {
             }
         }
         if scene.is_some() {
-            self.frame.write_frame(camera, frame_extent, &prepared);
+            self.frame
+                .write_frame(camera, frame_extent, &prepared, self.current_msaa.as_raw());
             self.frame.write_instances(&records);
         }
         let drawn = if scene.is_some() {
             Some(FrameShaders {
                 cull: self.shaders.compute("cull")?,
-                shade: self.shaders.compute("shade")?,
+                shade: if self.current_msaa == vk::SampleCountFlags::TYPE_1 {
+                    self.shaders.compute("shade")?
+                } else {
+                    self.shaders.compute("shade_msaa")?
+                },
                 visibility: self.shaders.pipeline("visibility", &[])?,
                 visibility_cutout: self.shaders.pipeline("visibility_cutout", &[])?,
                 shadow: self.shaders.pipeline("shadow", &[])?,
@@ -641,6 +669,7 @@ impl Context {
                 bloom_down: self.shaders.pipeline("bloom_down", &[])?,
                 bloom_up: self.shaders.pipeline("bloom_up", &[])?,
                 post: self.shaders.pipeline("post", &[])?,
+                fxaa: self.shaders.pipeline("fxaa", &[])?,
             })
         } else {
             None
@@ -782,11 +811,9 @@ impl Context {
     }
 
     fn ensure_depth(&mut self, extent: vk::Extent2D) -> Result<(), Error> {
-        if self
-            .depth
-            .as_ref()
-            .is_some_and(|depth| depth.extent == extent)
-        {
+        if self.depth.as_ref().is_some_and(|depth| {
+            depth.extent == extent && depth.samples == self.current_msaa
+        }) {
             return Ok(());
         }
         let format = self.shaders.depth_format();
@@ -796,6 +823,7 @@ impl Context {
             &self.device.device,
             extent,
             format,
+            self.current_msaa,
         )?;
         Ok(())
     }
@@ -841,15 +869,24 @@ struct FrameShaders {
     bloom_down: shader::DrawBinding,
     bloom_up: shader::DrawBinding,
     post: shader::DrawBinding,
+    fxaa: shader::DrawBinding,
 }
 
 #[derive(Clone, Copy)]
 struct ScenePass {
     image: vk::Image,
     view: vk::ImageView,
+    fxaa_srgb_attachment: bool,
     layout: vk::ImageLayout,
     extent: vk::Extent2D,
     offscreen: bool,
+}
+
+fn is_srgb_format(format: vk::Format) -> bool {
+    matches!(
+        format,
+        vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -859,17 +896,61 @@ struct DepthPass {
     layout: vk::ImageLayout,
 }
 
+fn query_sample_support(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    depth_format: vk::Format,
+) -> vk::SampleCountFlags {
+    let limits = unsafe { instance.get_physical_device_properties(physical_device) }.limits;
+    let mut mask = limits.framebuffer_color_sample_counts & limits.framebuffer_depth_sample_counts;
+    mask &= format_sample_counts(
+        instance,
+        physical_device,
+        vk::Format::R32G32_UINT,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+    );
+    mask &= format_sample_counts(
+        instance,
+        physical_device,
+        depth_format,
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+    );
+    mask | vk::SampleCountFlags::TYPE_1
+}
+
+fn format_sample_counts(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+) -> vk::SampleCountFlags {
+    match unsafe {
+        instance.get_physical_device_image_format_properties(
+            physical_device,
+            format,
+            vk::ImageType::TYPE_2D,
+            vk::ImageTiling::OPTIMAL,
+            usage,
+            vk::ImageCreateFlags::empty(),
+        )
+    } {
+        Ok(properties) => properties.sample_counts,
+        Err(_) => vk::SampleCountFlags::TYPE_1,
+    }
+}
+
 fn create_depth(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
     device: &ash::Device,
     extent: vk::Extent2D,
     format: vk::Format,
+    samples: vk::SampleCountFlags,
 ) -> Result<Option<depth::DepthBuffer>, Error> {
     if extent.width == 0 || extent.height == 0 {
         return Ok(None);
     }
-    depth::create(instance, physical_device, device, extent, format).map(Some)
+    depth::create(instance, physical_device, device, extent, format, samples).map(Some)
 }
 
 fn record_geometry_visibility(
@@ -1616,6 +1697,44 @@ fn record_bloom(
         }
     }
     let mut push = bloom_push(scene.extent, false, settings, grain_time);
+    push.flags = settings.post_flags();
+    if settings.fxaa_enabled {
+        let (ldr_image, ldr_view, _, ldr_layout) = targets.ldr();
+        let (src_stage, src_access) = color_source(ldr_layout);
+        let to_ldr = image_barrier(
+            ldr_image,
+            color_range(),
+            src_stage,
+            src_access,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            ldr_layout,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        );
+        cmd_barriers(device, command_buffer, &[to_ldr]);
+        draw_fullscreen(
+            device,
+            command_buffer,
+            drawn.post,
+            targets.post_set(),
+            scene.extent,
+            &mut push,
+            ldr_view,
+            vk::AttachmentLoadOp::CLEAR,
+        )?;
+        let to_sample = image_barrier(
+            ldr_image,
+            color_range(),
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            vk::AccessFlags2::SHADER_SAMPLED_READ,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        );
+        cmd_barriers(device, command_buffer, &[to_sample]);
+        targets.set_ldr_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    }
     let (src_stage, src_access) = color_source(scene.layout);
     let to_color = image_barrier(
         scene.image,
@@ -1628,16 +1747,33 @@ fn record_bloom(
         vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
     );
     cmd_barriers(device, command_buffer, &[to_color]);
-    draw_fullscreen(
-        device,
-        command_buffer,
-        drawn.post,
-        targets.post_set(),
-        scene.extent,
-        &mut push,
-        scene.view,
-        vk::AttachmentLoadOp::CLEAR,
-    )?;
+        if settings.fxaa_enabled {
+        let mut fxaa_push = bloom_push(scene.extent, false, settings, grain_time);
+        if scene.fxaa_srgb_attachment {
+            fxaa_push.flags |= 8;
+        }
+        draw_fullscreen(
+            device,
+            command_buffer,
+            drawn.fxaa,
+            targets.fxaa_set(),
+            scene.extent,
+            &mut fxaa_push,
+            scene.view,
+            vk::AttachmentLoadOp::CLEAR,
+        )?;
+    } else {
+        draw_fullscreen(
+            device,
+            command_buffer,
+            drawn.post,
+            targets.post_set(),
+            scene.extent,
+            &mut push,
+            scene.view,
+            vk::AttachmentLoadOp::CLEAR,
+        )?;
+    }
     Ok(())
 }
 

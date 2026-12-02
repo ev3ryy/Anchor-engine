@@ -9,12 +9,15 @@ pub const BC7_SRGB: u32 = 146;
 pub const BC7_UNORM: u32 = 145;
 pub const BC5_UNORM: u32 = 141;
 pub const BC4_UNORM: u32 = 139;
+/// `VK_FORMAT_R16G16B16A16_SFLOAT`.
+pub const RGBA16_SFLOAT: u32 = 97;
 
 const IDENTIFIER: [u8; 12] = [
     0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A,
 ];
 const TRANSFER_LINEAR: u32 = 1;
 const TRANSFER_SRGB: u32 = 2;
+const MODEL_RGBA: u32 = 1;
 const MODEL_BC4: u32 = 131;
 const MODEL_BC5: u32 = 132;
 const MODEL_BC7: u32 = 134;
@@ -99,9 +102,7 @@ pub fn read(bytes: &[u8]) -> Result<Decoded, Error> {
     let model = bytes[dfd_offset + 4 + 8];
     let (expected_transfer, expected_model, _) = model_of(format)?;
     if transfer != expected_transfer as u8 || model != expected_model as u8 {
-        return Err(Error::Texture(
-            "ktx2 dfd does not match vkFormat".into(),
-        ));
+        return Err(Error::Texture("ktx2 dfd does not match vkFormat".into()));
     }
     let mut decoded_levels = Vec::with_capacity(level_count);
     let mut payload = Vec::new();
@@ -139,6 +140,9 @@ pub fn read(bytes: &[u8]) -> Result<Decoded, Error> {
 }
 
 pub fn level_byte_count(format: u32, width: u32, height: u32) -> Result<usize, Error> {
+    if format == RGBA16_SFLOAT {
+        return Ok(width as usize * height as usize * 8);
+    }
     let (_, _, block) = model_of(format)?;
     let blocks_x = ((width + 3) / 4) as usize;
     let blocks_y = ((height + 3) / 4) as usize;
@@ -148,6 +152,7 @@ pub fn level_byte_count(format: u32, width: u32, height: u32) -> Result<usize, E
 fn descriptor(format: u32) -> Result<Vec<u8>, Error> {
     let (transfer, model, block) = model_of(format)?;
     let samples: &[(u32, u32, u32)] = match format {
+        RGBA16_SFLOAT => &[(0, 15, 0), (16, 15, 1), (32, 15, 2), (48, 15, 3)],
         BC4_UNORM => &[(0, 63, 0)],
         BC5_UNORM => &[(0, 63, 0), (64, 63, 1)],
         BC7_UNORM | BC7_SRGB => &[(0, 127, 0)],
@@ -158,7 +163,11 @@ fn descriptor(format: u32) -> Result<Vec<u8>, Error> {
     dfd[0] = (words * 4) as u32 + 4;
     dfd[2] = 2 | ((words * 4) as u32) << 16;
     dfd[3] = model | (1 << 8) | (transfer << 16);
-    dfd[4] = 3 | (3 << 8);
+    dfd[4] = if format == RGBA16_SFLOAT {
+        0
+    } else {
+        3 | (3 << 8)
+    };
     dfd[5] = block as u32;
     for (index, &(offset, length, channel)) in samples.iter().enumerate() {
         let word = 7 + index * 4;
@@ -173,6 +182,7 @@ fn model_of(format: u32) -> Result<(u32, u32, usize), Error> {
         BC7_SRGB => (TRANSFER_SRGB, MODEL_BC7, 16),
         BC7_UNORM => (TRANSFER_LINEAR, MODEL_BC7, 16),
         BC5_UNORM => (TRANSFER_LINEAR, MODEL_BC5, 16),
+        RGBA16_SFLOAT => (TRANSFER_LINEAR, MODEL_RGBA, 8),
         BC4_UNORM => (TRANSFER_LINEAR, MODEL_BC4, 8),
         _ => return Err(Error::Texture(format!("unsupported vkFormat {format}"))),
     })
@@ -230,7 +240,11 @@ mod tests {
             assert_ne!(format, 0);
             let decoded = read(&file).expect("read");
             assert_eq!(
-                decoded.levels.iter().map(|level| level.bytes).collect::<Vec<_>>(),
+                decoded
+                    .levels
+                    .iter()
+                    .map(|level| level.bytes)
+                    .collect::<Vec<_>>(),
                 level_bytes
             );
             assert_eq!(

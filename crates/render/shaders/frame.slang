@@ -13,12 +13,17 @@ struct FrameData {
     uint total_lights;
     uint dir_light_count;
     uint pad0;
-    uint pad1;
+    uint skybox_texture;
     uint pad2;
     column_major float4x4 matrices[36];
     float4 splits;
     float4 texel_sizes;
     float4 point_params[4];
+    float3 ambient_sky;
+    float ambient_intensity;
+    float3 ambient_ground;
+    float skybox_intensity;
+    float skybox_rotation;
 };
 
 struct ClusterGroup {

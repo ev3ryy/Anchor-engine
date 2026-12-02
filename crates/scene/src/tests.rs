@@ -652,3 +652,51 @@ fn snapshot_drops_derived_state_and_restore_rebuilds_it() {
     assert!(!scene.transforms_dirty);
     close(translation(&scene, child), Vec3::new(1.0, 1.0, 0.0));
 }
+
+#[test]
+fn extract_uses_the_first_environment_or_none() {
+    let mut scene = Scene::new();
+    scene.update();
+    let mut extract = Extract::default();
+    scene.extract_into(&mut extract, any_material);
+    assert!(extract.environment.is_none());
+
+    let first = scene.spawn();
+    let second = scene.spawn();
+    scene
+        .insert(
+            first,
+            super::Environment {
+                sky: Vec3::X,
+                ground: Vec3::Y,
+                ambient_intensity: 0.5,
+                skybox: Some(asset(7)),
+                skybox_intensity: 1.5,
+                skybox_rotation: 0.25,
+            },
+        )
+        .unwrap();
+    scene
+        .insert(
+            second,
+            super::Environment {
+                sky: Vec3::Z,
+                ground: Vec3::ZERO,
+                ambient_intensity: 2.0,
+                skybox: None,
+                skybox_intensity: 1.0,
+                skybox_rotation: 0.0,
+            },
+        )
+        .unwrap();
+    scene.update();
+    scene.extract_into(&mut extract, any_material);
+    let environment = extract.environment.unwrap();
+    assert_eq!(environment.entity, first);
+    assert_eq!(environment.sky, Vec3::X);
+    assert_eq!(environment.ground, Vec3::Y);
+    assert_eq!(environment.ambient_intensity, 0.5);
+    assert_eq!(environment.skybox, Some(asset(7)));
+    assert_eq!(environment.skybox_intensity, 1.5);
+    assert_eq!(environment.skybox_rotation, 0.25);
+}

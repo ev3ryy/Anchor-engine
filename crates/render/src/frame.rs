@@ -30,12 +30,17 @@ pub struct FrameData {
     pub total_lights: u32,
     pub dir_light_count: u32,
     pub pad0: u32,
-    pub pad1: u32,
+    pub skybox_texture: u32,
     pub pad2: u32,
     pub matrices: [[f32; 16]; MATRIX_COUNT],
     pub splits: [f32; 4],
     pub texel_sizes: [f32; 4],
     pub point_params: [[f32; 4]; POINT_CAPACITY],
+    pub ambient_sky: [f32; 3],
+    pub ambient_intensity: f32,
+    pub ambient_ground: [f32; 3],
+    pub skybox_intensity: f32,
+    pub skybox_rotation: f32,
 }
 
 #[repr(C)]
@@ -425,6 +430,8 @@ impl FrameTargets {
         extent: vk::Extent2D,
         prepared: &PreparedLights,
         msaa_samples: u32,
+        environment: Option<scene::ExtractedEnvironment>,
+        skybox_texture: u32,
     ) {
         let grid_x = extent.width.div_ceil(TILE).clamp(1, MAX_GRID_X);
         let grid_y = extent.height.div_ceil(TILE).clamp(1, MAX_GRID_Y);
@@ -456,12 +463,23 @@ impl FrameTargets {
             total_lights: prepared.count,
             dir_light_count: prepared.dir_count,
             pad0: msaa_samples,
-            pad1: 0,
+            skybox_texture,
             pad2: 0,
             matrices,
             splits: prepared.splits,
             texel_sizes: prepared.texel_sizes,
             point_params: prepared.point_params,
+            ambient_sky: environment.map(|env| env.sky.to_array()).unwrap_or([0.0; 3]),
+            ambient_intensity: environment
+                .map(|env| env.ambient_intensity)
+                .unwrap_or(0.0),
+            ambient_ground: environment
+                .map(|env| env.ground.to_array())
+                .unwrap_or([0.0; 3]),
+            skybox_intensity: environment
+                .map(|env| env.skybox_intensity)
+                .unwrap_or(0.0),
+            skybox_rotation: environment.map(|env| env.skybox_rotation).unwrap_or(0.0),
         };
         unsafe { self.frame.mapped().cast::<FrameData>().write(data) };
     }

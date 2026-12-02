@@ -1,7 +1,7 @@
 use crate::Error;
 use crate::texture::{SamplerId, TextureId};
 
-pub const MATERIAL_CAPACITY: u32 = 256;
+pub const MATERIAL_CAPACITY: u32 = 16384;
 pub const PARAM_STRIDE: usize = 256;
 pub const HEADER_STRIDE: usize = 80;
 pub const TYPE_UNLIT: u32 = 1;
@@ -369,6 +369,18 @@ mod tests {
         TYPE_UNLIT, write_color,
     };
     use crate::texture::SamplerId;
+
+    #[test]
+    fn the_table_fills_at_capacity() {
+        let mut store = MaterialStore::new(super::MATERIAL_CAPACITY);
+        for _ in 0..super::MATERIAL_CAPACITY {
+            store
+                .create(0, SamplerId::LinearRepeat, [1.0, 1.0, 1.0, 1.0])
+                .expect("slot");
+        }
+        let error = store.create(0, SamplerId::LinearRepeat, [1.0, 1.0, 1.0, 1.0]);
+        assert!(matches!(error, Err(crate::Error::OutOfMaterials)));
+    }
 
     #[test]
     fn frame_push_tail_starts_at_byte_64() {

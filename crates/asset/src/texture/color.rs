@@ -123,9 +123,10 @@ fn average(image: &Image, x0: u32, x1: u32, y0: u32, y1: u32, space: WorkingSpac
     }
     let mut averaged = sum.map(|channel| channel / count);
     if space == WorkingSpace::Normal {
-        let length = (averaged[0] * averaged[0] + averaged[1] * averaged[1] + averaged[2] * averaged[2])
-            .sqrt()
-            .max(1.0e-8);
+        let length =
+            (averaged[0] * averaged[0] + averaged[1] * averaged[1] + averaged[2] * averaged[2])
+                .sqrt()
+                .max(1.0e-8);
         averaged[0] /= length;
         averaged[1] /= length;
         averaged[2] /= length;

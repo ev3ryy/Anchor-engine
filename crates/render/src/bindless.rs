@@ -248,6 +248,10 @@ impl Bindless {
         self.textures.queue_view(id, view)
     }
 
+    pub fn texture_index(&self, id: TextureId) -> Result<u32, Error> {
+        self.textures.index(id)
+    }
+
     pub fn fallback_texture(&self, class: crate::texture::TextureClass) -> TextureId {
         self.textures.fallback(class)
     }

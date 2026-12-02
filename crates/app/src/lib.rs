@@ -12,7 +12,7 @@ use window::winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use window::winit::keyboard::PhysicalKey;
 use window::winit::window::{Window, WindowId};
 
-const CHECKER: scene::AssetId = scene::AssetId([
+const DEFAULT: scene::AssetId = scene::AssetId([
     0xc0, 0xff, 0xee, 0x00, 0x00, 0x00, 0x40, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
 ]);
 
@@ -25,11 +25,13 @@ pub struct App {
     input: input::Input,
     camera: render::Camera,
     scene: scene::Scene,
-    checker: scene::MaterialRef,
+    default_material: scene::MaterialRef,
     error_material: scene::MaterialRef,
     materials: materials::MaterialTable,
     meshes: meshes::MeshTable,
     gpu: HashMap<scene::AssetId, materials::GpuSlot>,
+    skyboxes: HashMap<scene::AssetId, PathBuf>,
+    skybox_gpu: Option<(scene::AssetId, render::TextureId)>,
     extract: scene::Extract,
     last_frame: Option<std::time::Instant>,
     looking: bool,
@@ -78,6 +80,9 @@ impl App {
                     if let Err(err) = self.materials.load(&path) {
                         self.materials.note(err);
                     }
+                }
+                editor::EditorAction::AssignSkybox { id, path } => {
+                    self.skyboxes.insert(id, path);
                 }
                 editor::EditorAction::MaterialEdited {
                     path,
@@ -300,6 +305,7 @@ impl App {
             &path,
             &self.materials,
             &self.meshes,
+            &self.skyboxes,
         ) {
             Ok(warning) => {
                 self.file_status = match warning {
@@ -354,11 +360,13 @@ impl App {
     fn open_scene_at(&mut self, path: PathBuf) {
         match read_scene(&path) {
             Ok(loaded) => {
+                self.release_skybox();
                 if let Some(render) = self.render.as_mut() {
                     materials::release_all(render, &mut self.gpu);
                     render.clear_meshes();
                 }
                 self.gpu.clear();
+                self.skyboxes = loaded.skyboxes;
                 self.materials.clear();
                 self.meshes.clear();
                 let directory = path.parent().unwrap_or_else(|| Path::new("."));
@@ -420,6 +428,61 @@ impl App {
         };
         self.meshes.sync(render);
     }
+
+    fn release_skybox(&mut self) {
+        let Some((id, _)) = self.skybox_gpu.take() else {
+            return;
+        };
+        if let Some(render) = self.render.as_mut() {
+            let _ = render.release_texture(id);
+        }
+    }
+
+    fn skybox_texture_index(&mut self) -> u32 {
+        let Some(id) = self
+            .extract
+            .environment
+            .as_ref()
+            .and_then(|environment| environment.skybox)
+        else {
+            self.release_skybox();
+            return u32::MAX;
+        };
+        let Some(path) = self.skyboxes.get(&id).cloned() else {
+            self.release_skybox();
+            return u32::MAX;
+        };
+        if self
+            .skybox_gpu
+            .as_ref()
+            .is_some_and(|(resident, _)| *resident != id)
+        {
+            self.release_skybox();
+        }
+        let Some(render) = self.render.as_mut() else {
+            return u32::MAX;
+        };
+        if self.skybox_gpu.is_none() {
+            let cooked = match asset::ensure_cooked(&path) {
+                Ok(cooked) => cooked,
+                Err(err) => {
+                    self.file_status = err.to_string();
+                    return u32::MAX;
+                }
+            };
+            match render.request_texture(id, render::TextureClass::Linear, &cooked.ktx2) {
+                Ok(texture) => self.skybox_gpu = Some((id, texture)),
+                Err(err) => {
+                    self.file_status = err.to_string();
+                    return u32::MAX;
+                }
+            }
+        }
+        let Some((_, texture)) = self.skybox_gpu else {
+            return u32::MAX;
+        };
+        render.texture_index(texture).unwrap_or(u32::MAX)
+    }
 }
 
 impl ApplicationHandler for App {
@@ -445,18 +508,14 @@ impl ApplicationHandler for App {
                 return;
             }
         };
-        let pixels = checker(64);
-        let texture = match render.create_texture(64, 64, &pixels) {
-            Ok(texture) => texture,
-            Err(err) => {
-                eprintln!("failed to create texture: {err}");
-                event_loop.exit();
-                return;
-            }
-        };
-        let material = match render.create_material(render::MaterialDesc::Unlit {
-            color: [1.0, 0.92, 0.75, 1.0],
-            albedo: texture,
+        let material = match render.create_material(render::MaterialDesc::Pbr {
+            color: [0.5, 0.5, 0.5, 1.0],
+            metallic: 0.0,
+            roughness: 0.5,
+            alpha_cutoff: 0.0,
+            albedo: render.fallback_texture(render::TextureClass::Color),
+            normal: render.fallback_texture(render::TextureClass::Normal),
+            orm: render.fallback_texture(render::TextureClass::Orm),
             sampler: render::SamplerId::LinearRepeat,
         }) {
             Ok(material) => material,
@@ -492,8 +551,8 @@ impl ApplicationHandler for App {
             index: material.index,
             generation: material.generation,
         };
-        attach_child_mesh(&mut self.scene, CHECKER);
-        self.checker = material;
+        attach_child_mesh(&mut self.scene, DEFAULT);
+        self.default_material = material;
         self.error_material = scene::MaterialRef {
             index: error.index,
             generation: error.generation,
@@ -574,7 +633,7 @@ impl ApplicationHandler for App {
                             editor::FrameView {
                                 camera,
                                 scene,
-                                default_material: CHECKER,
+                                default_material: DEFAULT,
                                 materials: &views,
                                 dt,
                                 extent: [extent.width, extent.height],
@@ -596,7 +655,7 @@ impl ApplicationHandler for App {
                 self.sync_meshes();
                 let error_material = self.error_material;
                 let mut refs = HashMap::new();
-                refs.insert(CHECKER, self.checker);
+                refs.insert(DEFAULT, self.default_material);
                 for (id, slot) in &self.gpu {
                     if self
                         .materials
@@ -615,6 +674,7 @@ impl ApplicationHandler for App {
                 self.scene.extract_into(&mut self.extract, |asset| {
                     Some(refs.get(&asset).copied().unwrap_or(error_material))
                 });
+                let skybox_texture = self.skybox_texture_index();
                 let target = self
                     .editor
                     .as_ref()
@@ -631,6 +691,8 @@ impl ApplicationHandler for App {
                         &self.camera,
                         &self.extract.draws,
                         &self.extract.lights,
+                        self.extract.environment,
+                        skybox_texture,
                         target,
                         |queue| {
                             editor
@@ -801,7 +863,7 @@ pub fn run() -> Result<(), window::winit::error::EventLoopError> {
         input: input::Input::default(),
         camera: render::Camera::new(),
         scene: demo_scene(),
-        checker: scene::MaterialRef {
+        default_material: scene::MaterialRef {
             index: 0,
             generation: 0,
         },
@@ -812,6 +874,8 @@ pub fn run() -> Result<(), window::winit::error::EventLoopError> {
         materials: materials::MaterialTable::default(),
         meshes: meshes::MeshTable::default(),
         gpu: HashMap::new(),
+        skyboxes: HashMap::new(),
+        skybox_gpu: None,
         extract: scene::Extract::default(),
         last_frame: None,
         looking: false,
@@ -862,12 +926,13 @@ fn write_scene(
     path: &Path,
     materials: &materials::MaterialTable,
     meshes: &meshes::MeshTable,
+    skyboxes: &HashMap<scene::AssetId, PathBuf>,
 ) -> Result<Option<String>, String> {
     let mut document = asset::scene_to_document(scene, guid, &asset::Assets::default())
         .map_err(|err| err.to_string())?;
     let mut outside = false;
     for (id, material_path) in materials.files() {
-        if id == CHECKER {
+        if id == DEFAULT {
             continue;
         }
         let referenced = scene
@@ -891,6 +956,23 @@ fn write_scene(
         outside |= is_outside;
         document.meshes.insert(id.canonical(), stored);
     }
+    for node in &mut document.nodes {
+        let Some(environment) = node.environment.as_mut() else {
+            continue;
+        };
+        let Some(reference) = environment.skybox.as_deref() else {
+            continue;
+        };
+        let Some(id) = scene::AssetId::parse(reference) else {
+            continue;
+        };
+        let Some(source) = skyboxes.get(&id) else {
+            continue;
+        };
+        let (stored, is_outside) = asset::scene_material_path(source, path);
+        outside |= is_outside;
+        environment.skybox = Some(stored);
+    }
     let text = asset::format_document(&document).map_err(|err| err.to_string())?;
     std::fs::write(path, text).map_err(|err| err.to_string())?;
     Ok(outside.then(|| {
@@ -903,6 +985,7 @@ struct LoadedScene {
     guid: String,
     materials: std::collections::BTreeMap<String, String>,
     meshes: std::collections::BTreeMap<String, String>,
+    skyboxes: HashMap<scene::AssetId, PathBuf>,
 }
 
 fn read_scene(path: &Path) -> Result<LoadedScene, String> {
@@ -914,14 +997,43 @@ fn read_scene(path: &Path) -> Result<LoadedScene, String> {
     let guid = document.guid.clone();
     let materials = document.materials.clone();
     let meshes = document.meshes.clone();
-    let scene = asset::document_to_scene(&document, &asset::Assets::default())
-        .map_err(|err| err.to_string())?;
+    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+    let (assets, skyboxes) = skybox_assets(&document, directory)?;
+    let scene = asset::document_to_scene(&document, &assets).map_err(|err| err.to_string())?;
     Ok(LoadedScene {
         scene,
         guid,
         materials,
         meshes,
+        skyboxes,
     })
+}
+
+fn skybox_assets(
+    document: &asset::Document,
+    directory: &Path,
+) -> Result<(asset::Assets, HashMap<scene::AssetId, PathBuf>), String> {
+    let mut assets = asset::Assets::default();
+    let mut skyboxes = HashMap::new();
+    for node in &document.nodes {
+        let Some(reference) = node
+            .environment
+            .as_ref()
+            .and_then(|environment| environment.skybox.clone())
+        else {
+            continue;
+        };
+        if scene::AssetId::parse(&reference).is_some() {
+            continue;
+        }
+        let absolute = asset::resolve_stored(&reference, directory);
+        let cooked = asset::ensure_cooked(&absolute).map_err(|err| err.to_string())?;
+        assets
+            .insert_material(&reference, &cooked.id.canonical())
+            .map_err(|err| err.to_string())?;
+        skyboxes.insert(cooked.id, absolute);
+    }
+    Ok((assets, skyboxes))
 }
 
 fn material_bindings(table: &materials::MaterialTable) -> Vec<editor::MaterialBinding> {
@@ -947,7 +1059,7 @@ fn sync_materials_of(app: &mut App) {
         .map(|(_, mesh)| mesh.material)
         .collect();
     for id in ids {
-        if id != CHECKER {
+        if id != DEFAULT {
             app.materials.mark_missing(id);
         }
     }
@@ -997,18 +1109,6 @@ fn attach_child_mesh(scene: &mut scene::Scene, material: scene::AssetId) {
                 .expect("child mesh");
         }
     }
-}
-
-fn checker(size: u32) -> Vec<u8> {
-    let mut pixels = Vec::with_capacity((size * size * 4) as usize);
-    for y in 0..size {
-        for x in 0..size {
-            let on = (x / 8 + y / 8).is_multiple_of(2);
-            let (red, green, blue) = if on { (230, 120, 40) } else { (25, 32, 48) };
-            pixels.extend_from_slice(&[red, green, blue, 255]);
-        }
-    }
-    pixels
 }
 
 fn drive_camera(

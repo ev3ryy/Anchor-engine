@@ -418,6 +418,10 @@ impl Context {
         self.bindless.error_texture()
     }
 
+    pub fn texture_index(&self, id: TextureId) -> Result<u32, Error> {
+        self.bindless.texture_index(id)
+    }
+
     pub fn request_texture(
         &mut self,
         id: scene::AssetId,
@@ -471,6 +475,8 @@ impl Context {
         camera: &Camera,
         draws: &[scene::Draw],
         lights: &[scene::ExtractedLight],
+        environment: Option<scene::ExtractedEnvironment>,
+        skybox_texture: u32,
         target: RenderTarget,
         prepare: impl FnOnce(vk::Queue) -> Result<(), Error>,
         overlay: impl FnOnce(Overlay<'_>) -> Result<(), Error>,
@@ -692,7 +698,14 @@ impl Context {
         }
         if scene.is_some() {
             self.frame
-                .write_frame(camera, frame_extent, &prepared, self.current_msaa.as_raw());
+                .write_frame(
+                    camera,
+                    frame_extent,
+                    &prepared,
+                    self.current_msaa.as_raw(),
+                    environment,
+                    skybox_texture,
+                );
             self.frame.write_instances(&records);
         }
         let drawn = if scene.is_some() {

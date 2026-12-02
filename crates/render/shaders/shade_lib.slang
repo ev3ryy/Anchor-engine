@@ -259,7 +259,7 @@ float3 shade_surface(uint2 id, float2 pixel, uint2 tile_pixel) {
     float3 albedo = albedo_tex.rgb * params.base_color.rgb;
     float4 orm = sample_texture_grad(material.textures[2], material.samplers[0], uv, uv_dx, uv_dy, mip_bias);
     float ao = orm.r;
-    float roughness = clamp(orm.g * params.roughness, 0.25, 1.0);
+    float roughness = clamp(orm.g * params.roughness, 0.045, 1.0);
     float metallic = clamp(orm.b * params.metallic, 0.0, 1.0);
     float3 map_normal = sample_normal_grad(
         material.textures[1],
@@ -364,5 +364,32 @@ float3 shade_surface(uint2 id, float2 pixel, uint2 tile_pixel) {
         );
     }
 
-    return float3(0.03) * albedo * ao + lit;
+    float3 hemi = lerp(camera.ambient_ground, camera.ambient_sky, normal.y * 0.5 + 0.5);
+    return hemi * camera.ambient_intensity * albedo * ao + lit;
+}
+
+float3 sample_sky(FrameData camera, float2 pixel) {
+    if (camera.skybox_texture == 0xFFFFFFFFu) {
+        return float3(0.02, 0.02, 0.02);
+    }
+    float2 ndc = (pixel / camera.screen_size) * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    float4 clip = mul(camera.inv_proj, float4(ndc, 1.0, 1.0));
+    float3 view_dir = normalize(clip.xyz / clip.w);
+    float3 world = float3(
+        dot(float3(camera.view[0].x, camera.view[1].x, camera.view[2].x), view_dir),
+        dot(float3(camera.view[0].y, camera.view[1].y, camera.view[2].y), view_dir),
+        dot(float3(camera.view[0].z, camera.view[1].z, camera.view[2].z), view_dir)
+    );
+    float yaw = camera.skybox_rotation;
+    float s = sin(yaw);
+    float c = cos(yaw);
+    world = float3(c * world.x + s * world.z, world.y, -s * world.x + c * world.z);
+    world = normalize(world);
+    float2 uv = float2(
+        atan2(world.x, world.z) * 0.15915494 + 0.5,
+        acos(clamp(world.y, -1.0, 1.0)) * 0.31830989
+    );
+    uint index = NonUniformResourceIndex(camera.skybox_texture);
+    return textures[index].SampleLevel(samplers[0], uv, 0.0).rgb * camera.skybox_intensity;
 }

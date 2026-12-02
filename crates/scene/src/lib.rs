@@ -9,12 +9,13 @@ mod transform;
 
 pub(crate) use column::Column;
 pub use components::{
-    AssetId, Camera, Component, ComponentId, ComponentMask, ComponentMaskIter, Draw, Extract,
-    ExtractedCamera, ExtractedLight, Light, MaterialRef, MeshRenderer, Model, Name, Primitive,
+    AssetId, Camera, Component, ComponentId, ComponentMask, ComponentMaskIter, Draw, Environment,
+    Extract, ExtractedCamera, ExtractedEnvironment, ExtractedLight, Light, MaterialRef,
+    MeshRenderer, Model, Name, Primitive,
 };
-pub use mesh::{Aabb, MeshData, MeshVertex};
 pub use entity::{Entity, Error};
 pub use glam::{Mat4, Quat, Vec3};
+pub use mesh::{Aabb, MeshData, MeshVertex};
 pub use transform::Transform;
 
 use components::basis;
@@ -41,6 +42,7 @@ pub struct Scene {
     meshes: Column<MeshRenderer>,
     cameras: Column<Camera>,
     lights: Column<Light>,
+    environments: Column<Environment>,
     structure_dirty: bool,
     transforms_dirty: bool,
 }
@@ -62,6 +64,7 @@ impl Scene {
             meshes: Column::new(),
             cameras: Column::new(),
             lights: Column::new(),
+            environments: Column::new(),
             structure_dirty: false,
             transforms_dirty: false,
         }
@@ -182,6 +185,7 @@ impl Scene {
         out.draws.clear();
         out.cameras.clear();
         out.lights.clear();
+        out.environment = None;
         for (entity, mesh) in self.meshes.iter() {
             let Some(world) = self.world_matrix(entity) else {
                 continue;
@@ -249,6 +253,17 @@ impl Scene {
                 outer_cone_cos,
             });
         }
+        if let Some((entity, environment)) = self.environments.iter().next() {
+            out.environment = Some(components::ExtractedEnvironment {
+                entity,
+                sky: environment.sky,
+                ground: environment.ground,
+                ambient_intensity: environment.ambient_intensity,
+                skybox: environment.skybox,
+                skybox_intensity: environment.skybox_intensity,
+                skybox_rotation: environment.skybox_rotation,
+            });
+        }
     }
 
     pub fn update(&mut self) {
@@ -286,6 +301,7 @@ impl Scene {
             meshes: self.meshes.clone(),
             cameras: self.cameras.clone(),
             lights: self.lights.clone(),
+            environments: self.environments.clone(),
             structure_dirty: true,
             transforms_dirty: true,
         }
@@ -440,6 +456,9 @@ impl Scene {
                 }
                 ComponentId::Light => {
                     self.lights.remove(entity);
+                }
+                ComponentId::Environment => {
+                    self.environments.remove(entity);
                 }
             }
         }

@@ -104,8 +104,7 @@ impl<'a> Importer<'a> {
     fn node(&mut self, parent: Option<u32>, node: &gltf::Node<'_>) -> Result<(), Error> {
         if node.camera().is_some() && !self.saw_camera {
             self.saw_camera = true;
-            self.warnings
-                .push("cameras are not imported".to_string());
+            self.warnings.push("cameras are not imported".to_string());
         }
         if node.skin().is_some() && !self.saw_skin {
             self.saw_skin = true;
@@ -140,6 +139,7 @@ impl<'a> Importer<'a> {
             mesh: mesh_value,
             camera: None,
             light: None,
+            environment: None,
             prefab: None,
         });
         if kept.len() > 1 {
@@ -158,6 +158,7 @@ impl<'a> Importer<'a> {
                     mesh: Some(mesh),
                     camera: None,
                     light: None,
+                    environment: None,
                     prefab: None,
                 });
             }
@@ -196,8 +197,10 @@ impl<'a> Importer<'a> {
             return Ok(Some(guid.clone()));
         }
         if primitive.mode() != Mode::Triangles {
-            self.warnings
-                .push(format!("mesh {} primitive {} is not triangles", key.0, key.1));
+            self.warnings.push(format!(
+                "mesh {} primitive {} is not triangles",
+                key.0, key.1
+            ));
             return Ok(None);
         }
         if primitive.morph_targets().next().is_some() {
@@ -390,7 +393,7 @@ impl<'a> Importer<'a> {
             albedo: None,
             sampler: MaterialSampler::LinearRepeat,
             metallic: 0.0,
-            roughness: 1.0,
+            roughness: 0.5,
             alpha_cutoff: 0.0,
             normal: None,
             orm: None,
@@ -408,8 +411,7 @@ impl<'a> Importer<'a> {
                 .push("double sided materials are still back-face culled".into());
         }
         let emissive = material.emissive_factor();
-        if (material.emissive_texture().is_some()
-            || emissive.iter().any(|channel| *channel != 0.0))
+        if (material.emissive_texture().is_some() || emissive.iter().any(|channel| *channel != 0.0))
             && !self.saw_emissive
         {
             self.saw_emissive = true;
@@ -422,10 +424,7 @@ impl<'a> Importer<'a> {
         let texture = pbr
             .base_color_texture()
             .map(|info| info.texture())
-            .or_else(|| {
-                pbr.metallic_roughness_texture()
-                    .map(|info| info.texture())
-            })
+            .or_else(|| pbr.metallic_roughness_texture().map(|info| info.texture()))
             .or_else(|| material.normal_texture().map(|info| info.texture()))
             .or_else(|| material.occlusion_texture().map(|info| info.texture()));
         let Some(texture) = texture else {
@@ -484,7 +483,8 @@ impl<'a> Importer<'a> {
         usage: TextureUsage,
         scale: f32,
     ) -> Result<Option<String>, Error> {
-        let bake = usage == TextureUsage::Normal && scale.is_finite() && (scale - 1.0).abs() > 1.0e-6;
+        let bake =
+            usage == TextureUsage::Normal && scale.is_finite() && (scale - 1.0).abs() > 1.0e-6;
         if usage == TextureUsage::Normal && !scale.is_finite() {
             self.warnings
                 .push("normal scale is not finite and was ignored".into());
@@ -494,8 +494,7 @@ impl<'a> Importer<'a> {
             return Ok(Some(path.clone()));
         }
         let Some(image) = self.images.get(index) else {
-            self.warnings
-                .push(format!("missing image {index}"));
+            self.warnings.push(format!("missing image {index}"));
             return Ok(None);
         };
         let (width, height, mut pixels, wide) = match expand_image(image) {
@@ -510,8 +509,9 @@ impl<'a> Importer<'a> {
                 .push(format!("image {index} was reduced to 8-bit channels"));
         }
         if bake && bake_normal(&mut pixels, scale) {
-            self.warnings
-                .push(format!("image {index} kept texels that could not be scaled"));
+            self.warnings.push(format!(
+                "image {index} kept texels that could not be scaled"
+            ));
         }
         let source_name = self
             .document
@@ -544,7 +544,10 @@ impl<'a> Importer<'a> {
             .metallic_roughness_texture()
             .and_then(|info| self.decoded(info.texture().source().index()));
         let occlusion = material.occlusion_texture();
-        let strength = occlusion.as_ref().map(|info| info.strength()).unwrap_or(1.0);
+        let strength = occlusion
+            .as_ref()
+            .map(|info| info.strength())
+            .unwrap_or(1.0);
         if let Some(info) = &occlusion
             && info.tex_coord() != 0
         {
@@ -654,7 +657,8 @@ impl<'a> Importer<'a> {
             let extra = format!("{file}.import.ron");
             let blocked = self.claimed.contains(&key)
                 || name_exists(dir, &file)
-                || (sidecar && (self.claimed.contains(&extra.to_lowercase()) || name_exists(dir, &extra)));
+                || (sidecar
+                    && (self.claimed.contains(&extra.to_lowercase()) || name_exists(dir, &extra)));
             if !blocked {
                 self.claimed.insert(key);
                 if sidecar {
@@ -793,7 +797,10 @@ fn unit_quat(rotation: [f32; 4]) -> [f32; 4] {
 }
 
 /// `Err` is the number of out-of-range indices, or 0 when no whole triangle remains.
-pub(crate) fn build_indices(vertex_count: usize, mut indices: Vec<u32>) -> Result<(Vec<u32>, bool), usize> {
+pub(crate) fn build_indices(
+    vertex_count: usize,
+    mut indices: Vec<u32>,
+) -> Result<(Vec<u32>, bool), usize> {
     if vertex_count == 0 || indices.is_empty() {
         return Err(0);
     }
@@ -860,7 +867,9 @@ pub(crate) fn expand_image(
         Format::R8 => map_channels(&image.pixels, 1, false, |px| [px[0], px[0], px[0], 255]),
         Format::R8G8 => map_channels(&image.pixels, 2, false, |px| [px[0], px[1], 0, 255]),
         Format::R8G8B8 => map_channels(&image.pixels, 3, false, |px| [px[0], px[1], px[2], 255]),
-        Format::R8G8B8A8 => map_channels(&image.pixels, 4, false, |px| [px[0], px[1], px[2], px[3]]),
+        Format::R8G8B8A8 => {
+            map_channels(&image.pixels, 4, false, |px| [px[0], px[1], px[2], px[3]])
+        }
         Format::R16 => map_channels(&image.pixels, 2, true, |px| {
             let r = wide(px);
             [r, r, r, 255]
@@ -869,12 +878,7 @@ pub(crate) fn expand_image(
             [wide(&px[0..2]), wide(&px[2..4]), 0, 255]
         }),
         Format::R16G16B16 => map_channels(&image.pixels, 6, true, |px| {
-            [
-                wide(&px[0..2]),
-                wide(&px[2..4]),
-                wide(&px[4..6]),
-                255,
-            ]
+            [wide(&px[0..2]), wide(&px[2..4]), wide(&px[4..6]), 255]
         }),
         Format::R16G16B16A16 => map_channels(&image.pixels, 8, true, |px| {
             [
@@ -908,12 +912,7 @@ pub(crate) fn expand_image(
     Ok((image.width, image.height, pixels, wide))
 }
 
-fn map_channels<F>(
-    bytes: &[u8],
-    stride: usize,
-    _wide: bool,
-    map: F,
-) -> Result<Vec<[u8; 4]>, String>
+fn map_channels<F>(bytes: &[u8], stride: usize, _wide: bool, map: F) -> Result<Vec<[u8; 4]>, String>
 where
     F: Fn(&[u8]) -> [u8; 4],
 {
@@ -939,8 +938,7 @@ pub(crate) fn bake_normal(pixels: &mut [[u8; 4]], scale: f32) -> bool {
         let y = pixel[1] as f32 / 255.0 * 2.0 - 1.0;
         let z = (1.0 - x * x - y * y).max(0.0).sqrt();
         let scaled = [x * scale, y * scale, z];
-        let length =
-            (scaled[0] * scaled[0] + scaled[1] * scaled[1] + scaled[2] * scaled[2]).sqrt();
+        let length = (scaled[0] * scaled[0] + scaled[1] * scaled[1] + scaled[2] * scaled[2]).sqrt();
         if !length.is_finite() || length < 1.0e-8 {
             kept = true;
             continue;
@@ -1053,9 +1051,7 @@ mod tests {
         let original = scene::Mat4::from_cols_array_2d(&matrix);
         for column in 0..4 {
             for row in 0..4 {
-                assert!(
-                    (rebuilt.col(column)[row] - original.col(column)[row]).abs() < 1.0e-4
-                );
+                assert!((rebuilt.col(column)[row] - original.col(column)[row]).abs() < 1.0e-4);
             }
         }
         let (authored, warning) = transform_of(Transform::Decomposed {
@@ -1095,7 +1091,12 @@ mod tests {
             &root.join("mr.png"),
             2,
             2,
-            &[[0, 200, 50, 255], [0, 200, 50, 255], [0, 200, 50, 255], [0, 200, 50, 255]],
+            &[
+                [0, 200, 50, 255],
+                [0, 200, 50, 255],
+                [0, 200, 50, 255],
+                [0, 200, 50, 255],
+            ],
         );
         write_gray(&root.join("ao.png"), 0);
         write_rgba(&root.join("normal.png"), 1, 1, &[[128, 128, 255, 255]]);
@@ -1152,7 +1153,10 @@ mod tests {
         let shared = node(&document, "Shared");
         let again = node(&document, "SharedAgain");
         let shared_guid = shared.mesh.as_ref().unwrap().source.clone().unwrap();
-        assert_eq!(again.mesh.as_ref().unwrap().source.as_deref(), Some(shared_guid.as_str()));
+        assert_eq!(
+            again.mesh.as_ref().unwrap().source.as_deref(),
+            Some(shared_guid.as_str())
+        );
         let mesh = crate::read_mesh(&output.join(&document.meshes[&shared_guid])).unwrap();
         assert_eq!(mesh.indices, vec![0, 1, 2]);
         assert_eq!(mesh.aabb.min, [0.0, 0.0, 0.0]);
@@ -1181,16 +1185,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(default_material.metallic, 0.0);
-        assert_eq!(default_material.roughness, 1.0);
+        assert_eq!(default_material.roughness, 0.5);
         assert!(default_material.orm.is_none());
         assert_eq!(
             node(&document, "Bare").mesh.as_ref().unwrap().material,
             default_material.guid
         );
 
-        let luma = image::open(output.join("textures/luma.png")).unwrap().to_rgba8();
+        let luma = image::open(output.join("textures/luma.png"))
+            .unwrap()
+            .to_rgba8();
         assert_eq!(luma.get_pixel(0, 0).0, [40, 40, 40, 255]);
-        let flat = image::open(output.join("textures/flat.png")).unwrap().to_rgba8();
+        let flat = image::open(output.join("textures/flat.png"))
+            .unwrap()
+            .to_rgba8();
         assert_eq!(flat.get_pixel(0, 0).0, [255, 255, 0, 255]);
 
         let flat_mesh = mesh_of(&document, &output, "Flat");
@@ -1241,7 +1249,11 @@ mod tests {
         assert_eq!(node(&document, "Flip").transform.scale, [1.0, 1.0, -1.0]);
 
         let other = root.join("other.glb");
-        std::fs::write(&other, pack_glb(&other_json(bin.bytes.len(), positions, indices), &bin.bytes)).unwrap();
+        std::fs::write(
+            &other,
+            pack_glb(&other_json(bin.bytes.len(), positions, indices), &bin.bytes),
+        )
+        .unwrap();
         let second = crate::import_model(&other, &output).unwrap();
         assert_eq!(second.scene, output.join("other.ron"));
         assert!(output.join("materials/material-2.mat.ron").is_file());
@@ -1261,8 +1273,18 @@ mod tests {
             .unwrap_or_else(|| panic!("missing {name}"))
     }
 
-    fn mesh_of(document: &crate::Document, output: &std::path::Path, name: &str) -> scene::MeshData {
-        let guid = node(document, name).mesh.as_ref().unwrap().source.clone().unwrap();
+    fn mesh_of(
+        document: &crate::Document,
+        output: &std::path::Path,
+        name: &str,
+    ) -> scene::MeshData {
+        let guid = node(document, name)
+            .mesh
+            .as_ref()
+            .unwrap()
+            .source
+            .clone()
+            .unwrap();
         crate::read_mesh(&output.join(&document.meshes[&guid])).unwrap()
     }
 
@@ -1431,7 +1453,11 @@ mod tests {
         json
     }
 
-    fn other_json(byte_length: usize, positions: (usize, usize), indices: (usize, usize)    ) -> String {
+    fn other_json(
+        byte_length: usize,
+        positions: (usize, usize),
+        indices: (usize, usize),
+    ) -> String {
         let text = format!(
             r#"{{
               "asset":{{"version":"2.0"}},

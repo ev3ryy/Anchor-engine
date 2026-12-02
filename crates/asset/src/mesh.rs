@@ -81,7 +81,8 @@ pub fn parse(bytes: &[u8]) -> Result<MeshData, Error> {
         min: read_vec3(&bytes[16..28]),
         max: read_vec3(&bytes[32..44]),
     };
-    let mesh = MeshData::from_parts(vertices, indices).ok_or_else(|| Error::Mesh("mesh data".into()))?;
+    let mesh =
+        MeshData::from_parts(vertices, indices).ok_or_else(|| Error::Mesh("mesh data".into()))?;
     if mesh.aabb != stored {
         return Err(Error::Mesh("mesh bounds".into()));
     }
@@ -89,9 +90,7 @@ pub fn parse(bytes: &[u8]) -> Result<MeshData, Error> {
 }
 
 fn bytes(mesh: &MeshData) -> Vec<u8> {
-    let mut out = Vec::with_capacity(
-        HEADER + mesh.vertices.len() * 32 + mesh.indices.len() * 4,
-    );
+    let mut out = Vec::with_capacity(HEADER + mesh.vertices.len() * 32 + mesh.indices.len() * 4);
     out.extend(MAGIC.to_le_bytes());
     out.extend(VERSION.to_le_bytes());
     out.extend((mesh.vertices.len() as u32).to_le_bytes());

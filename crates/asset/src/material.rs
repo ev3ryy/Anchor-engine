@@ -33,7 +33,7 @@ impl MaterialSampler {
 }
 
 fn default_roughness() -> f32 {
-    1.0
+    0.5
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -267,14 +267,14 @@ mod tests {
     }
 
     #[test]
-    fn material_without_pbr_fields_defaults_to_a_rough_dielectric() {
+    fn material_without_pbr_fields_defaults_to_a_mid_rough_dielectric() {
         let text = r#"(
             guid: "c0ffee00-0000-4000-8000-000000000009",
             color: (1.0, 1.0, 1.0, 1.0),
         )"#;
         let material = parse_material(text).unwrap();
         assert_eq!(material.metallic, 0.0);
-        assert_eq!(material.roughness, 1.0);
+        assert_eq!(material.roughness, 0.5);
         assert_eq!(material.alpha_cutoff, 0.0);
         assert!(material.normal.is_none());
         assert!(material.orm.is_none());

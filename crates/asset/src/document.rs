@@ -31,6 +31,8 @@ pub struct Node {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub light: Option<LightValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<EnvironmentValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefab: Option<PrefabInstance>,
 }
 
@@ -146,6 +148,34 @@ fn default_outer_cone() -> f32 {
     0.81915206
 }
 
+fn default_skybox_intensity() -> f32 {
+    1.0
+}
+
+fn is_default_skybox_intensity(value: &f32) -> bool {
+    *value == 1.0
+}
+
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EnvironmentValue {
+    pub sky: [f32; 3],
+    pub ground: [f32; 3],
+    pub ambient_intensity: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skybox: Option<String>,
+    #[serde(
+        default = "default_skybox_intensity",
+        skip_serializing_if = "is_default_skybox_intensity"
+    )]
+    pub skybox_intensity: f32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skybox_rotation: f32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PrefabInstance {
     pub source: String,
@@ -166,6 +196,8 @@ pub struct Override {
     pub camera: Option<CameraValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub light: Option<LightValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<EnvironmentValue>,
 }
 
 pub fn parse(text: &str) -> Result<Document, ron::error::SpannedError> {

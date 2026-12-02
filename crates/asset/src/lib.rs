@@ -15,16 +15,16 @@ pub use convert::{document_to_scene, scene_to_document};
 pub use cook::cook;
 pub use document::{Document, Node};
 pub use gltf::{ImportReport, import_model};
-pub use mesh::{parse as parse_mesh, read as read_mesh, write as write_mesh};
 pub use material::{
     Material, MaterialSampler, absolute_path, load_material, new_guid, parse_material, relative_to,
     resolve_stored, save_material, scene_material_path,
 };
+pub use mesh::{parse as parse_mesh, read as read_mesh, write as write_mesh};
 pub use pak::{Entry, Kind, Pak, PakFile};
 use scene::AssetId;
 pub use texture::{
     CookedImage, CookedTexture, TextureUsage, ensure_cooked, load_ktx2, parse_ktx2,
-    prepare_color_texture, prepare_texture, thumbnail,
+    prepare_color_texture, prepare_hdri, prepare_texture, thumbnail,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

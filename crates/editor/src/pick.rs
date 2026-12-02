@@ -279,11 +279,23 @@ mod tests {
         let viewport = viewport();
         let mut scene = Scene::new();
         let cube = spawn(&mut scene, Vec3::ZERO, Primitive::Cube);
-        let hit = pick(&camera, viewport, viewport.center(), &mut scene, &EmptyMeshes);
+        let hit = pick(
+            &camera,
+            viewport,
+            viewport.center(),
+            &mut scene,
+            &EmptyMeshes,
+        );
         assert_eq!(hit, Some(cube));
 
         scene.set_local_position(cube, Vec3::Y * 8.0).unwrap();
-        let miss = pick(&camera, viewport, viewport.center(), &mut scene, &EmptyMeshes);
+        let miss = pick(
+            &camera,
+            viewport,
+            viewport.center(),
+            &mut scene,
+            &EmptyMeshes,
+        );
         assert_eq!(miss, None);
     }
 
@@ -294,7 +306,13 @@ mod tests {
         let mut scene = Scene::new();
         let _far = spawn(&mut scene, Vec3::ZERO, Primitive::Cube);
         let near = spawn(&mut scene, camera.position() * 0.5, Primitive::Cube);
-        let hit = pick(&camera, viewport, viewport.center(), &mut scene, &EmptyMeshes);
+        let hit = pick(
+            &camera,
+            viewport,
+            viewport.center(),
+            &mut scene,
+            &EmptyMeshes,
+        );
         assert_eq!(hit, Some(near));
     }
 
@@ -310,7 +328,13 @@ mod tests {
         scene
             .set_local_scale(cube, Vec3::new(2.0, 0.4, 1.5))
             .unwrap();
-        let hit = pick(&camera, viewport, viewport.center(), &mut scene, &EmptyMeshes);
+        let hit = pick(
+            &camera,
+            viewport,
+            viewport.center(),
+            &mut scene,
+            &EmptyMeshes,
+        );
         assert_eq!(hit, Some(cube));
     }
 
@@ -320,13 +344,25 @@ mod tests {
         let viewport = viewport();
         let mut scene = Scene::new();
         let plane = spawn(&mut scene, Vec3::ZERO, Primitive::Plane);
-        let front = pick(&camera, viewport, viewport.center(), &mut scene, &EmptyMeshes);
+        let front = pick(
+            &camera,
+            viewport,
+            viewport.center(),
+            &mut scene,
+            &EmptyMeshes,
+        );
         assert_eq!(front, Some(plane));
 
         scene
             .set_local_rotation(plane, Quat::from_rotation_x(std::f32::consts::PI))
             .unwrap();
-        let back = pick(&camera, viewport, viewport.center(), &mut scene, &EmptyMeshes);
+        let back = pick(
+            &camera,
+            viewport,
+            viewport.center(),
+            &mut scene,
+            &EmptyMeshes,
+        );
         assert_eq!(back, Some(plane));
     }
 }

@@ -17,3 +17,7 @@ render = { path = "../render" }
 rfd = "0.15"
 scene = { path = "../scene" }
 window = { path = "../window" }
+
+[[example]]
+name = "gizmo_pos"
+path = "examples/gizmo_pos.rs"

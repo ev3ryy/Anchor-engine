@@ -125,6 +125,17 @@ pub struct Camera {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Environment {
+    pub sky: Vec3,
+    pub ground: Vec3,
+    pub ambient_intensity: f32,
+    pub skybox: Option<AssetId>,
+    pub skybox_intensity: f32,
+    /// Yaw around +Y, in radians.
+    pub skybox_rotation: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Light {
     Directional {
         color: Vec3,
@@ -198,13 +209,15 @@ pub enum ComponentId {
     Mesh = 1 << 1,
     Camera = 1 << 2,
     Light = 1 << 3,
+    Environment = 1 << 4,
 }
 
-const COMPONENT_IDS: [ComponentId; 4] = [
+const COMPONENT_IDS: [ComponentId; 5] = [
     ComponentId::Name,
     ComponentId::Mesh,
     ComponentId::Camera,
     ComponentId::Light,
+    ComponentId::Environment,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -426,6 +439,45 @@ impl Component for Light {
     const MASK: ComponentMask = ComponentMask(ComponentId::Light as u32);
 }
 
+impl sealed::Sealed for Environment {}
+
+impl sealed::Ops for Environment {
+    fn insert(scene: &mut Scene, entity: Entity, value: Self) -> Option<Self> {
+        scene.environments.insert(entity, value)
+    }
+
+    fn get<'a>(scene: &'a Scene, entity: Entity) -> Option<&'a Self> {
+        scene.environments.get(entity)
+    }
+
+    fn get_mut<'a>(scene: &'a mut Scene, entity: Entity) -> Option<&'a mut Self> {
+        scene.environments.get_mut(entity)
+    }
+
+    fn remove(scene: &mut Scene, entity: Entity) -> Option<Self> {
+        scene.environments.remove(entity)
+    }
+
+    fn iter<'a>(scene: &'a Scene) -> impl Iterator<Item = (Entity, &'a Self)>
+    where
+        Self: 'a,
+    {
+        scene.environments.iter()
+    }
+
+    fn iter_mut<'a>(scene: &'a mut Scene) -> impl Iterator<Item = (Entity, &'a mut Self)>
+    where
+        Self: 'a,
+    {
+        scene.environments.iter_mut()
+    }
+}
+
+impl Component for Environment {
+    const ID: ComponentId = ComponentId::Environment;
+    const MASK: ComponentMask = ComponentMask(ComponentId::Environment as u32);
+}
+
 impl Scene {
     pub fn insert<T: Component>(&mut self, entity: Entity, value: T) -> Result<Option<T>, Error> {
         let slot = self.slot(entity)?;
@@ -507,11 +559,23 @@ pub struct ExtractedLight {
     pub outer_cone_cos: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExtractedEnvironment {
+    pub entity: Entity,
+    pub sky: Vec3,
+    pub ground: Vec3,
+    pub ambient_intensity: f32,
+    pub skybox: Option<AssetId>,
+    pub skybox_intensity: f32,
+    pub skybox_rotation: f32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Extract {
     pub draws: Vec<Draw>,
     pub cameras: Vec<ExtractedCamera>,
     pub lights: Vec<ExtractedLight>,
+    pub environment: Option<ExtractedEnvironment>,
 }
 
 pub(crate) fn basis(world: Mat4) -> Option<(Vec3, Vec3, Vec3)> {

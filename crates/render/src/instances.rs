@@ -5,7 +5,7 @@ use scene::{Draw, Model};
 use crate::Error;
 use crate::culling::{self, Bounds, LayerCull};
 
-pub(crate) const CAPACITY: usize = 256;
+pub(crate) const CAPACITY: usize = 16384;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Batch {
@@ -280,7 +280,7 @@ mod tests {
 
     #[test]
     fn too_many_live_instances_is_an_error() {
-        let draws = draws(257, 0);
+        let draws = draws(super::CAPACITY + 1, 0);
         let mut order = Vec::new();
         let mut batches = Vec::new();
         let error = plan_draws(
@@ -296,7 +296,7 @@ mod tests {
 
     #[test]
     fn stale_draws_do_not_count_toward_the_cap() {
-        let draws = draws(257, 1);
+        let draws = draws(super::CAPACITY + 1, 1);
         let mut order = Vec::new();
         let mut batches = Vec::new();
         plan_draws(
@@ -306,9 +306,9 @@ mod tests {
             &mut order,
             &mut batches,
         )
-        .expect("256 live");
-        assert_eq!(order.len(), 256);
-        assert!(batches.iter().map(|batch| batch.count).sum::<u32>() == 256);
+        .expect("capacity live");
+        assert_eq!(order.len(), super::CAPACITY);
+        assert!(batches.iter().map(|batch| batch.count).sum::<u32>() == super::CAPACITY as u32);
     }
 
     #[test]

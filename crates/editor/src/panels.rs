@@ -48,9 +48,10 @@ enum HierarchyAction {
 pub(crate) fn dock_state() -> DockState<Tab> {
     let mut dock = DockState::new(vec![Tab::Viewport]);
     let surface = dock.main_surface_mut();
-    surface.split_left(NodeIndex::root(), 0.78, vec![Tab::Hierarchy]);
-    surface.split_right(NodeIndex::root(), 0.78, vec![Tab::Inspector]);
-    surface.split_below(NodeIndex::root(), 0.72, vec![Tab::Stats]);
+    surface.split_left(NodeIndex::root(), 0.21796943, vec![Tab::Hierarchy]);
+    surface.split_right(NodeIndex::root(), 0.8270833, vec![Tab::Inspector]);
+    surface.split_below(NodeIndex::root(), 0.7944734, vec![Tab::Stats]);
+    surface.set_focused_node(NodeIndex(8));
     dock
 }
 
@@ -102,6 +103,7 @@ impl TabViewer for Panels<'_> {
                 if pressed
                     && let Some(pos) = pos.filter(|pos| rect.contains(*pos))
                     && !claims
+                    && crate::pointer_on_layer(ui, pos)
                 {
                     match crate::pick::pick(self.camera, rect, pos, self.world, self.meshes) {
                         Some(entity) => self.selection.select_only(entity),
@@ -509,6 +511,17 @@ fn copy_components(world: &mut scene::Scene, from: scene::Entity, to: scene::Ent
                 };
                 let _ = world.insert(to, light);
             }
+            scene::ComponentId::Environment => {
+                let Some(environment) = world
+                    .get::<scene::Environment>(from)
+                    .ok()
+                    .flatten()
+                    .copied()
+                else {
+                    continue;
+                };
+                let _ = world.insert(to, environment);
+            }
         }
     }
 }
@@ -574,6 +587,7 @@ fn inspector(
         scene::ComponentId::Mesh,
         scene::ComponentId::Camera,
         scene::ComponentId::Light,
+        scene::ComponentId::Environment,
     ]
     .into_iter()
     .filter(|id| !mask.contains(*id))
@@ -696,6 +710,9 @@ fn edit_component(
         }
         scene::ComponentId::Camera => edit_camera(ui, history, world, selection, entity),
         scene::ComponentId::Light => edit_light(ui, history, world, selection, entity),
+        scene::ComponentId::Environment => {
+            edit_environment(ui, history, world, selection, entity, actions, window)
+        }
     }
 }
 
@@ -1038,6 +1055,12 @@ fn image_dialog(window: &Window) -> rfd::FileDialog {
         .add_filter("Image", &["png", "jpg", "jpeg", "tga"])
 }
 
+fn hdri_dialog(window: &Window) -> rfd::FileDialog {
+    rfd::FileDialog::new()
+        .set_parent(window)
+        .add_filter("HDRI", &["hdr", "exr"])
+}
+
 fn assign_material(
     history: &mut History,
     world: &mut scene::Scene,
@@ -1296,6 +1319,130 @@ fn edit_light(
     settle_drags(history, &settled);
 }
 
+fn edit_environment(
+    ui: &mut egui::Ui,
+    history: &mut History,
+    world: &mut scene::Scene,
+    selection: &Selection,
+    entity: scene::Entity,
+    actions: &mut Vec<EditorAction>,
+    window: &Window,
+) {
+    let Some(environment) = world
+        .get::<scene::Environment>(entity)
+        .ok()
+        .flatten()
+        .copied()
+    else {
+        return;
+    };
+    let mut sky = environment.sky.to_array();
+    let mut ground = environment.ground.to_array();
+    let mut intensity = environment.ambient_intensity;
+    let mut skybox = environment.skybox;
+    let mut skybox_intensity = environment.skybox_intensity;
+    let mut rotation = environment.skybox_rotation.to_degrees();
+    ui.label("Sky");
+    let sky_drag = ui.color_edit_button_rgb(&mut sky);
+    ui.label("Ground");
+    let ground_drag = ui.color_edit_button_rgb(&mut ground);
+    let intensity_drag = ui
+        .horizontal(|ui| {
+            ui.label("Intensity");
+            ui.add(
+                egui::DragValue::new(&mut intensity)
+                    .range(0.0..=1.0e6)
+                    .speed(0.01),
+            )
+        })
+        .inner;
+    let mut skybox_picked = false;
+    ui.horizontal(|ui| {
+        ui.label("Skybox");
+        ui.label(
+            skybox
+                .map(|id| id.canonical())
+                .unwrap_or_else(|| "none".to_string()),
+        );
+        if ui.button("Open...").clicked()
+            && let Some(file) = hdri_dialog(window).pick_file()
+        {
+            match asset::prepare_hdri(&file) {
+                Ok(cooked) => {
+                    history.record(world, selection, None);
+                    skybox = Some(cooked.id);
+                    skybox_picked = true;
+                    actions.push(EditorAction::AssignSkybox {
+                        id: cooked.id,
+                        path: file,
+                    });
+                }
+                Err(err) => actions.push(EditorAction::Status(err.to_string())),
+            }
+        }
+        if skybox.is_some() && ui.button("Clear").clicked() {
+            history.record(world, selection, None);
+            skybox = None;
+            skybox_picked = true;
+        }
+    });
+    let skybox_intensity_drag = ui
+        .horizontal(|ui| {
+            ui.label("Skybox intensity");
+            ui.add(
+                egui::DragValue::new(&mut skybox_intensity)
+                    .range(0.0..=1.0e6)
+                    .speed(0.01),
+            )
+        })
+        .inner;
+    let rotation_drag = ui
+        .horizontal(|ui| {
+            ui.label("Skybox rotation");
+            ui.add(egui::DragValue::new(&mut rotation).speed(1.0).suffix("°"))
+        })
+        .inner;
+    let next = scene::Environment {
+        sky: scene::Vec3::from_array(sky),
+        ground: scene::Vec3::from_array(ground),
+        ambient_intensity: intensity,
+        skybox,
+        skybox_intensity,
+        skybox_rotation: rotation.to_radians(),
+    };
+    if next != environment {
+        let scalars = scene::Environment {
+            skybox: environment.skybox,
+            ..next
+        };
+        if scalars != environment && !skybox_picked {
+            commit_drag(
+                history,
+                world,
+                selection,
+                &[
+                    sky_drag.clone(),
+                    ground_drag.clone(),
+                    intensity_drag.clone(),
+                    skybox_intensity_drag.clone(),
+                    rotation_drag.clone(),
+                ],
+            );
+        }
+        let _ = world.insert(entity, next);
+    }
+    settle_drags(
+        history,
+        &[
+            sky_drag,
+            ground_drag,
+            intensity_drag,
+            skybox_intensity_drag,
+            rotation_drag,
+        ],
+    );
+}
+
 fn add_component(
     world: &mut scene::Scene,
     entity: scene::Entity,
@@ -1330,7 +1477,20 @@ fn add_component(
                 entity,
                 scene::Light::Directional {
                     color: scene::Vec3::ONE,
-                    intensity: 1.0,
+                    intensity: std::f32::consts::PI,
+                },
+            );
+        }
+        scene::ComponentId::Environment => {
+            let _ = world.insert(
+                entity,
+                scene::Environment {
+                    sky: scene::Vec3::new(0.12, 0.15, 0.22),
+                    ground: scene::Vec3::new(0.08, 0.06, 0.04),
+                    ambient_intensity: 1.0,
+                    skybox: None,
+                    skybox_intensity: 1.0,
+                    skybox_rotation: 0.0,
                 },
             );
         }
@@ -1351,6 +1511,9 @@ fn remove_component(world: &mut scene::Scene, entity: scene::Entity, id: scene::
         scene::ComponentId::Light => {
             let _ = world.remove::<scene::Light>(entity);
         }
+        scene::ComponentId::Environment => {
+            let _ = world.remove::<scene::Environment>(entity);
+        }
     }
 }
 
@@ -1360,6 +1523,7 @@ fn component_label(id: scene::ComponentId) -> &'static str {
         scene::ComponentId::Mesh => "Mesh",
         scene::ComponentId::Camera => "Camera",
         scene::ComponentId::Light => "Light",
+        scene::ComponentId::Environment => "Environment",
     }
 }
 

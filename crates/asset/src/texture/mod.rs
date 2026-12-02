@@ -47,6 +47,7 @@ pub enum TextureUsage {
     Normal,
     Linear,
     Orm,
+    Hdri,
 }
 
 /// Bump when the cook output format changes so mtime-fresh KTX2 files are rebuilt.
@@ -117,6 +118,19 @@ pub fn prepare_color_texture(source: &Path) -> Result<CookedTexture, Error> {
     prepare_texture(source, TextureUsage::Color)
 }
 
+/// Writes an HDRI import sidecar when the file has none, then cooks it.
+/// Only Radiance `.hdr` and OpenEXR `.exr` are accepted.
+pub fn prepare_hdri(source: &Path) -> Result<CookedTexture, Error> {
+    let extension = source
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("");
+    if !extension.eq_ignore_ascii_case("hdr") && !extension.eq_ignore_ascii_case("exr") {
+        return Err(Error::Texture("skybox must be an .hdr or .exr file".into()));
+    }
+    prepare_texture(source, TextureUsage::Hdri)
+}
+
 pub fn parse_ktx2(bytes: &[u8]) -> Result<CookedImage, Error> {
     ktx2::read(bytes)
 }
@@ -175,6 +189,9 @@ fn stale(output: &Path, inputs: &[PathBuf]) -> Result<bool, Error> {
 }
 
 fn cook_files(source: &Path, settings: &ImportSettings) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    if settings.usage == TextureUsage::Hdri {
+        return cook_hdri(source, settings);
+    }
     let _ = settings.mip_filter;
     let (space, format, _single) = match settings.usage {
         TextureUsage::Color => (color::WorkingSpace::Srgb, ktx2::BC7_SRGB, false),
@@ -192,6 +209,7 @@ fn cook_files(source: &Path, settings: &ImportSettings) -> Result<(Vec<u8>, Vec<
             )
         }
         TextureUsage::Orm => (color::WorkingSpace::Linear, ktx2::BC7_UNORM, false),
+        TextureUsage::Hdri => unreachable!("hdri is cooked above"),
     };
     let (width, height, rgba) = if settings.usage == TextureUsage::Orm {
         load_orm(source, settings)?
@@ -213,6 +231,69 @@ fn cook_files(source: &Path, settings: &ImportSettings) -> Result<(Vec<u8>, Vec<
         bytes.extend_from_slice(&pixel);
     }
     Ok((file, bytes))
+}
+
+fn cook_hdri(source: &Path, settings: &ImportSettings) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    let (width, height, pixels) = load_hdri(source)?;
+    let image = color::fit(
+        color::Image {
+            width,
+            height,
+            pixels,
+        },
+        settings.max_extent,
+        color::WorkingSpace::Linear,
+    );
+    let levels = color::chain(image, color::WorkingSpace::Linear);
+    let encoded = levels.iter().map(encode_rgba16f).collect::<Vec<_>>();
+    let file = ktx2::write(
+        ktx2::RGBA16_SFLOAT,
+        levels[0].width,
+        levels[0].height,
+        &encoded,
+    )?;
+    let preview = color::resize(&levels[0], 128, 128, color::WorkingSpace::Linear);
+    let thumb = color::to_rgba8(&preview, color::WorkingSpace::Linear);
+    let mut bytes = Vec::with_capacity(thumb.len() * 4);
+    for pixel in thumb {
+        bytes.extend_from_slice(&pixel);
+    }
+    Ok((file, bytes))
+}
+
+fn encode_rgba16f(level: &color::Image) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(level.pixels.len() * 8);
+    for pixel in &level.pixels {
+        for channel in pixel {
+            let finite = if channel.is_finite() { *channel } else { 0.0 };
+            bytes.extend_from_slice(&f32_to_f16(finite).to_le_bytes());
+        }
+    }
+    bytes
+}
+
+fn f32_to_f16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = ((bits >> 23) & 0xff) as i32;
+    let mantissa = bits & 0x7f_ffff;
+    if exponent == 255 {
+        let nan = if mantissa == 0 { 0 } else { 0x200 };
+        return sign | 0x7c00 | nan;
+    }
+    let unbiased = exponent - 127;
+    if unbiased > 15 {
+        return sign | 0x7c00;
+    }
+    if unbiased < -14 {
+        if unbiased < -24 {
+            return sign;
+        }
+        let mantissa = mantissa | 0x80_0000;
+        let shift = (-1 - unbiased) as u32;
+        return sign | (mantissa >> shift) as u16;
+    }
+    sign | ((unbiased + 15) as u16) << 10 | (mantissa >> 13) as u16
 }
 
 fn encode_level(format: u32, level: &color::Image, space: color::WorkingSpace) -> Vec<u8> {
@@ -241,6 +322,13 @@ fn pad_blocks(width: u32, height: u32, pixels: &[[u8; 4]]) -> Vec<[u8; 4]> {
         }
     }
     out
+}
+
+fn load_hdri(path: &Path) -> Result<(u32, u32, Vec<[f32; 4]>), Error> {
+    let image = image::open(path).map_err(|err| Error::Texture(err.to_string()))?;
+    let rgba = image.into_rgba32f();
+    let pixels = rgba.pixels().map(|pixel| pixel.0).collect();
+    Ok((rgba.width(), rgba.height(), pixels))
 }
 
 fn load_rgba(path: &Path) -> Result<(u32, u32, Vec<[u8; 4]>), Error> {
@@ -376,6 +464,69 @@ mod tests {
         let archive = pak::Pak::parse(packed.as_slice()).expect("parse");
         assert_eq!(archive.get(id).unwrap().0, Kind::Texture);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hdri_cooks_radiance_and_exr_and_rejects_png() {
+        let root = std::env::temp_dir().join(format!("engine-hdri-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let png = root.join("sky.png");
+        write_png(&png, 1, 1, |_, _| [255, 255, 255, 255]);
+        let rejected = super::prepare_hdri(&png).unwrap_err();
+        assert!(rejected.to_string().contains(".hdr"), "{rejected}");
+
+        let hdr = root.join("sky.hdr");
+        let mut radiance = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n".to_vec();
+        radiance.extend_from_slice(&[255, 255, 255, 129]);
+        fs::write(&hdr, radiance).unwrap();
+        let cooked = super::prepare_hdri(&hdr).expect("hdr");
+        let decoded = read(&fs::read(cooked.ktx2).unwrap()).expect("ktx");
+        assert_eq!(decoded.format, ktx2::RGBA16_SFLOAT);
+        assert_eq!(decoded.width, 1);
+        let red = f16_to_f32(u16::from_le_bytes(decoded.bytes[0..2].try_into().unwrap()));
+        assert!(red > 1.5, "{red}");
+
+        let exr = root.join("sky.exr");
+        let buffer = image::ImageBuffer::<image::Rgba<f32>, Vec<f32>>::from_raw(
+            1,
+            1,
+            vec![4.0, 0.25, 0.0, 1.0],
+        )
+        .unwrap();
+        image::DynamicImage::ImageRgba32F(buffer)
+            .save(&exr)
+            .expect("write exr");
+        let cooked = super::prepare_hdri(&exr).expect("exr");
+        let decoded = read(&fs::read(cooked.ktx2).unwrap()).expect("ktx");
+        assert_eq!(decoded.format, ktx2::RGBA16_SFLOAT);
+        let red = f16_to_f32(u16::from_le_bytes(decoded.bytes[0..2].try_into().unwrap()));
+        assert!((red - 4.0).abs() < 0.01, "{red}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn f16_to_f32(bits: u16) -> f32 {
+        let sign = ((bits & 0x8000) as u32) << 16;
+        let exponent = ((bits >> 10) & 0x1f) as i32;
+        let mantissa = (bits & 0x3ff) as u32;
+        let value = if exponent == 0 {
+            if mantissa == 0 {
+                sign
+            } else {
+                let mut mantissa = mantissa;
+                let mut exponent = -14;
+                while mantissa & 0x400 == 0 {
+                    mantissa <<= 1;
+                    exponent -= 1;
+                }
+                sign | ((exponent + 127) as u32) << 23 | (mantissa & 0x3ff) << 13
+            }
+        } else if exponent == 31 {
+            sign | 0x7f80_0000 | mantissa << 13
+        } else {
+            sign | ((exponent + 112) as u32) << 23 | mantissa << 13
+        };
+        f32::from_bits(value)
     }
 
     #[test]

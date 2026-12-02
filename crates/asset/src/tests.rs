@@ -1,7 +1,9 @@
 use std::io::Write;
 
 use scene::cooked::CookedScene;
-use scene::{AssetId, Camera, Light, MeshRenderer, Model, Name, Primitive, Quat, Scene, Vec3};
+use scene::{
+    AssetId, Camera, Environment, Light, MeshRenderer, Model, Name, Primitive, Quat, Scene, Vec3,
+};
 
 use crate::cook;
 use crate::document::{MeshValue, Node, Override, PrefabInstance, PrimitiveValue, TransformValue};
@@ -35,6 +37,7 @@ fn plain(id: u32, parent: Option<u32>, name: &str, translation: [f32; 3]) -> Nod
         mesh: None,
         camera: None,
         light: None,
+        environment: None,
         prefab: None,
     }
 }
@@ -174,6 +177,90 @@ fn omitted_primitive_is_a_cube_and_named_primitives_roundtrip() {
 }
 
 #[test]
+fn environment_skybox_roundtrips_and_old_documents_default() {
+    let legacy = r#"(
+        guid: "11111111-1111-4111-8111-111111111111",
+        nodes: [
+            (
+                id: 1,
+                transform: (
+                    translation: (0.0, 0.0, 0.0),
+                    rotation: (0.0, 0.0, 0.0, 1.0),
+                    scale: (1.0, 1.0, 1.0),
+                ),
+                environment: Some((
+                    sky: (0.1, 0.2, 0.3),
+                    ground: (0.4, 0.5, 0.6),
+                    ambient_intensity: 0.5,
+                )),
+            ),
+        ],
+    )"#;
+    let legacy = parse_document(legacy).unwrap();
+    let environment = legacy.nodes[0].environment.as_ref().unwrap();
+    assert!(environment.skybox.is_none());
+    assert_eq!(environment.skybox_intensity, 1.0);
+    assert_eq!(environment.skybox_rotation, 0.0);
+
+    let assets = assets_with_material();
+    let mut scene = Scene::new();
+    let root = scene.spawn();
+    scene
+        .insert(
+            root,
+            Environment {
+                sky: Vec3::new(0.1, 0.2, 0.3),
+                ground: Vec3::new(0.4, 0.5, 0.6),
+                ambient_intensity: 0.5,
+                skybox: Some(material()),
+                skybox_intensity: 2.0,
+                skybox_rotation: 0.5,
+            },
+        )
+        .unwrap();
+    scene.update();
+    let document = scene_to_document(&scene, SCENE_GUID, &assets).unwrap();
+    assert_eq!(
+        document.nodes[0]
+            .environment
+            .as_ref()
+            .unwrap()
+            .skybox
+            .as_deref(),
+        Some("materials/checker.mat")
+    );
+    let text = format_document(&document).unwrap();
+    let loaded = document_to_scene(&parse_document(&text).unwrap(), &assets).unwrap();
+    assert_same(&scene, &loaded);
+    let cooked = cook::cook(&document, &assets, Some("sky.scene")).unwrap();
+    let instantiated = CookedScene::validate(cooked.as_slice())
+        .unwrap()
+        .instantiate();
+    assert_same(&scene, &instantiated);
+
+    let mut bare = Scene::new();
+    let entity = bare.spawn();
+    bare.insert(
+        entity,
+        Environment {
+            sky: Vec3::X,
+            ground: Vec3::Y,
+            ambient_intensity: 1.0,
+            skybox: None,
+            skybox_intensity: 1.0,
+            skybox_rotation: 0.0,
+        },
+    )
+    .unwrap();
+    bare.update();
+    let document = scene_to_document(&bare, SCENE_GUID, &Assets::default()).unwrap();
+    let text = format_document(&document).unwrap();
+    assert!(!text.contains("skybox"));
+    let loaded = document_to_scene(&parse_document(&text).unwrap(), &Assets::default()).unwrap();
+    assert_same(&bare, &loaded);
+}
+
+#[test]
 fn missing_path_roundtrips_as_guid() {
     let mut scene = Scene::new();
     let root = scene.spawn();
@@ -225,7 +312,7 @@ fn prefab_override_replaces_nested_translation() {
                     plain(2, Some(1), "Lid", [0.0, 1.0, 0.0]),
                 ],
                 materials: std::collections::BTreeMap::new(),
-        meshes: std::collections::BTreeMap::new(),
+                meshes: std::collections::BTreeMap::new(),
             },
         )
         .unwrap();
@@ -241,6 +328,7 @@ fn prefab_override_replaces_nested_translation() {
                 mesh: None,
                 camera: None,
                 light: None,
+                environment: None,
                 prefab: Some(PrefabInstance {
                     source: "crate.prefab".to_string(),
                     overrides: vec![Override {
@@ -250,6 +338,7 @@ fn prefab_override_replaces_nested_translation() {
                         mesh: None,
                         camera: None,
                         light: None,
+                        environment: None,
                     }],
                 }),
             },
@@ -454,7 +543,7 @@ fn unnormalized_rotation_is_rejected_before_cooking() {
                 ..plain(4, None, "Root", [0.0, 0.0, 0.0])
             }],
             materials: std::collections::BTreeMap::new(),
-        meshes: std::collections::BTreeMap::new(),
+            meshes: std::collections::BTreeMap::new(),
         };
         let assets = Assets::default();
         assert!(matches!(
@@ -483,7 +572,7 @@ fn pak_rejects_a_duplicate_guid_and_finds_either_entry() {
             guid: SCENE_GUID.to_string(),
             nodes: vec![plain(1, None, "Root", [0.0, 0.0, 0.0])],
             materials: std::collections::BTreeMap::new(),
-        meshes: std::collections::BTreeMap::new(),
+            meshes: std::collections::BTreeMap::new(),
         },
         &assets,
         None,
@@ -574,6 +663,10 @@ fn assert_same(left: &Scene, right: &Scene) {
         assert_eq!(
             left.get::<Light>(a).unwrap().copied(),
             right.get::<Light>(b).unwrap().copied()
+        );
+        assert_eq!(
+            left.get::<Environment>(a).unwrap().copied(),
+            right.get::<Environment>(b).unwrap().copied()
         );
         let left_children: Vec<_> = left.children(a).unwrap().collect();
         let right_children: Vec<_> = right.children(b).unwrap().collect();

@@ -3,8 +3,6 @@
 [[vk::binding(8, 1)]]
 Texture2DMS<uint2> visibility_ids;
 
-static const float3 SKY = float3(0.02, 0.02, 0.02);
-
 float2 sample_offset(uint samples, uint index) {
     if (samples <= 1) {
         return float2(0.5, 0.5);
@@ -72,7 +70,7 @@ void shadeMain(uint3 global_id : SV_DispatchThreadID) {
 
     float3 compressed = float3(0.0);
     for (uint slot = 0; slot < count; slot++) {
-        float3 color = SKY;
+        float3 color = sample_sky(camera, float2(global_id.xy) + centroid[slot] / float(coverage[slot]));
         if (ids[slot].x != 0xFFFFFFFFu) {
             float2 pixel = float2(global_id.xy) + centroid[slot] / float(coverage[slot]);
             color = shade_surface(ids[slot], pixel, global_id.xy);

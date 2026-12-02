@@ -47,6 +47,7 @@ pub enum TextureFormat {
     Bc7Unorm,
     Bc5Unorm,
     Bc4Unorm,
+    Rgba16Float,
 }
 
 impl TextureFormat {
@@ -58,6 +59,7 @@ impl TextureFormat {
             Self::Bc7Unorm => vk::Format::BC7_UNORM_BLOCK,
             Self::Bc5Unorm => vk::Format::BC5_UNORM_BLOCK,
             Self::Bc4Unorm => vk::Format::BC4_UNORM_BLOCK,
+            Self::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
         }
     }
 
@@ -70,6 +72,7 @@ impl TextureFormat {
             vk::Format::BC7_UNORM_BLOCK => Self::Bc7Unorm,
             vk::Format::BC5_UNORM_BLOCK => Self::Bc5Unorm,
             vk::Format::BC4_UNORM_BLOCK => Self::Bc4Unorm,
+            vk::Format::R16G16B16A16_SFLOAT => Self::Rgba16Float,
             _ => return None,
         })
     }
@@ -79,12 +82,15 @@ impl TextureFormat {
         match self {
             Self::Bc4Unorm => Some(8),
             Self::Bc5Unorm | Self::Bc7Unorm | Self::Bc7Srgb => Some(16),
-            Self::Rgba8Srgb | Self::Rgba8Unorm => None,
+            Self::Rgba8Srgb | Self::Rgba8Unorm | Self::Rgba16Float => None,
         }
     }
 
     fn copy_align(self) -> usize {
-        self.block_bytes().unwrap_or(4) as usize
+        match self {
+            Self::Rgba16Float => 8,
+            _ => self.block_bytes().unwrap_or(4) as usize,
+        }
     }
 }
 
@@ -127,7 +133,14 @@ pub fn level_byte_count(format: TextureFormat, width: u32, height: u32) -> usize
             let blocks_y = ((height + 3) / 4) as usize;
             blocks_x * blocks_y * block as usize
         }
-        None => width as usize * height as usize * 4,
+        None => {
+            let texel = if format == TextureFormat::Rgba16Float {
+                8
+            } else {
+                4
+            };
+            width as usize * height as usize * texel
+        }
     }
 }
 

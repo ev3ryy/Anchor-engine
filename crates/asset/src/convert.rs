@@ -1,7 +1,7 @@
-use scene::{AssetId, Camera, Light, MeshRenderer, Model, Name, Scene};
+use scene::{AssetId, Camera, Environment, Light, MeshRenderer, Model, Name, Scene};
 
 use crate::document::{
-    CameraValue, Document, LightKind, LightValue, MeshValue, Node, PrimitiveValue,
+    CameraValue, Document, EnvironmentValue, LightKind, LightValue, MeshValue, Node, PrimitiveValue,
 };
 use crate::resolve::{self, from_transform};
 use crate::{Assets, Error};
@@ -47,6 +47,9 @@ pub fn document_to_scene(document: &Document, assets: &Assets) -> Result<Scene, 
         }
         if let Some(light) = node.light {
             scene.insert(entity, light).expect("fresh entity");
+        }
+        if let Some(environment) = node.environment {
+            scene.insert(entity, environment).expect("fresh entity");
         }
         spawned.push(entity);
     }
@@ -153,6 +156,20 @@ pub fn scene_to_document(scene: &Scene, guid: &str, assets: &Assets) -> Result<D
                     outer_cone_cos,
                 }
             });
+        let environment = scene
+            .get::<Environment>(entity)
+            .expect("live entity")
+            .copied()
+            .map(|environment| EnvironmentValue {
+                sky: environment.sky.to_array(),
+                ground: environment.ground.to_array(),
+                ambient_intensity: environment.ambient_intensity,
+                skybox: environment
+                    .skybox
+                    .map(|id| assets.path(id).unwrap_or_else(|| id.canonical())),
+                skybox_intensity: environment.skybox_intensity,
+                skybox_rotation: environment.skybox_rotation,
+            });
         nodes.push(Node {
             id: ids[&entity],
             parent,
@@ -164,6 +181,7 @@ pub fn scene_to_document(scene: &Scene, guid: &str, assets: &Assets) -> Result<D
             mesh,
             camera,
             light,
+            environment,
             prefab: None,
         });
     }

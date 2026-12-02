@@ -50,6 +50,10 @@ pub enum EditorAction {
         entity: scene::Entity,
         path: std::path::PathBuf,
     },
+    AssignSkybox {
+        id: scene::AssetId,
+        path: std::path::PathBuf,
+    },
     MaterialEdited {
         path: std::path::PathBuf,
         document: asset::Material,
@@ -578,6 +582,14 @@ pub(crate) fn physical_pixels(rect: egui::Rect, pixels_per_point: f32) -> [u32; 
         (rect.width() * scale).round() as u32,
         (rect.height() * scale).round() as u32,
     ]
+}
+
+/// True when the topmost egui layer at `pos` is this UI's layer.
+///
+/// Popups (color pickers, menus) sit on a higher layer; viewport picking and
+/// gizmo hits must ignore presses that belong to those overlays.
+pub(crate) fn pointer_on_layer(ui: &egui::Ui, pos: egui::Pos2) -> bool {
+    ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
 }
 
 fn from_render(err: render::Error) -> Error {

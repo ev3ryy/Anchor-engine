@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use scene::cooked::{
-    self, CookedCamera, CookedEntity, CookedLight, CookedMesh, CookedStr, CookedTransform, Flat,
-    NONE,
+    self, CookedCamera, CookedEntity, CookedEnvironment, CookedLight, CookedMesh, CookedStr,
+    CookedTransform, Flat, NONE,
 };
 use scene::{ComponentId, Mat4};
 
@@ -35,6 +35,7 @@ fn emit(nodes: &[ResolvedNode]) -> Result<cooked::AlignedBytes, Error> {
     let mut meshes = Vec::new();
     let mut cameras = Vec::new();
     let mut lights = Vec::new();
+    let mut environments = Vec::new();
     for (index, node) in nodes.iter().enumerate() {
         let local = Mat4::from_scale_rotation_translation(
             node.transform.scale,
@@ -60,6 +61,9 @@ fn emit(nodes: &[ResolvedNode]) -> Result<cooked::AlignedBytes, Error> {
         }
         if node.light.is_some() {
             mask |= ComponentId::Light as u32;
+        }
+        if node.environment.is_some() {
+            mask |= ComponentId::Environment as u32;
         }
         entities.push(CookedEntity {
             parent: node.parent.unwrap_or(NONE),
@@ -131,6 +135,19 @@ fn emit(nodes: &[ResolvedNode]) -> Result<cooked::AlignedBytes, Error> {
                 _pad: [0.0; 3],
             });
         }
+        if let Some(environment) = node.environment {
+            environments.push(CookedEnvironment {
+                entity: index as u32,
+                _pad0: 0,
+                sky: environment.sky.to_array(),
+                ambient_intensity: environment.ambient_intensity,
+                ground: environment.ground.to_array(),
+                skybox_intensity: environment.skybox_intensity,
+                skybox: environment.skybox.map(|id| id.0).unwrap_or([0; 16]),
+                skybox_rotation: environment.skybox_rotation,
+                _pad1: 0.0,
+            });
+        }
     }
     link(&mut entities, &roots);
     for children in &child_lists {
@@ -139,6 +156,7 @@ fn emit(nodes: &[ResolvedNode]) -> Result<cooked::AlignedBytes, Error> {
     meshes.sort_by_key(|mesh| mesh.entity);
     cameras.sort_by_key(|camera| camera.entity);
     lights.sort_by_key(|light| light.entity);
+    environments.sort_by_key(|environment| environment.entity);
     let bytes = cooked::write(&Flat {
         first_root: roots.first().copied().unwrap_or(NONE),
         entities: &entities,
@@ -147,6 +165,7 @@ fn emit(nodes: &[ResolvedNode]) -> Result<cooked::AlignedBytes, Error> {
         meshes: &meshes,
         cameras: &cameras,
         lights: &lights,
+        environments: &environments,
         strings: &strings.entries,
         string_bytes: &strings.bytes,
     })?;

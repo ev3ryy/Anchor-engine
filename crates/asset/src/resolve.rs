@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use scene::{AssetId, Camera, Light, Model, Quat, Transform, Vec3};
+use scene::{AssetId, Camera, Environment, Light, Model, Quat, Transform, Vec3};
 
 use crate::document::{Document, Node, Override, TransformValue};
 use crate::{Assets, Error};
@@ -19,6 +19,7 @@ pub struct ResolvedNode {
     pub mesh: Option<ResolvedMesh>,
     pub camera: Option<Camera>,
     pub light: Option<Light>,
+    pub environment: Option<Environment>,
 }
 
 pub fn resolve(
@@ -68,6 +69,20 @@ pub fn resolve(
                     intensity: light.intensity,
                 },
             }),
+            environment: match node.environment {
+                None => None,
+                Some(environment) => Some(Environment {
+                    sky: Vec3::from_array(environment.sky),
+                    ground: Vec3::from_array(environment.ground),
+                    ambient_intensity: environment.ambient_intensity,
+                    skybox: match environment.skybox.as_deref() {
+                        None => None,
+                        Some(reference) => Some(assets.material(reference)?),
+                    },
+                    skybox_intensity: environment.skybox_intensity,
+                    skybox_rotation: environment.skybox_rotation,
+                }),
+            },
         });
     }
     Ok(resolved)
@@ -81,6 +96,7 @@ struct Expanded {
     mesh: Option<crate::document::MeshValue>,
     camera: Option<crate::document::CameraValue>,
     light: Option<crate::document::LightValue>,
+    environment: Option<crate::document::EnvironmentValue>,
 }
 
 fn mesh_model(assets: &Assets, mesh: &crate::document::MeshValue) -> Result<Model, Error> {
@@ -143,6 +159,9 @@ fn place(
         if node.light.is_some() {
             root.light.clone_from(&node.light);
         }
+        if node.environment.is_some() {
+            root.environment.clone_from(&node.environment);
+        }
         for replacement in &prefab.overrides {
             apply_override(&mut inner, replacement)?;
         }
@@ -166,6 +185,7 @@ fn place(
         mesh: node.mesh.clone(),
         camera: node.camera.clone(),
         light: node.light.clone(),
+        environment: node.environment.clone(),
     });
     for child in nodes
         .iter()
@@ -197,6 +217,9 @@ fn apply_override(nodes: &mut [Node], replacement: &Override) -> Result<(), Erro
     }
     if let Some(light) = &replacement.light {
         node.light = Some(light.clone());
+    }
+    if let Some(environment) = &replacement.environment {
+        node.environment = Some(environment.clone());
     }
     Ok(())
 }

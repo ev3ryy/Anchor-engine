@@ -80,7 +80,11 @@ impl ObjectGizmo {
         if self.dragging || toolbar_rect(viewport).contains(pos) {
             return true;
         }
-        if self.target != Some(entity) || viewport.width() < 1.0 || viewport.height() < 1.0 {
+        if self.target != Some(entity)
+            || viewport.width() < 1.0
+            || viewport.height() < 1.0
+            || !crate::pointer_on_layer(ui, pos)
+        {
             return false;
         }
         world.update();
@@ -149,6 +153,7 @@ impl ObjectGizmo {
             && pointer.pos.is_some_and(|pos| {
                 viewport.contains(pos)
                     && !toolbar.contains(pos)
+                    && crate::pointer_on_layer(ui, pos)
                     && self.inner.pick_preview((pos.x, pos.y))
             });
         let result = self.inner.update(

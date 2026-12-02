@@ -4,15 +4,15 @@ use bytemuck::{Pod, Zeroable, bytes_of, try_cast_slice, try_from_bytes};
 use glam::Mat4;
 
 use crate::{
-    AssetId, Camera, ComponentId, Light, MeshRenderer, Model, Name, Primitive, Quat, Scene,
-    Transform, Vec3,
+    AssetId, Camera, ComponentId, Environment, Light, MeshRenderer, Model, Name, Primitive, Quat,
+    Scene, Transform, Vec3,
 };
 
 pub const ALIGN: usize = 64;
 pub const HEADER_SIZE: usize = 128;
 pub const NONE: u32 = u32::MAX;
 pub const MAGIC: u32 = u32::from_le_bytes(*b"SCN1");
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 pub const MESH_CUBE: u32 = 0;
 pub const MESH_SPHERE: u32 = 1;
 pub const MESH_CYLINDER: u32 = 2;
@@ -27,7 +27,8 @@ pub const LIGHT_SPOT: u32 = 2;
 const KNOWN_MASK: u32 = ComponentId::Name as u32
     | ComponentId::Mesh as u32
     | ComponentId::Camera as u32
-    | ComponentId::Light as u32;
+    | ComponentId::Light as u32
+    | ComponentId::Environment as u32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
@@ -49,7 +50,9 @@ pub struct Header {
     pub lights: u32,
     pub strings: u32,
     pub string_data: u32,
-    pub _pad0: [u8; 32],
+    pub environment_count: u32,
+    pub environments: u32,
+    pub _pad0: [u8; 24],
     pub _pad1: [u8; 16],
     pub _pad2: [u8; 8],
     pub _pad3: [u8; 4],
@@ -139,6 +142,20 @@ pub struct CookedLight {
     pub _pad: [f32; 3],
 }
 
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct CookedEnvironment {
+    pub entity: u32,
+    pub _pad0: u32,
+    pub sky: [f32; 3],
+    pub ambient_intensity: f32,
+    pub ground: [f32; 3],
+    pub skybox_intensity: f32,
+    pub skybox: [u8; 16],
+    pub skybox_rotation: f32,
+    pub _pad1: f32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct CookedStr {
@@ -198,6 +215,8 @@ const _: () = assert!(size_of::<CookedMesh>() == 32 && align_of::<CookedMesh>() 
 const _: () = assert!(std::mem::offset_of!(CookedMesh, material) == 16);
 const _: () = assert!(size_of::<CookedCamera>() == 32 && align_of::<CookedCamera>() == 16);
 const _: () = assert!(size_of::<CookedLight>() == 48 && align_of::<CookedLight>() == 16);
+const _: () =
+    assert!(size_of::<CookedEnvironment>() == 64 && align_of::<CookedEnvironment>() == 16);
 const _: () = assert!(size_of::<CookedStr>() == 8 && align_of::<CookedStr>() == 4);
 const _: () = assert!(size_of::<Mat4>() == 64 && align_of::<Mat4>() == 16);
 
@@ -260,6 +279,7 @@ pub struct Flat<'a> {
     pub meshes: &'a [CookedMesh],
     pub cameras: &'a [CookedCamera],
     pub lights: &'a [CookedLight],
+    pub environments: &'a [CookedEnvironment],
     pub strings: &'a [CookedStr],
     pub string_bytes: &'a [u8],
 }
@@ -275,6 +295,7 @@ pub fn write(flat: &Flat<'_>) -> Result<AlignedBytes, Error> {
     let meshes = write_section(&mut buf, align_of::<CookedMesh>(), flat.meshes)?;
     let cameras = write_section(&mut buf, align_of::<CookedCamera>(), flat.cameras)?;
     let lights = write_section(&mut buf, align_of::<CookedLight>(), flat.lights)?;
+    let environments = write_section(&mut buf, align_of::<CookedEnvironment>(), flat.environments)?;
     let strings = write_section(&mut buf, align_of::<CookedStr>(), flat.strings)?;
     let string_data = write_raw(&mut buf, flat.string_bytes)?;
     let header = Header {
@@ -295,7 +316,9 @@ pub fn write(flat: &Flat<'_>) -> Result<AlignedBytes, Error> {
         lights,
         strings,
         string_data,
-        _pad0: [0; 32],
+        environment_count: count(flat.environments)?,
+        environments,
+        _pad0: [0; 24],
         _pad1: [0; 16],
         _pad2: [0; 8],
         _pad3: [0; 4],
@@ -343,6 +366,7 @@ pub struct CookedScene<'a> {
     meshes: &'a [CookedMesh],
     cameras: &'a [CookedCamera],
     lights: &'a [CookedLight],
+    environments: &'a [CookedEnvironment],
     strings: &'a [CookedStr],
     string_bytes: &'a [u8],
 }
@@ -376,6 +400,13 @@ impl<'a> CookedScene<'a> {
             section::<CookedCamera>(bytes, header.cameras, header.camera_count, &mut spans, len)?;
         let lights =
             section::<CookedLight>(bytes, header.lights, header.light_count, &mut spans, len)?;
+        let environments = section::<CookedEnvironment>(
+            bytes,
+            header.environments,
+            header.environment_count,
+            &mut spans,
+            len,
+        )?;
         let strings =
             section::<CookedStr>(bytes, header.strings, header.string_count, &mut spans, len)?;
         let string_bytes = raw_section(
@@ -421,6 +452,12 @@ impl<'a> CookedScene<'a> {
             ComponentId::Light as u32,
             &mut masks,
         )?;
+        column(
+            environments,
+            header.entity_count,
+            ComponentId::Environment as u32,
+            &mut masks,
+        )?;
         for mesh in meshes {
             if Primitive::from_kind(mesh.kind).is_none() {
                 return Err(Error::Kind);
@@ -461,6 +498,7 @@ impl<'a> CookedScene<'a> {
             meshes,
             cameras,
             lights,
+            environments,
             strings,
             string_bytes,
         })
@@ -569,6 +607,25 @@ impl<'a> CookedScene<'a> {
                             color: Vec3::new(light.color[0], light.color[1], light.color[2]),
                             intensity: light.intensity,
                         },
+                    },
+                )
+                .expect("fresh entity");
+        }
+        for environment in self.environments {
+            scene
+                .insert(
+                    spawned[environment.entity as usize],
+                    Environment {
+                        sky: Vec3::new(environment.sky[0], environment.sky[1], environment.sky[2]),
+                        ground: Vec3::new(
+                            environment.ground[0],
+                            environment.ground[1],
+                            environment.ground[2],
+                        ),
+                        ambient_intensity: environment.ambient_intensity,
+                        skybox: skybox_id(environment.skybox),
+                        skybox_intensity: environment.skybox_intensity,
+                        skybox_rotation: environment.skybox_rotation,
                     },
                 )
                 .expect("fresh entity");
@@ -708,6 +765,20 @@ impl ColumnRecord for CookedCamera {
 impl ColumnRecord for CookedLight {
     fn entity(&self) -> u32 {
         self.entity
+    }
+}
+
+impl ColumnRecord for CookedEnvironment {
+    fn entity(&self) -> u32 {
+        self.entity
+    }
+}
+
+pub(crate) fn skybox_id(bytes: [u8; 16]) -> Option<AssetId> {
+    if bytes == [0; 16] {
+        None
+    } else {
+        Some(AssetId(bytes))
     }
 }
 
@@ -895,6 +966,7 @@ mod tests {
             meshes: &meshes,
             cameras: &[],
             lights: &[],
+            environments: &[],
             strings: &strings,
             string_bytes: &string_bytes,
         })
@@ -969,6 +1041,7 @@ mod tests {
             meshes: &meshes,
             cameras: &[],
             lights: &[],
+            environments: &[],
             strings: &strings,
             string_bytes: &string_bytes,
         })
@@ -1001,6 +1074,7 @@ mod tests {
             meshes: &meshes,
             cameras: &[],
             lights: &[],
+            environments: &[],
             strings: &strings,
             string_bytes: &string_bytes,
         })
@@ -1029,6 +1103,7 @@ mod tests {
             meshes: &meshes,
             cameras: &[],
             lights: &[],
+            environments: &[],
             strings: &strings,
             string_bytes: &string_bytes,
         })
@@ -1089,6 +1164,7 @@ mod tests {
             meshes: &meshes,
             cameras: &[],
             lights: &[],
+            environments: &[],
             strings: &[],
             string_bytes: &[],
         })
@@ -1112,6 +1188,7 @@ mod tests {
             meshes: &meshes,
             cameras: &[],
             lights: &[],
+            environments: &[],
             strings: &[],
             string_bytes: &[],
         })
@@ -1132,6 +1209,7 @@ mod tests {
             meshes: &[],
             cameras: &[],
             lights: &[],
+            environments: &[],
             strings: &strings,
             string_bytes: &[0xff],
         })
@@ -1191,6 +1269,7 @@ mod tests {
             meshes: &[],
             cameras: &[],
             lights: &[],
+            environments: &[],
             strings: &[],
             string_bytes: &[],
         }

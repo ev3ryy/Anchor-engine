@@ -9,7 +9,20 @@ float luma(float3 color) {
     return dot(color, float3(0.2126, 0.7152, 0.0722));
 }
 
+// NaN fails the comparison; Inf clamps to FP16 max so Inf/Inf cannot become NaN.
+float finite_hdr(float value) {
+    if (!(value >= 0.0)) {
+        return 0.0;
+    }
+    return min(value, 65504.0);
+}
+
+float3 finite_hdr3(float3 color) {
+    return float3(finite_hdr(color.r), finite_hdr(color.g), finite_hdr(color.b));
+}
+
 float3 prefilter_threshold(float3 color, float threshold, float knee) {
+    color = finite_hdr3(color);
     float lum = luma(color);
     float curve = clamp(lum - threshold + knee, 0.0, 2.0 * knee);
     float soft = (curve * curve) / (4.0 * knee + 1.0e-4);

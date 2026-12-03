@@ -368,6 +368,13 @@ float3 shade_surface(uint2 id, float2 pixel, uint2 tile_pixel) {
     return hemi * camera.ambient_intensity * albedo * ao + lit;
 }
 
+float finite_hdr(float value) {
+    if (!(value >= 0.0)) {
+        return 0.0;
+    }
+    return min(value, 65504.0);
+}
+
 float3 sample_sky(FrameData camera, float2 pixel) {
     if (camera.skybox_texture == 0xFFFFFFFFu) {
         return float3(0.02, 0.02, 0.02);
@@ -391,5 +398,6 @@ float3 sample_sky(FrameData camera, float2 pixel) {
         acos(clamp(world.y, -1.0, 1.0)) * 0.31830989
     );
     uint index = NonUniformResourceIndex(camera.skybox_texture);
-    return textures[index].SampleLevel(samplers[0], uv, 0.0).rgb * camera.skybox_intensity;
+    float3 sky = textures[index].SampleLevel(samplers[0], uv, 0.0).rgb * camera.skybox_intensity;
+    return float3(finite_hdr(sky.r), finite_hdr(sky.g), finite_hdr(sky.b));
 }

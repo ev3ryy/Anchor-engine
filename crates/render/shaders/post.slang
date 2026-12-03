@@ -5,6 +5,17 @@ FullscreenVarying vertexMain(uint vertex_id : SV_VertexID) {
     return fullscreen_vertex(vertex_id);
 }
 
+float finite_channel(float value) {
+    if (!(value == value)) {
+        return 0.0;
+    }
+    return clamp(value, -65504.0, 65504.0);
+}
+
+float3 finite_color(float3 color) {
+    return float3(finite_channel(color.r), finite_channel(color.g), finite_channel(color.b));
+}
+
 float3 aces_fitted(float3 value) {
     float a = 2.51;
     float b = 0.03;
@@ -16,9 +27,9 @@ float3 aces_fitted(float3 value) {
 
 [shader("fragment")]
 float4 fragmentMain(FullscreenVarying input) : SV_Target {
-    float3 color = source_texture.Sample(fullscreen_sampler, input.uv).rgb;
+    float3 color = finite_color(source_texture.Sample(fullscreen_sampler, input.uv).rgb);
     if (post_push.bloom_intensity > 0.001) {
-        color += bloom_texture.Sample(fullscreen_sampler, input.uv).rgb * post_push.bloom_intensity;
+        color += finite_color(bloom_texture.Sample(fullscreen_sampler, input.uv).rgb) * post_push.bloom_intensity;
     }
     color *= post_push.exposure;
     float luma = dot(color, float3(0.2126, 0.7152, 0.0722));

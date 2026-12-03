@@ -469,16 +469,14 @@ impl FrameTargets {
             splits: prepared.splits,
             texel_sizes: prepared.texel_sizes,
             point_params: prepared.point_params,
-            ambient_sky: environment.map(|env| env.sky.to_array()).unwrap_or([0.0; 3]),
-            ambient_intensity: environment
-                .map(|env| env.ambient_intensity)
-                .unwrap_or(0.0),
+            ambient_sky: environment
+                .map(|env| env.sky.to_array())
+                .unwrap_or([0.0; 3]),
+            ambient_intensity: environment.map(|env| env.ambient_intensity).unwrap_or(0.0),
             ambient_ground: environment
                 .map(|env| env.ground.to_array())
                 .unwrap_or([0.0; 3]),
-            skybox_intensity: environment
-                .map(|env| env.skybox_intensity)
-                .unwrap_or(0.0),
+            skybox_intensity: environment.map(|env| env.skybox_intensity).unwrap_or(0.0),
             skybox_rotation: environment.map(|env| env.skybox_rotation).unwrap_or(0.0),
         };
         unsafe { self.frame.mapped().cast::<FrameData>().write(data) };

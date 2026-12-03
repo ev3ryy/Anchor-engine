@@ -67,6 +67,8 @@ pub(crate) struct DrawMesh {
     pub index: vk::Buffer,
     pub vertex_address: u64,
     pub index_address: u64,
+    pub vertex_offset: vk::DeviceSize,
+    pub index_offset: vk::DeviceSize,
     /// Host-visible primitives are published with a host write barrier.
     /// Device-local imports are published by the copy that filled them.
     pub host: bool,
@@ -108,6 +110,8 @@ impl Cache {
             index: self.slots[index].indices.buffer,
             vertex_address: self.slots[index].vertices.device_address(device),
             index_address: self.slots[index].indices.device_address(device),
+            vertex_offset: 0,
+            index_offset: 0,
             host: true,
         })
     }

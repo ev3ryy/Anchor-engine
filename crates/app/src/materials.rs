@@ -87,6 +87,56 @@ impl MaterialTable {
         self.entries.clear();
     }
 
+    pub fn texture_sources(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for entry in self.entries.values() {
+            if entry.error.is_some() || entry.path.as_os_str().is_empty() {
+                continue;
+            }
+            let directory = entry.path.parent().unwrap_or_else(|| Path::new("."));
+            for relative in [
+                &entry.document.albedo,
+                &entry.document.normal,
+                &entry.document.orm,
+            ] {
+                let Some(relative) = relative else {
+                    continue;
+                };
+                paths.push(asset::resolve_stored(relative, directory));
+            }
+        }
+        paths
+    }
+
+    pub fn path_matches(&self, id: AssetId, path: &Path) -> bool {
+        self.entries
+            .get(&id)
+            .is_some_and(|entry| entry.path == asset::absolute_path(path))
+    }
+
+    pub fn retain(&mut self, keep: impl Fn(AssetId, &Entry) -> bool) -> Vec<AssetId> {
+        let drop: Vec<AssetId> = self
+            .entries
+            .iter()
+            .filter(|(id, entry)| !keep(**id, entry))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &drop {
+            self.entries.remove(id);
+        }
+        drop
+    }
+
+    pub fn insert_loaded_doc(&mut self, id: AssetId, path: &Path, document: asset::Material) {
+        self.reads += 1;
+        self.insert_loaded(id, path, document);
+    }
+
+    pub fn insert_failed(&mut self, id: AssetId, path: &Path, message: String) {
+        self.note(message.clone());
+        self.fail(id, path, message);
+    }
+
     /// Reads the file. A later [`load_if_absent`] for the same id does not.
     pub fn load(&mut self, path: &Path) -> Result<AssetId, String> {
         self.reads += 1;
@@ -473,6 +523,13 @@ pub fn release_all(render: &mut render::Context, gpu: &mut HashMap<AssetId, GpuS
     for slot in slots {
         release_slot(render, Some(slot));
     }
+}
+
+pub fn release_slot_for(render: Option<&mut render::Context>, slot: Option<GpuSlot>) {
+    let Some(render) = render else {
+        return;
+    };
+    release_slot(render, slot);
 }
 
 fn release_slot(render: &mut render::Context, slot: Option<GpuSlot>) {

@@ -7,6 +7,7 @@ edition = "2024"
 asset = { path = "../asset" }
 editor = { path = "../editor" }
 input = { path = "../input" }
+rayon = "1.10"
 render = { path = "../render" }
 rfd = "0.15"
 ron = "0.10"

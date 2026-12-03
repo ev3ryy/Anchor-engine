@@ -226,8 +226,20 @@ impl Bindless {
         &mut self,
         id: TextureId,
         source: crate::texture::ImageSource<'_>,
-    ) -> Result<(), Error> {
+    ) -> Result<crate::texture::Staged, Error> {
         self.textures.prepare_into(id, source)
+    }
+
+    pub(crate) fn retire_submitted_staging(&mut self) {
+        self.textures.retire_submitted();
+    }
+
+    pub(crate) fn arm_texture_inflight(&mut self) {
+        self.textures.arm_inflight();
+    }
+
+    pub(crate) fn release_staging(&mut self) {
+        self.textures.release_staging();
     }
 
     pub fn reserve_texture(

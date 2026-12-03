@@ -6,6 +6,7 @@ mod workspace;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use rayon::prelude::*;
 use window::winit::application::ApplicationHandler;
 use window::winit::event::{DeviceEvent, DeviceId, WindowEvent};
 use window::winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -277,14 +278,14 @@ impl App {
     }
 
     fn sync_engine_settings(&mut self) {
-        let supported = self
-            .render
-            .as_ref()
-            .map(|render| render.supported_msaa());
+        let supported = self.render.as_ref().map(|render| render.supported_msaa());
         if let (Some(editor), Some(supported)) = (self.editor.as_mut(), supported) {
             editor.set_msaa_supported(supported);
         }
-        let Some(settings) = self.editor.as_ref().map(|editor| editor.render_settings().clone())
+        let Some(settings) = self
+            .editor
+            .as_ref()
+            .map(|editor| editor.render_settings().clone())
         else {
             return;
         };
@@ -358,36 +359,102 @@ impl App {
     }
 
     fn open_scene_at(&mut self, path: PathBuf) {
+        let started = std::time::Instant::now();
         match read_scene(&path) {
             Ok(loaded) => {
+                let parsed = started.elapsed();
                 self.release_skybox();
-                if let Some(render) = self.render.as_mut() {
-                    materials::release_all(render, &mut self.gpu);
-                    render.clear_meshes();
-                }
-                self.gpu.clear();
-                self.skyboxes = loaded.skyboxes;
-                self.materials.clear();
-                self.meshes.clear();
                 let directory = path.parent().unwrap_or_else(|| Path::new("."));
-                for (guid, stored) in loaded.materials {
-                    let Some(id) = scene::AssetId::parse(&guid) else {
+                let mut wanted_materials = HashMap::new();
+                for (guid, stored) in &loaded.materials {
+                    let Some(id) = scene::AssetId::parse(guid) else {
                         self.materials.note(format!("asset guid: {guid}"));
                         continue;
                     };
-                    let absolute = asset::resolve_stored(&stored, directory);
-                    let _ = self.materials.load_if_absent(id, &absolute);
+                    wanted_materials.insert(id, asset::resolve_stored(stored, directory));
                 }
-                for (guid, stored) in loaded.meshes {
-                    let Some(id) = scene::AssetId::parse(&guid) else {
+                let mut wanted_meshes = HashMap::new();
+                for (guid, stored) in &loaded.meshes {
+                    let Some(id) = scene::AssetId::parse(guid) else {
                         self.file_status = format!("mesh guid: {guid}");
                         continue;
                     };
-                    let absolute = asset::resolve_stored(&stored, directory);
-                    if let Err(err) = self.meshes.load(id, &absolute) {
-                        self.file_status = format!("mesh {guid}: {err}");
+                    wanted_meshes.insert(id, asset::resolve_stored(stored, directory));
+                }
+
+                let dropped_materials = self.materials.retain(|id, entry| {
+                    wanted_materials
+                        .get(&id)
+                        .is_some_and(|path| entry.path == *path)
+                });
+                for id in dropped_materials {
+                    materials::release_slot_for(self.render.as_mut(), self.gpu.remove(&id));
+                }
+                let dropped_meshes = self.meshes.retain(|id, entry| {
+                    wanted_meshes
+                        .get(&id)
+                        .is_some_and(|path| entry.path == *path)
+                });
+                if let Some(render) = self.render.as_mut() {
+                    for id in dropped_meshes {
+                        render.free_mesh(id);
                     }
                 }
+
+                let material_jobs: Vec<_> = wanted_materials
+                    .into_iter()
+                    .filter(|(id, path)| !self.materials.path_matches(*id, path))
+                    .collect();
+                let material_results: Vec<_> = material_jobs
+                    .into_par_iter()
+                    .map(|(id, absolute)| match asset::load_material(&absolute) {
+                        Ok(document) => Ok((id, absolute, document)),
+                        Err(err) => Err((id, absolute, err.to_string())),
+                    })
+                    .collect();
+                for result in material_results {
+                    match result {
+                        Ok((id, absolute, document)) => {
+                            self.materials.insert_loaded_doc(id, &absolute, document);
+                        }
+                        Err((id, absolute, err)) => {
+                            self.materials.insert_failed(id, &absolute, err);
+                        }
+                    }
+                }
+
+                let mesh_jobs: Vec<_> = wanted_meshes
+                    .into_iter()
+                    .filter(|(id, path)| !self.meshes.path_matches(*id, path))
+                    .collect();
+                let mesh_results: Vec<_> = mesh_jobs
+                    .into_par_iter()
+                    .map(|(id, absolute)| match asset::read_mesh(&absolute) {
+                        Ok(data) => Ok((id, absolute, data)),
+                        Err(err) => Err((id, err.to_string())),
+                    })
+                    .collect();
+                for result in mesh_results {
+                    match result {
+                        Ok((id, absolute, data)) => self.meshes.insert_loaded(id, &absolute, data),
+                        Err((id, err)) => {
+                            self.file_status = format!("mesh {}: {err}", id.canonical());
+                        }
+                    }
+                }
+
+                let assets = started.elapsed().saturating_sub(parsed);
+                let textures = self.materials.texture_sources();
+                let texture_count = textures.len();
+                let recooked = textures
+                    .par_iter()
+                    .filter(|source| {
+                        asset::ensure_cooked(source)
+                            .map(|cooked| cooked.rebuilt)
+                            .unwrap_or(false)
+                    })
+                    .count();
+                self.skyboxes = loaded.skyboxes;
                 self.scene = loaded.scene;
                 self.scene_guid = loaded.guid;
                 self.scene_path = Some(path.clone());
@@ -396,7 +463,12 @@ impl App {
                     editor.clear_history();
                 }
                 self.scene.update();
-                self.file_status = format!("Opened {}", path.display());
+                let elapsed = started.elapsed();
+                eprintln!(
+                    "open {} in {elapsed:?} (parse {parsed:?}, assets {assets:?}, {texture_count} textures, {recooked} recooked)",
+                    path.display()
+                );
+                self.file_status = format!("Opened {} ({elapsed:.1?})", path.display());
             }
             Err(err) => {
                 eprintln!("failed to open scene: {err}");
@@ -651,8 +723,12 @@ impl ApplicationHandler for App {
                 }
                 self.sync_engine_settings();
                 self.scene.update();
+                let materials_started = std::time::Instant::now();
                 self.sync_materials();
+                log_slow("materials", materials_started);
+                let meshes_started = std::time::Instant::now();
                 self.sync_meshes();
+                log_slow("meshes", meshes_started);
                 let error_material = self.error_material;
                 let mut refs = HashMap::new();
                 refs.insert(DEFAULT, self.default_material);
@@ -752,7 +828,11 @@ impl ApplicationHandler for App {
                     .editor
                     .as_ref()
                     .is_some_and(|editor| editor.wants_repaint());
-                if repaint || self.input.any_down() || self.looking {
+                let streaming = self
+                    .render
+                    .as_ref()
+                    .is_some_and(|render| render.streaming());
+                if repaint || self.input.any_down() || self.looking || streaming {
                     let size = self
                         .window
                         .as_ref()
@@ -946,9 +1026,9 @@ fn write_scene(
         document.materials.insert(id.canonical(), stored);
     }
     for (id, mesh_path) in meshes.files() {
-        let referenced = scene.iter::<scene::MeshRenderer>().any(|(_, mesh)| {
-            matches!(mesh.model, scene::Model::Mesh(source) if source == id)
-        });
+        let referenced = scene
+            .iter::<scene::MeshRenderer>()
+            .any(|(_, mesh)| matches!(mesh.model, scene::Model::Mesh(source) if source == id));
         if !referenced {
             continue;
         }
@@ -1034,6 +1114,13 @@ fn skybox_assets(
         skyboxes.insert(cooked.id, absolute);
     }
     Ok((assets, skyboxes))
+}
+
+fn log_slow(phase: &str, started: std::time::Instant) {
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    if ms >= 50.0 {
+        eprintln!("{phase} {ms:.1}ms");
+    }
 }
 
 fn material_bindings(table: &materials::MaterialTable) -> Vec<editor::MaterialBinding> {

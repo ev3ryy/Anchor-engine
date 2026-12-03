@@ -383,6 +383,8 @@ impl Context {
             return Err(Error::InvalidImage);
         }
         self.wait_frame()?;
+        self.bindless.retire_submitted_staging();
+        self.meshes.retire();
         self.ensure_viewport(width, height)?;
         Ok(self.viewport.as_ref().expect("scene target").view())
     }
@@ -394,6 +396,8 @@ impl Context {
         pixels: &[u8],
     ) -> Result<TextureId, Error> {
         self.wait_frame()?;
+        self.bindless.retire_submitted_staging();
+        self.meshes.retire();
         self.shaders.flush_retired();
         self.bindless.flush();
         self.bindless.prepare_texture(width, height, pixels)?;
@@ -458,6 +462,10 @@ impl Context {
         self.bindless.free_material(id)
     }
 
+    pub fn streaming(&self) -> bool {
+        self.textures.busy() || self.meshes.streaming()
+    }
+
     pub fn queue_mesh(&mut self, id: scene::AssetId, mesh: &scene::MeshData) {
         self.meshes.queue(id, mesh);
     }
@@ -482,7 +490,9 @@ impl Context {
         overlay: impl FnOnce(Overlay<'_>) -> Result<(), Error>,
     ) -> Result<DrawStatus, Error> {
         self.wait_frame()?;
+        self.bindless.retire_submitted_staging();
         self.meshes.retire();
+        self.textures.pump(&mut self.bindless)?;
         prepare(self.device.graphics.handle)?;
 
         if self.swapchain.extent.width == 0 || self.swapchain.extent.height == 0 {
@@ -527,8 +537,6 @@ impl Context {
         });
 
         self.shaders.flush_retired();
-        self.poll_textures()?;
-        self.bindless.flush();
         self.shaders.poll();
         if draws_scene {
             self.meshes.prepare(
@@ -579,6 +587,9 @@ impl Context {
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(DrawStatus::OutOfDate),
             Err(err) => return Err(err.into()),
         };
+        let textures_started = std::time::Instant::now();
+        self.poll_textures()?;
+        log_slow("textures", textures_started);
 
         let index = image_index as usize;
         let swapchain_image = self.swapchain.images[index];
@@ -697,15 +708,14 @@ impl Context {
             };
         }
         if scene.is_some() {
-            self.frame
-                .write_frame(
-                    camera,
-                    frame_extent,
-                    &prepared,
-                    self.current_msaa.as_raw(),
-                    environment,
-                    skybox_texture,
-                );
+            self.frame.write_frame(
+                camera,
+                frame_extent,
+                &prepared,
+                self.current_msaa.as_raw(),
+                environment,
+                skybox_texture,
+            );
             self.frame.write_instances(&records);
         }
         let drawn = if scene.is_some() {
@@ -732,6 +742,7 @@ impl Context {
         let in_flight = self.sync.in_flight;
         let queue = self.device.graphics.handle;
         let offscreen = scene.as_ref().is_some_and(|scene| scene.offscreen);
+        let upload_started = std::time::Instant::now();
         let upload = if scene.is_some() {
             self.meshes.upload(
                 &self.instance.instance,
@@ -741,6 +752,7 @@ impl Context {
         } else {
             None
         };
+        log_slow("mesh upload", upload_started);
 
         let settings = self.settings.clone();
         if settings.grain_enabled {
@@ -749,6 +761,7 @@ impl Context {
         let grain_time = self.grain_time;
         let targets = &mut self.frame;
         let recorded = self.commands.record(|device, command_buffer| {
+            self.bindless.record_upload(device, command_buffer);
             if let Some(upload) = upload.as_ref() {
                 meshes::record(device, command_buffer, upload);
             }
@@ -776,18 +789,21 @@ impl Context {
             )
         });
         self.draw_list = draw_list;
-        if recorded.is_ok()
-            && let Some(upload) = upload
-        {
-            self.meshes.finish(upload.staging);
+        if recorded.is_ok() {
+            self.bindless.finish_upload_deferred()?;
+            if let Some(upload) = upload {
+                self.meshes.finish(upload.staging);
+            }
         }
         recorded?;
+        self.bindless.flush();
         // The overlay rebinds the scene view before sampling it. The previous image can go now.
         self.retired_viewports.clear();
 
         unsafe { self.device.device.reset_fences(&[in_flight])? };
         self.commands
             .submit_frame(queue, image_available, signal, in_flight)?;
+        self.bindless.arm_texture_inflight();
         self.swapchain.layouts[index] = vk::ImageLayout::PRESENT_SRC_KHR;
         if offscreen && let Some(viewport) = self.viewport.as_mut() {
             viewport.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
@@ -885,9 +901,7 @@ impl Context {
     }
 
     fn poll_textures(&mut self) -> Result<(), Error> {
-        let queue = self.device.graphics.handle;
-        self.textures
-            .poll(&mut self.bindless, &self.commands, queue)
+        self.textures.poll(&mut self.bindless)
     }
 
     fn wait_frame(&self) -> Result<(), Error> {
@@ -904,6 +918,13 @@ impl Context {
         record: impl FnOnce(&ash::Device, vk::CommandBuffer) -> Result<(), Error>,
     ) -> Result<(), Error> {
         self.commands.submit(self.device.graphics.handle, record)
+    }
+}
+
+fn log_slow(phase: &str, started: std::time::Instant) {
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    if ms >= 50.0 {
+        eprintln!("{phase} {ms:.1}ms");
     }
 }
 
@@ -2173,8 +2194,18 @@ fn draw_geometry(
             std::slice::from_raw_parts((&frame.material_index as *const u32).cast::<u8>(), 8)
         };
         unsafe {
-            device.cmd_bind_vertex_buffers(command_buffer, 0, &[mesh.vertex], &[0]);
-            device.cmd_bind_index_buffer(command_buffer, mesh.index, 0, vk::IndexType::UINT32);
+            device.cmd_bind_vertex_buffers(
+                command_buffer,
+                0,
+                &[mesh.vertex],
+                &[mesh.vertex_offset],
+            );
+            device.cmd_bind_index_buffer(
+                command_buffer,
+                mesh.index,
+                mesh.index_offset,
+                vk::IndexType::UINT32,
+            );
             device.cmd_push_constants(
                 command_buffer,
                 opaque.layout,

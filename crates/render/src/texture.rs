@@ -178,6 +178,20 @@ struct PendingTexture {
     mip_levels: u32,
     regions: Vec<ImageRegion>,
     image: GpuImage,
+    staging: vk::Buffer,
+}
+
+/// One frame copies at most this much, and at most [`FRAME_IMAGE_CAP`] images.
+const STAGING_CAPACITY: usize = 32 * 1024 * 1024;
+const FRAME_IMAGE_CAP: usize = 16;
+
+pub(crate) enum Staged {
+    /// Bytes landed in the 32MB staging buffer.
+    Fit,
+    /// One texture larger than 32MB landed in a temporary buffer. Stop the frame.
+    Oversized,
+    /// Does not fit in what this frame has left. Nothing was written.
+    Overflow,
 }
 
 struct FreedTexture {
@@ -192,6 +206,12 @@ pub struct TextureStore {
     physical_device: vk::PhysicalDevice,
     staging: Option<GpuBuffer>,
     staging_used: usize,
+    frame_images: usize,
+    /// A >32MB texture took the frame. Further copies wait until it retires.
+    holding_oversize: bool,
+    oversized: Vec<GpuBuffer>,
+    /// The last submitted frame still reads `staging` / `oversized`.
+    upload_inflight: bool,
     textures: Vec<TextureSlot>,
     free_textures: Vec<u32>,
     pending: Vec<PendingTexture>,
@@ -213,6 +233,10 @@ impl TextureStore {
             physical_device,
             staging: None,
             staging_used: 0,
+            frame_images: 0,
+            holding_oversize: false,
+            oversized: Vec::new(),
+            upload_inflight: false,
             textures: (0..capacity)
                 .map(|_| TextureSlot {
                     generation: 0,
@@ -248,7 +272,7 @@ impl TextureStore {
                 offset: 0,
                 bytes: 4,
             };
-            self.prepare_index(
+            self.prepare_now(
                 index as u32,
                 ImageSource {
                     format,
@@ -269,7 +293,7 @@ impl TextureStore {
             offset: 0,
             bytes: pixels.len(),
         };
-        if let Err(err) = self.prepare_index(
+        if let Err(err) = self.prepare_now(
             index,
             ImageSource {
                 format: TextureFormat::Rgba8Srgb,
@@ -284,12 +308,29 @@ impl TextureStore {
         Ok(())
     }
 
-    pub fn prepare_into(&mut self, id: TextureId, source: ImageSource<'_>) -> Result<(), Error> {
+    pub fn prepare_into(
+        &mut self,
+        id: TextureId,
+        source: ImageSource<'_>,
+    ) -> Result<Staged, Error> {
         self.require_live(id)?;
-        if let Some(position) = self.pending.iter().position(|item| item.index == id.index) {
-            self.pending.remove(position);
+        let staged = self.prepare_index(id.index, source, true)?;
+        if matches!(staged, Staged::Overflow) {
+            return Ok(staged);
         }
-        self.prepare_index(id.index, source, true)
+        if let Some(newest) = self.pending.iter().rposition(|item| item.index == id.index) {
+            let stale: Vec<_> = self
+                .pending
+                .iter()
+                .enumerate()
+                .filter(|(position, item)| item.index == id.index && *position != newest)
+                .map(|(position, _)| position)
+                .collect();
+            for position in stale.into_iter().rev() {
+                self.pending.remove(position);
+            }
+        }
+        Ok(staged)
     }
 
     pub fn queue_view(&mut self, id: TextureId, view: vk::ImageView) -> Result<(), Error> {
@@ -331,14 +372,11 @@ impl TextureStore {
     }
 
     pub fn record(&self, device: &Device, command_buffer: vk::CommandBuffer) {
-        let Some(staging) = self.staging.as_ref() else {
-            return;
-        };
         for item in &self.pending {
             crate::gpu::record_image_upload(
                 device,
                 command_buffer,
-                staging.buffer,
+                item.staging,
                 item.image.image(),
                 item.mip_levels,
                 &item.regions,
@@ -355,7 +393,29 @@ impl TextureStore {
         for item in pending {
             self.release_unused(item.index);
         }
+        self.release_staging();
+    }
+
+    /// Previous frame's fence has signaled, so the GPU is done with the copy.
+    pub fn retire_submitted(&mut self) {
+        if self.upload_inflight {
+            self.release_staging();
+        }
+    }
+
+    /// The copy was submitted. Staging stays intact until [`retire_submitted`].
+    pub fn arm_inflight(&mut self) {
+        if self.staging_used > 0 || !self.oversized.is_empty() {
+            self.upload_inflight = true;
+        }
+    }
+
+    pub(crate) fn release_staging(&mut self) {
         self.staging_used = 0;
+        self.frame_images = 0;
+        self.holding_oversize = false;
+        self.oversized.clear();
+        self.upload_inflight = false;
     }
 
     pub fn finish_immediate(
@@ -363,7 +423,7 @@ impl TextureStore {
         mut write_sampled: impl FnMut(u32, vk::ImageView) -> Result<(), Error>,
     ) -> Result<Vec<TextureId>, Error> {
         let pending = std::mem::take(&mut self.pending);
-        self.staging_used = 0;
+        self.release_staging();
         let mut published = Vec::with_capacity(pending.len());
         for item in pending {
             let view = item.image.view;
@@ -393,9 +453,9 @@ impl TextureStore {
     }
 
     /// Keeps the current descriptor until [`flush`] after the frame fence.
+    /// Staging bytes stay live until [`retire_submitted`].
     pub fn finish_deferred(&mut self) -> Result<Vec<TextureId>, Error> {
         let pending = std::mem::take(&mut self.pending);
-        self.staging_used = 0;
         let mut ids = Vec::with_capacity(pending.len());
         for item in pending {
             let slot = &mut self.textures[item.index as usize];
@@ -519,12 +579,24 @@ impl TextureStore {
         self.free_textures.push(index);
     }
 
-    fn prepare_index(
+    fn prepare_now(
         &mut self,
         index: u32,
         source: ImageSource<'_>,
         keep_generation: bool,
     ) -> Result<(), Error> {
+        match self.prepare_index(index, source, keep_generation)? {
+            Staged::Overflow => Err(Error::InvalidImage),
+            Staged::Fit | Staged::Oversized => Ok(()),
+        }
+    }
+
+    fn prepare_index(
+        &mut self,
+        index: u32,
+        source: ImageSource<'_>,
+        keep_generation: bool,
+    ) -> Result<Staged, Error> {
         if source.levels.is_empty() || source.bytes.is_empty() {
             return Err(Error::InvalidImage);
         }
@@ -544,13 +616,15 @@ impl TextureStore {
                 return Err(Error::InvalidImage);
             }
         }
-        let base = self.stage_bytes(source.bytes, align.max(16))?;
+        let Some(placed) = self.stage_bytes(source.bytes, align.max(16))? else {
+            return Ok(Staged::Overflow);
+        };
         let regions = source
             .levels
             .iter()
             .enumerate()
             .map(|(level_index, level)| ImageRegion {
-                buffer_offset: base + level.offset as vk::DeviceSize,
+                buffer_offset: placed.offset + level.offset as vk::DeviceSize,
                 mip_level: level_index as u32,
                 extent: vk::Extent2D {
                     width: level.width,
@@ -581,52 +655,85 @@ impl TextureStore {
             mip_levels: source.levels.len() as u32,
             regions,
             image,
+            staging: placed.buffer,
         });
-        Ok(())
+        Ok(if placed.oversized {
+            Staged::Oversized
+        } else {
+            Staged::Fit
+        })
     }
 
-    fn stage_bytes(&mut self, bytes: &[u8], align: usize) -> Result<vk::DeviceSize, Error> {
+    /// `None` means the bytes stay with the caller until a later frame.
+    fn stage_bytes(&mut self, bytes: &[u8], align: usize) -> Result<Option<Placement>, Error> {
+        if self.holding_oversize || self.frame_images >= FRAME_IMAGE_CAP {
+            return Ok(None);
+        }
         let start = align_up(self.staging_used, align);
-        let end = start.checked_add(bytes.len()).ok_or(Error::InvalidImage)?;
-        self.ensure_staging(end)?;
-        let staging = self.staging.as_ref().expect("staging buffer");
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), staging.mapped().add(start), bytes.len());
+        let Some(end) = start.checked_add(bytes.len()) else {
+            return Ok(None);
+        };
+        if end <= STAGING_CAPACITY {
+            self.ensure_main_staging()?;
+            let staging = self.staging.as_ref().expect("staging buffer");
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    staging.mapped().add(start),
+                    bytes.len(),
+                );
+            }
+            self.staging_used = end;
+            self.frame_images += 1;
+            return Ok(Some(Placement {
+                buffer: staging.buffer,
+                offset: start as vk::DeviceSize,
+                oversized: false,
+            }));
         }
-        self.staging_used = end;
-        Ok(start as vk::DeviceSize)
-    }
-
-    fn ensure_staging(&mut self, bytes: usize) -> Result<(), Error> {
-        let size = bytes as vk::DeviceSize;
-        if self
-            .staging
-            .as_ref()
-            .is_some_and(|buffer| buffer.size() >= size)
-        {
-            return Ok(());
+        if self.staging_used != 0 {
+            return Ok(None);
         }
-        let replacement = GpuBuffer::host_visible(
+        let temp = GpuBuffer::host_visible(
             &self.instance,
             self.physical_device,
             &self.device,
-            size.max(4),
+            (bytes.len().max(4)) as vk::DeviceSize,
             vk::BufferUsageFlags::TRANSFER_SRC,
         )?;
-        if let Some(previous) = self.staging.take() {
-            if self.staging_used > 0 {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        previous.mapped(),
-                        replacement.mapped(),
-                        self.staging_used,
-                    );
-                }
-            }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), temp.mapped(), bytes.len());
         }
-        self.staging = Some(replacement);
+        let buffer = temp.buffer;
+        self.oversized.push(temp);
+        self.frame_images += 1;
+        self.holding_oversize = true;
+        Ok(Some(Placement {
+            buffer,
+            offset: 0,
+            oversized: true,
+        }))
+    }
+
+    fn ensure_main_staging(&mut self) -> Result<(), Error> {
+        if self.staging.is_some() {
+            return Ok(());
+        }
+        self.staging = Some(GpuBuffer::host_visible(
+            &self.instance,
+            self.physical_device,
+            &self.device,
+            STAGING_CAPACITY as vk::DeviceSize,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+        )?);
         Ok(())
     }
+}
+
+struct Placement {
+    buffer: vk::Buffer,
+    offset: vk::DeviceSize,
+    oversized: bool,
 }
 
 fn align_up(value: usize, align: usize) -> usize {

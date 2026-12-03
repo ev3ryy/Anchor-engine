@@ -76,6 +76,17 @@ pub fn write(format: u32, width: u32, height: u32, levels: &[Vec<u8>]) -> Result
     Ok(out)
 }
 
+pub fn peek_format(path: &std::path::Path) -> Option<u32> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 16];
+    file.read_exact(&mut header).ok()?;
+    if header[..12] != IDENTIFIER {
+        return None;
+    }
+    Some(u32::from_le_bytes(header[12..16].try_into().ok()?))
+}
+
 pub fn read(bytes: &[u8]) -> Result<Decoded, Error> {
     if bytes.len() < 80 || bytes[..12] != IDENTIFIER {
         return Err(Error::Texture("not a ktx2 file".into()));

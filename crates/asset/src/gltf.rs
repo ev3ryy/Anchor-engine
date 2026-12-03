@@ -6,6 +6,7 @@ use gltf::image::Format;
 use gltf::material::AlphaMode;
 use gltf::mesh::Mode;
 use gltf::texture::{MagFilter, MinFilter, WrappingMode};
+use rayon::prelude::*;
 use scene::{Mat4, MeshData, MeshVertex, Quat, Vec3};
 
 use crate::document::{Document, MeshValue, Node, TransformValue};
@@ -41,9 +42,13 @@ pub fn import_model(source: &Path, output: &Path) -> Result<ImportReport, Error>
         output,
         warnings: Vec::new(),
         claimed: HashSet::new(),
+        dir_index: HashMap::new(),
         textures: HashMap::new(),
         material_guids: HashMap::new(),
         mesh_guids: HashMap::new(),
+        decoded: HashMap::new(),
+        orm_cache: HashMap::new(),
+        cook_queue: Vec::new(),
         nodes: Vec::new(),
         mesh_paths: BTreeMap::new(),
         material_paths: BTreeMap::new(),
@@ -62,6 +67,7 @@ pub fn import_model(source: &Path, output: &Path) -> Result<ImportReport, Error>
     if importer.triangles == 0 {
         return Err(Error::Import("glTF has no triangles".into()));
     }
+    importer.cook_pending()?;
     let doc = Document {
         guid: fresh_guid(),
         nodes: importer.nodes,
@@ -84,9 +90,13 @@ struct Importer<'a> {
     output: &'a Path,
     warnings: Vec<String>,
     claimed: HashSet<String>,
+    dir_index: HashMap<PathBuf, HashSet<String>>,
     textures: HashMap<(usize, u8, u32), String>,
     material_guids: HashMap<usize, String>,
     mesh_guids: HashMap<(usize, usize), String>,
+    decoded: HashMap<usize, Decoded>,
+    orm_cache: HashMap<(Option<usize>, Option<usize>, u32), String>,
+    cook_queue: Vec<(PathBuf, TextureUsage)>,
     nodes: Vec<Node>,
     mesh_paths: BTreeMap<String, String>,
     material_paths: BTreeMap<String, String>,
@@ -528,11 +538,7 @@ impl<'a> Importer<'a> {
         let file_name = format!("{stem}.png");
         let absolute = self.output.join("textures").join(&file_name);
         write_png(&absolute, width, height, &pixels)?;
-        let prepare = match usage {
-            TextureUsage::Color => texture::prepare_color_texture(&absolute),
-            other => texture::prepare_texture(&absolute, other),
-        };
-        prepare?;
+        self.queue_cook(absolute, usage);
         let relative = format!("textures/{file_name}");
         self.textures.insert(key, relative.clone());
         Ok(Some(relative))
@@ -540,9 +546,9 @@ impl<'a> Importer<'a> {
 
     fn orm(&mut self, material: &gltf::Material<'_>) -> Result<Option<String>, Error> {
         let pbr = material.pbr_metallic_roughness();
-        let mr = pbr
+        let mr_index = pbr
             .metallic_roughness_texture()
-            .and_then(|info| self.decoded(info.texture().source().index()));
+            .map(|info| info.texture().source().index());
         let occlusion = material.occlusion_texture();
         let strength = occlusion
             .as_ref()
@@ -554,10 +560,25 @@ impl<'a> Importer<'a> {
             self.warnings
                 .push("an occlusion texture uses a uv set other than 0".into());
         }
-        let ao = occlusion.and_then(|info| self.decoded(info.texture().source().index()));
+        let ao_index = occlusion
+            .as_ref()
+            .map(|info| info.texture().source().index());
+        let strength_bits = if strength.is_finite() {
+            strength.to_bits()
+        } else {
+            1.0f32.to_bits()
+        };
+        let orm_key = (mr_index, ao_index, strength_bits);
+        if let Some(path) = self.orm_cache.get(&orm_key) {
+            return Ok(Some(path.clone()));
+        }
+        let mr = mr_index.and_then(|index| self.decoded(index));
+        let ao = ao_index.and_then(|index| self.decoded(index));
         if mr.is_none() && ao.is_none() && (strength - 1.0).abs() <= 1.0e-6 {
             let pixels = vec![[255, 255, 255, 255]];
-            return Ok(Some(self.write_orm(material, 1, 1, &pixels)?));
+            let path = self.write_orm(material, 1, 1, &pixels)?;
+            self.orm_cache.insert(orm_key, path.clone());
+            return Ok(Some(path));
         }
         let (width, height) = mr
             .as_ref()
@@ -595,7 +616,9 @@ impl<'a> Importer<'a> {
                 pixels.push([ao, roughness, metallic, 255]);
             }
         }
-        Ok(Some(self.write_orm(material, width, height, &pixels)?))
+        let path = self.write_orm(material, width, height, &pixels)?;
+        self.orm_cache.insert(orm_key, path.clone());
+        Ok(Some(path))
     }
 
     fn write_orm(
@@ -617,11 +640,14 @@ impl<'a> Importer<'a> {
         let file_name = format!("{stem}.png");
         let absolute = self.output.join("textures").join(&file_name);
         write_png(&absolute, width, height, pixels)?;
-        texture::prepare_texture(&absolute, TextureUsage::Orm)?;
+        self.queue_cook(absolute, TextureUsage::Orm);
         Ok(material_relative(&format!("textures/{file_name}")))
     }
 
     fn decoded(&mut self, index: usize) -> Option<Decoded> {
+        if let Some(decoded) = self.decoded.get(&index) {
+            return Some(decoded.clone());
+        }
         let image = self.images.get(index)?;
         match expand_image(image) {
             Ok((width, height, pixels, wide)) => {
@@ -629,11 +655,13 @@ impl<'a> Importer<'a> {
                     self.warnings
                         .push(format!("image {index} was reduced to 8-bit channels"));
                 }
-                Some(Decoded {
+                let decoded = Decoded {
                     width,
                     height,
                     pixels,
-                })
+                };
+                self.decoded.insert(index, decoded.clone());
+                Some(decoded)
             }
             Err(err) => {
                 self.warnings.push(err);
@@ -642,27 +670,67 @@ impl<'a> Importer<'a> {
         }
     }
 
+    fn queue_cook(&mut self, path: PathBuf, usage: TextureUsage) {
+        self.cook_queue.push((path, usage));
+    }
+
+    fn cook_pending(&mut self) -> Result<(), Error> {
+        let jobs = std::mem::take(&mut self.cook_queue);
+        jobs.into_par_iter()
+            .try_for_each(|(path, usage)| -> Result<(), Error> {
+                match usage {
+                    TextureUsage::Color => texture::prepare_color_texture(&path).map(|_| ()),
+                    other => texture::prepare_texture(&path, other).map(|_| ()),
+                }
+            })
+    }
+
     fn alloc(&mut self) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
         id
     }
 
+    fn ensure_dir_index(&mut self, dir: &Path) {
+        if self.dir_index.contains_key(dir) {
+            return;
+        }
+        let mut names = HashSet::new();
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    names.insert(name.to_lowercase());
+                }
+            }
+        }
+        self.dir_index.insert(dir.to_path_buf(), names);
+    }
+
     fn fresh_stem(&mut self, dir: &Path, stem: &str, ext: &str, sidecar: bool) -> String {
+        self.ensure_dir_index(dir);
         let mut candidate = stem.to_string();
         let mut n = 2u32;
         loop {
             let file = format!("{candidate}{ext}");
             let key = file.to_lowercase();
             let extra = format!("{file}.import.ron");
+            let extra_key = extra.to_lowercase();
+            let indexed = self.dir_index.get(dir);
             let blocked = self.claimed.contains(&key)
-                || name_exists(dir, &file)
+                || indexed.is_some_and(|names| names.contains(&key))
                 || (sidecar
-                    && (self.claimed.contains(&extra.to_lowercase()) || name_exists(dir, &extra)));
+                    && (self.claimed.contains(&extra_key)
+                        || indexed.is_some_and(|names| names.contains(&extra_key))));
             if !blocked {
-                self.claimed.insert(key);
+                self.claimed.insert(key.clone());
+                if let Some(names) = self.dir_index.get_mut(dir) {
+                    names.insert(key);
+                    if sidecar {
+                        names.insert(extra_key.clone());
+                    }
+                }
                 if sidecar {
-                    self.claimed.insert(extra.to_lowercase());
+                    self.claimed.insert(extra_key);
                 }
                 return candidate;
             }
@@ -672,6 +740,7 @@ impl<'a> Importer<'a> {
     }
 }
 
+#[derive(Clone)]
 struct Decoded {
     width: u32,
     height: u32,

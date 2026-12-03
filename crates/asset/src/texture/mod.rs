@@ -2,8 +2,10 @@ mod bcn;
 mod color;
 mod ktx2;
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +13,15 @@ use crate::Error;
 use scene::AssetId;
 
 pub use ktx2::Decoded as CookedImage;
+
+fn cooked_cache() -> &'static Mutex<HashMap<PathBuf, CookedTexture>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CookedTexture>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_key(source: &Path) -> PathBuf {
+    crate::absolute_path(source)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CookedTexture {
@@ -54,6 +65,26 @@ pub enum TextureUsage {
 const COOK_REVISION: &str = "bc7-mode6-v3";
 
 pub fn ensure_cooked(source: &Path) -> Result<CookedTexture, Error> {
+    let key = cache_key(source);
+    if let Ok(cache) = cooked_cache().lock()
+        && let Some(hit) = cache.get(&key)
+        && hit.ktx2.is_file()
+    {
+        return Ok(CookedTexture {
+            id: hit.id,
+            ktx2: hit.ktx2.clone(),
+            thumb: hit.thumb.clone(),
+            rebuilt: false,
+        });
+    }
+    let cooked = ensure_cooked_uncached(source)?;
+    if let Ok(mut cache) = cooked_cache().lock() {
+        cache.insert(key, cooked.clone());
+    }
+    Ok(cooked)
+}
+
+fn ensure_cooked_uncached(source: &Path) -> Result<CookedTexture, Error> {
     let settings = read_settings(source)?;
     let id = AssetId::parse(&settings.guid).ok_or_else(|| Error::Guid(settings.guid.clone()))?;
     let directory = source
@@ -65,7 +96,17 @@ pub fn ensure_cooked(source: &Path) -> Result<CookedTexture, Error> {
     let thumb = directory.join(format!("{stem}.thumb"));
     let revision = directory.join(format!("{stem}.rev"));
     let inputs = input_paths(source, &settings);
-    let rebuilt = stale(&ktx2, &inputs)? || revision_stale(&revision)?;
+    let inputs_stale = stale(&ktx2, &inputs)?;
+    let rev = revision_status(&revision)?;
+    let format_ok =
+        ktx2::peek_format(&ktx2).is_some_and(|format| usage_format(settings.usage, format));
+    // A KTX2 whose vkFormat already matches the sidecar is usable. A revision
+    // string drift must not BC7-encode the whole map again on open.
+    let rebuilt = inputs_stale || !format_ok;
+    if !rebuilt && !matches!(rev, RevisionStatus::Current) {
+        fs::create_dir_all(&directory).map_err(|err| Error::Texture(err.to_string()))?;
+        fs::write(&revision, COOK_REVISION).map_err(|err| Error::Texture(err.to_string()))?;
+    }
     if rebuilt {
         let (file, preview) = cook_files(source, &settings)?;
         fs::create_dir_all(&directory).map_err(|err| Error::Texture(err.to_string()))?;
@@ -81,10 +122,28 @@ pub fn ensure_cooked(source: &Path) -> Result<CookedTexture, Error> {
     })
 }
 
-fn revision_stale(path: &Path) -> Result<bool, Error> {
+fn usage_format(usage: TextureUsage, format: u32) -> bool {
+    match usage {
+        TextureUsage::Color => format == ktx2::BC7_SRGB,
+        TextureUsage::Normal => format == ktx2::BC5_UNORM,
+        TextureUsage::Orm => format == ktx2::BC7_UNORM,
+        TextureUsage::Hdri => format == ktx2::RGBA16_SFLOAT,
+        TextureUsage::Linear => format == ktx2::BC4_UNORM || format == ktx2::BC7_UNORM,
+    }
+}
+
+enum RevisionStatus {
+    Current,
+    Missing,
+    Mismatch,
+}
+
+fn revision_status(path: &Path) -> Result<RevisionStatus, Error> {
     match fs::read_to_string(path) {
-        Ok(text) => Ok(text.trim() != COOK_REVISION),
-        Err(_) => Ok(true),
+        Ok(text) if text.trim() == COOK_REVISION => Ok(RevisionStatus::Current),
+        Ok(_) => Ok(RevisionStatus::Mismatch),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(RevisionStatus::Missing),
+        Err(err) => Err(Error::Texture(err.to_string())),
     }
 }
 
@@ -453,6 +512,28 @@ mod tests {
         assert_eq!(preview.len(), 128 * 128 * 4);
         let second = ensure_cooked(&source).expect("cached");
         assert!(!second.rebuilt);
+
+        let revision = first
+            .ktx2
+            .parent()
+            .unwrap()
+            .join(format!("{}.rev", AssetId::parse(GUID).unwrap().canonical()));
+        fs::remove_file(&revision).unwrap();
+        if let Ok(mut cache) = super::cooked_cache().lock() {
+            cache.clear();
+        }
+        let migrated = ensure_cooked(&source).expect("migrate missing rev");
+        assert!(!migrated.rebuilt);
+        assert_eq!(
+            fs::read_to_string(&revision).unwrap().trim(),
+            super::COOK_REVISION
+        );
+        fs::write(&revision, "stale-revision").unwrap();
+        if let Ok(mut cache) = super::cooked_cache().lock() {
+            cache.clear();
+        }
+        let kept = ensure_cooked(&source).expect("keep matching ktx2");
+        assert!(!kept.rebuilt);
 
         let id = AssetId::parse(GUID).unwrap();
         let packed = pak::write(&[pak::Entry {

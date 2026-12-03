@@ -114,14 +114,34 @@ fn expand(
     output: &mut Vec<Expanded>,
 ) -> Result<(), Error> {
     check_links(&document.nodes)?;
+    let children = child_indexes(&document.nodes);
     for index in root_indexes(&document.nodes) {
-        place(&document.nodes, index, attach, assets, stack, output)?;
+        place(
+            &document.nodes,
+            &children,
+            index,
+            attach,
+            assets,
+            stack,
+            output,
+        )?;
     }
     Ok(())
 }
 
+fn child_indexes(nodes: &[Node]) -> HashMap<u32, Vec<usize>> {
+    let mut children: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (index, node) in nodes.iter().enumerate() {
+        if let Some(parent) = node.parent {
+            children.entry(parent).or_default().push(index);
+        }
+    }
+    children
+}
+
 fn place(
     nodes: &[Node],
+    children: &HashMap<u32, Vec<usize>>,
     index: usize,
     parent: Option<u32>,
     assets: &Assets,
@@ -130,7 +150,7 @@ fn place(
 ) -> Result<(), Error> {
     let node = &nodes[index];
     if let Some(prefab) = &node.prefab {
-        if nodes.iter().any(|other| other.parent == Some(node.id)) {
+        if children.contains_key(&node.id) {
             return Err(Error::PrefabChildren(node.id));
         }
         if stack.iter().any(|path| path == &prefab.source) {
@@ -187,13 +207,18 @@ fn place(
         light: node.light.clone(),
         environment: node.environment.clone(),
     });
-    for child in nodes
-        .iter()
-        .enumerate()
-        .filter(|(_, child)| child.parent == Some(node.id))
-        .map(|(index, _)| index)
-    {
-        place(nodes, child, Some(index_in_output), assets, stack, output)?;
+    if let Some(child_indexes) = children.get(&node.id) {
+        for &child in child_indexes {
+            place(
+                nodes,
+                children,
+                child,
+                Some(index_in_output),
+                assets,
+                stack,
+                output,
+            )?;
+        }
     }
     Ok(())
 }

@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -100,17 +101,20 @@ pub fn save_material(path: &Path, material: &Material) -> Result<(), Error> {
 }
 
 pub fn absolute_path(path: &Path) -> PathBuf {
+    // Lexical only. `canonicalize` stats every file and, on Windows, turns a
+    // large scene open into minutes of filesystem calls.
     let candidate = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(path)
+        cwd().join(path)
     };
-    match fs::canonicalize(&candidate) {
-        Ok(canonical) => strip_verbatim(canonical),
-        Err(_) => lexical(candidate),
-    }
+    lexical(candidate)
+}
+
+fn cwd() -> PathBuf {
+    static CWD: OnceLock<PathBuf> = OnceLock::new();
+    CWD.get_or_init(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        .clone()
 }
 
 /// Path of `path` relative to `base`. Both may be absolute or relative.
@@ -168,18 +172,6 @@ pub fn resolve_stored(stored: &str, directory: &Path) -> PathBuf {
 
 fn display(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
-}
-
-fn strip_verbatim(path: PathBuf) -> PathBuf {
-    let text = path.to_string_lossy();
-    let Some(rest) = text.strip_prefix(r"\\?\") else {
-        return path;
-    };
-    if let Some(unc) = rest.strip_prefix(r"UNC\") {
-        PathBuf::from(format!(r"\\{unc}"))
-    } else {
-        PathBuf::from(rest.to_string())
-    }
 }
 
 fn lexical(path: PathBuf) -> PathBuf {

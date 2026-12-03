@@ -255,7 +255,7 @@ fn hierarchy_node(
         egui::collapsing_header::CollapsingState::load_with_default_open(
             ui.ctx(),
             hierarchy_collapse_id(entity),
-            true,
+            false,
         )
     });
 
@@ -325,7 +325,7 @@ fn hierarchy_is_open(ctx: &egui::Context, entity: scene::Entity) -> bool {
     egui::collapsing_header::CollapsingState::load_with_default_open(
         ctx,
         hierarchy_collapse_id(entity),
-        true,
+        false,
     )
     .is_open()
 }
@@ -626,19 +626,25 @@ fn edit_transform(
     }
     settle_drags(history, &position);
 
-    let (yaw, pitch, roll) = local.rotation.to_euler(glam::EulerRot::YXZ);
-    let stored_degrees = [yaw.to_degrees(), pitch.to_degrees(), roll.to_degrees()];
-    let mut degrees = stored_degrees;
+    // Display as X/Y/Z (pitch/yaw/roll) with YXZ intrinsic order — same field layout
+    // as Position/Scale. Cache degrees so quat↔euler round-trips do not rewrite the
+    // typed values (middle axis is otherwise clamped to ±90°).
+    let cache_id = egui::Id::new(("euler", entity));
+    let mut degrees = ui
+        .data(|data| {
+            data.get_temp::<(scene::Quat, [f32; 3])>(cache_id)
+                .and_then(|(quat, degrees)| quat_matches(quat, local.rotation).then_some(degrees))
+        })
+        .unwrap_or_else(|| euler_degrees(local.rotation));
+    let stored_degrees = degrees;
     let rotation = drag_euler(ui, &mut degrees);
     if degrees != stored_degrees {
         commit_drag(history, world, selection, &rotation);
-        let rotation = scene::Quat::from_euler(
-            glam::EulerRot::YXZ,
-            degrees[0].to_radians(),
-            degrees[1].to_radians(),
-            degrees[2].to_radians(),
-        );
+        let rotation = quat_from_euler_degrees(degrees);
         let _ = world.set_local_rotation(entity, rotation);
+        ui.data_mut(|data| data.insert_temp(cache_id, (rotation, degrees)));
+    } else {
+        ui.data_mut(|data| data.insert_temp(cache_id, (local.rotation, degrees)));
     }
     settle_drags(history, &rotation);
 
@@ -1553,27 +1559,46 @@ fn drag_vec3(ui: &mut egui::Ui, label: &str, value: &mut scene::Vec3) -> [egui::
 fn drag_euler(ui: &mut egui::Ui, degrees: &mut [f32; 3]) -> [egui::Response; 3] {
     ui.horizontal(|ui| {
         ui.label("Rotation");
-        let yaw = ui.add(
+        let x = ui.add(
             egui::DragValue::new(&mut degrees[0])
                 .speed(1.0)
                 .suffix("°")
                 .fixed_decimals(1),
         );
-        let pitch = ui.add(
+        let y = ui.add(
             egui::DragValue::new(&mut degrees[1])
                 .speed(1.0)
                 .suffix("°")
                 .fixed_decimals(1),
         );
-        let roll = ui.add(
+        let z = ui.add(
             egui::DragValue::new(&mut degrees[2])
                 .speed(1.0)
                 .suffix("°")
                 .fixed_decimals(1),
         );
-        [yaw, pitch, roll]
+        [x, y, z]
     })
     .inner
+}
+
+/// Euler degrees as `[x, y, z]` for intrinsic YXZ (pitch, yaw, roll).
+fn euler_degrees(rotation: scene::Quat) -> [f32; 3] {
+    let (yaw, pitch, roll) = rotation.to_euler(glam::EulerRot::YXZ);
+    [pitch.to_degrees(), yaw.to_degrees(), roll.to_degrees()]
+}
+
+fn quat_from_euler_degrees(degrees: [f32; 3]) -> scene::Quat {
+    scene::Quat::from_euler(
+        glam::EulerRot::YXZ,
+        degrees[1].to_radians(),
+        degrees[0].to_radians(),
+        degrees[2].to_radians(),
+    )
+}
+
+fn quat_matches(a: scene::Quat, b: scene::Quat) -> bool {
+    a.abs_diff_eq(b, 1e-4) || a.abs_diff_eq(-b, 1e-4)
 }
 
 fn commit_drag(

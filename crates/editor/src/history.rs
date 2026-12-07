@@ -29,7 +29,6 @@ pub(crate) struct History {
     redo: VecDeque<Step>,
     gesture: Option<Gesture>,
     kept: bool,
-    library: Vec<(PathBuf, asset::Material)>,
     restored: Option<Vec<(PathBuf, asset::Material)>>,
 }
 
@@ -42,18 +41,16 @@ impl History {
         !self.redo.is_empty()
     }
 
-    pub(crate) fn set_materials(&mut self, materials: Vec<(PathBuf, asset::Material)>) {
-        self.library = materials;
-    }
-
     pub(crate) fn take_materials(&mut self) -> Option<Vec<(PathBuf, asset::Material)>> {
         self.restored.take()
     }
 
+    /// Snapshots `materials` only when a new step is pushed, not on a repeated gesture.
     pub(crate) fn record(
         &mut self,
         scene: &scene::Scene,
         selection: &Selection,
+        materials: &[crate::MaterialBinding],
         gesture: Option<Gesture>,
     ) {
         if gesture.is_some() && self.gesture == gesture {
@@ -67,7 +64,7 @@ impl History {
         self.undo.push_back(Step {
             scene: scene.snapshot(),
             selection: selection.clone(),
-            materials: self.library.clone(),
+            materials: snapshot_materials(materials),
         });
         while self.undo.len() > LIMIT {
             self.undo.pop_front();
@@ -101,35 +98,51 @@ impl History {
         self.kept = false;
     }
 
-    pub(crate) fn undo(&mut self, scene: &mut scene::Scene, selection: &mut Selection) -> bool {
+    pub(crate) fn undo(
+        &mut self,
+        scene: &mut scene::Scene,
+        selection: &mut Selection,
+        materials: &[crate::MaterialBinding],
+    ) -> bool {
         self.gesture = None;
         self.kept = false;
         let Some(step) = self.undo.pop_back() else {
             return false;
         };
-        let library = self.library.clone();
-        push(&mut self.redo, &library, scene, selection);
+        let current = snapshot_materials(materials);
+        push(&mut self.redo, &current, scene, selection);
         scene.restore(step.scene);
         *selection = step.selection;
-        self.library = step.materials.clone();
         self.restored = Some(step.materials);
         true
     }
 
-    pub(crate) fn redo(&mut self, scene: &mut scene::Scene, selection: &mut Selection) -> bool {
+    pub(crate) fn redo(
+        &mut self,
+        scene: &mut scene::Scene,
+        selection: &mut Selection,
+        materials: &[crate::MaterialBinding],
+    ) -> bool {
         self.gesture = None;
         self.kept = false;
         let Some(step) = self.redo.pop_back() else {
             return false;
         };
-        let library = self.library.clone();
-        push(&mut self.undo, &library, scene, selection);
+        let current = snapshot_materials(materials);
+        push(&mut self.undo, &current, scene, selection);
         scene.restore(step.scene);
         *selection = step.selection;
-        self.library = step.materials.clone();
         self.restored = Some(step.materials);
         true
     }
+}
+
+fn snapshot_materials(materials: &[crate::MaterialBinding]) -> Vec<(PathBuf, asset::Material)> {
+    materials
+        .iter()
+        .filter(|material| material.error.is_none())
+        .map(|material| (material.path.clone(), material.document.clone()))
+        .collect()
 }
 
 fn push(
@@ -188,14 +201,14 @@ mod tests {
         let mut scene = positioned(0.0);
         let mut selection = Selection::default();
         let entity = scene.roots().next().unwrap();
-        history.record(&scene, &selection, None);
+        history.record(&scene, &selection, &[], None);
         scene.set_local_position(entity, scene::Vec3::X).unwrap();
         selection.select_only(entity);
 
-        assert!(history.undo(&mut scene, &mut selection));
+        assert!(history.undo(&mut scene, &mut selection, &[]));
         assert_eq!(x_of(&scene), 0.0);
         assert!(selection.is_empty());
-        assert!(history.redo(&mut scene, &mut selection));
+        assert!(history.redo(&mut scene, &mut selection, &[]));
         assert_eq!(x_of(&scene), 1.0);
         assert_eq!(selection.primary(), Some(entity));
     }
@@ -206,12 +219,12 @@ mod tests {
         let mut scene = positioned(0.0);
         let mut selection = Selection::default();
         let entity = scene.roots().next().unwrap();
-        history.record(&scene, &selection, None);
+        history.record(&scene, &selection, &[], None);
         scene.set_local_position(entity, scene::Vec3::X).unwrap();
-        history.undo(&mut scene, &mut selection);
-        history.record(&scene, &selection, None);
+        history.undo(&mut scene, &mut selection, &[]);
+        history.record(&scene, &selection, &[], None);
         assert!(!history.can_redo());
-        assert!(!history.redo(&mut scene, &mut selection));
+        assert!(!history.redo(&mut scene, &mut selection, &[]));
     }
 
     #[test]
@@ -220,14 +233,14 @@ mod tests {
         let mut scene = positioned(0.0);
         let selection = Selection::default();
         let id = egui::Id::new("drag");
-        history.record(&scene, &selection, Some(Gesture::Drag(id)));
+        history.record(&scene, &selection, &[], Some(Gesture::Drag(id)));
         let entity = scene.roots().next().unwrap();
         scene.set_local_position(entity, scene::Vec3::X).unwrap();
-        history.record(&scene, &selection, Some(Gesture::Drag(id)));
+        history.record(&scene, &selection, &[], Some(Gesture::Drag(id)));
         let mut selection = Selection::default();
-        assert!(history.undo(&mut scene, &mut selection));
+        assert!(history.undo(&mut scene, &mut selection, &[]));
         assert_eq!(x_of(&scene), 0.0);
-        assert!(!history.undo(&mut scene, &mut selection));
+        assert!(!history.undo(&mut scene, &mut selection, &[]));
     }
 
     #[test]
@@ -237,15 +250,15 @@ mod tests {
         let mut selection = Selection::default();
         let entity = scene.roots().next().unwrap();
         let id = egui::Id::new("drag");
-        history.record(&scene, &selection, Some(Gesture::Drag(id)));
+        history.record(&scene, &selection, &[], Some(Gesture::Drag(id)));
         scene.set_local_position(entity, scene::Vec3::X).unwrap();
-        assert!(history.undo(&mut scene, &mut selection));
+        assert!(history.undo(&mut scene, &mut selection, &[]));
         assert_eq!(x_of(&scene), 0.0);
-        history.record(&scene, &selection, Some(Gesture::Drag(id)));
+        history.record(&scene, &selection, &[], Some(Gesture::Drag(id)));
         scene
             .set_local_position(entity, scene::Vec3::new(2.0, 0.0, 0.0))
             .unwrap();
-        assert!(history.undo(&mut scene, &mut selection));
+        assert!(history.undo(&mut scene, &mut selection, &[]));
         assert_eq!(x_of(&scene), 0.0);
         assert!(!history.can_undo());
     }
@@ -256,17 +269,17 @@ mod tests {
         let mut scene = positioned(0.0);
         let selection = Selection::default();
         let id = egui::Id::new("drag");
-        history.record(&scene, &selection, Some(Gesture::Drag(id)));
+        history.record(&scene, &selection, &[], Some(Gesture::Drag(id)));
         history.finish_frame();
         history.finish_frame();
         let entity = scene.roots().next().unwrap();
         scene.set_local_position(entity, scene::Vec3::X).unwrap();
-        history.record(&scene, &selection, Some(Gesture::Drag(id)));
+        history.record(&scene, &selection, &[], Some(Gesture::Drag(id)));
         let mut scene = scene;
         let mut selection = Selection::default();
-        assert!(history.undo(&mut scene, &mut selection));
+        assert!(history.undo(&mut scene, &mut selection, &[]));
         assert_eq!(x_of(&scene), 1.0);
-        assert!(history.undo(&mut scene, &mut selection));
+        assert!(history.undo(&mut scene, &mut selection, &[]));
         assert_eq!(x_of(&scene), 0.0);
     }
 
@@ -276,14 +289,14 @@ mod tests {
         let scene = positioned(0.0);
         let selection = Selection::default();
         let id = egui::Id::new("drag");
-        history.record(&scene, &selection, Some(Gesture::Drag(id)));
+        history.record(&scene, &selection, &[], Some(Gesture::Drag(id)));
         history.finish_frame();
         history.keep(id);
         history.finish_frame();
-        history.record(&scene, &selection, Some(Gesture::Drag(id)));
+        history.record(&scene, &selection, &[], Some(Gesture::Drag(id)));
         let mut scene = scene;
         let mut selection = Selection::default();
-        assert!(history.undo(&mut scene, &mut selection));
+        assert!(history.undo(&mut scene, &mut selection, &[]));
         assert!(!history.can_undo());
     }
 
@@ -293,14 +306,14 @@ mod tests {
         let mut scene = positioned(0.0);
         let selection = Selection::default();
         let id = egui::Id::new("name");
-        history.record(&scene, &selection, Some(Gesture::Text(id)));
+        history.record(&scene, &selection, &[], Some(Gesture::Text(id)));
         history.finish_frame();
         history.finish_frame();
         let entity = scene.roots().next().unwrap();
         scene.set_local_position(entity, scene::Vec3::X).unwrap();
-        history.record(&scene, &selection, Some(Gesture::Text(id)));
+        history.record(&scene, &selection, &[], Some(Gesture::Text(id)));
         let mut selection = Selection::default();
-        assert!(history.undo(&mut scene, &mut selection));
+        assert!(history.undo(&mut scene, &mut selection, &[]));
         assert_eq!(x_of(&scene), 0.0);
         assert!(!history.can_undo());
     }
@@ -312,16 +325,16 @@ mod tests {
         let selection = Selection::default();
         let entity = scene.roots().next().unwrap();
         for i in 0..LIMIT + 1 {
-            history.record(&scene, &selection, None);
+            history.record(&scene, &selection, &[], None);
             scene
                 .set_local_position(entity, scene::Vec3::new((i + 1) as f32, 0.0, 0.0))
                 .unwrap();
         }
         let mut selection = Selection::default();
         for _ in 0..LIMIT {
-            assert!(history.undo(&mut scene, &mut selection));
+            assert!(history.undo(&mut scene, &mut selection, &[]));
         }
-        assert!(!history.undo(&mut scene, &mut selection));
+        assert!(!history.undo(&mut scene, &mut selection, &[]));
         assert_eq!(x_of(&scene), 1.0);
     }
 
@@ -335,11 +348,11 @@ mod tests {
         scene.set_local_position(child, scene::Vec3::X).unwrap();
         scene.update();
         let selection = Selection::default();
-        history.record(&scene, &selection, None);
+        history.record(&scene, &selection, &[], None);
         scene.set_local_position(root, scene::Vec3::ZERO).unwrap();
         scene.update();
         let mut selection = Selection::default();
-        assert!(history.undo(&mut scene, &mut selection));
+        assert!(history.undo(&mut scene, &mut selection, &[]));
         let world = scene.world(child).unwrap().w_axis.truncate();
         let delta = world - scene::Vec3::new(1.0, 1.0, 0.0);
         assert!(delta.length() < 1.0e-4, "world {world}");
@@ -377,15 +390,29 @@ mod tests {
         let before = asset::Material::white(asset::new_guid());
         let mut after = before.clone();
         after.color = [0.2, 0.3, 0.4, 1.0];
-        history.set_materials(vec![(path.clone(), before.clone())]);
+        let before_bindings = [binding(&path, before.clone())];
+        let after_bindings = [binding(&path, after)];
         let id = egui::Id::new("albedo-color");
-        history.record(&scene, &selection, Some(Gesture::Drag(id)));
-        history.set_materials(vec![(path, after)]);
-        history.record(&scene, &selection, Some(Gesture::Drag(id)));
-        assert!(history.undo(&mut scene.clone(), &mut selection));
+        history.record(
+            &scene,
+            &selection,
+            &before_bindings,
+            Some(Gesture::Drag(id)),
+        );
+        history.record(&scene, &selection, &after_bindings, Some(Gesture::Drag(id)));
+        assert!(history.undo(&mut scene.clone(), &mut selection, &after_bindings));
         let restored = history.take_materials().unwrap();
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].1.color, before.color);
         assert!(!history.can_undo());
+    }
+
+    fn binding(path: &PathBuf, document: asset::Material) -> crate::MaterialBinding {
+        crate::MaterialBinding {
+            id: scene::AssetId::parse(&document.guid).expect("material guid"),
+            path: path.clone(),
+            document,
+            error: None,
+        }
     }
 }

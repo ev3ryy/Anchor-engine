@@ -3,6 +3,10 @@ name = "scene"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+tracy = ["profile/tracy"]
+
 [dependencies]
 bytemuck = { version = "1.21", features = ["derive"] }
+profile = { path = "../profile" }
 glam = { version = "0.30", features = ["bytemuck"] }

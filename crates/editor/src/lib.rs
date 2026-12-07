@@ -88,13 +88,14 @@ fn apply_history(
     history: &mut history::History,
     scene: &mut scene::Scene,
     selection: &mut Selection,
+    materials: &[MaterialBinding],
     actions: &mut Vec<EditorAction>,
     undo: bool,
 ) {
     let changed = if undo {
-        history.undo(scene, selection)
+        history.undo(scene, selection, materials)
     } else {
-        history.redo(scene, selection)
+        history.redo(scene, selection, materials)
     };
     if !changed {
         return;
@@ -248,16 +249,10 @@ impl Editor {
     }
 
     pub fn begin_frame(&mut self, window: &Window, view: FrameView<'_>) -> Vec<EditorAction> {
+        let _span = profile::span!("begin_frame", profile::COLOR_EDITOR);
         let mut dock = self.dock.take().unwrap_or_else(panels::dock_state);
         let mut selection = std::mem::take(&mut self.selection);
         let mut history = std::mem::take(&mut self.history);
-        history.set_materials(
-            view.materials
-                .iter()
-                .filter(|material| material.error.is_none())
-                .map(|material| (material.path.clone(), material.document.clone()))
-                .collect(),
-        );
         let mut gizmo = std::mem::take(&mut self.gizmo);
         let mut engine = std::mem::replace(&mut self.engine, EngineSettings::fallback());
         let mut engine_open = self.engine_open;
@@ -268,6 +263,7 @@ impl Editor {
         let scene = self.scene.as_ref().map(|scene| scene.id);
         let raw_input = self.winit.take_egui_input(window);
         let mut output = self.context.run_ui(raw_input, |ui| {
+            let _span = profile::span!("ui", profile::COLOR_EDITOR);
             egui::Panel::top("menu").show(ui, |ui| {
                 if !ui.ctx().text_edit_focused() {
                     match ui.input_mut(history::take_edit_command) {
@@ -276,6 +272,7 @@ impl Editor {
                                 &mut history,
                                 view.scene,
                                 &mut selection,
+                                view.materials,
                                 &mut actions,
                                 true,
                             );
@@ -285,6 +282,7 @@ impl Editor {
                                 &mut history,
                                 view.scene,
                                 &mut selection,
+                                view.materials,
                                 &mut actions,
                                 false,
                             );
@@ -329,6 +327,7 @@ impl Editor {
                                 &mut history,
                                 view.scene,
                                 &mut selection,
+                                view.materials,
                                 &mut actions,
                                 true,
                             );
@@ -345,6 +344,7 @@ impl Editor {
                                 &mut history,
                                 view.scene,
                                 &mut selection,
+                                view.materials,
                                 &mut actions,
                                 false,
                             );
@@ -431,6 +431,7 @@ impl Editor {
     /// Uploads `set` now and frees the previous frame's ids. This frame's frees wait until the
     /// next call, which runs only after that frame's fence has been waited.
     pub fn prepare(&mut self, queue: vk::Queue) -> Result<(), render::Error> {
+        let _span = profile::span!("prepare", profile::COLOR_EDITOR);
         while let Some(id) = self.free_ready.first().copied() {
             self.renderer.free_texture(id).map_err(overlay_error)?;
             self.free_ready.remove(0);
@@ -451,6 +452,7 @@ impl Editor {
     }
 
     pub fn paint(&mut self, overlay: render::Overlay<'_>) -> Result<(), render::Error> {
+        let _span = profile::span!("paint", profile::COLOR_EDITOR);
         if let Some(view) = overlay.scene_view {
             self.bind_scene(view)?;
         }

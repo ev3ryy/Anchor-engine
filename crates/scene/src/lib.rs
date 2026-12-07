@@ -181,6 +181,7 @@ impl Scene {
         out: &mut Extract,
         mut resolve: impl FnMut(AssetId) -> Option<MaterialRef>,
     ) {
+        let _span = profile::span!("extract", profile::COLOR_SCENE);
         debug_assert!(!self.transforms_dirty);
         out.draws.clear();
         out.cameras.clear();
@@ -268,10 +269,14 @@ impl Scene {
 
     pub fn update(&mut self) {
         if self.structure_dirty {
-            self.repack();
+            {
+                let _span = profile::span!("repack", profile::COLOR_SCENE);
+                self.repack();
+            }
             self.transforms_dirty = true;
         }
         if self.transforms_dirty {
+            let _span = profile::span!("propagate", profile::COLOR_SCENE);
             self.propagate();
         }
     }

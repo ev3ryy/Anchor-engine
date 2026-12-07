@@ -42,6 +42,7 @@ impl ObjectGizmo {
         world: &mut scene::Scene,
         selection: &Selection,
         history: &mut History,
+        materials: &[crate::MaterialBinding],
     ) {
         let pointer_down = pointer_state(ui).primary;
         if pointer_down && selection.primary().is_some() {
@@ -56,7 +57,7 @@ impl ObjectGizmo {
         let toolbar = toolbar_rect(viewport);
         if viewport.width() >= 1.0 && viewport.height() >= 1.0 {
             self.interact(
-                ui, viewport, toolbar, camera, world, entity, selection, history,
+                ui, viewport, toolbar, camera, world, entity, selection, history, materials,
             );
         }
         self.toolbar(ui, toolbar);
@@ -130,6 +131,7 @@ impl ObjectGizmo {
         entity: scene::Entity,
         selection: &Selection,
         history: &mut History,
+        materials: &[crate::MaterialBinding],
     ) {
         let switched = self.target != Some(entity);
         if switched {
@@ -170,7 +172,12 @@ impl ObjectGizmo {
         if let Some((_, transforms)) = result
             && let Some(transform) = transforms.first()
         {
-            history.record(world, selection, Some(Gesture::Drag(gizmo_drag_id())));
+            history.record(
+                world,
+                selection,
+                materials,
+                Some(Gesture::Drag(gizmo_drag_id())),
+            );
             apply_world(world, entity, *transform);
         }
     }

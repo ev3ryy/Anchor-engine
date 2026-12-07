@@ -20,6 +20,8 @@ pub struct ImportReport {
 }
 
 pub fn import_model(source: &Path, output: &Path) -> Result<ImportReport, Error> {
+    let _frame = profile::frame!("import model");
+    profile::message(&source.display().to_string());
     let (document, buffers, images) =
         gltf::import(source).map_err(|err| Error::Import(err.to_string()))?;
     let stem = scene_stem(source);

@@ -17,6 +17,7 @@ impl Drop for DepthBuffer {
         unsafe {
             self.device.destroy_image_view(self.view, None);
             self.device.destroy_image(self.image, None);
+            crate::gpu_mem::freed(self.memory);
             self.device.free_memory(self.memory, None);
         }
     }
@@ -78,7 +79,14 @@ pub fn create(
         .allocation_size(requirements.size)
         .memory_type_index(type_index);
     let memory = match unsafe { device.allocate_memory(&alloc_info, None) } {
-        Ok(memory) => memory,
+        Ok(memory) => {
+            crate::gpu_mem::allocated(
+                memory,
+                requirements.size,
+                crate::gpu::counts_as_device(instance, physical_device, type_index),
+            );
+            memory
+        }
         Err(err) => {
             unsafe { device.destroy_image(image, None) };
             return Err(err.into());
@@ -87,6 +95,7 @@ pub fn create(
 
     if let Err(err) = unsafe { device.bind_image_memory(image, memory, 0) } {
         unsafe {
+            crate::gpu_mem::freed(memory);
             device.free_memory(memory, None);
             device.destroy_image(image, None);
         }
@@ -102,6 +111,7 @@ pub fn create(
         Ok(view) => view,
         Err(err) => {
             unsafe {
+                crate::gpu_mem::freed(memory);
                 device.free_memory(memory, None);
                 device.destroy_image(image, None);
             }

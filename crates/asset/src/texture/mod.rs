@@ -54,6 +54,7 @@ pub enum TextureUsage {
 const COOK_REVISION: &str = "bc7-mode6-v3";
 
 pub fn ensure_cooked(source: &Path) -> Result<CookedTexture, Error> {
+    let _frame = profile::frame!("cook");
     let settings = read_settings(source)?;
     let id = AssetId::parse(&settings.guid).ok_or_else(|| Error::Guid(settings.guid.clone()))?;
     let directory = source
@@ -67,6 +68,7 @@ pub fn ensure_cooked(source: &Path) -> Result<CookedTexture, Error> {
     let inputs = input_paths(source, &settings);
     let rebuilt = stale(&ktx2, &inputs)? || revision_stale(&revision)?;
     if rebuilt {
+        profile::message(&source.display().to_string());
         let (file, preview) = cook_files(source, &settings)?;
         fs::create_dir_all(&directory).map_err(|err| Error::Texture(err.to_string()))?;
         fs::write(&ktx2, file).map_err(|err| Error::Texture(err.to_string()))?;

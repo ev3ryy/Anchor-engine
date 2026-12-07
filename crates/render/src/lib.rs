@@ -21,6 +21,8 @@ mod swapchain;
 mod sync;
 mod texture;
 mod texture_cache;
+mod tracy_gpu;
+mod gpu_mem;
 mod viewport;
 
 pub use camera::Camera;
@@ -199,6 +201,7 @@ pub struct Context {
     sample_support: vk::SampleCountFlags,
     current_msaa: vk::SampleCountFlags,
     grain_time: f32,
+    gpu: tracy_gpu::GpuProfiler,
     device: device::DeviceBundle,
     surface: surface::SurfaceBundle,
     instance: instance::InstanceBundle,
@@ -295,6 +298,13 @@ impl Context {
             frame_layout,
             swapchain.format,
         )?;
+        let gpu = tracy_gpu::GpuProfiler::new(
+            &instance.instance,
+            device.physical_device,
+            &device.device,
+            &commands,
+            device.graphics.handle,
+        );
         Ok(Self {
             shaders,
             bindless,
@@ -315,6 +325,7 @@ impl Context {
             sample_support,
             current_msaa: vk::SampleCountFlags::TYPE_1,
             grain_time: 0.0,
+            gpu,
             device,
             surface,
             instance,
@@ -489,107 +500,144 @@ impl Context {
         prepare: impl FnOnce(vk::Queue) -> Result<(), Error>,
         overlay: impl FnOnce(Overlay<'_>) -> Result<(), Error>,
     ) -> Result<DrawStatus, Error> {
-        self.wait_frame()?;
-        self.bindless.retire_submitted_staging();
-        self.meshes.retire();
-        self.textures.pump(&mut self.bindless)?;
-        prepare(self.device.graphics.handle)?;
+        {
+            let _span = profile::span!("wait", profile::COLOR_RENDER);
+            self.wait_frame()?;
+        }
+        self.gpu.collect(&self.device.device)?;
+        {
+            let _span = profile::span!("streaming", profile::COLOR_RENDER);
+            self.bindless.retire_submitted_staging();
+            self.meshes.retire();
+            self.textures.pump(&mut self.bindless)?;
+        }
+        {
+            let _span = profile::span!("editor.prepare", profile::COLOR_RENDER);
+            prepare(self.device.graphics.handle)?;
+        }
 
         if self.swapchain.extent.width == 0 || self.swapchain.extent.height == 0 {
+            profile::frame_mark();
             return Ok(DrawStatus::Ok);
         }
 
-        let kind = match target {
-            RenderTarget::Swapchain => SceneKind::Swapchain,
-            RenderTarget::Viewport([width, height]) if width > 0 && height > 0 => {
-                self.ensure_viewport(width, height)?;
-                let viewport = self.viewport.as_ref().expect("scene target");
-                SceneKind::Viewport(ScenePass {
-                    image: viewport.image(),
-                    view: viewport.view(),
-                    fxaa_srgb_attachment: is_srgb_format(viewport.format),
-                    layout: viewport.layout,
-                    extent: viewport.extent,
-                    offscreen: true,
-                })
+        let (kind, depth) = {
+            let _span = profile::span!("targets", profile::COLOR_RENDER);
+            let kind = match target {
+                RenderTarget::Swapchain => SceneKind::Swapchain,
+                RenderTarget::Viewport([width, height]) if width > 0 && height > 0 => {
+                    self.ensure_viewport(width, height)?;
+                    let viewport = self.viewport.as_ref().expect("scene target");
+                    SceneKind::Viewport(ScenePass {
+                        image: viewport.image(),
+                        view: viewport.view(),
+                        fxaa_srgb_attachment: is_srgb_format(viewport.format),
+                        layout: viewport.layout,
+                        extent: viewport.extent,
+                        offscreen: true,
+                    })
+                }
+                RenderTarget::Viewport(_) => SceneKind::None,
+            };
+            let draws_scene = !matches!(kind, SceneKind::None);
+            let scene_extent = match &kind {
+                SceneKind::Viewport(scene) => scene.extent,
+                SceneKind::Swapchain | SceneKind::None => self.swapchain.extent,
+            };
+            if draws_scene {
+                self.ensure_depth(scene_extent)?;
+                self.frame.ensure(
+                    &self.instance.instance,
+                    self.device.physical_device,
+                    scene_extent,
+                    self.current_msaa,
+                    self.swapchain.format,
+                )?;
             }
-            RenderTarget::Viewport(_) => SceneKind::None,
+            let depth = self.depth.as_ref().map(|depth| DepthPass {
+                image: depth.image,
+                view: depth.view,
+                layout: depth.layout,
+            });
+            (kind, depth)
         };
         let draws_scene = !matches!(kind, SceneKind::None);
-        let scene_extent = match &kind {
-            SceneKind::Viewport(scene) => scene.extent,
-            SceneKind::Swapchain | SceneKind::None => self.swapchain.extent,
-        };
-        if draws_scene {
-            self.ensure_depth(scene_extent)?;
-            self.frame.ensure(
-                &self.instance.instance,
-                self.device.physical_device,
-                scene_extent,
-                self.current_msaa,
-                self.swapchain.format,
-            )?;
-        }
-        let depth = self.depth.as_ref().map(|depth| DepthPass {
-            image: depth.image,
-            view: depth.view,
-            layout: depth.layout,
-        });
 
-        self.shaders.flush_retired();
-        self.shaders.poll();
+        {
+            let _span = profile::span!("shaders", profile::COLOR_RENDER);
+            self.shaders.flush_retired();
+            self.shaders.poll();
+        }
         if draws_scene {
-            self.meshes.prepare(
-                &self.instance.instance,
-                self.device.physical_device,
-                &self.device.device,
-            )?;
-            let mut order = std::mem::take(&mut self.draw_order);
-            let mut batches = std::mem::take(&mut self.draw_batches);
-            let index_counts = self.primitives.index_counts();
-            let planned = instances::plan_draws(
-                draws,
-                |material| {
-                    self.bindless
-                        .material_index(MaterialId {
-                            index: material.index,
-                            generation: material.generation,
-                        })
-                        .ok()
-                },
-                |model| match model {
-                    scene::Model::Primitive(primitive) => index_counts[primitive.kind() as usize],
-                    scene::Model::Mesh(id) => self.meshes.index_count(id).unwrap_or(0),
-                },
-                &mut order,
-                &mut batches,
-            );
-            self.draw_order = order;
-            self.draw_batches = batches;
-            planned?;
-            self.bindless.write_worlds(draws, &self.draw_order);
+            {
+                let _span = profile::span!("mesh.prepare", profile::COLOR_RENDER);
+                self.meshes.prepare(
+                    &self.instance.instance,
+                    self.device.physical_device,
+                    &self.device.device,
+                )?;
+            }
+            {
+                let _span = profile::span!("plan", profile::COLOR_RENDER);
+                let mut order = std::mem::take(&mut self.draw_order);
+                let mut batches = std::mem::take(&mut self.draw_batches);
+                let index_counts = self.primitives.index_counts();
+                let planned = instances::plan_draws(
+                    draws,
+                    |material| {
+                        self.bindless
+                            .material_index(MaterialId {
+                                index: material.index,
+                                generation: material.generation,
+                            })
+                            .ok()
+                    },
+                    |model| match model {
+                        scene::Model::Primitive(primitive) => {
+                            index_counts[primitive.kind() as usize]
+                        }
+                        scene::Model::Mesh(id) => self.meshes.index_count(id).unwrap_or(0),
+                    },
+                    &mut order,
+                    &mut batches,
+                );
+                self.draw_order = order;
+                self.draw_batches = batches;
+                planned?;
+            }
+            {
+                let _span = profile::span!("worlds", profile::COLOR_RENDER);
+                self.bindless.write_worlds(draws, &self.draw_order);
+            }
         } else {
             self.draw_order.clear();
             self.draw_batches.clear();
             self.draw_list.clear();
         }
 
-        let acquire = unsafe {
-            self.swapchain.loader.acquire_next_image(
-                self.swapchain.swapchain,
-                u64::MAX,
-                self.sync.image_available,
-                vk::Fence::null(),
-            )
+        let acquire = {
+            let _span = profile::span!("acquire", profile::COLOR_RENDER);
+            unsafe {
+                self.swapchain.loader.acquire_next_image(
+                    self.swapchain.swapchain,
+                    u64::MAX,
+                    self.sync.image_available,
+                    vk::Fence::null(),
+                )
+            }
         };
         let (image_index, suboptimal) = match acquire {
             Ok((index, suboptimal)) => (index, suboptimal),
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(DrawStatus::OutOfDate),
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                profile::frame_mark();
+                return Ok(DrawStatus::OutOfDate);
+            }
             Err(err) => return Err(err.into()),
         };
-        let textures_started = std::time::Instant::now();
-        self.poll_textures()?;
-        log_slow("textures", textures_started);
+        {
+            let _span = profile::span!("streaming", profile::COLOR_RENDER);
+            self.poll_textures()?;
+        }
 
         let index = image_index as usize;
         let swapchain_image = self.swapchain.images[index];
@@ -613,8 +661,12 @@ impl Context {
             .as_ref()
             .map(|scene| scene.extent)
             .unwrap_or(swapchain_extent);
-        let prepared = lighting::prepare(lights, camera, frame_extent);
-        self.bindless.write_lights(&prepared.lights, prepared.count);
+        let prepared = {
+            let _span = profile::span!("lighting", profile::COLOR_RENDER);
+            let prepared = lighting::prepare(lights, camera, frame_extent);
+            self.bindless.write_lights(&prepared.lights, prepared.count);
+            prepared
+        };
         let position = camera.position();
         let mut push = material::FramePush {
             view_proj: camera.view_proj(frame_extent).to_cols_array(),
@@ -626,6 +678,7 @@ impl Context {
         };
         let mut draw_list = std::mem::take(&mut self.draw_list);
         if draws_scene {
+            let _span = profile::span!("cull", profile::COLOR_RENDER);
             let bounds = instance_bounds(draws, &self.draw_order, &self.meshes);
             let layers = shadow_layer_culls(&prepared);
             let index_counts = self.primitives.index_counts();
@@ -652,72 +705,81 @@ impl Context {
         } else {
             draw_list.clear();
         }
-        let primitives = self.primitives.draw_meshes(&self.device.device);
-        let mut meshes = Vec::with_capacity(draw_list.batches.len());
-        for batch in &draw_list.batches {
-            let model = draws[self.draw_order[batch.begin as usize]].model;
-            meshes.push(match model {
-                scene::Model::Primitive(primitive) => primitives[primitive.kind() as usize],
-                scene::Model::Mesh(id) => self
-                    .meshes
-                    .draw_mesh(&self.device.device, id)
-                    .expect("a planned mesh is resident"),
-            });
-        }
-        let descriptor_set = self.bindless.descriptor_set();
-        let material_buffers = self.bindless.host_buffers();
-        let cutout: Vec<bool> = draw_list
-            .batches
-            .iter()
-            .map(|batch| self.bindless.material_cutout(batch.material_index))
-            .collect();
-        let mut records = vec![
-            frame::InstanceData {
-                vertex_address: 0,
-                index_address: 0,
-                material_index: 0,
-                index_offset: 0,
-                pad0: 0,
-                pad1: 0,
-            };
-            self.draw_order.len()
-        ];
-        for (slot, &draw_index) in self.draw_order.iter().enumerate() {
-            let draw = &draws[draw_index];
-            let mesh = match draw.model {
-                scene::Model::Primitive(primitive) => primitives[primitive.kind() as usize],
-                scene::Model::Mesh(id) => self
-                    .meshes
-                    .draw_mesh(&self.device.device, id)
-                    .expect("a planned mesh is resident"),
-            };
-            let material_index = self
-                .bindless
-                .material_index(MaterialId {
-                    index: draw.material.index,
-                    generation: draw.material.generation,
-                })
-                .unwrap_or(0);
-            records[slot] = frame::InstanceData {
-                vertex_address: mesh.vertex_address,
-                index_address: mesh.index_address,
-                material_index,
-                index_offset: 0,
-                pad0: 0,
-                pad1: 0,
-            };
-        }
-        if scene.is_some() {
-            self.frame.write_frame(
-                camera,
-                frame_extent,
-                &prepared,
-                self.current_msaa.as_raw(),
-                environment,
-                skybox_texture,
-            );
-            self.frame.write_instances(&records);
-        }
+        let (meshes, descriptor_set, material_buffers, cutout) = {
+            let _span = profile::span!("instances", profile::COLOR_RENDER);
+            let primitives = self.primitives.draw_meshes(&self.device.device);
+            let mut meshes = Vec::with_capacity(draw_list.batches.len());
+            for batch in &draw_list.batches {
+                let model = draws[self.draw_order[batch.begin as usize]].model;
+                meshes.push(match model {
+                    scene::Model::Primitive(primitive) => primitives[primitive.kind() as usize],
+                    scene::Model::Mesh(id) => self
+                        .meshes
+                        .draw_mesh(&self.device.device, id)
+                        .expect("a planned mesh is resident"),
+                });
+            }
+            let descriptor_set = self.bindless.descriptor_set();
+            let material_buffers = self.bindless.host_buffers();
+            let cutout: Vec<bool> = draw_list
+                .batches
+                .iter()
+                .map(|batch| self.bindless.material_cutout(batch.material_index))
+                .collect();
+            let mut records = vec![
+                frame::InstanceData {
+                    vertex_address: 0,
+                    index_address: 0,
+                    material_index: 0,
+                    index_offset: 0,
+                    pad0: 0,
+                    pad1: 0,
+                };
+                self.draw_order.len()
+            ];
+            for (slot, &draw_index) in self.draw_order.iter().enumerate() {
+                let draw = &draws[draw_index];
+                let mesh = match draw.model {
+                    scene::Model::Primitive(primitive) => primitives[primitive.kind() as usize],
+                    scene::Model::Mesh(id) => self
+                        .meshes
+                        .draw_mesh(&self.device.device, id)
+                        .expect("a planned mesh is resident"),
+                };
+                let material_index = self
+                    .bindless
+                    .material_index(MaterialId {
+                        index: draw.material.index,
+                        generation: draw.material.generation,
+                    })
+                    .unwrap_or(0);
+                records[slot] = frame::InstanceData {
+                    vertex_address: mesh.vertex_address,
+                    index_address: mesh.index_address,
+                    material_index,
+                    index_offset: 0,
+                    pad0: 0,
+                    pad1: 0,
+                };
+            }
+            if scene.is_some() {
+                self.frame.write_frame(
+                    camera,
+                    frame_extent,
+                    &prepared,
+                    self.current_msaa.as_raw(),
+                    environment,
+                    skybox_texture,
+                );
+                self.frame.write_instances(&records);
+            }
+            (
+                meshes,
+                descriptor_set,
+                material_buffers,
+                cutout,
+            )
+        };
         let drawn = if scene.is_some() {
             Some(FrameShaders {
                 cull: self.shaders.compute("cull")?,
@@ -742,17 +804,27 @@ impl Context {
         let in_flight = self.sync.in_flight;
         let queue = self.device.graphics.handle;
         let offscreen = scene.as_ref().is_some_and(|scene| scene.offscreen);
-        let upload_started = std::time::Instant::now();
-        let upload = if scene.is_some() {
-            self.meshes.upload(
-                &self.instance.instance,
-                self.device.physical_device,
-                &self.device.device,
-            )?
-        } else {
-            None
+        let upload = {
+            let _span = profile::span!("upload", profile::COLOR_RENDER);
+            if scene.is_some() {
+                self.meshes.upload(
+                    &self.instance.instance,
+                    self.device.physical_device,
+                    &self.device.device,
+                )?
+            } else {
+                None
+            }
         };
-        log_slow("mesh upload", upload_started);
+        let capture = if self.swapchain.transfer_src {
+            tracy_gpu::CaptureSource::Swapchain
+        } else if offscreen && self.viewport.as_ref().is_some_and(|viewport| viewport.transfer_src)
+        {
+            tracy_gpu::CaptureSource::Scene
+        } else {
+            tracy_gpu::CaptureSource::None
+        };
+        let source_format = self.swapchain.format;
 
         let settings = self.settings.clone();
         if settings.grain_enabled {
@@ -760,34 +832,43 @@ impl Context {
         }
         let grain_time = self.grain_time;
         let targets = &mut self.frame;
-        let recorded = self.commands.record(|device, command_buffer| {
-            self.bindless.record_upload(device, command_buffer);
-            if let Some(upload) = upload.as_ref() {
-                meshes::record(device, command_buffer, upload);
-            }
-            record_material_visibility(device, command_buffer, &material_buffers);
-            record_frame(
-                device,
-                command_buffer,
-                swapchain_image,
-                swapchain_view,
-                swapchain_extent,
-                swapchain_layout,
-                scene,
-                depth,
-                drawn,
-                descriptor_set,
-                targets,
-                &prepared,
-                &draw_list,
-                &cutout,
-                &meshes,
-                &mut push,
-                &settings,
-                grain_time,
-                overlay,
-            )
-        });
+        let recorded = {
+            let _span = profile::span!("record", profile::COLOR_RENDER);
+            self.commands.record(|device, command_buffer| {
+                self.gpu.begin_commands(device, command_buffer);
+                let mut uploads = profile::gpu_zone!(self.gpu, device, command_buffer, "uploads");
+                self.bindless.record_upload(device, command_buffer);
+                if let Some(upload) = upload.as_ref() {
+                    meshes::record(device, command_buffer, upload);
+                }
+                self.gpu.end(&mut uploads, device, command_buffer);
+                record_material_visibility(device, command_buffer, &material_buffers);
+                record_frame(
+                    device,
+                    command_buffer,
+                    swapchain_image,
+                    swapchain_view,
+                    swapchain_extent,
+                    swapchain_layout,
+                    scene,
+                    depth,
+                    drawn,
+                    descriptor_set,
+                    targets,
+                    &prepared,
+                    &draw_list,
+                    &cutout,
+                    &meshes,
+                    &mut push,
+                    &settings,
+                    grain_time,
+                    &mut self.gpu,
+                    capture,
+                    source_format,
+                    overlay,
+                )
+            })
+        };
         self.draw_list = draw_list;
         if recorded.is_ok() {
             self.bindless.finish_upload_deferred()?;
@@ -795,14 +876,26 @@ impl Context {
                 self.meshes.finish(upload.staging);
             }
         }
+        if recorded.is_err() {
+            self.gpu.discard();
+        }
         recorded?;
         self.bindless.flush();
         // The overlay rebinds the scene view before sampling it. The previous image can go now.
         self.retired_viewports.clear();
 
-        unsafe { self.device.device.reset_fences(&[in_flight])? };
-        self.commands
-            .submit_frame(queue, image_available, signal, in_flight)?;
+        {
+            let _span = profile::span!("submit", profile::COLOR_RENDER);
+            unsafe { self.device.device.reset_fences(&[in_flight])? };
+            if let Err(err) = self
+                .commands
+                .submit_frame(queue, image_available, signal, in_flight)
+            {
+                self.gpu.discard();
+                return Err(err);
+            }
+            self.gpu.mark_submitted();
+        }
         self.bindless.arm_texture_inflight();
         self.swapchain.layouts[index] = vk::ImageLayout::PRESENT_SRC_KHR;
         if offscreen && let Some(viewport) = self.viewport.as_mut() {
@@ -819,13 +912,23 @@ impl Context {
             .wait_semaphores(&wait_semaphores)
             .swapchains(&swapchains)
             .image_indices(&image_indices);
-        let present_suboptimal =
+        let present_suboptimal = {
+            let _span = profile::span!("present", profile::COLOR_RENDER);
             match unsafe { self.swapchain.loader.queue_present(queue, &present_info) } {
                 Ok(suboptimal) => suboptimal,
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(DrawStatus::OutOfDate),
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                    profile::frame_mark();
+                    return Ok(DrawStatus::OutOfDate);
+                }
                 Err(err) => return Err(err.into()),
-            };
+            }
+        };
 
+        profile::plot_batches(self.draw_list.batches.len() as f64);
+        profile::plot_textures_resident(self.textures.resident_count() as f64);
+        profile::plot_textures_inflight(f64::from(self.textures.inflight_count()));
+        profile::plot_gpu_memory();
+        profile::frame_mark();
         if suboptimal || present_suboptimal {
             Ok(DrawStatus::OutOfDate)
         } else {
@@ -867,12 +970,14 @@ impl Context {
         {
             return Ok(());
         }
+        let transfer_src = !self.swapchain.transfer_src;
         let next = viewport::ViewportTarget::create(
             &self.instance.instance,
             self.device.physical_device,
             &self.device.device,
             extent,
             format,
+            transfer_src,
         )?;
         if let Some(previous) = self.viewport.replace(next) {
             self.retired_viewports.push(previous);
@@ -918,13 +1023,6 @@ impl Context {
         record: impl FnOnce(&ash::Device, vk::CommandBuffer) -> Result<(), Error>,
     ) -> Result<(), Error> {
         self.commands.submit(self.device.graphics.handle, record)
-    }
-}
-
-fn log_slow(phase: &str, started: std::time::Instant) {
-    let ms = started.elapsed().as_secs_f64() * 1000.0;
-    if ms >= 50.0 {
-        eprintln!("{phase} {ms:.1}ms");
     }
 }
 
@@ -1205,6 +1303,9 @@ fn record_frame(
     frame: &mut material::FramePush,
     settings: &RenderSettings,
     grain_time: f32,
+    gpu: &mut tracy_gpu::GpuProfiler,
+    capture: tracy_gpu::CaptureSource,
+    source_format: vk::Format,
     overlay: impl FnOnce(Overlay<'_>) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let color_range = color_range();
@@ -1230,16 +1331,41 @@ fn record_frame(
             frame,
             settings,
             grain_time,
+            gpu,
         )?;
+        let mut scene_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+        if capture == tracy_gpu::CaptureSource::Scene
+            && gpu.record_capture(
+                device,
+                command_buffer,
+                scene.image,
+                scene.extent,
+                source_format,
+                scene_layout,
+            )
+        {
+            scene_layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+        }
         if scene.offscreen {
+            let (src_stage, src_access) = if scene_layout == vk::ImageLayout::TRANSFER_SRC_OPTIMAL {
+                (
+                    vk::PipelineStageFlags2::BLIT,
+                    vk::AccessFlags2::TRANSFER_READ,
+                )
+            } else {
+                (
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                )
+            };
             let to_sample = image_barrier(
                 scene.image,
                 color_range,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                src_stage,
+                src_access,
                 vk::PipelineStageFlags2::FRAGMENT_SHADER,
                 vk::AccessFlags2::SHADER_SAMPLED_READ,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                scene_layout,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             );
             let to_overlay =
@@ -1271,7 +1397,8 @@ fn record_frame(
     }
 
     let offscreen = scene.is_some_and(|scene| scene.offscreen);
-    overlay(Overlay {
+    let mut overlay_zone = profile::gpu_zone!(gpu, device, command_buffer, "overlay");
+    let painted = overlay(Overlay {
         device,
         command_buffer,
         color_view: swapchain_view,
@@ -1284,16 +1411,35 @@ fn record_frame(
         scene_view: scene
             .filter(|scene| scene.offscreen)
             .map(|scene| scene.view),
-    })?;
+    });
+    gpu.end(&mut overlay_zone, device, command_buffer);
+    painted?;
 
+    let mut present_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+    let mut present_stage = vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT;
+    let mut present_access = vk::AccessFlags2::COLOR_ATTACHMENT_WRITE;
+    if capture == tracy_gpu::CaptureSource::Swapchain
+        && gpu.record_capture(
+            device,
+            command_buffer,
+            swapchain_image,
+            swapchain_extent,
+            source_format,
+            present_layout,
+        )
+    {
+        present_layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+        present_stage = vk::PipelineStageFlags2::BLIT;
+        present_access = vk::AccessFlags2::TRANSFER_READ;
+    }
     let to_present = image_barrier(
         swapchain_image,
         color_range,
-        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        present_stage,
+        present_access,
         vk::PipelineStageFlags2::NONE,
         vk::AccessFlags2::NONE,
-        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        present_layout,
         vk::ImageLayout::PRESENT_SRC_KHR,
     );
     cmd_barriers(device, command_buffer, &[to_present]);
@@ -1315,12 +1461,14 @@ fn record_passes(
     frame: &mut material::FramePush,
     settings: &RenderSettings,
     grain_time: f32,
+    gpu: &mut tracy_gpu::GpuProfiler,
 ) -> Result<(), Error> {
     record_geometry_visibility(device, command_buffer, meshes);
     let mut host = Vec::new();
     host.push(targets.frame_buffer());
     host.push(targets.instance_buffer());
     record_material_visibility(device, command_buffer, &host);
+    let mut shadows = profile::gpu_zone!(gpu, device, command_buffer, "shadows");
     record_shadows(
         device,
         command_buffer,
@@ -1333,6 +1481,8 @@ fn record_passes(
         meshes,
         frame,
     );
+    gpu.end(&mut shadows, device, command_buffer);
+    let mut visibility = profile::gpu_zone!(gpu, device, command_buffer, "visibility");
     record_visibility(
         device,
         command_buffer,
@@ -1346,6 +1496,8 @@ fn record_passes(
         meshes,
         frame,
     );
+    gpu.end(&mut visibility, device, command_buffer);
+    let mut shade = profile::gpu_zone!(gpu, device, command_buffer, "shade");
     record_shade(
         device,
         command_buffer,
@@ -1354,7 +1506,9 @@ fn record_passes(
         drawn,
         descriptor_set,
     );
-    record_bloom(
+    gpu.end(&mut shade, device, command_buffer);
+    let mut bloom = profile::gpu_zone!(gpu, device, command_buffer, "bloom");
+    let bloomed = record_bloom(
         device,
         command_buffer,
         scene,
@@ -1362,8 +1516,9 @@ fn record_passes(
         drawn,
         settings,
         grain_time,
-    )?;
-    Ok(())
+    );
+    gpu.end(&mut bloom, device, command_buffer);
+    bloomed
 }
 
 fn record_shadows(

@@ -359,6 +359,8 @@ impl App {
     }
 
     fn open_scene_at(&mut self, path: PathBuf) {
+        let _frame = profile::frame!("open scene");
+        profile::message(&path.display().to_string());
         let started = std::time::Instant::now();
         match read_scene(&path) {
             Ok(loaded) => {
@@ -407,9 +409,13 @@ impl App {
                     .collect();
                 let material_results: Vec<_> = material_jobs
                     .into_par_iter()
-                    .map(|(id, absolute)| match asset::load_material(&absolute) {
-                        Ok(document) => Ok((id, absolute, document)),
-                        Err(err) => Err((id, absolute, err.to_string())),
+                    .map(|(id, absolute)| {
+                        let _fiber = profile::enter_fiber();
+                        let _span = profile::span!("load_material", profile::COLOR_ASSET);
+                        match asset::load_material(&absolute) {
+                            Ok(document) => Ok((id, absolute, document)),
+                            Err(err) => Err((id, absolute, err.to_string())),
+                        }
                     })
                     .collect();
                 for result in material_results {
@@ -429,9 +435,13 @@ impl App {
                     .collect();
                 let mesh_results: Vec<_> = mesh_jobs
                     .into_par_iter()
-                    .map(|(id, absolute)| match asset::read_mesh(&absolute) {
-                        Ok(data) => Ok((id, absolute, data)),
-                        Err(err) => Err((id, err.to_string())),
+                    .map(|(id, absolute)| {
+                        let _fiber = profile::enter_fiber();
+                        let _span = profile::span!("read_mesh", profile::COLOR_ASSET);
+                        match asset::read_mesh(&absolute) {
+                            Ok(data) => Ok((id, absolute, data)),
+                            Err(err) => Err((id, err.to_string())),
+                        }
                     })
                     .collect();
                 for result in mesh_results {
@@ -449,6 +459,8 @@ impl App {
                 let recooked = textures
                     .par_iter()
                     .filter(|source| {
+                        let _fiber = profile::enter_fiber();
+                        let _span = profile::span!("cook", profile::COLOR_ASSET);
                         asset::ensure_cooked(source)
                             .map(|cooked| cooked.rebuilt)
                             .unwrap_or(false)
@@ -663,8 +675,10 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => {
                 if self.window.is_none() {
+                    profile::frame_mark();
                     return;
                 }
+                let _frame = profile::span!("frame", profile::COLOR_FRAME);
                 let now = std::time::Instant::now();
                 let dt = self
                     .last_frame
@@ -676,13 +690,16 @@ impl ApplicationHandler for App {
                     .editor
                     .as_ref()
                     .is_some_and(|editor| editor.wants_keyboard());
-                drive_camera(
-                    &mut self.camera,
-                    &self.input,
-                    dt,
-                    self.looking,
-                    keyboard_captured,
-                );
+                {
+                    let _span = profile::span!("camera", profile::COLOR_FRAME);
+                    drive_camera(
+                        &mut self.camera,
+                        &self.input,
+                        dt,
+                        self.looking,
+                        keyboard_captured,
+                    );
+                }
                 let extent = self
                     .window
                     .as_ref()
@@ -690,6 +707,7 @@ impl ApplicationHandler for App {
                     .unwrap_or_default();
                 let views = material_bindings(&self.materials);
                 let actions = {
+                    let _span = profile::span!("editor", profile::COLOR_FRAME);
                     let App {
                         editor,
                         camera,
@@ -717,18 +735,26 @@ impl ApplicationHandler for App {
                         Vec::new()
                     }
                 };
-                if !actions.is_empty() {
-                    self.apply_actions(actions);
-                    self.request_redraw();
+                {
+                    let _span = profile::span!("actions", profile::COLOR_FRAME);
+                    if !actions.is_empty() {
+                        self.apply_actions(actions);
+                        self.request_redraw();
+                    }
                 }
                 self.sync_engine_settings();
-                self.scene.update();
-                let materials_started = std::time::Instant::now();
-                self.sync_materials();
-                log_slow("materials", materials_started);
-                let meshes_started = std::time::Instant::now();
-                self.sync_meshes();
-                log_slow("meshes", meshes_started);
+                {
+                    let _span = profile::span!("scene", profile::COLOR_FRAME);
+                    self.scene.update();
+                }
+                {
+                    let _span = profile::span!("materials", profile::COLOR_FRAME);
+                    self.sync_materials();
+                }
+                {
+                    let _span = profile::span!("meshes", profile::COLOR_FRAME);
+                    self.sync_meshes();
+                }
                 let error_material = self.error_material;
                 let mut refs = HashMap::new();
                 refs.insert(DEFAULT, self.default_material);
@@ -747,9 +773,16 @@ impl ApplicationHandler for App {
                         );
                     }
                 }
-                self.scene.extract_into(&mut self.extract, |asset| {
-                    Some(refs.get(&asset).copied().unwrap_or(error_material))
-                });
+                {
+                    let _span = profile::span!("extract", profile::COLOR_FRAME);
+                    self.scene.extract_into(&mut self.extract, |asset| {
+                        Some(refs.get(&asset).copied().unwrap_or(error_material))
+                    });
+                }
+                profile::plot_frame_ms(f64::from(dt) * 1000.0);
+                profile::plot_entities(self.scene.len() as f64);
+                profile::plot_draws(self.extract.draws.len() as f64);
+                profile::plot_lights(self.extract.lights.len() as f64);
                 let skybox_texture = self.skybox_texture_index();
                 let target = self
                     .editor
@@ -759,8 +792,10 @@ impl ApplicationHandler for App {
                     .unwrap_or(render::RenderTarget::Viewport([1, 1]));
                 let editor = std::cell::RefCell::new(self.editor.take());
                 let draw = {
+                    let _span = profile::span!("draw", profile::COLOR_FRAME);
                     let Some(render) = self.render.as_mut() else {
                         self.editor = editor.into_inner();
+                        profile::frame_mark();
                         return;
                     };
                     render.draw(
@@ -821,6 +856,7 @@ impl ApplicationHandler for App {
                 }
                 self.input.end_frame();
                 if failed {
+                    profile::frame_mark();
                     event_loop.exit();
                     return;
                 }
@@ -933,6 +969,16 @@ impl ApplicationHandler for App {
 }
 
 pub fn run() -> Result<(), window::winit::error::EventLoopError> {
+    let _ = rayon::ThreadPoolBuilder::new()
+        .thread_name(|index| format!("rayon-{index}"))
+        .start_handler(|_| {
+            let name = std::thread::current()
+                .name()
+                .unwrap_or("rayon")
+                .to_owned();
+            profile::set_thread_name(&name);
+        })
+        .build_global();
     let pending_workspace = std::env::args_os().nth(1).map(PathBuf::from);
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -1114,13 +1160,6 @@ fn skybox_assets(
         skyboxes.insert(cooked.id, absolute);
     }
     Ok((assets, skyboxes))
-}
-
-fn log_slow(phase: &str, started: std::time::Instant) {
-    let ms = started.elapsed().as_secs_f64() * 1000.0;
-    if ms >= 50.0 {
-        eprintln!("{phase} {ms:.1}ms");
-    }
 }
 
 fn material_bindings(table: &materials::MaterialTable) -> Vec<editor::MaterialBinding> {

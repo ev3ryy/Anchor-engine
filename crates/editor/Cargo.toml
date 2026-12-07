@@ -3,8 +3,12 @@ name = "editor"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+tracy = ["profile/tracy", "render/tracy"]
+
 [dependencies]
 egui = "0.36"
+profile = { path = "../profile" }
 egui-winit = "0.36"
 egui-ash-renderer = "0.13"
 egui_dock = { version = "0.21", features = ["serde"] }

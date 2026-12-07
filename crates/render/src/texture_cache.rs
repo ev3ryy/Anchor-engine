@@ -98,6 +98,14 @@ impl TextureCache {
         self.in_flight > 0 || self.peeked.is_some() || !self.queued.is_empty()
     }
 
+    pub fn resident_count(&self) -> usize {
+        self.residents.len()
+    }
+
+    pub fn inflight_count(&self) -> u32 {
+        self.in_flight
+    }
+
     pub fn request(
         &mut self,
         bindless: &mut Bindless,
@@ -284,6 +292,7 @@ impl Drop for TextureCache {
 }
 
 fn load_thread(requests: &Mutex<Receiver<Job>>, ready: SyncSender<Loaded>) {
+    profile::set_thread_name(std::thread::current().name().unwrap_or("texture-load"));
     loop {
         let job = {
             let Ok(rx) = requests.lock() else {
@@ -295,6 +304,8 @@ fn load_thread(requests: &Mutex<Receiver<Job>>, ready: SyncSender<Loaded>) {
             break;
         };
         let Job::Load { id, path, token } = job;
+        let _fiber = profile::enter_fiber();
+        let _span = profile::span!("load_ktx2", profile::COLOR_ASSET);
         let loaded = match asset::load_ktx2(&path) {
             Ok(image) => Loaded::Ready { id, token, image },
             Err(_) => Loaded::Failed { id, token },

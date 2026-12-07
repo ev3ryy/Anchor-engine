@@ -12,6 +12,7 @@ pub struct SwapchainBundle {
     pub format: vk::Format,
     pub extent: vk::Extent2D,
     pub layouts: Vec<vk::ImageLayout>,
+    pub transfer_src: bool,
 }
 
 impl Drop for SwapchainBundle {
@@ -60,6 +61,14 @@ pub fn create(
         image_count = image_count.min(capabilities.max_image_count);
     }
 
+    let mut usage = vk::ImageUsageFlags::COLOR_ATTACHMENT;
+    let transfer_src = capabilities
+        .supported_usage_flags
+        .contains(vk::ImageUsageFlags::TRANSFER_SRC);
+    if transfer_src {
+        usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+    }
+
     let create_info = vk::SwapchainCreateInfoKHR::default()
         .surface(surface)
         .min_image_count(image_count)
@@ -67,7 +76,7 @@ pub fn create(
         .image_color_space(color_space)
         .image_extent(extent)
         .image_array_layers(1)
-        .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+        .image_usage(usage)
         .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
         .pre_transform(capabilities.current_transform)
         .composite_alpha(composite_alpha)
@@ -121,6 +130,7 @@ pub fn create(
         format,
         extent,
         layouts,
+        transfer_src,
     })
 }
 

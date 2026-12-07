@@ -955,7 +955,7 @@ fn depth_array(
         Ok(view) => view,
         Err(err) => {
             unsafe {
-                device.free_memory(memory, None);
+                release_memory(device, memory);
                 device.destroy_image(image, None);
             }
             return Err(err);
@@ -981,7 +981,7 @@ fn depth_array(
                         device.destroy_image_view(view, None);
                     }
                     device.destroy_image_view(sampled, None);
-                    device.free_memory(memory, None);
+                    release_memory(device, memory);
                     device.destroy_image(image, None);
                 }
                 return Err(err);
@@ -1036,7 +1036,7 @@ fn color_image(
         Ok(view) => view,
         Err(err) => {
             unsafe {
-                device.free_memory(memory, None);
+                release_memory(device, memory);
                 device.destroy_image(image, None);
             }
             return Err(err);
@@ -1058,7 +1058,7 @@ fn color_image(
             Err(err) => {
                 unsafe {
                     device.destroy_image_view(view, None);
-                    device.free_memory(memory, None);
+                    release_memory(device, memory);
                     device.destroy_image(image, None);
                 }
                 return Err(err);
@@ -1080,7 +1080,7 @@ fn color_image(
             Err(err) => {
                 unsafe {
                     device.destroy_image_view(view, None);
-                    device.free_memory(memory, None);
+                    release_memory(device, memory);
                     device.destroy_image(image, None);
                 }
                 return Err(err);
@@ -1138,7 +1138,7 @@ fn bloom_image(
                     for view in views {
                         device.destroy_image_view(view, None);
                     }
-                    device.free_memory(memory, None);
+                    release_memory(device, memory);
                     device.destroy_image(image, None);
                 }
                 return Err(err);
@@ -1216,7 +1216,14 @@ fn bind_image(
         .allocation_size(requirements.size)
         .memory_type_index(type_index);
     let memory = match unsafe { device.allocate_memory(&info, None) } {
-        Ok(memory) => memory,
+        Ok(memory) => {
+            crate::gpu_mem::allocated(
+                memory,
+                requirements.size,
+                crate::gpu::counts_as_device(instance, physical_device, type_index),
+            );
+            memory
+        }
         Err(err) => {
             unsafe { device.destroy_image(image, None) };
             return Err(err.into());
@@ -1224,7 +1231,7 @@ fn bind_image(
     };
     if let Err(err) = unsafe { device.bind_image_memory(image, memory, 0) } {
         unsafe {
-            device.free_memory(memory, None);
+            release_memory(device, memory);
             device.destroy_image(image, None);
         }
         return Err(err.into());
@@ -1257,6 +1264,11 @@ fn image_view(
     unsafe { device.create_image_view(&info, None).map_err(Error::from) }
 }
 
+fn release_memory(device: &Device, memory: vk::DeviceMemory) {
+    crate::gpu_mem::freed(memory);
+    unsafe { device.free_memory(memory, None) };
+}
+
 fn destroy_color(device: &Device, image: &ColorImage) {
     unsafe {
         if image.sampled != image.view {
@@ -1264,7 +1276,7 @@ fn destroy_color(device: &Device, image: &ColorImage) {
         }
         device.destroy_image_view(image.view, None);
         device.destroy_image(image.image, None);
-        device.free_memory(image.memory, None);
+        release_memory(device, image.memory);
     }
 }
 
@@ -1274,7 +1286,7 @@ fn destroy_bloom(device: &Device, image: &BloomImage) {
             device.destroy_image_view(*view, None);
         }
         device.destroy_image(image.image, None);
-        device.free_memory(image.memory, None);
+        release_memory(device, image.memory);
     }
 }
 
@@ -1285,6 +1297,6 @@ fn destroy_depth(device: &Device, image: &DepthArray) {
         }
         device.destroy_image_view(image.sampled, None);
         device.destroy_image(image.image, None);
-        device.free_memory(image.memory, None);
+        release_memory(device, image.memory);
     }
 }

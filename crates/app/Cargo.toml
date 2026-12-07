@@ -3,8 +3,18 @@ name = "app"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+tracy = [
+    "profile/tracy",
+    "render/tracy",
+    "scene/tracy",
+    "editor/tracy",
+    "asset/tracy",
+]
+
 [dependencies]
 asset = { path = "../asset" }
+profile = { path = "../profile" }
 editor = { path = "../editor" }
 input = { path = "../input" }
 rayon = "1.10"

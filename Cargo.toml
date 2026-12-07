@@ -1,5 +1,14 @@
 [workspace]
-members = ["crates/window", "crates/render", "crates/app", "crates/input", "crates/editor", "crates/scene", "crates/asset"]
+members = [
+    "crates/window",
+    "crates/render",
+    "crates/app",
+    "crates/input",
+    "crates/editor",
+    "crates/scene",
+    "crates/asset",
+    "crates/profile",
+]
 resolver = "3"
 
 [package]
@@ -7,5 +16,15 @@ name = "engine"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = ["tracy"]
+tracy = ["profile/tracy", "app/tracy"]
+
 [dependencies]
 app = { path = "crates/app" }
+profile = { path = "crates/profile" }
+
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = false

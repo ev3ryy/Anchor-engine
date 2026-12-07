@@ -15,6 +15,10 @@ pub fn cook(
     assets: &Assets,
     path: Option<&str>,
 ) -> Result<cooked::AlignedBytes, Error> {
+    let _frame = profile::frame!("cook");
+    if let Some(path) = path {
+        profile::message(path);
+    }
     let resolved = resolve::resolve(document, assets, path)?;
     emit(&resolved)
 }

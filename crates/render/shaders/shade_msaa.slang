@@ -27,6 +27,7 @@ float2 sample_offset(uint samples, uint index) {
 }
 
 float3 compress_max(float3 color) {
+    color = float3(finite_hdr(color.r), finite_hdr(color.g), finite_hdr(color.b));
     float peak = max(color.r, max(color.g, color.b));
     return color / (1.0 + peak);
 }

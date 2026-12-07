@@ -76,7 +76,13 @@ impl TabViewer for Panels<'_> {
         match tab {
             Tab::Hierarchy => {
                 let action = hierarchy_panel(ui, self.world, self.selection);
-                apply_hierarchy(self.world, self.selection, self.history, action);
+                apply_hierarchy(
+                    self.world,
+                    self.selection,
+                    self.history,
+                    self.materials,
+                    action,
+                );
             }
             Tab::Viewport => {
                 let rect = ui.max_rect();
@@ -117,6 +123,7 @@ impl TabViewer for Panels<'_> {
                     self.world,
                     self.selection,
                     self.history,
+                    self.materials,
                 );
             }
             Tab::Inspector => {
@@ -173,12 +180,19 @@ impl TabViewer for Panels<'_> {
     }
 
     fn scroll_bars(&self, tab: &Self::Tab) -> [bool; 2] {
-        if matches!(tab, Tab::Viewport) {
+        // Hierarchy scrolls itself so only the visible rows become widgets.
+        if matches!(tab, Tab::Viewport | Tab::Hierarchy) {
             [false, false]
         } else {
             [true, true]
         }
     }
+}
+
+struct HierarchyRow {
+    entity: scene::Entity,
+    depth: usize,
+    has_children: bool,
 }
 
 fn hierarchy_panel(
@@ -207,10 +221,18 @@ fn hierarchy_panel(
         ui.label("No scene");
         return action;
     }
-    let roots: Vec<_> = world.roots().collect();
-    for root in roots {
-        hierarchy_node(ui, world, selection, &mut action, root, 0);
-    }
+    let rows = hierarchy_rows(ui.ctx(), world);
+    let order: Vec<_> = rows.iter().map(|row| row.entity).collect();
+    let row_height = ui.spacing().interact_size.y;
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show_rows(ui, row_height, rows.len(), |ui, range| {
+            for row in &rows[range] {
+                if let Some(row_action) = hierarchy_row(ui, world, selection, &order, row) {
+                    action = Some(row_action);
+                }
+            }
+        });
     if action.is_none() {
         action = hierarchy_shortcut(ui, selection);
     }
@@ -238,32 +260,59 @@ fn hierarchy_shortcut(ui: &mut egui::Ui, selection: &Selection) -> Option<Hierar
     })
 }
 
-fn hierarchy_node(
-    ui: &mut egui::Ui,
+fn hierarchy_rows(ctx: &egui::Context, world: &scene::Scene) -> Vec<HierarchyRow> {
+    let mut rows = Vec::new();
+    for root in world.roots() {
+        push_hierarchy_row(ctx, world, root, 0, &mut rows);
+    }
+    rows
+}
+
+fn push_hierarchy_row(
+    ctx: &egui::Context,
     world: &scene::Scene,
-    selection: &mut Selection,
-    action: &mut Option<HierarchyAction>,
     entity: scene::Entity,
     depth: usize,
+    rows: &mut Vec<HierarchyRow>,
 ) {
     let children: Vec<_> = world
         .children(entity)
         .map(|kids| kids.collect())
         .unwrap_or_default();
     let has_children = !children.is_empty();
-    let mut state = has_children.then(|| {
-        egui::collapsing_header::CollapsingState::load_with_default_open(
-            ui.ctx(),
-            hierarchy_collapse_id(entity),
-            true,
-        )
+    rows.push(HierarchyRow {
+        entity,
+        depth,
+        has_children,
     });
+    if !has_children || !hierarchy_is_open(ctx, entity) {
+        return;
+    }
+    for child in children {
+        push_hierarchy_row(ctx, world, child, depth + 1, rows);
+    }
+}
 
+fn hierarchy_row(
+    ui: &mut egui::Ui,
+    world: &scene::Scene,
+    selection: &mut Selection,
+    order: &[scene::Entity],
+    row: &HierarchyRow,
+) -> Option<HierarchyAction> {
+    let mut action = None;
+    let entity = row.entity;
     ui.push_id(entity, |ui| {
         ui.horizontal(|ui| {
-            ui.add_space(depth as f32 * 12.0);
-            if let Some(state) = state.as_mut() {
+            ui.add_space(row.depth as f32 * 12.0);
+            if row.has_children {
+                let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                    ui.ctx(),
+                    hierarchy_collapse_id(entity),
+                    false,
+                );
                 state.show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
+                state.store(ui.ctx());
             } else {
                 let size = egui::vec2(ui.spacing().indent, ui.spacing().icon_width);
                 ui.allocate_exact_size(size, egui::Sense::hover());
@@ -276,7 +325,7 @@ fn hierarchy_node(
                 .unwrap_or("Entity");
             let response = ui.selectable_label(selection.contains(entity), label);
             if response.clicked() {
-                hierarchy_click(ui, world, selection, entity);
+                hierarchy_click(ui, selection, order, entity);
             }
             if response.secondary_clicked() && !selection.contains(entity) {
                 selection.select_only(entity);
@@ -284,27 +333,17 @@ fn hierarchy_node(
             response.context_menu(|ui| {
                 if ui.button("Child").clicked() {
                     expand_hierarchy(ui.ctx(), entity);
-                    *action = Some(HierarchyAction::CreateChild(entity));
+                    action = Some(HierarchyAction::CreateChild(entity));
                     ui.close();
                 }
                 if ui.button("Delete").clicked() {
-                    *action = Some(HierarchyAction::Delete);
+                    action = Some(HierarchyAction::Delete);
                     ui.close();
                 }
             });
         });
     });
-
-    let open = state.as_ref().is_none_or(|state| state.is_open());
-    if let Some(state) = state {
-        state.store(ui.ctx());
-    }
-    if !open {
-        return;
-    }
-    for child in children {
-        hierarchy_node(ui, world, selection, action, child, depth + 1);
-    }
+    action
 }
 
 fn hierarchy_collapse_id(entity: scene::Entity) -> egui::Id {
@@ -315,7 +354,7 @@ fn expand_hierarchy(ctx: &egui::Context, entity: scene::Entity) {
     let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
         ctx,
         hierarchy_collapse_id(entity),
-        true,
+        false,
     );
     state.set_open(true);
     state.store(ctx);
@@ -325,21 +364,20 @@ fn hierarchy_is_open(ctx: &egui::Context, entity: scene::Entity) -> bool {
     egui::collapsing_header::CollapsingState::load_with_default_open(
         ctx,
         hierarchy_collapse_id(entity),
-        true,
+        false,
     )
     .is_open()
 }
 
 fn hierarchy_click(
     ui: &egui::Ui,
-    world: &scene::Scene,
     selection: &mut Selection,
+    order: &[scene::Entity],
     entity: scene::Entity,
 ) {
     let modifiers = ui.input(|input| input.modifiers);
     if modifiers.shift {
-        let order = hierarchy_order(ui.ctx(), world);
-        selection.select_range(&order, entity, modifiers.command);
+        selection.select_range(order, entity, modifiers.command);
     } else if modifiers.command {
         selection.toggle(entity);
     } else {
@@ -347,43 +385,17 @@ fn hierarchy_click(
     }
 }
 
-fn hierarchy_order(ctx: &egui::Context, world: &scene::Scene) -> Vec<scene::Entity> {
-    let mut order = Vec::new();
-    for root in world.roots() {
-        push_order(ctx, world, root, &mut order);
-    }
-    order
-}
-
-fn push_order(
-    ctx: &egui::Context,
-    world: &scene::Scene,
-    entity: scene::Entity,
-    order: &mut Vec<scene::Entity>,
-) {
-    order.push(entity);
-    let children: Vec<_> = world
-        .children(entity)
-        .map(|children| children.collect())
-        .unwrap_or_default();
-    if children.is_empty() || !hierarchy_is_open(ctx, entity) {
-        return;
-    }
-    for child in children {
-        push_order(ctx, world, child, order);
-    }
-}
-
 fn apply_hierarchy(
     world: &mut scene::Scene,
     selection: &mut Selection,
     history: &mut History,
+    materials: &[MaterialBinding],
     action: Option<HierarchyAction>,
 ) {
     let Some(action) = action else {
         return;
     };
-    history.record(world, selection, None);
+    history.record(world, selection, materials, None);
     match action {
         HierarchyAction::CreateRoot => {
             let entity = world.spawn();
@@ -548,7 +560,7 @@ fn inspector(
         ui.label(format!("{} selected", selection.len()));
     }
     ui.label("Transform");
-    edit_transform(ui, history, world, selection, entity);
+    edit_transform(ui, history, world, selection, materials, entity);
     let ids: Vec<_> = world
         .components(entity)
         .map(|mask| mask.iter().collect())
@@ -561,7 +573,7 @@ fn inspector(
             removed = ui.button("Remove").clicked();
         });
         if removed {
-            history.record(world, selection, None);
+            history.record(world, selection, materials, None);
             remove_component(world, entity, id);
             continue;
         }
@@ -599,7 +611,7 @@ fn inspector(
     ui.menu_button("Add Component", |ui| {
         for id in missing {
             if ui.button(component_label(id)).clicked() {
-                history.record(world, selection, None);
+                history.record(world, selection, materials, None);
                 add_component(world, entity, id, default_material);
                 ui.close();
             }
@@ -612,6 +624,7 @@ fn edit_transform(
     history: &mut History,
     world: &mut scene::Scene,
     selection: &Selection,
+    materials: &[MaterialBinding],
     entity: scene::Entity,
 ) {
     let Ok(local) = world.local(entity) else {
@@ -621,7 +634,7 @@ fn edit_transform(
     let mut translation = stored_translation;
     let position = drag_vec3(ui, "Position", &mut translation);
     if translation != stored_translation {
-        commit_drag(history, world, selection, &position);
+        commit_drag(history, world, selection, materials, &position);
         let _ = world.set_local_position(entity, translation);
     }
     settle_drags(history, &position);
@@ -631,7 +644,7 @@ fn edit_transform(
     let mut degrees = stored_degrees;
     let rotation = drag_euler(ui, &mut degrees);
     if degrees != stored_degrees {
-        commit_drag(history, world, selection, &rotation);
+        commit_drag(history, world, selection, materials, &rotation);
         let rotation = scene::Quat::from_euler(
             glam::EulerRot::YXZ,
             degrees[0].to_radians(),
@@ -646,7 +659,7 @@ fn edit_transform(
     let mut scale = stored_scale;
     let scale_drag = drag_vec3(ui, "Scale", &mut scale);
     if scale != stored_scale {
-        commit_drag(history, world, selection, &scale_drag);
+        commit_drag(history, world, selection, materials, &scale_drag);
         let _ = world.set_local_scale(entity, scale);
     }
     settle_drags(history, &scale_drag);
@@ -678,7 +691,12 @@ fn edit_component(
             let mut text = name.clone();
             let response = ui.text_edit_singleline(&mut text);
             if text != name {
-                history.record(world, selection, Some(Gesture::Text(response.id)));
+                history.record(
+                    world,
+                    selection,
+                    materials,
+                    Some(Gesture::Text(response.id)),
+                );
                 let _ = world.insert(entity, scene::Name::new(text));
             }
             if response.lost_focus() {
@@ -694,7 +712,7 @@ fn edit_component(
             else {
                 return;
             };
-            let mesh = edit_model(ui, history, world, selection, entity, mesh);
+            let mesh = edit_model(ui, history, world, selection, materials, entity, mesh);
             edit_material(
                 ui,
                 history,
@@ -708,11 +726,11 @@ fn edit_component(
                 window,
             );
         }
-        scene::ComponentId::Camera => edit_camera(ui, history, world, selection, entity),
-        scene::ComponentId::Light => edit_light(ui, history, world, selection, entity),
-        scene::ComponentId::Environment => {
-            edit_environment(ui, history, world, selection, entity, actions, window)
-        }
+        scene::ComponentId::Camera => edit_camera(ui, history, world, selection, materials, entity),
+        scene::ComponentId::Light => edit_light(ui, history, world, selection, materials, entity),
+        scene::ComponentId::Environment => edit_environment(
+            ui, history, world, selection, materials, entity, actions, window,
+        ),
     }
 }
 
@@ -721,6 +739,7 @@ fn edit_model(
     history: &mut History,
     world: &mut scene::Scene,
     selection: &Selection,
+    materials: &[MaterialBinding],
     entity: scene::Entity,
     mut mesh: scene::MeshRenderer,
 ) -> scene::MeshRenderer {
@@ -738,7 +757,7 @@ fn edit_model(
                     }
                 });
             if selected != current {
-                history.record(world, selection, None);
+                history.record(world, selection, materials, None);
                 mesh.model = scene::Model::Primitive(selected);
                 let _ = world.insert(entity, mesh);
             }
@@ -787,7 +806,7 @@ fn edit_material(
         {
             match asset::load_material(&path) {
                 Ok(document) => assign_material(
-                    history, world, selection, entity, mesh, path, document, actions,
+                    history, world, selection, materials, entity, mesh, path, document, actions,
                 ),
                 Err(err) => actions.push(EditorAction::Status(err.to_string())),
             }
@@ -798,7 +817,7 @@ fn edit_material(
             let document = asset::Material::white(asset::new_guid());
             match asset::save_material(&path, &document) {
                 Ok(()) => assign_material(
-                    history, world, selection, entity, mesh, path, document, actions,
+                    history, world, selection, materials, entity, mesh, path, document, actions,
                 ),
                 Err(err) => actions.push(EditorAction::Status(err.to_string())),
             }
@@ -817,7 +836,7 @@ fn edit_material(
     let drag = egui::Id::new(("mat-color", entity));
     let was_dirty = ui.data(|data| data.get_temp::<bool>(drag).unwrap_or(false));
     if changed {
-        history.record(world, selection, Some(Gesture::Drag(drag)));
+        history.record(world, selection, materials, Some(Gesture::Drag(drag)));
         ui.data_mut(|data| data.insert_temp(drag, true));
         let mut document = binding.document.clone();
         document.color = color;
@@ -859,7 +878,7 @@ fn edit_material(
                     let directory = binding.path.parent().unwrap_or_else(|| Path::new("."));
                     let mut document = binding.document.clone();
                     document.albedo = Some(asset::relative_to(&file, directory));
-                    history.record(world, selection, None);
+                    history.record(world, selection, materials, None);
                     actions.push(EditorAction::MaterialEdited {
                         path: binding.path.clone(),
                         document,
@@ -872,7 +891,7 @@ fn edit_material(
         if binding.document.albedo.is_some() && ui.button("Clear").clicked() {
             let mut document = binding.document.clone();
             document.albedo = None;
-            history.record(world, selection, None);
+            history.record(world, selection, materials, None);
             actions.push(EditorAction::MaterialEdited {
                 path: binding.path.clone(),
                 document,
@@ -892,7 +911,7 @@ fn edit_material(
     if sampler != binding.document.sampler {
         let mut document = binding.document.clone();
         document.sampler = sampler;
-        history.record(world, selection, None);
+        history.record(world, selection, materials, None);
         actions.push(EditorAction::MaterialEdited {
             path: binding.path.clone(),
             document,
@@ -900,12 +919,15 @@ fn edit_material(
         });
     }
 
-    edit_pbr_factors(ui, history, world, selection, entity, binding, actions);
+    edit_pbr_factors(
+        ui, history, world, selection, materials, entity, binding, actions,
+    );
     edit_texture_map(
         ui,
         history,
         world,
         selection,
+        materials,
         binding,
         window,
         actions,
@@ -920,6 +942,7 @@ fn edit_material(
         history,
         world,
         selection,
+        materials,
         binding,
         window,
         actions,
@@ -936,6 +959,7 @@ fn edit_pbr_factors(
     history: &mut History,
     world: &scene::Scene,
     selection: &Selection,
+    materials: &[MaterialBinding],
     entity: scene::Entity,
     binding: &MaterialBinding,
     actions: &mut Vec<EditorAction>,
@@ -952,7 +976,7 @@ fn edit_pbr_factors(
     let drag = egui::Id::new(("mat-factors", entity));
     let was_dirty = ui.data(|data| data.get_temp::<bool>(drag).unwrap_or(false));
     if changed {
-        history.record(world, selection, Some(Gesture::Drag(drag)));
+        history.record(world, selection, materials, Some(Gesture::Drag(drag)));
         ui.data_mut(|data| data.insert_temp(drag, true));
         let mut document = binding.document.clone();
         document.metallic = metallic;
@@ -1006,6 +1030,7 @@ fn edit_texture_map(
     history: &mut History,
     world: &mut scene::Scene,
     selection: &Selection,
+    materials: &[MaterialBinding],
     binding: &MaterialBinding,
     window: &Window,
     actions: &mut Vec<EditorAction>,
@@ -1026,7 +1051,7 @@ fn edit_texture_map(
                     let directory = binding.path.parent().unwrap_or_else(|| Path::new("."));
                     let mut document = binding.document.clone();
                     assign(&mut document, Some(asset::relative_to(&file, directory)));
-                    history.record(world, selection, None);
+                    history.record(world, selection, materials, None);
                     actions.push(EditorAction::MaterialEdited {
                         path: binding.path.clone(),
                         document,
@@ -1039,7 +1064,7 @@ fn edit_texture_map(
         if current(&binding.document).is_some() && ui.button("Clear").clicked() {
             let mut document = binding.document.clone();
             assign(&mut document, None);
-            history.record(world, selection, None);
+            history.record(world, selection, materials, None);
             actions.push(EditorAction::MaterialEdited {
                 path: binding.path.clone(),
                 document,
@@ -1065,6 +1090,7 @@ fn assign_material(
     history: &mut History,
     world: &mut scene::Scene,
     selection: &Selection,
+    materials: &[MaterialBinding],
     entity: scene::Entity,
     mesh: scene::MeshRenderer,
     path: PathBuf,
@@ -1078,7 +1104,7 @@ fn assign_material(
         )));
         return;
     };
-    history.record(world, selection, None);
+    history.record(world, selection, materials, None);
     let _ = world.insert(
         entity,
         scene::MeshRenderer {
@@ -1114,6 +1140,7 @@ fn edit_camera(
     history: &mut History,
     world: &mut scene::Scene,
     selection: &Selection,
+    materials: &[MaterialBinding],
     entity: scene::Entity,
 ) {
     let Some(camera) = world.get::<scene::Camera>(entity).ok().flatten().copied() else {
@@ -1162,6 +1189,7 @@ fn edit_camera(
             history,
             world,
             selection,
+            materials,
             &[fov_drag.clone(), near_drag.clone(), far_drag.clone()],
         );
         let _ = world.insert(entity, next);
@@ -1174,6 +1202,7 @@ fn edit_light(
     history: &mut History,
     world: &mut scene::Scene,
     selection: &Selection,
+    materials: &[MaterialBinding],
     entity: scene::Entity,
 ) {
     let Some(light) = world.get::<scene::Light>(entity).ok().flatten().copied() else {
@@ -1305,7 +1334,7 @@ fn edit_light(
             drags.push(outer);
         }
         drags.push(kind_response.inner.clone());
-        commit_drag(history, world, selection, &drags);
+        commit_drag(history, world, selection, materials, &drags);
         let _ = world.insert(entity, next);
     }
     let mut settled = vec![color_drag, intensity_drag, kind_response.inner];
@@ -1324,6 +1353,7 @@ fn edit_environment(
     history: &mut History,
     world: &mut scene::Scene,
     selection: &Selection,
+    materials: &[MaterialBinding],
     entity: scene::Entity,
     actions: &mut Vec<EditorAction>,
     window: &Window,
@@ -1369,7 +1399,7 @@ fn edit_environment(
         {
             match asset::prepare_hdri(&file) {
                 Ok(cooked) => {
-                    history.record(world, selection, None);
+                    history.record(world, selection, materials, None);
                     skybox = Some(cooked.id);
                     skybox_picked = true;
                     actions.push(EditorAction::AssignSkybox {
@@ -1381,7 +1411,7 @@ fn edit_environment(
             }
         }
         if skybox.is_some() && ui.button("Clear").clicked() {
-            history.record(world, selection, None);
+            history.record(world, selection, materials, None);
             skybox = None;
             skybox_picked = true;
         }
@@ -1420,6 +1450,7 @@ fn edit_environment(
                 history,
                 world,
                 selection,
+                materials,
                 &[
                     sky_drag.clone(),
                     ground_drag.clone(),
@@ -1580,6 +1611,7 @@ fn commit_drag(
     history: &mut History,
     world: &scene::Scene,
     selection: &Selection,
+    materials: &[MaterialBinding],
     responses: &[egui::Response],
 ) {
     let id = responses
@@ -1587,7 +1619,7 @@ fn commit_drag(
         .find(|response| response.changed())
         .map(|response| response.id)
         .unwrap_or_else(|| responses[0].id);
-    history.record(world, selection, Some(Gesture::Drag(id)));
+    history.record(world, selection, materials, Some(Gesture::Drag(id)));
 }
 
 fn settle_drags(history: &mut History, responses: &[egui::Response]) {

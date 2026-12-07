@@ -85,6 +85,7 @@ pub fn ensure_cooked(source: &Path) -> Result<CookedTexture, Error> {
 }
 
 fn ensure_cooked_uncached(source: &Path) -> Result<CookedTexture, Error> {
+    let _frame = profile::frame!("cook");
     let settings = read_settings(source)?;
     let id = AssetId::parse(&settings.guid).ok_or_else(|| Error::Guid(settings.guid.clone()))?;
     let directory = source
@@ -108,6 +109,7 @@ fn ensure_cooked_uncached(source: &Path) -> Result<CookedTexture, Error> {
         fs::write(&revision, COOK_REVISION).map_err(|err| Error::Texture(err.to_string()))?;
     }
     if rebuilt {
+        profile::message(&source.display().to_string());
         let (file, preview) = cook_files(source, &settings)?;
         fs::create_dir_all(&directory).map_err(|err| Error::Texture(err.to_string()))?;
         fs::write(&ktx2, file).map_err(|err| Error::Texture(err.to_string()))?;
@@ -342,7 +344,8 @@ fn f32_to_f16(value: f32) -> u16 {
     }
     let unbiased = exponent - 127;
     if unbiased > 15 {
-        return sign | 0x7c00;
+        // Max finite half. Inf texels poison bloom (Inf/Inf → NaN → black frame).
+        return sign | 0x7bff;
     }
     if unbiased < -14 {
         if unbiased < -24 {
@@ -584,6 +587,14 @@ mod tests {
         let red = f16_to_f32(u16::from_le_bytes(decoded.bytes[0..2].try_into().unwrap()));
         assert!((red - 4.0).abs() < 0.01, "{red}");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn f16_clamps_hdr_overflow_to_finite_max() {
+        assert_eq!(super::f32_to_f16(65504.0), 0x7bff);
+        assert_eq!(super::f32_to_f16(1.0e10), 0x7bff);
+        assert_eq!(super::f32_to_f16(-1.0e10), 0xfbff);
+        assert_ne!(super::f32_to_f16(1.0e10), 0x7c00);
     }
 
     fn f16_to_f32(bits: u16) -> f32 {

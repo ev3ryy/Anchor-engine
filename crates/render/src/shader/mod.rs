@@ -426,6 +426,8 @@ impl ShaderSet {
     }
 
     fn rebuild(&mut self, name: &str) -> Result<(), Error> {
+        let _frame = profile::frame!("shader");
+        profile::message(&format!("shader {name}"));
         let (vertex, fragment, vertex_entry, fragment_entry, state, vertex_layout, specs) = {
             let program = self
                 .programs
@@ -682,6 +684,8 @@ impl ShaderSet {
 
     #[cfg(debug_assertions)]
     fn reload(&mut self) {
+        let _frame = profile::frame!("shader");
+        profile::message("shader reload");
         let loaded = match source::load_directory(shaders_dir(), compile::Optimize::Debug) {
             Ok(loaded) => loaded,
             Err(err) => {

@@ -3,8 +3,12 @@ name = "render"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+tracy = ["profile/tracy"]
+
 [dependencies]
 ash = "0.38.0"
+profile = { path = "../profile" }
 ash-window = "0.13"
 glam = "0.30"
 scene = { path = "../scene" }

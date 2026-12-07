@@ -8,9 +8,17 @@ use crate::culling::{self, Bounds};
 use crate::gpu::GpuBuffer;
 use crate::primitive::DrawMesh;
 
+struct Slab {
+    buffer: Option<GpuBuffer>,
+    address: u64,
+    refs: u32,
+}
+
 struct Live {
-    vertices: GpuBuffer,
-    indices: GpuBuffer,
+    vertex_slab: usize,
+    index_slab: usize,
+    vertex_offset: u64,
+    index_offset: u64,
     index_count: u32,
     bounds: Bounds,
     vertex_bytes: Vec<u8>,
@@ -31,6 +39,8 @@ pub(crate) struct Upload {
 }
 
 pub(crate) struct MeshCache {
+    vertices: Vec<Slab>,
+    indices: Vec<Slab>,
     live: HashMap<AssetId, Live>,
     pending: HashMap<AssetId, Pending>,
     retired: Vec<GpuBuffer>,
@@ -40,6 +50,8 @@ pub(crate) struct MeshCache {
 impl MeshCache {
     pub(crate) fn new() -> Self {
         Self {
+            vertices: Vec::new(),
+            indices: Vec::new(),
             live: HashMap::new(),
             pending: HashMap::new(),
             retired: Vec::new(),
@@ -62,23 +74,38 @@ impl MeshCache {
 
     pub(crate) fn free(&mut self, id: AssetId) {
         self.pending.remove(&id);
-        if let Some(live) = self.live.remove(&id) {
-            if live.copied {
-                self.retired.push(live.vertices);
-                self.retired.push(live.indices);
+        let Some(mesh) = self.live.remove(&id) else {
+            return;
+        };
+        self.release_slab(mesh.vertex_slab, true);
+        self.release_slab(mesh.index_slab, false);
+    }
+
+    pub(crate) fn streaming(&self) -> bool {
+        !self.pending.is_empty() || self.live.values().any(|mesh| !mesh.copied)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.pending.clear();
+        self.live.clear();
+        for slab in self.vertices.drain(..).chain(self.indices.drain(..)) {
+            if let Some(buffer) = slab.buffer {
+                self.retired.push(buffer);
             }
         }
     }
 
-    pub(crate) fn clear(&mut self) {
-        let ids: Vec<_> = self
-            .live
-            .keys()
-            .copied()
-            .chain(self.pending.keys().copied())
-            .collect();
-        for id in ids {
-            self.free(id);
+    fn release_slab(&mut self, index: usize, vertex: bool) {
+        let slab = if vertex {
+            &mut self.vertices[index]
+        } else {
+            &mut self.indices[index]
+        };
+        slab.refs = slab.refs.saturating_sub(1);
+        if slab.refs == 0
+            && let Some(buffer) = slab.buffer.take()
+        {
+            self.retired.push(buffer);
         }
     }
 
@@ -94,53 +121,86 @@ impl MeshCache {
         physical_device: vk::PhysicalDevice,
         device: &ash::Device,
     ) -> Result<(), Error> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
         let pending = std::mem::take(&mut self.pending);
-        let mut rest = pending.into_iter();
-        while let Some((id, pending)) = rest.next() {
-            let vertices = match GpuBuffer::device_local(
-                instance,
-                physical_device,
-                device,
-                pending.vertex_bytes.len() as vk::DeviceSize,
-                vk::BufferUsageFlags::VERTEX_BUFFER
-                    | vk::BufferUsageFlags::TRANSFER_DST
-                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-            ) {
-                Ok(buffer) => buffer,
-                Err(err) => {
-                    self.pending.insert(id, pending);
-                    self.pending.extend(rest);
-                    return Err(err);
+        let vertex_total: u64 = pending
+            .values()
+            .map(|mesh| align_up(mesh.vertex_bytes.len() as u64, VERTEX_ALIGN))
+            .sum();
+        let index_total: u64 = pending
+            .values()
+            .map(|mesh| align_up(mesh.index_bytes.len() as u64, INDEX_ALIGN))
+            .sum();
+        let vertex_slab = match alloc_slab(
+            instance,
+            physical_device,
+            device,
+            vertex_total,
+            vk::BufferUsageFlags::VERTEX_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        ) {
+            Ok(slab) => slab,
+            Err(err) => {
+                self.pending = pending;
+                return Err(err);
+            }
+        };
+        let index_slab = match alloc_slab(
+            instance,
+            physical_device,
+            device,
+            index_total,
+            vk::BufferUsageFlags::INDEX_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        ) {
+            Ok(slab) => slab,
+            Err(err) => {
+                if let Some(buffer) = vertex_slab.buffer {
+                    self.retired.push(buffer);
                 }
-            };
-            let indices = match GpuBuffer::device_local(
-                instance,
-                physical_device,
-                device,
-                pending.index_bytes.len() as vk::DeviceSize,
-                vk::BufferUsageFlags::INDEX_BUFFER
-                    | vk::BufferUsageFlags::TRANSFER_DST
-                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-            ) {
-                Ok(buffer) => buffer,
-                Err(err) => {
-                    self.pending.insert(id, pending);
-                    self.pending.extend(rest);
-                    return Err(err);
-                }
-            };
+                self.pending = pending;
+                return Err(err);
+            }
+        };
+        let vertex_index = self.vertices.len();
+        let index_index = self.indices.len();
+        self.vertices.push(Slab {
+            buffer: vertex_slab.buffer,
+            address: vertex_slab.address,
+            refs: 0,
+        });
+        self.indices.push(Slab {
+            buffer: index_slab.buffer,
+            address: index_slab.address,
+            refs: 0,
+        });
+        let mut vertex_offset = 0u64;
+        let mut index_offset = 0u64;
+        for (id, mesh) in pending {
+            let vertex_bytes = mesh.vertex_bytes.len() as u64;
+            let index_bytes = mesh.index_bytes.len() as u64;
             self.live.insert(
                 id,
                 Live {
-                    vertices,
-                    indices,
-                    index_count: pending.index_count,
-                    bounds: pending.bounds,
-                    vertex_bytes: pending.vertex_bytes,
-                    index_bytes: pending.index_bytes,
+                    vertex_slab: vertex_index,
+                    index_slab: index_index,
+                    vertex_offset,
+                    index_offset,
+                    index_count: mesh.index_count,
+                    bounds: mesh.bounds,
+                    vertex_bytes: mesh.vertex_bytes,
+                    index_bytes: mesh.index_bytes,
                     copied: false,
                 },
             );
+            vertex_offset += align_up(vertex_bytes, VERTEX_ALIGN);
+            index_offset += align_up(index_bytes, INDEX_ALIGN);
+            self.vertices[vertex_index].refs += 1;
+            self.indices[index_index].refs += 1;
         }
         Ok(())
     }
@@ -151,24 +211,70 @@ impl MeshCache {
         physical_device: vk::PhysicalDevice,
         device: &ash::Device,
     ) -> Result<Option<Upload>, Error> {
-        let needed: usize = self
-            .live
-            .values()
-            .filter(|mesh| !mesh.copied)
-            .map(|mesh| mesh.vertex_bytes.len() + mesh.index_bytes.len())
-            .sum();
-        if needed == 0 {
+        for mesh in self.live.values_mut() {
+            if !mesh.copied && mesh.vertex_bytes.is_empty() && mesh.index_bytes.is_empty() {
+                mesh.copied = true;
+            }
+        }
+        let mut vertex_span = vec![0u64; self.vertices.len()];
+        let mut index_span = vec![0u64; self.indices.len()];
+        for mesh in self.live.values() {
+            if mesh.copied {
+                continue;
+            }
+            let vertex_end = mesh.vertex_offset + mesh.vertex_bytes.len() as u64;
+            let index_end = mesh.index_offset + mesh.index_bytes.len() as u64;
+            vertex_span[mesh.vertex_slab] = vertex_span[mesh.vertex_slab].max(vertex_end);
+            index_span[mesh.index_slab] = index_span[mesh.index_slab].max(index_end);
+        }
+        let mut bases = Vec::with_capacity(self.vertices.len() + self.indices.len());
+        let mut cursor = 0u64;
+        for span in vertex_span.iter().chain(index_span.iter()) {
+            bases.push(cursor);
+            cursor += *span;
+        }
+        if cursor == 0 {
             return Ok(None);
         }
         let staging = GpuBuffer::host_visible(
             instance,
             physical_device,
             device,
-            needed as vk::DeviceSize,
+            cursor,
             vk::BufferUsageFlags::TRANSFER_SRC,
         )?;
+        let index_base = self.vertices.len();
         let mut copies = Vec::new();
-        let mut offset = 0usize;
+        for (slab_index, span) in vertex_span.iter().enumerate() {
+            if *span == 0 {
+                continue;
+            }
+            let Some(buffer) = self.vertices[slab_index].buffer.as_ref() else {
+                continue;
+            };
+            copies.push((
+                buffer.buffer,
+                vk::BufferCopy::default()
+                    .src_offset(bases[slab_index])
+                    .dst_offset(0)
+                    .size(*span),
+            ));
+        }
+        for (slab_index, span) in index_span.iter().enumerate() {
+            if *span == 0 {
+                continue;
+            }
+            let Some(buffer) = self.indices[slab_index].buffer.as_ref() else {
+                continue;
+            };
+            copies.push((
+                buffer.buffer,
+                vk::BufferCopy::default()
+                    .src_offset(bases[index_base + slab_index])
+                    .dst_offset(0)
+                    .size(*span),
+            ));
+        }
         for mesh in self.live.values() {
             if mesh.copied {
                 continue;
@@ -176,33 +282,19 @@ impl MeshCache {
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     mesh.vertex_bytes.as_ptr(),
-                    staging.mapped().add(offset),
+                    staging
+                        .mapped()
+                        .add((bases[mesh.vertex_slab] + mesh.vertex_offset) as usize),
                     mesh.vertex_bytes.len(),
                 );
-            }
-            copies.push((
-                mesh.vertices.buffer,
-                vk::BufferCopy::default()
-                    .src_offset(offset as vk::DeviceSize)
-                    .dst_offset(0)
-                    .size(mesh.vertex_bytes.len() as vk::DeviceSize),
-            ));
-            offset += mesh.vertex_bytes.len();
-            unsafe {
                 std::ptr::copy_nonoverlapping(
                     mesh.index_bytes.as_ptr(),
-                    staging.mapped().add(offset),
+                    staging
+                        .mapped()
+                        .add((bases[index_base + mesh.index_slab] + mesh.index_offset) as usize),
                     mesh.index_bytes.len(),
                 );
             }
-            copies.push((
-                mesh.indices.buffer,
-                vk::BufferCopy::default()
-                    .src_offset(offset as vk::DeviceSize)
-                    .dst_offset(0)
-                    .size(mesh.index_bytes.len() as vk::DeviceSize),
-            ));
-            offset += mesh.index_bytes.len();
         }
         Ok(Some(Upload { staging, copies }))
     }
@@ -219,29 +311,59 @@ impl MeshCache {
     }
 
     pub(crate) fn index_count(&self, id: AssetId) -> Option<u32> {
-        self.live
-            .get(&id)
-            .map(|mesh| mesh.index_count)
-            .or_else(|| self.pending.get(&id).map(|mesh| mesh.index_count))
+        // Pending meshes are not GPU-resident yet; reporting them as drawable
+        // would let plan_draws select them and panic in draw_mesh.
+        self.live.get(&id).map(|mesh| mesh.index_count)
     }
 
     pub(crate) fn bounds(&self, id: AssetId) -> Option<Bounds> {
-        self.live
-            .get(&id)
-            .map(|mesh| mesh.bounds)
-            .or_else(|| self.pending.get(&id).map(|mesh| mesh.bounds))
+        self.live.get(&id).map(|mesh| mesh.bounds)
     }
 
-    pub(crate) fn draw_mesh(&self, device: &ash::Device, id: AssetId) -> Option<DrawMesh> {
+    pub(crate) fn draw_mesh(&self, _device: &ash::Device, id: AssetId) -> Option<DrawMesh> {
         let mesh = self.live.get(&id)?;
+        let vertices = &self.vertices[mesh.vertex_slab];
+        let indices = &self.indices[mesh.index_slab];
         Some(DrawMesh {
-            vertex: mesh.vertices.buffer,
-            index: mesh.indices.buffer,
-            vertex_address: mesh.vertices.device_address(device),
-            index_address: mesh.indices.device_address(device),
+            vertex: vertices.buffer.as_ref()?.buffer,
+            index: indices.buffer.as_ref()?.buffer,
+            vertex_address: vertices.address + mesh.vertex_offset,
+            index_address: indices.address + mesh.index_offset,
+            vertex_offset: mesh.vertex_offset,
+            index_offset: mesh.index_offset,
             host: false,
         })
     }
+}
+
+const VERTEX_ALIGN: u64 = 32;
+const INDEX_ALIGN: u64 = 4;
+
+fn align_up(value: u64, align: u64) -> u64 {
+    (value + align - 1) & !(align - 1)
+}
+
+fn alloc_slab(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+    size: u64,
+    usage: vk::BufferUsageFlags,
+) -> Result<Slab, Error> {
+    let size = size.max(4);
+    let buffer = GpuBuffer::device_local(
+        instance,
+        physical_device,
+        device,
+        size as vk::DeviceSize,
+        usage,
+    )?;
+    let address = buffer.device_address(device);
+    Ok(Slab {
+        buffer: Some(buffer),
+        address,
+        refs: 0,
+    })
 }
 
 pub(crate) fn record(device: &ash::Device, command_buffer: vk::CommandBuffer, upload: &Upload) {
@@ -261,20 +383,28 @@ pub(crate) fn record(device: &ash::Device, command_buffer: vk::CommandBuffer, up
     let ready = vk::DependencyInfo::default()
         .buffer_memory_barriers(std::slice::from_ref(&staging_barrier));
     unsafe { device.cmd_pipeline_barrier2(command_buffer, &ready) };
-    for (destination, region) in &upload.copies {
-        unsafe {
-            device.cmd_copy_buffer(
-                command_buffer,
-                upload.staging.buffer,
-                *destination,
-                std::slice::from_ref(region),
-            );
+    let mut groups: Vec<(vk::Buffer, Vec<vk::BufferCopy>)> = Vec::new();
+    for (buffer, region) in &upload.copies {
+        if let Some((_, regions)) = groups.iter_mut().find(|(existing, _)| existing == buffer) {
+            regions.push(*region);
+        } else {
+            groups.push((*buffer, vec![*region]));
         }
     }
-    let barriers: Vec<_> = upload
-        .copies
+    for (buffer, regions) in &groups {
+        unsafe {
+            device.cmd_copy_buffer(command_buffer, upload.staging.buffer, *buffer, regions);
+        }
+    }
+    let mut unique = Vec::new();
+    for (buffer, _) in &upload.copies {
+        if !unique.contains(buffer) {
+            unique.push(*buffer);
+        }
+    }
+    let barriers: Vec<_> = unique
         .iter()
-        .map(|(buffer, _)| {
+        .map(|buffer| {
             vk::BufferMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COPY)
                 .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)

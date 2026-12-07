@@ -1,0 +1,26 @@
+[package]
+name = "profile"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+tracy = [
+    "dep:tracy-client",
+    "tracy-client/enable",
+    "tracy-client/ondemand",
+    "tracy-client/only-localhost",
+    "tracy-client/sampling",
+    "tracy-client/callstack-inlines",
+    "tracy-client/code-transfer",
+    "tracy-client/demangle",
+    "tracy-client/system-tracing",
+    "tracy-client/context-switch-tracing",
+    "tracy-client/wait-stacks",
+    "tracy-client/crash-handler",
+    "tracy-client/fibers",
+]
+verify = ["tracy", "tracy-client/verify"]
+
+[dependencies]
+tracy-client = { version = "=0.19.1", optional = true }

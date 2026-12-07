@@ -17,6 +17,7 @@ impl Drop for GpuBuffer {
                 self.device.unmap_memory(self.memory);
             }
             self.device.destroy_buffer(self.buffer, None);
+            crate::gpu_mem::freed(self.memory);
             self.device.free_memory(self.memory, None);
         }
     }
@@ -85,6 +86,7 @@ impl Drop for GpuImage {
         unsafe {
             self.device.destroy_image_view(self.view, None);
             self.device.destroy_image(self.image, None);
+            crate::gpu_mem::freed(self.memory);
             self.device.free_memory(self.memory, None);
         }
     }
@@ -118,8 +120,32 @@ impl GpuImage {
         device: &Device,
         extent: vk::Extent2D,
         format: vk::Format,
-    ) -> Result<Self, Error> {
-        Self::create(
+        transfer_src: bool,
+    ) -> Result<(Self, bool), Error> {
+        if transfer_src {
+            let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_SRC;
+            let features = vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE
+                | vk::FormatFeatureFlags::TRANSFER_SRC;
+            match Self::create(
+                instance,
+                physical_device,
+                device,
+                extent,
+                format,
+                1,
+                vk::ImageCreateFlags::empty(),
+                usage,
+                features,
+            ) {
+                Ok(image) => return Ok((image, true)),
+                Err(Error::UnsupportedFormat) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        let image = Self::create(
             instance,
             physical_device,
             device,
@@ -129,7 +155,8 @@ impl GpuImage {
             vk::ImageCreateFlags::empty(),
             vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
             vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::SAMPLED_IMAGE,
-        )
+        )?;
+        Ok((image, false))
     }
 
     fn create(
@@ -183,6 +210,7 @@ impl GpuImage {
         };
         if let Err(err) = unsafe { device.bind_image_memory(image, memory, 0) } {
             unsafe {
+                crate::gpu_mem::freed(memory);
                 device.free_memory(memory, None);
                 device.destroy_image(image, None);
             }
@@ -197,6 +225,7 @@ impl GpuImage {
             Ok(view) => view,
             Err(err) => {
                 unsafe {
+                    crate::gpu_mem::freed(memory);
                     device.free_memory(memory, None);
                     device.destroy_image(image, None);
                 }
@@ -325,6 +354,7 @@ impl GpuBuffer {
         };
         if let Err(err) = unsafe { device.bind_buffer_memory(buffer, memory, 0) } {
             unsafe {
+                crate::gpu_mem::freed(memory);
                 device.free_memory(memory, None);
                 device.destroy_buffer(buffer, None);
             }
@@ -339,6 +369,7 @@ impl GpuBuffer {
                 }
                 Err(err) => {
                     unsafe {
+                        crate::gpu_mem::freed(memory);
                         device.free_memory(memory, None);
                         device.destroy_buffer(buffer, None);
                     }
@@ -380,10 +411,13 @@ fn allocate(
     if device_address {
         info = info.push_next(&mut flags);
     }
-    unsafe { device.allocate_memory(&info, None).map_err(Error::from) }
+    let memory = unsafe { device.allocate_memory(&info, None).map_err(Error::from)? };
+    let device_local = counts_as_device(instance, physical_device, type_index);
+    crate::gpu_mem::allocated(memory, requirements.size, device_local);
+    Ok(memory)
 }
 
-fn memory_type_index(
+pub(crate) fn memory_type_index(
     instance: &Instance,
     physical_device: vk::PhysicalDevice,
     type_bits: u32,
@@ -398,6 +432,17 @@ fn memory_type_index(
                     .contains(properties)
         })
         .ok_or(Error::NoMemoryType)
+}
+
+pub(crate) fn counts_as_device(
+    instance: &Instance,
+    physical_device: vk::PhysicalDevice,
+    type_index: u32,
+) -> bool {
+    let memory = unsafe { instance.get_physical_device_memory_properties(physical_device) };
+    !memory.memory_types[type_index as usize]
+        .property_flags
+        .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
 }
 
 fn color_range(level_count: u32) -> vk::ImageSubresourceRange {

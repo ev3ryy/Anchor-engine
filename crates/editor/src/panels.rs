@@ -548,6 +548,13 @@ fn copy_components(world: &mut scene::Scene, from: scene::Entity, to: scene::Ent
                 };
                 let _ = world.insert(to, body);
             }
+            scene::ComponentId::Character => {
+                let Some(character) = world.get::<scene::Character>(from).ok().flatten().copied()
+                else {
+                    continue;
+                };
+                let _ = world.insert(to, character);
+            }
         }
     }
 }
@@ -616,6 +623,7 @@ fn inspector(
         scene::ComponentId::Environment,
         scene::ComponentId::Collider,
         scene::ComponentId::RigidBody,
+        scene::ComponentId::Character,
     ]
     .into_iter()
     .filter(|id| !mask.contains(*id))
@@ -749,7 +757,21 @@ fn edit_component(
         ),
         scene::ComponentId::Collider => edit_collider(ui, world, entity),
         scene::ComponentId::RigidBody => edit_rigid_body(ui, world, entity),
+        scene::ComponentId::Character => edit_character(ui, world, entity),
     }
+}
+
+fn edit_character(ui: &mut egui::Ui, world: &scene::Scene, entity: scene::Entity) {
+    let Some(character) = world.get::<scene::Character>(entity).ok().flatten() else {
+        return;
+    };
+    ui.label(format!(
+        "Height {:.2} m, radius {:.2} m",
+        character.height, character.radius
+    ));
+    ui.label(format!("Walk {:.1} m/s", character.walk_speed));
+    ui.label(format!("Sprint {:.1} m/s", character.sprint_speed));
+    ui.label(format!("Jump {:.1} m/s", character.jump_speed));
 }
 
 fn edit_collider(ui: &mut egui::Ui, world: &scene::Scene, entity: scene::Entity) {
@@ -1589,6 +1611,9 @@ fn add_component(
         scene::ComponentId::RigidBody => {
             let _ = world.insert(entity, scene::RigidBody::default());
         }
+        scene::ComponentId::Character => {
+            let _ = world.insert(entity, scene::Character::default());
+        }
     }
 }
 
@@ -1615,6 +1640,9 @@ fn remove_component(world: &mut scene::Scene, entity: scene::Entity, id: scene::
         scene::ComponentId::RigidBody => {
             let _ = world.remove::<scene::RigidBody>(entity);
         }
+        scene::ComponentId::Character => {
+            let _ = world.remove::<scene::Character>(entity);
+        }
     }
 }
 
@@ -1627,6 +1655,7 @@ fn component_label(id: scene::ComponentId) -> &'static str {
         scene::ComponentId::Environment => "Environment",
         scene::ComponentId::Collider => "Collider",
         scene::ComponentId::RigidBody => "Rigid Body",
+        scene::ComponentId::Character => "Character",
     }
 }
 

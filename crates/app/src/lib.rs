@@ -19,6 +19,10 @@ const DEFAULT: scene::AssetId = scene::AssetId([
 
 const SCENE_GUID: &str = "c0ffee00-0000-4000-8000-000000000002";
 
+/// Mouse radians per pixel in play mode. Matches `render::Camera`'s free-fly sensitivity.
+const LOOK_SENSITIVITY: f32 = 0.002;
+const MAX_PITCH: f32 = 89_f32.to_radians();
+
 pub struct App {
     editor: Option<editor::Editor>,
     render: Option<render::Context>,
@@ -35,6 +39,10 @@ pub struct App {
     skybox_gpu: Option<(scene::AssetId, render::TextureId)>,
     extract: scene::Extract,
     physics: Option<physics::Physics>,
+    /// Entity whose eyes the camera sits behind while playing, set by `P`.
+    play: Option<scene::Entity>,
+    view_yaw: f32,
+    view_pitch: f32,
     last_frame: Option<std::time::Instant>,
     looking: bool,
     scene_path: Option<PathBuf>,
@@ -294,6 +302,15 @@ impl App {
             && let Err(err) = render.set_settings(settings)
         {
             eprintln!("failed to apply engine settings: {err}");
+        }
+        let physics_settings = self
+            .editor
+            .as_ref()
+            .map(|editor| editor.physics_settings().clone());
+        if let (Some(physics), Some(settings)) = (self.physics.as_mut(), physics_settings)
+            && let Err(err) = physics.apply_settings(&settings)
+        {
+            eprintln!("failed to apply physics settings: {err}");
         }
     }
 
@@ -694,7 +711,29 @@ impl ApplicationHandler for App {
                     .editor
                     .as_ref()
                     .is_some_and(|editor| editor.wants_keyboard());
-                {
+                if !keyboard_captured {
+                    if self.play.is_none() && self.input.key_pressed(input::Key::P) {
+                        self.play = self.scene.iter::<scene::Character>().next().map(|(e, _)| e);
+                        if let Some(entity) = self.play {
+                            // Yaw from the entity's facing, so play mode starts where the scene put it.
+                            self.view_yaw = self
+                                .scene
+                                .local(entity)
+                                .map(|transform| transform.rotation * scene::Vec3::NEG_Z)
+                                .map(|forward| forward.x.atan2(-forward.z))
+                                .unwrap_or(0.0);
+                            self.view_pitch = 0.0;
+                        }
+                    } else if self.play.is_some() && self.input.key_pressed(input::Key::Escape) {
+                        self.play = None;
+                    }
+                }
+                if self.play.is_some() {
+                    let delta = self.input.mouse_delta();
+                    self.view_yaw += delta[0] * LOOK_SENSITIVITY;
+                    self.view_pitch =
+                        (self.view_pitch - delta[1] * LOOK_SENSITIVITY).clamp(-MAX_PITCH, MAX_PITCH);
+                } else {
                     let _span = profile::span!("camera", profile::COLOR_FRAME);
                     drive_camera(
                         &mut self.camera,
@@ -755,9 +794,30 @@ impl ApplicationHandler for App {
                 if let Some(physics) = self.physics.as_mut() {
                     let _span = profile::span!("physics", profile::COLOR_PHYSICS);
                     physics.sync(&self.scene);
-                    if physics.advance(dt) > 0 {
-                        physics.write_back(&mut self.scene);
-                        self.scene.update();
+                    let command = sample_user_cmd(
+                        &self.input,
+                        physics.tick(),
+                        [self.view_yaw, self.view_pitch],
+                        keyboard_captured,
+                        self.play.is_some(),
+                    );
+                    match physics.advance(dt, &[command]) {
+                        Ok(steps) if steps > 0 => {
+                            physics.write_back(&mut self.scene);
+                            self.scene.update();
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            // One report per frame at the boundary, never inside the tick loop.
+                            if self.file_status.is_empty() {
+                                self.file_status = format!("Physics: {err}");
+                            }
+                        }
+                    }
+                    if let Some(entity) = self.play
+                        && let Some(pose) = physics.character_pose(entity)
+                    {
+                        self.camera.set_pose(pose.eye, pose.yaw, pose.pitch);
                     }
                 }
                 {
@@ -890,6 +950,7 @@ impl ApplicationHandler for App {
                     || self.input.any_down()
                     || self.looking
                     || streaming
+                    || self.play.is_some()
                     || self
                         .physics
                         .as_ref()
@@ -1037,6 +1098,9 @@ pub fn run() -> Result<(), window::winit::error::EventLoopError> {
         skybox_gpu: None,
         extract: scene::Extract::default(),
         physics,
+        play: None,
+        view_yaw: 0.0,
+        view_pitch: 0.0,
         last_frame: None,
         looking: false,
         scene_path: None,
@@ -1280,6 +1344,26 @@ fn spawn_physics_demo(scene: &mut scene::Scene) {
         .set_local_scale(floor, scene::Vec3::new(20.0, 1.0, 20.0))
         .expect("floor");
 
+    let player = scene.spawn();
+    scene
+        .insert(player, scene::Name::new("Player"))
+        .expect("player");
+    scene
+        .insert(
+            player,
+            scene::MeshRenderer {
+                model: scene::Model::Primitive(scene::Primitive::Capsule),
+                material: DEFAULT,
+            },
+        )
+        .expect("player");
+    scene
+        .insert(player, scene::Character::default())
+        .expect("player");
+    scene
+        .set_local_position(player, scene::Vec3::new(0.0, 0.1, 3.0))
+        .expect("player");
+
     for (index, height) in [3.0_f32, 5.0, 7.0].into_iter().enumerate() {
         let cube = scene.spawn();
         scene
@@ -1332,6 +1416,48 @@ fn attach_child_mesh(scene: &mut scene::Scene, material: scene::AssetId) {
                 .expect("child mesh");
         }
     }
+}
+
+/// Samples one frame of input into a command for the next simulated tick.
+///
+/// The frame's input drives every tick that frame covers; `advance` retargets the tick. While
+/// playing, the free-fly camera keys are not read, so WASD moves the character instead.
+fn sample_user_cmd(
+    input: &input::Input,
+    tick: physics::Tick,
+    view: [f32; 2],
+    keyboard_captured: bool,
+    playing: bool,
+) -> physics::UserCmd {
+    let mut command = physics::UserCmd {
+        tick,
+        view,
+        ..physics::UserCmd::EMPTY
+    };
+    if keyboard_captured {
+        return command;
+    }
+    let mut axis = [0.0_f32; 2];
+    if input.key(input::Key::D) {
+        axis[0] += 1.0;
+    }
+    if input.key(input::Key::A) {
+        axis[0] -= 1.0;
+    }
+    if input.key(input::Key::W) {
+        axis[1] += 1.0;
+    }
+    if input.key(input::Key::S) {
+        axis[1] -= 1.0;
+    }
+    command.move_axis = axis;
+    if playing && input.key(input::Key::Space) {
+        command.buttons = command.buttons.with(physics::Buttons::JUMP);
+    }
+    if input.key(input::Key::ShiftLeft) || input.key(input::Key::ShiftRight) {
+        command.buttons = command.buttons.with(physics::Buttons::SPRINT);
+    }
+    command
 }
 
 fn drive_camera(

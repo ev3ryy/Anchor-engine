@@ -46,6 +46,16 @@ impl Camera {
         self.position
     }
 
+    /// Places the camera exactly, for a first-person view driven by a character controller.
+    pub fn set_pose(&mut self, position: glam::Vec3, yaw: f32, pitch: f32) {
+        if !position.is_finite() || !yaw.is_finite() || !pitch.is_finite() {
+            return;
+        }
+        self.position = position;
+        self.yaw = yaw;
+        self.pitch = pitch.clamp(-MAX_PITCH, MAX_PITCH);
+    }
+
     pub fn yaw(&self) -> f32 {
         self.yaw
     }

@@ -9,9 +9,10 @@ mod transform;
 
 pub(crate) use column::Column;
 pub use components::{
-    AssetId, Camera, Collider, ColliderShape, CollisionLayer, Component, ComponentId, ComponentMask,
-    ComponentMaskIter, Draw, Environment, Extract, ExtractedCamera, ExtractedEnvironment,
-    ExtractedLight, Light, MaterialRef, MeshRenderer, Model, MotionType, Name, Primitive, RigidBody,
+    AssetId, Camera, Character, Collider, ColliderShape, CollisionLayer, Component, ComponentId,
+    ComponentMask, ComponentMaskIter, Draw, Environment, Extract, ExtractedCamera,
+    ExtractedEnvironment, ExtractedLight, Light, MaterialRef, MeshRenderer, Model, MotionType, Name,
+    Primitive, RigidBody,
 };
 pub use entity::{Entity, Error};
 pub use glam::{Mat4, Quat, Vec3};
@@ -45,6 +46,7 @@ pub struct Scene {
     environments: Column<Environment>,
     colliders: Column<Collider>,
     bodies: Column<RigidBody>,
+    characters: Column<Character>,
     structure_dirty: bool,
     transforms_dirty: bool,
 }
@@ -69,6 +71,7 @@ impl Scene {
             environments: Column::new(),
             colliders: Column::new(),
             bodies: Column::new(),
+            characters: Column::new(),
             structure_dirty: false,
             transforms_dirty: false,
         }
@@ -390,6 +393,7 @@ impl Scene {
             environments: self.environments.clone(),
             colliders: self.colliders.clone(),
             bodies: self.bodies.clone(),
+            characters: self.characters.clone(),
             structure_dirty: true,
             transforms_dirty: true,
         }
@@ -553,6 +557,9 @@ impl Scene {
                 }
                 ComponentId::RigidBody => {
                     self.bodies.remove(entity);
+                }
+                ComponentId::Character => {
+                    self.characters.remove(entity);
                 }
             }
         }

@@ -33,6 +33,12 @@ pub struct Node {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<EnvironmentValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collider: Option<ColliderValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rigid_body: Option<RigidBodyValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character: Option<CharacterValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefab: Option<PrefabInstance>,
 }
 
@@ -156,8 +162,225 @@ fn is_default_skybox_intensity(value: &f32) -> bool {
     *value == 1.0
 }
 
-fn is_zero(value: &f32) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColliderShapeValue {
+    Box { half_extent: [f32; 3] },
+    Sphere { radius: f32 },
+    Capsule { half_height: f32, radius: f32 },
+    Cylinder { half_height: f32, radius: f32 },
+    Plane { normal: [f32; 3], constant: f32 },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollisionLayerValue {
+    World,
+    #[default]
+    Prop,
+    Character,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ColliderValue {
+    pub shape: ColliderShapeValue,
+    #[serde(default, skip_serializing_if = "is_zero_vec3")]
+    pub offset: [f32; 3],
+    #[serde(
+        default = "identity_quat",
+        skip_serializing_if = "is_identity_quat"
+    )]
+    pub rotation: [f32; 4],
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sensor: bool,
+    #[serde(default, skip_serializing_if = "is_prop_layer")]
+    pub layer: CollisionLayerValue,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionTypeValue {
+    Static,
+    Kinematic,
+    #[default]
+    Dynamic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RigidBodyValue {
+    #[serde(default, skip_serializing_if = "is_dynamic_motion")]
+    pub motion: MotionTypeValue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mass: Option<f32>,
+    #[serde(default = "default_friction", skip_serializing_if = "is_default_friction")]
+    pub friction: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub restitution: f32,
+    #[serde(
+        default = "default_damping",
+        skip_serializing_if = "is_default_damping"
+    )]
+    pub linear_damping: f32,
+    #[serde(
+        default = "default_damping",
+        skip_serializing_if = "is_default_damping"
+    )]
+    pub angular_damping: f32,
+    #[serde(
+        default = "default_gravity_factor",
+        skip_serializing_if = "is_default_gravity_factor"
+    )]
+    pub gravity_factor: f32,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub allow_sleeping: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub continuous: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CharacterValue {
+    #[serde(default = "default_height", skip_serializing_if = "is_default_height")]
+    pub height: f32,
+    #[serde(default = "default_radius", skip_serializing_if = "is_default_radius")]
+    pub radius: f32,
+    #[serde(
+        default = "default_eye_height",
+        skip_serializing_if = "is_default_eye_height"
+    )]
+    pub eye_height: f32,
+    #[serde(
+        default = "default_walk_speed",
+        skip_serializing_if = "is_default_walk_speed"
+    )]
+    pub walk_speed: f32,
+    #[serde(
+        default = "default_sprint_speed",
+        skip_serializing_if = "is_default_sprint_speed"
+    )]
+    pub sprint_speed: f32,
+    #[serde(
+        default = "default_jump_speed",
+        skip_serializing_if = "is_default_jump_speed"
+    )]
+    pub jump_speed: f32,
+    #[serde(default = "default_gravity", skip_serializing_if = "is_default_gravity")]
+    pub gravity: f32,
+}
+
+fn identity_quat() -> [f32; 4] {
+    [0.0, 0.0, 0.0, 1.0]
+}
+
+fn is_identity_quat(value: &[f32; 4]) -> bool {
+    *value == identity_quat()
+}
+
+fn is_zero_f32(value: &f32) -> bool {
     *value == 0.0
+}
+
+fn is_zero_vec3(value: &[f32; 3]) -> bool {
+    *value == [0.0; 3]
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_prop_layer(value: &CollisionLayerValue) -> bool {
+    *value == CollisionLayerValue::Prop
+}
+
+fn is_dynamic_motion(value: &MotionTypeValue) -> bool {
+    *value == MotionTypeValue::Dynamic
+}
+
+fn default_friction() -> f32 {
+    0.2
+}
+
+fn is_default_friction(value: &f32) -> bool {
+    *value == default_friction()
+}
+
+fn default_damping() -> f32 {
+    0.05
+}
+
+fn is_default_damping(value: &f32) -> bool {
+    *value == default_damping()
+}
+
+fn default_gravity_factor() -> f32 {
+    1.0
+}
+
+fn is_default_gravity_factor(value: &f32) -> bool {
+    *value == 1.0
+}
+
+fn default_height() -> f32 {
+    1.8
+}
+
+fn is_default_height(value: &f32) -> bool {
+    *value == default_height()
+}
+
+fn default_radius() -> f32 {
+    0.3
+}
+
+fn is_default_radius(value: &f32) -> bool {
+    *value == default_radius()
+}
+
+fn default_eye_height() -> f32 {
+    1.6
+}
+
+fn is_default_eye_height(value: &f32) -> bool {
+    *value == default_eye_height()
+}
+
+fn default_walk_speed() -> f32 {
+    5.0
+}
+
+fn is_default_walk_speed(value: &f32) -> bool {
+    *value == default_walk_speed()
+}
+
+fn default_sprint_speed() -> f32 {
+    8.0
+}
+
+fn is_default_sprint_speed(value: &f32) -> bool {
+    *value == default_sprint_speed()
+}
+
+fn default_jump_speed() -> f32 {
+    5.5
+}
+
+fn is_default_jump_speed(value: &f32) -> bool {
+    *value == default_jump_speed()
+}
+
+fn default_gravity() -> f32 {
+    9.81
+}
+
+fn is_default_gravity(value: &f32) -> bool {
+    *value == default_gravity()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -172,7 +395,7 @@ pub struct EnvironmentValue {
         skip_serializing_if = "is_default_skybox_intensity"
     )]
     pub skybox_intensity: f32,
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub skybox_rotation: f32,
 }
 
@@ -198,6 +421,12 @@ pub struct Override {
     pub light: Option<LightValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<EnvironmentValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collider: Option<ColliderValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rigid_body: Option<RigidBodyValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character: Option<CharacterValue>,
 }
 
 pub fn parse(text: &str) -> Result<Document, ron::error::SpannedError> {

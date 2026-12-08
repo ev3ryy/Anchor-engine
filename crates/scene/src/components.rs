@@ -302,6 +302,36 @@ impl RigidBody {
     }
 }
 
+/// A player or NPC driven by a kinematic character controller rather than by rigid-body dynamics.
+///
+/// Lengths are metres, speeds metres per second. The entity's world position is the character's
+/// feet; the controller never tips over, so only yaw is simulated.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Character {
+    pub height: f32,
+    pub radius: f32,
+    /// Eye height above the feet, used to place a first-person camera.
+    pub eye_height: f32,
+    pub walk_speed: f32,
+    pub sprint_speed: f32,
+    pub jump_speed: f32,
+    pub gravity: f32,
+}
+
+impl Default for Character {
+    fn default() -> Self {
+        Self {
+            height: 1.8,
+            radius: 0.3,
+            eye_height: 1.6,
+            walk_speed: 5.0,
+            sprint_speed: 8.0,
+            jump_speed: 5.5,
+            gravity: 9.81,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Name {
     value: String,
@@ -359,9 +389,10 @@ pub enum ComponentId {
     Environment = 1 << 4,
     Collider = 1 << 5,
     RigidBody = 1 << 6,
+    Character = 1 << 7,
 }
 
-const COMPONENT_IDS: [ComponentId; 7] = [
+const COMPONENT_IDS: [ComponentId; 8] = [
     ComponentId::Name,
     ComponentId::Mesh,
     ComponentId::Camera,
@@ -369,6 +400,7 @@ const COMPONENT_IDS: [ComponentId; 7] = [
     ComponentId::Environment,
     ComponentId::Collider,
     ComponentId::RigidBody,
+    ComponentId::Character,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -705,6 +737,44 @@ impl sealed::Ops for RigidBody {
 impl Component for RigidBody {
     const ID: ComponentId = ComponentId::RigidBody;
     const MASK: ComponentMask = ComponentMask(ComponentId::RigidBody as u32);
+}
+
+impl sealed::Sealed for Character {}
+
+impl sealed::Ops for Character {
+    fn insert(scene: &mut Scene, entity: Entity, value: Self) -> Option<Self> {
+        scene.characters.insert(entity, value)
+    }
+
+    fn get<'a>(scene: &'a Scene, entity: Entity) -> Option<&'a Self> {
+        scene.characters.get(entity)
+    }
+
+    fn get_mut<'a>(scene: &'a mut Scene, entity: Entity) -> Option<&'a mut Self> {
+        scene.characters.get_mut(entity)
+    }
+
+    fn remove(scene: &mut Scene, entity: Entity) -> Option<Self> {
+        scene.characters.remove(entity)
+    }
+
+    fn iter<'a>(scene: &'a Scene) -> impl Iterator<Item = (Entity, &'a Self)>
+    where
+        Self: 'a,
+    {
+        scene.characters.iter()
+    }
+
+    fn iter_mut<'a>(scene: &'a mut Scene) -> impl Iterator<Item = (Entity, &'a mut Self)>
+    where
+        Self: 'a,
+    {
+        scene.characters.iter_mut()
+    }
+}
+
+impl Component for Character {    const ID: ComponentId = ComponentId::Character;
+    const MASK: ComponentMask = ComponentMask(ComponentId::Character as u32);
 }
 
 impl Scene {

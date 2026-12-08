@@ -82,7 +82,7 @@ fn run(scene: &mut Scene) -> u64 {
     let mut physics = Physics::new(&settings()).unwrap();
     physics.sync(scene);
     for _ in 0..TICKS {
-        physics.step().unwrap();
+        physics.step(&[]).unwrap();
         physics.write_back(scene);
         scene.update();
     }
@@ -146,7 +146,7 @@ fn write_back_does_not_teleport_on_the_next_sync() {
     physics.sync(&scene);
     // Few enough ticks that the cubes are still falling when the second pass starts.
     for _ in 0..16 {
-        physics.step().unwrap();
+        physics.step(&[]).unwrap();
     }
     physics.write_back(&mut scene);
     scene.update();
@@ -155,7 +155,7 @@ fn write_back_does_not_teleport_on_the_next_sync() {
     let before = scene.local(falling).unwrap();
     physics.sync(&scene);
     for _ in 0..16 {
-        physics.step().unwrap();
+        physics.step(&[]).unwrap();
     }
     physics.write_back(&mut scene);
     scene.update();
@@ -178,7 +178,7 @@ fn bodies_fall_and_rest_on_the_floor() {
     let mut physics = Physics::new(&settings()).unwrap();
     physics.sync(&scene);
     for _ in 0..TICKS {
-        physics.step().unwrap();
+        physics.step(&[]).unwrap();
     }
     physics.write_back(&mut scene);
     scene.update();
@@ -231,7 +231,7 @@ fn kinematic_bodies_follow_the_scene_pose() {
         scene.set_local_position(platform, Vec3::new(x, 0.0, 0.0)).unwrap();
         scene.update();
         physics.sync(&scene);
-        physics.step().unwrap();
+        physics.step(&[]).unwrap();
     }
     physics.write_back(&mut scene);
     scene.update();
@@ -245,10 +245,10 @@ fn driver_runs_whole_ticks_and_drops_backlog() {
     let scene = stack_scene();
     let mut physics = Physics::new(&settings()).unwrap();
     physics.sync(&scene);
-    assert_eq!(physics.advance(0.0), 0);
-    assert_eq!(physics.advance(crate::TICK_INTERVAL * 0.5), 0);
-    assert_eq!(physics.advance(crate::TICK_INTERVAL * 0.5), 1);
-    assert_eq!(physics.advance(crate::TICK_INTERVAL * 10.0), 4);
+    assert_eq!(physics.advance(0.0, &[]).unwrap(), 0);
+    assert_eq!(physics.advance(crate::TICK_INTERVAL * 0.5, &[]).unwrap(), 0);
+    assert_eq!(physics.advance(crate::TICK_INTERVAL * 0.5, &[]).unwrap(), 1);
+    assert_eq!(physics.advance(crate::TICK_INTERVAL * 10.0, &[]).unwrap(), 4);
 }
 
 #[test]
@@ -294,4 +294,190 @@ fn clear_drops_bodies_so_a_replaced_scene_starts_empty() {
     replacement.update();
     physics.sync(&replacement);
     assert_eq!(physics.body_count(), 1);
+}
+
+fn character_scene() -> (Scene, scene::Entity) {
+    let mut scene = Scene::new();
+    floor(&mut scene);
+    let entity = scene.spawn();
+    scene.insert(entity, scene::Character::default()).unwrap();
+    scene
+        .set_local_position(entity, Vec3::new(0.0, 0.1, 0.0))
+        .unwrap();
+    scene.update();
+    (scene, entity)
+}
+
+fn walk_cmd(tick: crate::Tick, forward: f32) -> crate::UserCmd {
+    crate::UserCmd {
+        tick,
+        view: [0.0, 0.0],
+        move_axis: [0.0, forward],
+        buttons: crate::Buttons::NONE,
+    }
+}
+
+fn character_hash(physics: &Physics, scene: &Scene, entity: scene::Entity) -> u64 {
+    let pose = physics.character_pose(entity).expect("character pose");
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for value in [
+        pose.eye.x,
+        pose.eye.y,
+        pose.eye.z,
+        pose.yaw,
+        pose.pitch,
+        physics.tick().0 as f32,
+    ] {
+        for byte in value.to_bits().to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    hash ^ u64::from(pose.on_ground as u8) ^ u64::from(scene.len() as u32)
+}
+
+#[test]
+fn character_replay_is_deterministic() {
+    let run = |commands: &[crate::UserCmd]| {
+        let (mut scene, entity) = character_scene();
+        let mut physics = Physics::new(&settings()).unwrap();
+        physics.sync(&scene);
+        for command in commands {
+            physics.step(&[*command]).unwrap();
+        }
+        physics.write_back(&mut scene);
+        character_hash(&physics, &scene, entity)
+    };
+
+    let forward: Vec<_> = (0..120)
+        .map(|tick| walk_cmd(crate::Tick(tick), 1.0))
+        .collect();
+    let idle: Vec<_> = (0..120)
+        .map(|tick| walk_cmd(crate::Tick(tick), 0.0))
+        .collect();
+
+    assert_eq!(run(&forward), run(&forward));
+    assert_ne!(run(&forward), run(&idle));
+}
+
+#[test]
+fn character_walks_forward_and_stops_at_a_wall() {
+    let (mut scene, entity) = character_scene();
+    let wall = scene.spawn();
+    scene
+        .insert(
+            wall,
+            Collider {
+                shape: ColliderShape::Box {
+                    half_extent: Vec3::new(4.0, 2.0, 0.5),
+                },
+                layer: scene::CollisionLayer::World,
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+    scene.insert(wall, RigidBody::new(MotionType::Static)).unwrap();
+    scene.set_local_position(wall, Vec3::new(0.0, 2.0, -3.0)).unwrap();
+    scene.update();
+
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    for tick in 0..200 {
+        physics
+            .step(&[walk_cmd(crate::Tick(tick), 1.0)])
+            .unwrap();
+    }
+    let walked = physics.character_pose(entity).unwrap().eye.z;
+    assert!(walked < -1.0, "character did not walk forward: z = {walked}");
+
+    for tick in 200..400 {
+        physics
+            .step(&[walk_cmd(crate::Tick(tick), 1.0)])
+            .unwrap();
+    }
+    let stopped = physics.character_pose(entity).unwrap().eye.z;
+    assert!(
+        (stopped - walked).abs() < 0.5,
+        "character passed through the wall: {walked} -> {stopped}"
+    );
+}
+
+#[test]
+fn character_jumps_and_lands() {
+    let (scene, entity) = character_scene();
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    // The character starts 0.1 m above the floor and needs a few ticks to settle.
+    let mut grounded = false;
+    let mut tick = 0;
+    while tick < 64 {
+        physics.step(&[walk_cmd(crate::Tick(tick), 0.0)]).unwrap();
+        tick += 1;
+        if physics.character_pose(entity).unwrap().on_ground {
+            grounded = true;
+            break;
+        }
+    }
+    assert!(grounded, "character never landed on the floor");
+
+    let jump = crate::UserCmd {
+        buttons: crate::Buttons::JUMP,
+        ..walk_cmd(crate::Tick(tick), 0.0)
+    };
+    tick += 1;
+    physics.step(&[jump]).unwrap();
+    assert!(!physics.character_pose(entity).unwrap().on_ground);
+
+    let mut landed = false;
+    while tick < 300 {
+        physics.step(&[walk_cmd(crate::Tick(tick), 0.0)]).unwrap();
+        tick += 1;
+        physics.step(&[walk_cmd(crate::Tick(tick), 0.0)]).unwrap();
+        if physics.character_pose(entity).unwrap().on_ground {
+            landed = true;
+            break;
+        }
+    }
+    assert!(landed, "character never landed");
+}
+
+#[test]
+fn step_advances_the_tick_and_advance_counts_ticks() {
+    let (scene, _) = character_scene();
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    assert_eq!(physics.tick(), crate::Tick::ZERO);
+    physics.step(&[]).unwrap();
+    assert_eq!(physics.tick(), crate::Tick(1));
+    let steps = physics.advance(crate::TICK_INTERVAL * 3.0, &[]).unwrap();
+    assert_eq!(steps, 3);
+    assert_eq!(physics.tick(), crate::Tick(4));
+}
+
+#[test]
+fn disabled_physics_does_not_step() {
+    let (scene, _) = character_scene();
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    physics
+        .apply_settings(&crate::PhysicsSettings {
+            enabled: false,
+            ..settings()
+        })
+        .unwrap();
+    assert_eq!(physics.advance(1.0, &[]).unwrap(), 0);
+    assert_eq!(physics.tick(), crate::Tick::ZERO);
+}
+
+#[test]
+fn despawned_characters_are_removed() {
+    let (mut scene, entity) = character_scene();
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    assert_eq!(physics.character_count(), 1);
+    scene.despawn(entity).unwrap();
+    scene.update();
+    physics.sync(&scene);
+    assert_eq!(physics.character_count(), 0);
+    assert!(physics.character_pose(entity).is_none());
 }

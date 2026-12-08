@@ -1,6 +1,9 @@
 mod body;
+mod character;
+mod cmd;
 mod driver;
 mod shape;
+mod tick;
 
 #[cfg(test)]
 mod tests;
@@ -9,8 +12,12 @@ use std::collections::HashMap;
 use std::fmt;
 
 pub use body::BodyEntry;
+pub use character::{CharacterPose, CharacterState, CharacterTuning, process_user_cmd};
+pub use cmd::{Buttons, UserCmd};
 pub use shape::ShapeKey;
+pub use tick::Tick;
 
+use character::CharacterEntry;
 use scene::{Collider, Entity, RigidBody, Scene};
 
 /// Simulation rate. Every step advances the world by exactly [`TICK_INTERVAL`].
@@ -44,6 +51,7 @@ pub enum Error {
     Shape(oxijolt::ShapeError),
     Body(oxijolt::BodyError),
     Step(oxijolt::StepError),
+    Character(oxijolt::CharacterError),
     Scene(scene::Error),
     /// A collider or body setting the backend rejects before it reaches Jolt.
     Invalid(&'static str),
@@ -56,6 +64,7 @@ impl fmt::Display for Error {
             Self::Shape(err) => write!(f, "physics shape: {err}"),
             Self::Body(err) => write!(f, "physics body: {err}"),
             Self::Step(err) => write!(f, "physics step: {err}"),
+            Self::Character(err) => write!(f, "physics character: {err}"),
             Self::Scene(err) => write!(f, "physics scene: {err}"),
             Self::Invalid(what) => write!(f, "physics: {what}"),
         }
@@ -88,6 +97,12 @@ impl From<oxijolt::StepError> for Error {
     }
 }
 
+impl From<oxijolt::CharacterError> for Error {
+    fn from(err: oxijolt::CharacterError) -> Self {
+        Self::Character(err)
+    }
+}
+
 impl From<scene::Error> for Error {
     fn from(err: scene::Error) -> Self {
         Self::Scene(err)
@@ -104,9 +119,14 @@ pub struct Physics {
     shapes: HashMap<ShapeKey, oxijolt::Shape>,
     bodies: Vec<BodyEntry>,
     lookup: HashMap<Entity, u32>,
+    /// Characters in ascending [`Entity::index`] order; `commands[i]` drives `characters[i]`.
+    characters: Vec<CharacterEntry>,
+    character_lookup: HashMap<Entity, u32>,
     /// Entities seen last sync, ascending by index, reused to avoid per-frame allocation.
     scratch: Vec<Entity>,
     driver: driver::Driver,
+    tick: Tick,
+    settings: PhysicsSettings,
 }
 
 impl Physics {
@@ -133,8 +153,12 @@ impl Physics {
             shapes: HashMap::new(),
             bodies: Vec::new(),
             lookup: HashMap::new(),
+            characters: Vec::new(),
+            character_lookup: HashMap::new(),
             scratch: Vec::new(),
             driver: driver::Driver::new(settings.max_steps_per_frame.max(1)),
+            tick: Tick::ZERO,
+            settings: settings.clone(),
         })
     }
 
@@ -144,10 +168,15 @@ impl Physics {
         for entry in self.bodies.drain(..) {
             let _ = self.world.destroy_body(entry.body);
         }
+        for entry in self.characters.drain(..) {
+            let _ = self.world.remove_character(entry.id);
+        }
         self.lookup.clear();
+        self.character_lookup.clear();
         self.shapes.clear();
         self.scratch.clear();
         self.driver.reset();
+        self.tick = Tick::ZERO;
     }
 
     /// Mirrors the scene's colliders into the world: creates, destroys and teleports bodies.
@@ -161,6 +190,7 @@ impl Physics {
         self.destroy_removed(scene);
         self.create_missing(scene);
         self.teleport_edited(scene);
+        self.sync_characters(scene);
     }
 
     fn collect(&mut self, scene: &Scene) {
@@ -280,26 +310,134 @@ impl Physics {
         }
     }
 
+    /// Creates, destroys and teleports characters to match the scene's `Character` components.
+    fn sync_characters(&mut self, scene: &Scene) {
+        let mut index = 0;
+        while index < self.characters.len() {
+            let entity = self.characters[index].entity;
+            let keep = scene.get::<scene::Character>(entity).ok().flatten().is_some();
+            if keep {
+                index += 1;
+                continue;
+            }
+            let entry = self.characters.remove(index);
+            self.character_lookup.remove(&entry.entity);
+            let _ = self.world.remove_character(entry.id);
+        }
+        for (slot, entry) in self.characters.iter().enumerate() {
+            self.character_lookup.insert(entry.entity, slot as u32);
+        }
+
+        let mut entities: Vec<Entity> = scene
+            .iter::<scene::Character>()
+            .map(|(entity, _)| entity)
+            .collect();
+        entities.sort_unstable_by_key(|entity| entity.index());
+        for entity in entities {
+            if self.character_lookup.contains_key(&entity) {
+                continue;
+            }
+            let Some(tuning) = scene.get::<scene::Character>(entity).ok().flatten().copied()
+            else {
+                continue;
+            };
+            let Some(dense) = scene.dense_of(entity) else {
+                continue;
+            };
+            let feet = scene.world_dense(dense).w_axis.truncate();
+            let Ok(id) = character::create(&mut self.world, &tuning.into(), feet, 0.0) else {
+                continue;
+            };
+            self.character_lookup
+                .insert(entity, self.characters.len() as u32);
+            self.characters.push(CharacterEntry {
+                entity,
+                id,
+                tuning: tuning.into(),
+                state: CharacterState::new(feet),
+                last_pose: body::Pose {
+                    translation: feet,
+                    rotation: scene::Quat::IDENTITY,
+                },
+            });
+        }
+
+        // Teleport characters whose scene pose was edited elsewhere (gizmo, undo).
+        for entry in &mut self.characters {
+            let Some(dense) = scene.dense_of(entry.entity) else {
+                continue;
+            };
+            let pose = body::Pose::from_matrix(scene.world_dense(dense));
+            if pose.close_enough(&entry.last_pose) {
+                continue;
+            }
+            let _ = self.world.character_mut(entry.id).and_then(|mut character| {
+                character.set_position(shape::rvec3(pose.translation))
+            });
+            entry.state.position = pose.translation;
+            entry.last_pose = pose;
+        }
+    }
+
+    /// Runs one tick of every character controller, in ascending entity order.
+    fn update_characters(&mut self, commands: &[UserCmd]) -> Result<(), Error> {
+        for (slot, entry) in self.characters.iter_mut().enumerate() {
+            let cmd = commands.get(slot).copied().unwrap_or_default();
+            character::update(&mut self.world, entry, &cmd)?;
+        }
+        Ok(())
+    }
+
     /// Runs `dt` seconds of fixed steps. Returns how many ticks ran.
-    pub fn advance(&mut self, dt: f32) -> u32 {
+    ///
+    /// Every tick reuses `commands` with its `tick` retargeted, so one frame's input sample
+    /// drives all the ticks it covers.
+    pub fn advance(&mut self, dt: f32, commands: &[UserCmd]) -> Result<u32, Error> {
+        if !self.settings.enabled {
+            return Ok(0);
+        }
         self.driver.accumulate(dt);
         let mut steps = 0;
         while steps < self.driver.max_steps() && self.driver.consume() {
-            let _ = self.step();
+            let tick = self.tick;
+            let retargeted: Vec<UserCmd> = commands.iter().map(|cmd| cmd.at(tick)).collect();
+            self.step(&retargeted)?;
             steps += 1;
         }
         if steps == self.driver.max_steps() {
             self.driver.drop_backlog();
         }
-        steps
+        Ok(steps)
     }
 
     /// Advances the world by exactly one tick. The only entry point that changes simulation state.
-    pub fn step(&mut self) -> Result<(), Error> {
+    pub fn step(&mut self, commands: &[UserCmd]) -> Result<(), Error> {
         let _span = profile::span!("physics step", profile::COLOR_PHYSICS);
         self.drive_kinematic();
+        self.update_characters(commands)?;
         let report = self.world.step(TICK_INTERVAL)?;
         debug_assert!(report.is_complete(), "physics step dropped work");
+        self.tick = self.tick.next();
+        Ok(())
+    }
+
+    /// The tick the next [`Self::step`] will simulate.
+    pub fn tick(&self) -> Tick {
+        self.tick
+    }
+
+    /// Pose of the character attached to `entity`, for a first-person camera.
+    pub fn character_pose(&self, entity: Entity) -> Option<CharacterPose> {
+        let slot = *self.character_lookup.get(&entity)? as usize;
+        self.characters.get(slot).map(CharacterEntry::pose)
+    }
+
+    /// Applies settings that can change at runtime. `worker_threads` is read when the world is
+    /// created, so changing it needs a restart.
+    pub fn apply_settings(&mut self, settings: &PhysicsSettings) -> Result<(), Error> {
+        self.set_gravity(scene::Vec3::from_array(settings.gravity))?;
+        self.driver.set_max_steps(settings.max_steps_per_frame.max(1));
+        self.settings = settings.clone();
         Ok(())
     }
 
@@ -332,24 +470,46 @@ impl Physics {
                 entry.last_pose = pose;
             }
         }
+        for entry in &mut self.characters {
+            let pose = body::Pose {
+                translation: entry.state.position,
+                rotation: scene::Quat::from_rotation_y(entry.state.yaw),
+            };
+            if pose.close_enough(&entry.last_pose) {
+                continue;
+            }
+            if let Some(dense) = scene.dense_of(entry.entity)
+                && scene
+                    .set_world_pose_dense(dense, pose.translation, pose.rotation)
+                    .is_ok()
+            {
+                entry.last_pose = pose;
+            }
+        }
     }
 
-    /// True while any dynamic body is awake or a tick is pending, so the app keeps redrawing.
+    /// True while any dynamic body is awake, a kinematic body still has to reach its target, or a
+    /// tick is pending, so the app keeps redrawing.
     pub fn is_active(&self) -> bool {
         if self.driver.pending() {
             return true;
         }
-        self.bodies.iter().any(|entry| {
-            entry.rigid.motion == scene::MotionType::Dynamic
-                && self
-                    .world
-                    .body(entry.body)
-                    .is_ok_and(|body| body.is_active())
+        self.bodies.iter().any(|entry| match entry.rigid.motion {
+            scene::MotionType::Dynamic => self
+                .world
+                .body(entry.body)
+                .is_ok_and(|body| body.is_active()),
+            scene::MotionType::Kinematic => !entry.target.close_enough(&entry.last_pose),
+            scene::MotionType::Static => false,
         })
     }
 
     pub fn body_count(&self) -> usize {
         self.bodies.len()
+    }
+
+    pub fn character_count(&self) -> usize {
+        self.characters.len()
     }
 
     /// Entity indices in the order bodies were created. Exposed for determinism tests.

@@ -236,6 +236,10 @@ impl Editor {
         &self.engine.render
     }
 
+    pub fn physics_settings(&self) -> &physics::PhysicsSettings {
+        &self.engine.physics
+    }
+
     pub fn set_msaa_supported(&mut self, supported: vk::SampleCountFlags) {
         self.msaa_supported = supported;
     }

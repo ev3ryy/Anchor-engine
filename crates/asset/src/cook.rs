@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use scene::cooked::{
-    self, CookedCamera, CookedEntity, CookedEnvironment, CookedLight, CookedMesh, CookedStr,
-    CookedTransform, Flat, NONE,
+    self, CookedCamera, CookedCharacter, CookedCollider, CookedEntity, CookedEnvironment,
+    CookedLight, CookedMesh, CookedRigidBody, CookedStr, CookedTransform, Flat, NONE,
 };
 use scene::{ComponentId, Mat4};
 
@@ -40,6 +40,9 @@ fn emit(nodes: &[ResolvedNode]) -> Result<cooked::AlignedBytes, Error> {
     let mut cameras = Vec::new();
     let mut lights = Vec::new();
     let mut environments = Vec::new();
+    let mut colliders = Vec::new();
+    let mut rigid_bodies = Vec::new();
+    let mut characters = Vec::new();
     for (index, node) in nodes.iter().enumerate() {
         let local = Mat4::from_scale_rotation_translation(
             node.transform.scale,
@@ -68,6 +71,15 @@ fn emit(nodes: &[ResolvedNode]) -> Result<cooked::AlignedBytes, Error> {
         }
         if node.environment.is_some() {
             mask |= ComponentId::Environment as u32;
+        }
+        if node.collider.is_some() {
+            mask |= ComponentId::Collider as u32;
+        }
+        if node.rigid_body.is_some() {
+            mask |= ComponentId::RigidBody as u32;
+        }
+        if node.character.is_some() {
+            mask |= ComponentId::Character as u32;
         }
         entities.push(CookedEntity {
             parent: node.parent.unwrap_or(NONE),
@@ -152,6 +164,15 @@ fn emit(nodes: &[ResolvedNode]) -> Result<cooked::AlignedBytes, Error> {
                 _pad1: 0.0,
             });
         }
+        if let Some(collider) = &node.collider {
+            colliders.push(CookedCollider::from_collider(index as u32, collider));
+        }
+        if let Some(body) = &node.rigid_body {
+            rigid_bodies.push(CookedRigidBody::from_rigid_body(index as u32, body));
+        }
+        if let Some(character) = &node.character {
+            characters.push(CookedCharacter::from_character(index as u32, character));
+        }
     }
     link(&mut entities, &roots);
     for children in &child_lists {
@@ -161,6 +182,9 @@ fn emit(nodes: &[ResolvedNode]) -> Result<cooked::AlignedBytes, Error> {
     cameras.sort_by_key(|camera| camera.entity);
     lights.sort_by_key(|light| light.entity);
     environments.sort_by_key(|environment| environment.entity);
+    colliders.sort_by_key(|collider| collider.entity);
+    rigid_bodies.sort_by_key(|body| body.entity);
+    characters.sort_by_key(|character| character.entity);
     let bytes = cooked::write(&Flat {
         first_root: roots.first().copied().unwrap_or(NONE),
         entities: &entities,
@@ -170,6 +194,9 @@ fn emit(nodes: &[ResolvedNode]) -> Result<cooked::AlignedBytes, Error> {
         cameras: &cameras,
         lights: &lights,
         environments: &environments,
+        colliders: &colliders,
+        rigid_bodies: &rigid_bodies,
+        characters: &characters,
         strings: &strings.entries,
         string_bytes: &strings.bytes,
     })?;

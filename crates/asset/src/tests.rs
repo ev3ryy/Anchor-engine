@@ -38,6 +38,9 @@ fn plain(id: u32, parent: Option<u32>, name: &str, translation: [f32; 3]) -> Nod
         camera: None,
         light: None,
         environment: None,
+        collider: None,
+        rigid_body: None,
+        character: None,
         prefab: None,
     }
 }
@@ -329,6 +332,9 @@ fn prefab_override_replaces_nested_translation() {
                 camera: None,
                 light: None,
                 environment: None,
+                collider: None,
+                rigid_body: None,
+                character: None,
                 prefab: Some(PrefabInstance {
                     source: "crate.prefab".to_string(),
                     overrides: vec![Override {
@@ -339,6 +345,9 @@ fn prefab_override_replaces_nested_translation() {
                         camera: None,
                         light: None,
                         environment: None,
+                        collider: None,
+                        rigid_body: None,
+                        character: None,
                     }],
                 }),
             },
@@ -668,6 +677,18 @@ fn assert_same(left: &Scene, right: &Scene) {
             left.get::<Environment>(a).unwrap().copied(),
             right.get::<Environment>(b).unwrap().copied()
         );
+        assert_eq!(
+            left.get::<scene::Collider>(a).unwrap().copied(),
+            right.get::<scene::Collider>(b).unwrap().copied()
+        );
+        assert_eq!(
+            left.get::<scene::RigidBody>(a).unwrap().copied(),
+            right.get::<scene::RigidBody>(b).unwrap().copied()
+        );
+        assert_eq!(
+            left.get::<scene::Character>(a).unwrap().copied(),
+            right.get::<scene::Character>(b).unwrap().copied()
+        );
         let left_children: Vec<_> = left.children(a).unwrap().collect();
         let right_children: Vec<_> = right.children(b).unwrap().collect();
         assert_eq!(left_children.len(), right_children.len());
@@ -681,4 +702,151 @@ fn assert_same(left: &Scene, right: &Scene) {
     for (left_root, right_root) in left_roots.into_iter().zip(right_roots) {
         walk(left, right, left_root, right_root);
     }
+}
+
+#[test]
+fn physics_components_roundtrip_through_document() {
+    use scene::{Collider, ColliderShape, CollisionLayer, MotionType, RigidBody};
+
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene
+        .insert(
+            entity,
+            Collider {
+                shape: ColliderShape::Capsule {
+                    half_height: 0.7,
+                    radius: 0.4,
+                },
+                offset: scene::Vec3::new(0.0, 0.9, 0.0),
+                rotation: scene::Quat::from_rotation_y(0.5),
+                sensor: true,
+                layer: CollisionLayer::Character,
+            },
+        )
+        .unwrap();
+    scene
+        .insert(
+            entity,
+            RigidBody {
+                motion: MotionType::Kinematic,
+                mass: Some(12.5),
+                friction: 0.6,
+                restitution: 0.3,
+                continuous: true,
+                ..RigidBody::default()
+            },
+        )
+        .unwrap();
+    scene
+        .insert(entity, scene::Character::default())
+        .unwrap();
+    scene.update();
+
+    let assets = Assets::default();
+    let document = scene_to_document(&scene, SCENE_GUID, &assets).unwrap();
+    let text = format_document(&document).unwrap();
+    let parsed = parse_document(&text).unwrap();
+    let restored = document_to_scene(&parsed, &assets).unwrap();
+    assert_same(&scene, &restored);
+
+    let node = &parsed.nodes[0];
+    assert!(node.collider.is_some());
+    assert!(node.rigid_body.is_some());
+    assert!(node.character.is_some());
+}
+
+#[test]
+fn physics_components_survive_cooking() {
+    use scene::{Collider, ColliderShape, CollisionLayer, MotionType, RigidBody};
+
+    let mut scene = Scene::new();
+    let floor = scene.spawn();
+    scene
+        .insert(
+            floor,
+            Collider {
+                shape: ColliderShape::Plane {
+                    normal: scene::Vec3::Y,
+                    constant: 0.0,
+                },
+                layer: CollisionLayer::World,
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+    let crate_entity = scene.spawn_child(floor).unwrap();
+    scene
+        .insert(
+            crate_entity,
+            Collider {
+                shape: ColliderShape::Box {
+                    half_extent: scene::Vec3::splat(0.5),
+                },
+                offset: scene::Vec3::new(0.0, 0.5, 0.0),
+                rotation: scene::Quat::from_rotation_z(0.25),
+                sensor: false,
+                layer: CollisionLayer::Prop,
+            },
+        )
+        .unwrap();
+    scene
+        .insert(
+            crate_entity,
+            RigidBody {
+                motion: MotionType::Dynamic,
+                mass: Some(4.0),
+                restitution: 0.25,
+                continuous: true,
+                ..RigidBody::default()
+            },
+        )
+        .unwrap();
+    let player = scene.spawn_child(floor).unwrap();
+    scene
+        .insert(
+            player,
+            scene::Character {
+                height: 1.7,
+                radius: 0.35,
+                eye_height: 1.5,
+                walk_speed: 4.5,
+                sprint_speed: 7.0,
+                jump_speed: 5.0,
+                gravity: 12.0,
+            },
+        )
+        .unwrap();
+    scene.update();
+
+    let assets = Assets::default();
+    let document = scene_to_document(&scene, SCENE_GUID, &assets).unwrap();
+    let first = cook::cook(&document, &assets, Some("physics.scene")).unwrap();
+    let second = cook::cook(&document, &assets, Some("physics.scene")).unwrap();
+    assert_eq!(first.as_slice(), second.as_slice());
+    let cooked = CookedScene::validate(first.as_slice()).unwrap();
+    assert_eq!(cooked.colliders().len(), 2);
+    assert_eq!(cooked.rigid_bodies().len(), 1);
+    assert_eq!(cooked.characters().len(), 1);
+    assert_same(&scene, &cooked.instantiate());
+}
+
+#[test]
+fn document_without_physics_keys_still_loads() {
+    let text = r#"(
+        guid: "c0ffee00-0000-4000-8000-000000000002",
+        nodes: [
+            (
+                id: 1,
+                transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+            ),
+        ],
+    )"#;
+    let document = parse_document(text).unwrap();
+    assert!(document.nodes[0].collider.is_none());
+    assert!(document.nodes[0].rigid_body.is_none());
+    assert!(document.nodes[0].character.is_none());
+    let scene = document_to_scene(&document, &Assets::default()).unwrap();
+    let entity = scene.roots().next().unwrap();
+    assert!(scene.get::<scene::Collider>(entity).unwrap().is_none());
 }

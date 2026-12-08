@@ -142,6 +142,9 @@ impl<'a> Importer<'a> {
             camera: None,
             light: None,
             environment: None,
+            collider: None,
+            rigid_body: None,
+            character: None,
             prefab: None,
         });
         if kept.len() > 1 {
@@ -161,6 +164,9 @@ impl<'a> Importer<'a> {
                     camera: None,
                     light: None,
                     environment: None,
+                    collider: None,
+                    rigid_body: None,
+                    character: None,
                     prefab: None,
                 });
             }

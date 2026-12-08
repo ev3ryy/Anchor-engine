@@ -756,8 +756,13 @@ fn collider_and_body_survive_snapshot_and_clear_on_despawn() {
     let entity = scene.spawn();
     let collider = super::Collider::from_primitive(Primitive::Sphere);
     let body = super::RigidBody::new(super::MotionType::Kinematic);
+    let character = super::Character {
+        jump_speed: 6.0,
+        ..super::Character::default()
+    };
     scene.insert(entity, collider).unwrap();
     scene.insert(entity, body).unwrap();
+    scene.insert(entity, character).unwrap();
     scene.update();
 
     let snapshot = scene.snapshot();
@@ -765,10 +770,15 @@ fn collider_and_body_survive_snapshot_and_clear_on_despawn() {
     restored.restore(snapshot);
     assert_eq!(restored.get::<super::Collider>(entity).unwrap(), Some(&collider));
     assert_eq!(restored.get::<super::RigidBody>(entity).unwrap(), Some(&body));
+    assert_eq!(
+        restored.get::<super::Character>(entity).unwrap(),
+        Some(&character)
+    );
 
     scene.despawn(entity).unwrap();
     assert!(scene.iter::<super::Collider>().next().is_none());
     assert!(scene.iter::<super::RigidBody>().next().is_none());
+    assert!(scene.iter::<super::Character>().next().is_none());
     let reused = scene.spawn();
     assert_eq!(scene.components(reused).unwrap(), ComponentMask::EMPTY);
 }

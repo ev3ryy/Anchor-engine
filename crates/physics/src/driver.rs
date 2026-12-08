@@ -50,6 +50,10 @@ impl Driver {
         self.max_steps
     }
 
+    pub(crate) fn set_max_steps(&mut self, max_steps: u32) {
+        self.max_steps = max_steps.max(1);
+    }
+
     /// Drops leftover time after a frame that hit the step cap.
     pub(crate) fn drop_backlog(&mut self) {
         self.accumulator = 0.0;

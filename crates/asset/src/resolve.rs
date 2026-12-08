@@ -1,8 +1,14 @@
 use std::collections::HashMap;
 
-use scene::{AssetId, Camera, Environment, Light, Model, Quat, Transform, Vec3};
+use scene::{
+    AssetId, Camera, Character, Collider, ColliderShape, CollisionLayer, Environment, Light, Model,
+    MotionType, Quat, RigidBody, Transform, Vec3,
+};
 
-use crate::document::{Document, Node, Override, TransformValue};
+use crate::document::{
+    CharacterValue, ColliderShapeValue, ColliderValue, CollisionLayerValue, Document, MotionTypeValue,
+    Node, Override, RigidBodyValue, TransformValue,
+};
 use crate::{Assets, Error};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +26,9 @@ pub struct ResolvedNode {
     pub camera: Option<Camera>,
     pub light: Option<Light>,
     pub environment: Option<Environment>,
+    pub collider: Option<Collider>,
+    pub rigid_body: Option<RigidBody>,
+    pub character: Option<Character>,
 }
 
 pub fn resolve(
@@ -69,6 +78,12 @@ pub fn resolve(
                     intensity: light.intensity,
                 },
             }),
+            collider: match &node.collider {
+                None => None,
+                Some(collider) => Some(to_collider(node.id, collider)?),
+            },
+            rigid_body: node.rigid_body.as_ref().map(to_rigid_body),
+            character: node.character.as_ref().map(to_character),
             environment: match node.environment {
                 None => None,
                 Some(environment) => Some(Environment {
@@ -97,6 +112,9 @@ struct Expanded {
     camera: Option<crate::document::CameraValue>,
     light: Option<crate::document::LightValue>,
     environment: Option<crate::document::EnvironmentValue>,
+    collider: Option<crate::document::ColliderValue>,
+    rigid_body: Option<crate::document::RigidBodyValue>,
+    character: Option<crate::document::CharacterValue>,
 }
 
 fn mesh_model(assets: &Assets, mesh: &crate::document::MeshValue) -> Result<Model, Error> {
@@ -162,6 +180,15 @@ fn place(
         if node.environment.is_some() {
             root.environment.clone_from(&node.environment);
         }
+        if node.collider.is_some() {
+            root.collider.clone_from(&node.collider);
+        }
+        if node.rigid_body.is_some() {
+            root.rigid_body.clone_from(&node.rigid_body);
+        }
+        if node.character.is_some() {
+            root.character.clone_from(&node.character);
+        }
         for replacement in &prefab.overrides {
             apply_override(&mut inner, replacement)?;
         }
@@ -186,6 +213,9 @@ fn place(
         camera: node.camera.clone(),
         light: node.light.clone(),
         environment: node.environment.clone(),
+        collider: node.collider,
+        rigid_body: node.rigid_body,
+        character: node.character,
     });
     for child in nodes
         .iter()
@@ -221,7 +251,93 @@ fn apply_override(nodes: &mut [Node], replacement: &Override) -> Result<(), Erro
     if let Some(environment) = &replacement.environment {
         node.environment = Some(environment.clone());
     }
+    if let Some(collider) = &replacement.collider {
+        node.collider = Some(*collider);
+    }
+    if let Some(rigid_body) = &replacement.rigid_body {
+        node.rigid_body = Some(*rigid_body);
+    }
+    if let Some(character) = &replacement.character {
+        node.character = Some(*character);
+    }
     Ok(())
+}
+
+fn to_collider(id: u32, value: &ColliderValue) -> Result<Collider, Error> {
+    let rotation = Quat::from_xyzw(
+        value.rotation[0],
+        value.rotation[1],
+        value.rotation[2],
+        value.rotation[3],
+    );
+    if !rotation.is_normalized() {
+        return Err(Error::Rotation(id));
+    }
+    let shape = match value.shape {
+        ColliderShapeValue::Box { half_extent } => ColliderShape::Box {
+            half_extent: Vec3::from_array(half_extent),
+        },
+        ColliderShapeValue::Sphere { radius } => ColliderShape::Sphere { radius },
+        ColliderShapeValue::Capsule {
+            half_height,
+            radius,
+        } => ColliderShape::Capsule {
+            half_height,
+            radius,
+        },
+        ColliderShapeValue::Cylinder {
+            half_height,
+            radius,
+        } => ColliderShape::Cylinder {
+            half_height,
+            radius,
+        },
+        ColliderShapeValue::Plane { normal, constant } => ColliderShape::Plane {
+            normal: Vec3::from_array(normal),
+            constant,
+        },
+    };
+    Ok(Collider {
+        shape,
+        offset: Vec3::from_array(value.offset),
+        rotation,
+        sensor: value.sensor,
+        layer: match value.layer {
+            CollisionLayerValue::World => CollisionLayer::World,
+            CollisionLayerValue::Prop => CollisionLayer::Prop,
+            CollisionLayerValue::Character => CollisionLayer::Character,
+        },
+    })
+}
+
+fn to_rigid_body(value: &RigidBodyValue) -> RigidBody {
+    RigidBody {
+        motion: match value.motion {
+            MotionTypeValue::Static => MotionType::Static,
+            MotionTypeValue::Kinematic => MotionType::Kinematic,
+            MotionTypeValue::Dynamic => MotionType::Dynamic,
+        },
+        mass: value.mass,
+        friction: value.friction,
+        restitution: value.restitution,
+        linear_damping: value.linear_damping,
+        angular_damping: value.angular_damping,
+        gravity_factor: value.gravity_factor,
+        allow_sleeping: value.allow_sleeping,
+        continuous: value.continuous,
+    }
+}
+
+fn to_character(value: &CharacterValue) -> Character {
+    Character {
+        height: value.height,
+        radius: value.radius,
+        eye_height: value.eye_height,
+        walk_speed: value.walk_speed,
+        sprint_speed: value.sprint_speed,
+        jump_speed: value.jump_speed,
+        gravity: value.gravity,
+    }
 }
 
 fn check_links(nodes: &[Node]) -> Result<(), Error> {

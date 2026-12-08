@@ -11,6 +11,7 @@ pub const COLOR_SCENE: u32 = 0x66BB6A;
 pub const COLOR_RENDER: u32 = 0xFFA726;
 pub const COLOR_EDITOR: u32 = 0xAB47BC;
 pub const COLOR_ASSET: u32 = 0xFFEE58;
+pub const COLOR_PHYSICS: u32 = 0x26C6DA;
 
 #[cfg(feature = "tracy")]
 mod enabled {
@@ -39,6 +40,7 @@ mod enabled {
         client.plot_config(tracy_client::plot_name!("scene.entities"), number.clone());
         client.plot_config(tracy_client::plot_name!("scene.draws"), number.clone());
         client.plot_config(tracy_client::plot_name!("scene.lights"), number.clone());
+        client.plot_config(tracy_client::plot_name!("physics.bodies"), number.clone());
         client.plot_config(tracy_client::plot_name!("render.batches"), number.clone());
         client.plot_config(
             tracy_client::plot_name!("textures.resident"),
@@ -159,6 +161,10 @@ mod enabled {
         plot(tracy_client::plot_name!("scene.lights"), value);
     }
 
+    pub fn plot_physics_bodies(value: f64) {
+        plot(tracy_client::plot_name!("physics.bodies"), value);
+    }
+
     pub fn plot_batches(value: f64) {
         plot(tracy_client::plot_name!("render.batches"), value);
     }
@@ -243,6 +249,8 @@ mod enabled {
     pub fn plot_draws(_value: f64) {}
 
     pub fn plot_lights(_value: f64) {}
+
+    pub fn plot_physics_bodies(_value: f64) {}
 
     pub fn plot_batches(_value: f64) {}
 

@@ -34,6 +34,7 @@ pub struct App {
     skyboxes: HashMap<scene::AssetId, PathBuf>,
     skybox_gpu: Option<(scene::AssetId, render::TextureId)>,
     extract: scene::Extract,
+    physics: Option<physics::Physics>,
     last_frame: Option<std::time::Instant>,
     looking: bool,
     scene_path: Option<PathBuf>,
@@ -470,6 +471,9 @@ impl App {
                 self.scene = loaded.scene;
                 self.scene_guid = loaded.guid;
                 self.scene_path = Some(path.clone());
+                if let Some(physics) = self.physics.as_mut() {
+                    physics.clear();
+                }
                 if let Some(editor) = self.editor.as_mut() {
                     editor.clear_selection();
                     editor.clear_history();
@@ -747,6 +751,15 @@ impl ApplicationHandler for App {
                     let _span = profile::span!("scene", profile::COLOR_FRAME);
                     self.scene.update();
                 }
+                // temp hack: physics stepped from the redraw loop until the sim layer exists
+                if let Some(physics) = self.physics.as_mut() {
+                    let _span = profile::span!("physics", profile::COLOR_PHYSICS);
+                    physics.sync(&self.scene);
+                    if physics.advance(dt) > 0 {
+                        physics.write_back(&mut self.scene);
+                        self.scene.update();
+                    }
+                }
                 {
                     let _span = profile::span!("materials", profile::COLOR_FRAME);
                     self.sync_materials();
@@ -783,6 +796,11 @@ impl ApplicationHandler for App {
                 profile::plot_entities(self.scene.len() as f64);
                 profile::plot_draws(self.extract.draws.len() as f64);
                 profile::plot_lights(self.extract.lights.len() as f64);
+                profile::plot_physics_bodies(
+                    self.physics
+                        .as_ref()
+                        .map_or(0, |physics| physics.body_count()) as f64,
+                );
                 let skybox_texture = self.skybox_texture_index();
                 let target = self
                     .editor
@@ -868,7 +886,15 @@ impl ApplicationHandler for App {
                     .render
                     .as_ref()
                     .is_some_and(|render| render.streaming());
-                if repaint || self.input.any_down() || self.looking || streaming {
+                if repaint
+                    || self.input.any_down()
+                    || self.looking
+                    || streaming
+                    || self
+                        .physics
+                        .as_ref()
+                        .is_some_and(|physics| physics.is_active())
+                {
                     let size = self
                         .window
                         .as_ref()
@@ -982,6 +1008,13 @@ pub fn run() -> Result<(), window::winit::error::EventLoopError> {
     let pending_workspace = std::env::args_os().nth(1).map(PathBuf::from);
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Wait);
+    let physics = match physics::Physics::new(&physics::PhysicsSettings::default()) {
+        Ok(physics) => Some(physics),
+        Err(err) => {
+            eprintln!("failed to initialize physics: {err}");
+            None
+        }
+    };
     event_loop.run_app(&mut App {
         editor: None,
         render: None,
@@ -1003,6 +1036,7 @@ pub fn run() -> Result<(), window::winit::error::EventLoopError> {
         skyboxes: HashMap::new(),
         skybox_gpu: None,
         extract: scene::Extract::default(),
+        physics,
         last_frame: None,
         looking: false,
         scene_path: None,
@@ -1205,8 +1239,71 @@ fn demo_scene() -> scene::Scene {
     scene
         .set_local_position(child, scene::Vec3::X)
         .expect("child");
+    spawn_physics_demo(&mut scene);
     scene.update();
     scene
+}
+
+fn spawn_physics_demo(scene: &mut scene::Scene) {
+    let floor = scene.spawn();
+    scene
+        .insert(floor, scene::Name::new("Floor"))
+        .expect("floor");
+    scene
+        .insert(
+            floor,
+            scene::MeshRenderer {
+                model: scene::Model::Primitive(scene::Primitive::Cube),
+                material: DEFAULT,
+            },
+        )
+        .expect("floor");
+    scene
+        .insert(
+            floor,
+            scene::Collider {
+                shape: scene::ColliderShape::Box {
+                    half_extent: scene::Vec3::new(10.0, 0.5, 10.0),
+                },
+                layer: scene::CollisionLayer::World,
+                ..scene::Collider::default()
+            },
+        )
+        .expect("floor");
+    scene
+        .insert(floor, scene::RigidBody::new(scene::MotionType::Static))
+        .expect("floor");
+    scene
+        .set_local_position(floor, scene::Vec3::new(0.0, -0.5, 0.0))
+        .expect("floor");
+    scene
+        .set_local_scale(floor, scene::Vec3::new(20.0, 1.0, 20.0))
+        .expect("floor");
+
+    for (index, height) in [3.0_f32, 5.0, 7.0].into_iter().enumerate() {
+        let cube = scene.spawn();
+        scene
+            .insert(cube, scene::Name::new(format!("Cube {index}")))
+            .expect("cube");
+        scene
+            .insert(
+                cube,
+                scene::MeshRenderer {
+                    model: scene::Model::Primitive(scene::Primitive::Cube),
+                    material: DEFAULT,
+                },
+            )
+            .expect("cube");
+        scene
+            .insert(cube, scene::Collider::from_primitive(scene::Primitive::Cube))
+            .expect("cube");
+        scene
+            .insert(cube, scene::RigidBody::default())
+            .expect("cube");
+        scene
+            .set_local_position(cube, scene::Vec3::new(index as f32 * 1.5 - 1.5, height, 0.0))
+            .expect("cube");
+    }
 }
 
 fn attach_child_mesh(scene: &mut scene::Scene, material: scene::AssetId) {

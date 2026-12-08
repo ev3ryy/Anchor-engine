@@ -534,6 +534,20 @@ fn copy_components(world: &mut scene::Scene, from: scene::Entity, to: scene::Ent
                 };
                 let _ = world.insert(to, environment);
             }
+            scene::ComponentId::Collider => {
+                let Some(collider) = world.get::<scene::Collider>(from).ok().flatten().copied()
+                else {
+                    continue;
+                };
+                let _ = world.insert(to, collider);
+            }
+            scene::ComponentId::RigidBody => {
+                let Some(body) = world.get::<scene::RigidBody>(from).ok().flatten().copied()
+                else {
+                    continue;
+                };
+                let _ = world.insert(to, body);
+            }
         }
     }
 }
@@ -600,6 +614,8 @@ fn inspector(
         scene::ComponentId::Camera,
         scene::ComponentId::Light,
         scene::ComponentId::Environment,
+        scene::ComponentId::Collider,
+        scene::ComponentId::RigidBody,
     ]
     .into_iter()
     .filter(|id| !mask.contains(*id))
@@ -731,6 +747,48 @@ fn edit_component(
         scene::ComponentId::Environment => edit_environment(
             ui, history, world, selection, materials, entity, actions, window,
         ),
+        scene::ComponentId::Collider => edit_collider(ui, world, entity),
+        scene::ComponentId::RigidBody => edit_rigid_body(ui, world, entity),
+    }
+}
+
+fn edit_collider(ui: &mut egui::Ui, world: &scene::Scene, entity: scene::Entity) {
+    let Some(collider) = world.get::<scene::Collider>(entity).ok().flatten() else {
+        return;
+    };
+    let label = match collider.shape {
+        scene::ColliderShape::Box { half_extent } => {
+            format!("Box {:.2} x {:.2} x {:.2}", half_extent.x, half_extent.y, half_extent.z)
+        }
+        scene::ColliderShape::Sphere { radius } => format!("Sphere r {radius:.2}"),
+        scene::ColliderShape::Capsule {
+            half_height,
+            radius,
+        } => format!("Capsule h {half_height:.2} r {radius:.2}"),
+        scene::ColliderShape::Cylinder {
+            half_height,
+            radius,
+        } => format!("Cylinder h {half_height:.2} r {radius:.2}"),
+        scene::ColliderShape::Plane { normal, constant } => {
+            format!("Plane {normal:?} d {constant:.2}")
+        }
+    };
+    ui.label(label);
+    ui.label(format!("Layer: {:?}", collider.layer));
+    if collider.sensor {
+        ui.label("Sensor");
+    }
+}
+
+fn edit_rigid_body(ui: &mut egui::Ui, world: &scene::Scene, entity: scene::Entity) {
+    let Some(body) = world.get::<scene::RigidBody>(entity).ok().flatten() else {
+        return;
+    };
+    ui.label(format!("Motion: {:?}", body.motion));
+    ui.label(format!("Friction: {:.2}", body.friction));
+    ui.label(format!("Restitution: {:.2}", body.restitution));
+    if let Some(mass) = body.mass {
+        ui.label(format!("Mass: {mass:.2} kg"));
     }
 }
 
@@ -1525,6 +1583,12 @@ fn add_component(
                 },
             );
         }
+        scene::ComponentId::Collider => {
+            let _ = world.insert(entity, scene::Collider::default());
+        }
+        scene::ComponentId::RigidBody => {
+            let _ = world.insert(entity, scene::RigidBody::default());
+        }
     }
 }
 
@@ -1545,6 +1609,12 @@ fn remove_component(world: &mut scene::Scene, entity: scene::Entity, id: scene::
         scene::ComponentId::Environment => {
             let _ = world.remove::<scene::Environment>(entity);
         }
+        scene::ComponentId::Collider => {
+            let _ = world.remove::<scene::Collider>(entity);
+        }
+        scene::ComponentId::RigidBody => {
+            let _ = world.remove::<scene::RigidBody>(entity);
+        }
     }
 }
 
@@ -1555,6 +1625,8 @@ fn component_label(id: scene::ComponentId) -> &'static str {
         scene::ComponentId::Camera => "Camera",
         scene::ComponentId::Light => "Light",
         scene::ComponentId::Environment => "Environment",
+        scene::ComponentId::Collider => "Collider",
+        scene::ComponentId::RigidBody => "Rigid Body",
     }
 }
 

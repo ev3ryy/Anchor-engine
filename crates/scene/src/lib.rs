@@ -9,9 +9,9 @@ mod transform;
 
 pub(crate) use column::Column;
 pub use components::{
-    AssetId, Camera, Component, ComponentId, ComponentMask, ComponentMaskIter, Draw, Environment,
-    Extract, ExtractedCamera, ExtractedEnvironment, ExtractedLight, Light, MaterialRef,
-    MeshRenderer, Model, Name, Primitive,
+    AssetId, Camera, Collider, ColliderShape, CollisionLayer, Component, ComponentId, ComponentMask,
+    ComponentMaskIter, Draw, Environment, Extract, ExtractedCamera, ExtractedEnvironment,
+    ExtractedLight, Light, MaterialRef, MeshRenderer, Model, MotionType, Name, Primitive, RigidBody,
 };
 pub use entity::{Entity, Error};
 pub use glam::{Mat4, Quat, Vec3};
@@ -43,6 +43,8 @@ pub struct Scene {
     cameras: Column<Camera>,
     lights: Column<Light>,
     environments: Column<Environment>,
+    colliders: Column<Collider>,
+    bodies: Column<RigidBody>,
     structure_dirty: bool,
     transforms_dirty: bool,
 }
@@ -65,6 +67,8 @@ impl Scene {
             cameras: Column::new(),
             lights: Column::new(),
             environments: Column::new(),
+            colliders: Column::new(),
+            bodies: Column::new(),
             structure_dirty: false,
             transforms_dirty: false,
         }
@@ -174,6 +178,83 @@ impl Scene {
         debug_assert!(!self.transforms_dirty);
         let dense = self.dense(entity)?;
         Ok(self.world[dense])
+    }
+
+    /// Dense slot of a live entity, or `None` when stale. Dense order is topological.
+    pub fn dense_of(&self, entity: Entity) -> Option<u32> {
+        self.dense(entity).ok().map(|dense| dense as u32)
+    }
+
+    /// Cached world matrix by dense slot. Requires valid world matrices.
+    pub fn world_dense(&self, dense: u32) -> Mat4 {
+        self.world[dense as usize]
+    }
+
+    /// [`Self::set_world_pose`] addressed by dense slot, for a single topological pass.
+    pub fn set_world_pose_dense(
+        &mut self,
+        dense: u32,
+        translation: Vec3,
+        rotation: Quat,
+    ) -> Result<(), Error> {
+        let dense = dense as usize;
+        if dense >= self.local.len() {
+            return Err(Error::StaleEntity);
+        }
+        if !translation.is_finite() || !rotation.is_finite() {
+            return Err(Error::NonFinite);
+        }
+        let length_squared = rotation.length_squared();
+        if !(length_squared > 1.0e-8) || !length_squared.is_finite() {
+            return Err(Error::NonFinite);
+        }
+        let rotation = rotation.normalize();
+        let parent = self.parent_dense[dense];
+        let local = if parent == NONE {
+            Mat4::from_rotation_translation(rotation, translation)
+        } else {
+            let parent = parent as usize;
+            if self.world[parent].determinant().abs() < 1.0e-8 {
+                return Err(Error::Singular);
+            }
+            let inverse = self.world[parent].inverse();
+            if !inverse.is_finite() {
+                return Err(Error::Singular);
+            }
+            inverse * Mat4::from_rotation_translation(rotation, translation)
+        };
+        let (_, rotation, translation) = local.to_scale_rotation_translation();
+        if !rotation.is_finite() || !translation.is_finite() {
+            return Err(Error::NonFinite);
+        }
+        let transform = Transform {
+            translation,
+            rotation,
+            scale: self.local[dense].scale,
+        };
+        self.local[dense] = transform;
+        self.world[dense] = if parent == NONE {
+            local_matrix(&transform)
+        } else {
+            self.world[parent as usize] * local_matrix(&transform)
+        };
+        self.transforms_dirty = true;
+        Ok(())
+    }
+
+    /// Writes a world-space pose, keeping the entity's local scale.
+    ///
+    /// World matrices must be valid on entry (call after [`Self::update`]). The entity's cached
+    /// world matrix is refreshed immediately, so writing a parent before its children in dense
+    /// order gives children the new parent pose.
+    pub fn set_world_pose(
+        &mut self,
+        entity: Entity,
+        translation: Vec3,
+        rotation: Quat,
+    ) -> Result<(), Error> {
+        let dense = self.dense(entity)? as u32;
+        self.set_world_pose_dense(dense, translation, rotation)
     }
 
     pub fn extract_into(
@@ -307,6 +388,8 @@ impl Scene {
             cameras: self.cameras.clone(),
             lights: self.lights.clone(),
             environments: self.environments.clone(),
+            colliders: self.colliders.clone(),
+            bodies: self.bodies.clone(),
             structure_dirty: true,
             transforms_dirty: true,
         }
@@ -464,6 +547,12 @@ impl Scene {
                 }
                 ComponentId::Environment => {
                     self.environments.remove(entity);
+                }
+                ComponentId::Collider => {
+                    self.colliders.remove(entity);
+                }
+                ComponentId::RigidBody => {
+                    self.bodies.remove(entity);
                 }
             }
         }

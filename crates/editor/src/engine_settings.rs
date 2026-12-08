@@ -12,6 +12,9 @@ pub const VERSION: u32 = 1;
 pub struct EngineSettings {
     version: u32,
     pub render: RenderSettings,
+    /// Defaulted so settings files written before physics existed still load.
+    #[serde(default)]
+    pub physics: physics::PhysicsSettings,
 }
 
 #[derive(Debug)]
@@ -36,6 +39,7 @@ impl EngineSettings {
         Self {
             version: VERSION,
             render: RenderSettings::default(),
+            physics: physics::PhysicsSettings::default(),
         }
     }
 }
@@ -94,6 +98,10 @@ pub(crate) fn show_window(
                 ui.heading("Render");
                 ui.separator();
                 render_section(ui, &mut settings.render, msaa_supported);
+                ui.add_space(12.0);
+                ui.heading("Physics");
+                ui.separator();
+                physics_section(ui, &mut settings.physics);
             });
         });
 }
@@ -214,8 +222,34 @@ fn render_section(
     });
 }
 
-fn msaa_choices(supported: vk::SampleCountFlags, current: MsaaSamples) -> Vec<MsaaSamples> {
-    let mut choices = Vec::new();
+fn physics_section(ui: &mut egui::Ui, settings: &mut physics::PhysicsSettings) {
+    ui.checkbox(&mut settings.enabled, "Enabled");
+    ui.add_enabled_ui(settings.enabled, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Gravity");
+            for (axis, value) in ["X", "Y", "Z"].into_iter().zip(settings.gravity.iter_mut()) {
+                ui.add(
+                    egui::DragValue::new(value)
+                        .speed(0.01)
+                        .range(-100.0..=100.0)
+                        .prefix(format!("{axis} ")),
+                );
+            }
+        });
+        ui.add(
+            egui::DragValue::new(&mut settings.max_steps_per_frame)
+                .range(1..=16)
+                .prefix("Max steps per frame: "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut settings.worker_threads)
+                .range(1..=64)
+                .prefix("Worker threads: "),
+        );
+    });
+}
+
+fn msaa_choices(supported: vk::SampleCountFlags, current: MsaaSamples) -> Vec<MsaaSamples> {    let mut choices = Vec::new();
     for mode in MsaaSamples::all() {
         if mode == MsaaSamples::Off || supported.contains(mode.as_vk()) || mode == current {
             choices.push(mode);

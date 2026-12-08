@@ -1,6 +1,6 @@
 use std::fmt;
 
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Quat, Vec3};
 
 use crate::{Entity, Error, Scene};
 
@@ -155,6 +155,153 @@ pub enum Light {
     },
 }
 
+/// Shape of a collider in the entity's local space. Lengths are metres.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ColliderShape {
+    Box {
+        half_extent: Vec3,
+    },
+    Sphere {
+        radius: f32,
+    },
+    /// `half_height` is half the cylindrical section, excluding the caps.
+    Capsule {
+        half_height: f32,
+        radius: f32,
+    },
+    Cylinder {
+        half_height: f32,
+        radius: f32,
+    },
+    /// Solid half-space: `normal · p + constant < 0`. Static bodies only.
+    Plane {
+        normal: Vec3,
+        constant: f32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Collider {
+    pub shape: ColliderShape,
+    /// Shape origin in the entity's local space.
+    pub offset: Vec3,
+    pub rotation: Quat,
+    pub sensor: bool,
+    pub layer: CollisionLayer,
+}
+
+impl Collider {
+    /// Matches the unit-sized meshes built by `render::primitive::build`.
+    pub fn from_primitive(primitive: Primitive) -> Self {
+        let shape = match primitive {
+            Primitive::Cube => ColliderShape::Box {
+                half_extent: Vec3::splat(0.5),
+            },
+            Primitive::Sphere => ColliderShape::Sphere { radius: 0.5 },
+            Primitive::Capsule => ColliderShape::Capsule {
+                half_height: 0.5,
+                radius: 0.5,
+            },
+            Primitive::Cylinder => ColliderShape::Cylinder {
+                half_height: 0.5,
+                radius: 0.5,
+            },
+            Primitive::Plane => ColliderShape::Plane {
+                normal: Vec3::Y,
+                constant: 0.0,
+            },
+            Primitive::Cone | Primitive::Wedge => ColliderShape::Box {
+                half_extent: Vec3::splat(0.5),
+            },
+        };
+        Self {
+            shape,
+            layer: match primitive {
+                Primitive::Plane => CollisionLayer::World,
+                _ => CollisionLayer::Prop,
+            },
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for Collider {
+    fn default() -> Self {
+        Self {
+            shape: ColliderShape::Box {
+                half_extent: Vec3::splat(0.5),
+            },
+            offset: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            sensor: false,
+            layer: CollisionLayer::Prop,
+        }
+    }
+}
+
+/// Which bodies a collider may collide with. Static level geometry uses [`Self::World`], which
+/// does not collide with itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CollisionLayer {
+    /// Static level geometry.
+    World,
+    /// Dynamic and kinematic props.
+    Prop,
+    /// Player and NPC bodies.
+    Character,
+}
+
+impl CollisionLayer {
+    pub const ALL: [Self; 3] = [Self::World, Self::Prop, Self::Character];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MotionType {
+    Static,
+    Kinematic,
+    Dynamic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RigidBody {
+    pub motion: MotionType,
+    /// `None` lets the physics backend derive mass from the collider volume.
+    pub mass: Option<f32>,
+    pub friction: f32,
+    pub restitution: f32,
+    pub linear_damping: f32,
+    pub angular_damping: f32,
+    pub gravity_factor: f32,
+    pub allow_sleeping: bool,
+    /// Continuous collision detection. Costs more; use it for fast small bodies.
+    pub continuous: bool,
+}
+
+impl Default for RigidBody {
+    fn default() -> Self {
+        Self {
+            motion: MotionType::Dynamic,
+            mass: None,
+            friction: 0.2,
+            restitution: 0.0,
+            linear_damping: 0.05,
+            angular_damping: 0.05,
+            gravity_factor: 1.0,
+            allow_sleeping: true,
+            continuous: false,
+        }
+    }
+}
+
+impl RigidBody {
+    pub fn new(motion: MotionType) -> Self {
+        Self {
+            motion,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Name {
     value: String,
@@ -210,14 +357,18 @@ pub enum ComponentId {
     Camera = 1 << 2,
     Light = 1 << 3,
     Environment = 1 << 4,
+    Collider = 1 << 5,
+    RigidBody = 1 << 6,
 }
 
-const COMPONENT_IDS: [ComponentId; 5] = [
+const COMPONENT_IDS: [ComponentId; 7] = [
     ComponentId::Name,
     ComponentId::Mesh,
     ComponentId::Camera,
     ComponentId::Light,
     ComponentId::Environment,
+    ComponentId::Collider,
+    ComponentId::RigidBody,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -476,6 +627,84 @@ impl sealed::Ops for Environment {
 impl Component for Environment {
     const ID: ComponentId = ComponentId::Environment;
     const MASK: ComponentMask = ComponentMask(ComponentId::Environment as u32);
+}
+
+impl sealed::Sealed for Collider {}
+
+impl sealed::Ops for Collider {
+    fn insert(scene: &mut Scene, entity: Entity, value: Self) -> Option<Self> {
+        scene.colliders.insert(entity, value)
+    }
+
+    fn get<'a>(scene: &'a Scene, entity: Entity) -> Option<&'a Self> {
+        scene.colliders.get(entity)
+    }
+
+    fn get_mut<'a>(scene: &'a mut Scene, entity: Entity) -> Option<&'a mut Self> {
+        scene.colliders.get_mut(entity)
+    }
+
+    fn remove(scene: &mut Scene, entity: Entity) -> Option<Self> {
+        scene.colliders.remove(entity)
+    }
+
+    fn iter<'a>(scene: &'a Scene) -> impl Iterator<Item = (Entity, &'a Self)>
+    where
+        Self: 'a,
+    {
+        scene.colliders.iter()
+    }
+
+    fn iter_mut<'a>(scene: &'a mut Scene) -> impl Iterator<Item = (Entity, &'a mut Self)>
+    where
+        Self: 'a,
+    {
+        scene.colliders.iter_mut()
+    }
+}
+
+impl Component for Collider {
+    const ID: ComponentId = ComponentId::Collider;
+    const MASK: ComponentMask = ComponentMask(ComponentId::Collider as u32);
+}
+
+impl sealed::Sealed for RigidBody {}
+
+impl sealed::Ops for RigidBody {
+    fn insert(scene: &mut Scene, entity: Entity, value: Self) -> Option<Self> {
+        scene.bodies.insert(entity, value)
+    }
+
+    fn get<'a>(scene: &'a Scene, entity: Entity) -> Option<&'a Self> {
+        scene.bodies.get(entity)
+    }
+
+    fn get_mut<'a>(scene: &'a mut Scene, entity: Entity) -> Option<&'a mut Self> {
+        scene.bodies.get_mut(entity)
+    }
+
+    fn remove(scene: &mut Scene, entity: Entity) -> Option<Self> {
+        scene.bodies.remove(entity)
+    }
+
+    fn iter<'a>(scene: &'a Scene) -> impl Iterator<Item = (Entity, &'a Self)>
+    where
+        Self: 'a,
+    {
+        scene.bodies.iter()
+    }
+
+    fn iter_mut<'a>(scene: &'a mut Scene) -> impl Iterator<Item = (Entity, &'a mut Self)>
+    where
+        Self: 'a,
+    {
+        scene.bodies.iter_mut()
+    }
+}
+
+impl Component for RigidBody {
+    const ID: ComponentId = ComponentId::RigidBody;
+    const MASK: ComponentMask = ComponentMask(ComponentId::RigidBody as u32);
 }
 
 impl Scene {

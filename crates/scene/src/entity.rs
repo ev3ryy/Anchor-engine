@@ -11,7 +11,8 @@ impl Entity {
         Self { index, generation }
     }
 
-    pub(crate) fn index(self) -> u32 {
+    /// Slot index. Reused after despawn, so it is stable only while the entity is alive.
+    pub fn index(self) -> u32 {
         self.index
     }
 
@@ -24,6 +25,8 @@ impl Entity {
 pub enum Error {
     StaleEntity,
     Cycle,
+    Singular,
+    NonFinite,
 }
 
 impl std::fmt::Display for Error {
@@ -31,6 +34,8 @@ impl std::fmt::Display for Error {
         match self {
             Self::StaleEntity => write!(f, "stale entity"),
             Self::Cycle => write!(f, "parent cycle"),
+            Self::Singular => write!(f, "singular parent transform"),
+            Self::NonFinite => write!(f, "non-finite transform"),
         }
     }
 }

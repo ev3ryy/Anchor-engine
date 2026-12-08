@@ -28,7 +28,9 @@ const KNOWN_MASK: u32 = ComponentId::Name as u32
     | ComponentId::Mesh as u32
     | ComponentId::Camera as u32
     | ComponentId::Light as u32
-    | ComponentId::Environment as u32;
+    | ComponentId::Environment as u32
+    | ComponentId::Collider as u32
+    | ComponentId::RigidBody as u32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]

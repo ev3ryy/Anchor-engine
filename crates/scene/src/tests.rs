@@ -700,3 +700,137 @@ fn extract_uses_the_first_environment_or_none() {
     assert_eq!(environment.skybox_intensity, 1.5);
     assert_eq!(environment.skybox_rotation, 0.25);
 }
+
+#[test]
+fn set_world_pose_keeps_local_scale_under_a_transformed_parent() {
+    let mut scene = Scene::new();
+    let parent = scene.spawn();
+    let child = scene.spawn_child(parent).unwrap();
+    scene.set_local_position(parent, Vec3::new(3.0, 0.0, 0.0)).unwrap();
+    scene
+        .set_local_rotation(parent, Quat::from_rotation_y(std::f32::consts::FRAC_PI_2))
+        .unwrap();
+    scene.set_local_scale(parent, Vec3::splat(2.0)).unwrap();
+    scene.set_local_scale(child, Vec3::new(1.0, 3.0, 0.5)).unwrap();
+    scene.update();
+
+    let rotation = Quat::from_rotation_z(0.75);
+    scene
+        .set_world_pose(child, Vec3::new(1.0, 2.0, 3.0), rotation)
+        .unwrap();
+    scene.update();
+
+    let world = scene.world(child).unwrap();
+    let (scale, found_rotation, found_translation) = world.to_scale_rotation_translation();
+    close(found_translation, Vec3::new(1.0, 2.0, 3.0));
+    assert!((found_rotation.dot(rotation).abs() - 1.0).abs() < 1.0e-4);
+    let local = scene.local(child).unwrap();
+    assert!((local.scale - Vec3::new(1.0, 3.0, 0.5)).length() < 1.0e-4);
+    assert!((scale - Vec3::new(2.0, 6.0, 1.0)).length() < 1.0e-4);
+}
+
+#[test]
+fn set_world_pose_rejects_stale_entities_and_non_finite_values() {
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene.update();
+    assert!(matches!(
+        scene.set_world_pose(entity, Vec3::NAN, Quat::IDENTITY),
+        Err(Error::NonFinite)
+    ));
+    assert!(matches!(
+        scene.set_world_pose(entity, Vec3::ZERO, Quat::from_xyzw(0.0, 0.0, 0.0, 0.0)),
+        Err(Error::NonFinite)
+    ));
+    scene.despawn(entity).unwrap();
+    scene.update();
+    assert!(matches!(
+        scene.set_world_pose(entity, Vec3::ZERO, Quat::IDENTITY),
+        Err(Error::StaleEntity)
+    ));
+}
+
+#[test]
+fn collider_and_body_survive_snapshot_and_clear_on_despawn() {
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    let collider = super::Collider::from_primitive(Primitive::Sphere);
+    let body = super::RigidBody::new(super::MotionType::Kinematic);
+    scene.insert(entity, collider).unwrap();
+    scene.insert(entity, body).unwrap();
+    scene.update();
+
+    let snapshot = scene.snapshot();
+    let mut restored = Scene::new();
+    restored.restore(snapshot);
+    assert_eq!(restored.get::<super::Collider>(entity).unwrap(), Some(&collider));
+    assert_eq!(restored.get::<super::RigidBody>(entity).unwrap(), Some(&body));
+
+    scene.despawn(entity).unwrap();
+    assert!(scene.iter::<super::Collider>().next().is_none());
+    assert!(scene.iter::<super::RigidBody>().next().is_none());
+    let reused = scene.spawn();
+    assert_eq!(scene.components(reused).unwrap(), ComponentMask::EMPTY);
+}
+
+#[test]
+fn collider_from_primitive_matches_unit_meshes() {
+    let cube = super::Collider::from_primitive(Primitive::Cube);
+    assert_eq!(
+        cube.shape,
+        super::ColliderShape::Box {
+            half_extent: Vec3::splat(0.5)
+        }
+    );
+    let capsule = super::Collider::from_primitive(Primitive::Capsule);
+    assert_eq!(
+        capsule.shape,
+        super::ColliderShape::Capsule {
+            half_height: 0.5,
+            radius: 0.5
+        }
+    );
+    let plane = super::Collider::from_primitive(Primitive::Plane);
+    assert_eq!(
+        plane.shape,
+        super::ColliderShape::Plane {
+            normal: Vec3::Y,
+            constant: 0.0
+        }
+    );
+}
+
+#[test]
+fn dense_pose_writes_see_a_parent_written_earlier_in_the_same_pass() {
+    let mut scene = Scene::new();
+    let parent = scene.spawn();
+    let child = scene.spawn_child(parent).unwrap();
+    scene.set_local_position(child, Vec3::X).unwrap();
+    scene.update();
+
+    let parent_dense = scene.dense_of(parent).unwrap();
+    let child_dense = scene.dense_of(child).unwrap();
+    assert!(parent_dense < child_dense);
+
+    scene
+        .set_world_pose_dense(parent_dense, Vec3::new(0.0, 5.0, 0.0), Quat::IDENTITY)
+        .unwrap();
+    scene
+        .set_world_pose_dense(child_dense, Vec3::new(0.0, 6.0, 0.0), Quat::IDENTITY)
+        .unwrap();
+    scene.update();
+
+    close(translation(&scene, parent), Vec3::new(0.0, 5.0, 0.0));
+    close(translation(&scene, child), Vec3::new(0.0, 6.0, 0.0));
+}
+
+#[test]
+fn dense_pose_writes_reject_out_of_range_slots() {
+    let mut scene = Scene::new();
+    scene.spawn();
+    scene.update();
+    assert!(matches!(
+        scene.set_world_pose_dense(99, Vec3::ZERO, Quat::IDENTITY),
+        Err(Error::StaleEntity)
+    ));
+}

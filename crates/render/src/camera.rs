@@ -12,6 +12,9 @@ pub struct Camera {
     yaw: f32,
     pitch: f32,
     speed: f32,
+    fov_y: f32,
+    near: f32,
+    far: f32,
 }
 
 impl Camera {
@@ -23,6 +26,9 @@ impl Camera {
             yaw: forward.x.atan2(-forward.z),
             pitch: forward.y.asin(),
             speed: DEFAULT_SPEED,
+            fov_y: 60.0_f32.to_radians(),
+            near: 0.1,
+            far: 100.0,
         }
     }
 
@@ -73,15 +79,32 @@ impl Camera {
     }
 
     pub fn fov_y(&self) -> f32 {
-        60.0_f32.to_radians()
+        self.fov_y
     }
 
     pub fn near(&self) -> f32 {
-        0.1
+        self.near
     }
 
     pub fn far(&self) -> f32 {
-        100.0
+        self.far
+    }
+
+    /// Sets the lens from a scene camera. Invalid values are ignored rather than clamped, so a
+    /// half-edited component never produces a degenerate projection.
+    pub fn set_lens(&mut self, fov_y: f32, near: f32, far: f32) {
+        if !fov_y.is_finite()
+            || !near.is_finite()
+            || !far.is_finite()
+            || !(1.0e-3..std::f32::consts::PI).contains(&fov_y)
+            || near <= 0.0
+            || far <= near
+        {
+            return;
+        }
+        self.fov_y = fov_y;
+        self.near = near;
+        self.far = far;
     }
 
     pub fn view(&self) -> glam::Mat4 {

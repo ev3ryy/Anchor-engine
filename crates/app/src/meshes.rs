@@ -26,10 +26,6 @@ impl MeshTable {
             .collect()
     }
 
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
-
     pub fn path_matches(&self, id: AssetId, path: &Path) -> bool {
         self.entries
             .get(&id)
@@ -61,15 +57,6 @@ impl MeshTable {
                 queued: false,
             },
         );
-    }
-
-    pub fn load(&mut self, id: AssetId, path: &Path) -> Result<(), String> {
-        if self.entries.contains_key(&id) {
-            return Ok(());
-        }
-        let data = asset::read_mesh(path).map_err(|err| err.to_string())?;
-        self.insert_loaded(id, path, data);
-        Ok(())
     }
 
     pub fn sync(&mut self, render: &mut render::Context) {

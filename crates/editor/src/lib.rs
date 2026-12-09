@@ -38,6 +38,17 @@ pub struct FrameView<'a> {
     pub extent: [u32; 2],
     pub status: &'a str,
     pub meshes: &'a dyn pick::MeshLookup,
+    pub playback: PlaybackState,
+    pub game_camera: Option<scene::Entity>,
+}
+
+/// Whether the simulation is running. `Paused` keeps the scene as it is and stops stepping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlaybackState {
+    #[default]
+    Stopped,
+    Playing,
+    Paused,
 }
 
 #[derive(Clone, Debug)]
@@ -46,6 +57,10 @@ pub enum EditorAction {
     ImportModel,
     Save,
     SaveAs,
+    Play,
+    Pause,
+    Stop,
+    SetGameCamera(Option<scene::Entity>),
     AssignMaterial {
         entity: scene::Entity,
         path: std::path::PathBuf,
@@ -362,6 +377,27 @@ impl Editor {
                     if !view.status.is_empty() {
                         ui.label(view.status);
                     }
+                    ui.separator();
+                    let playing = view.playback == PlaybackState::Playing;
+                    let stopped = view.playback == PlaybackState::Stopped;
+                    if ui
+                        .add_enabled(!playing, egui::Button::new("Play").shortcut_text("P"))
+                        .clicked()
+                    {
+                        actions.push(EditorAction::Play);
+                    }
+                    if ui
+                        .add_enabled(playing, egui::Button::new("Pause").shortcut_text("P"))
+                        .clicked()
+                    {
+                        actions.push(EditorAction::Pause);
+                    }
+                    if ui
+                        .add_enabled(!stopped, egui::Button::new("Stop").shortcut_text("Esc"))
+                        .clicked()
+                    {
+                        actions.push(EditorAction::Stop);
+                    }
                 });
             });
             if engine_open {
@@ -388,6 +424,8 @@ impl Editor {
                 camera: view.camera,
                 dt: view.dt,
                 extent: view.extent,
+                playback: view.playback,
+                game_camera: view.game_camera,
             };
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)

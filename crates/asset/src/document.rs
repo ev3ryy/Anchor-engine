@@ -14,6 +14,9 @@ pub struct Document {
     /// Imported mesh guid → path relative to the scene file.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub meshes: BTreeMap<String, String>,
+    /// Node id of the camera the game renders from in play mode. Omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_camera: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

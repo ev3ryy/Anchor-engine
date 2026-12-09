@@ -69,6 +69,7 @@ pub fn import_model(source: &Path, output: &Path) -> Result<ImportReport, Error>
         nodes: importer.nodes,
         materials: importer.material_paths,
         meshes: importer.mesh_paths,
+        game_camera: None,
     };
     fs::create_dir_all(output).map_err(|err| Error::Import(err.to_string()))?;
     let text = crate::format_document(&doc)?;

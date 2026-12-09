@@ -1,0 +1,462 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use window::winit::window::Window;
+
+use crate::{App, materials, scene_io, workspace};
+
+impl App {
+    pub(crate) fn save_scene(&mut self, save_as: bool) {
+        let Some(path) = self.pick_save_path(save_as) else {
+            return;
+        };
+        match scene_io::write(
+            &self.scene,
+            &self.scene_guid,
+            &path,
+            &self.materials.files(),
+            &self.meshes.files(),
+            &self.skyboxes,
+            self.view.game,
+        ) {
+            Ok(warning) => {
+                self.file_status = match warning {
+                    Some(warning) => format!("Saved {} ({warning})", path.display()),
+                    None => format!("Saved {}", path.display()),
+                };
+                self.scene_path = Some(path);
+            }
+            Err(err) => {
+                eprintln!("failed to save scene: {err}");
+                self.file_status = format!("Save failed: {err}");
+            }
+        }
+    }
+
+    pub(crate) fn import_model(&mut self) {
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        let Some(source) = model_dialog(window).pick_file() else {
+            return;
+        };
+        let Some(output) = rfd::FileDialog::new()
+            .set_parent(window)
+            .set_title("Import into folder")
+            .pick_folder()
+        else {
+            return;
+        };
+        match asset::import_model(&source, &output) {
+            Ok(report) => {
+                let warnings = report.warnings.join("; ");
+                self.open_scene_at(report.scene);
+                if !warnings.is_empty() {
+                    self.file_status = format!("{} ({warnings})", self.file_status);
+                }
+            }
+            Err(err) => {
+                eprintln!("failed to import model: {err}");
+                self.file_status = format!("Import failed: {err}");
+            }
+        }
+    }
+
+    pub(crate) fn open_scene(&mut self) {
+        let Some(path) = self.pick_open_path() else {
+            return;
+        };
+        self.open_scene_at(path);
+    }
+
+    pub(crate) fn open_scene_at(&mut self, path: PathBuf) {
+        let _frame = profile::frame!("open scene");
+        profile::message(&path.display().to_string());
+        let started = std::time::Instant::now();
+        match scene_io::read(&path) {
+            Ok(loaded) => {
+                let parsed = started.elapsed();
+                self.release_skybox();
+                let directory = path.parent().unwrap_or_else(|| Path::new("."));
+                let wanted_materials = self.wanted_materials(&loaded, directory);
+                let wanted_meshes = self.wanted_meshes(&loaded, directory);
+                self.drop_unused_assets(&wanted_materials, &wanted_meshes);
+                self.load_materials(&wanted_materials);
+                self.load_meshes(&wanted_meshes);
+                let assets = started.elapsed().saturating_sub(parsed);
+                let texture_count = self.recook_textures(&loaded.materials);
+                self.skyboxes = loaded.skyboxes;
+                self.scene = loaded.scene;
+                self.scene_guid = loaded.guid;
+                self.scene_path = Some(path.clone());
+                self.playback.reset();
+                self.view.game = loaded.game_camera;
+                if let Some(physics) = self.physics.as_mut() {
+                    physics.clear();
+                }
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.clear_selection();
+                    editor.clear_history();
+                }
+                self.scene.update();
+                let elapsed = started.elapsed();
+                eprintln!(
+                    "open {} in {elapsed:?} (parse {parsed:?}, assets {assets:?}, {texture_count} textures)",
+                    path.display()
+                );
+                self.file_status = format!("Opened {} ({elapsed:.1?})", path.display());
+            }
+            Err(err) => {
+                eprintln!("failed to open scene: {err}");
+                self.file_status = format!("Open failed: {err}");
+            }
+        }
+    }
+
+    fn wanted_materials(
+        &mut self,
+        loaded: &scene_io::Loaded,
+        directory: &Path,
+    ) -> HashMap<scene::AssetId, PathBuf> {
+        let mut wanted = HashMap::new();
+        for (guid, stored) in &loaded.materials {
+            let Some(id) = scene::AssetId::parse(guid) else {
+                self.materials.note(format!("asset guid: {guid}"));
+                continue;
+            };
+            wanted.insert(id, asset::resolve_stored(stored, directory));
+        }
+        wanted
+    }
+
+    fn wanted_meshes(
+        &mut self,
+        loaded: &scene_io::Loaded,
+        directory: &Path,
+    ) -> HashMap<scene::AssetId, PathBuf> {
+        let mut wanted = HashMap::new();
+        for (guid, stored) in &loaded.meshes {
+            let Some(id) = scene::AssetId::parse(guid) else {
+                self.file_status = format!("mesh guid: {guid}");
+                continue;
+            };
+            wanted.insert(id, asset::resolve_stored(stored, directory));
+        }
+        wanted
+    }
+
+    fn drop_unused_assets(
+        &mut self,
+        materials: &HashMap<scene::AssetId, PathBuf>,
+        meshes: &HashMap<scene::AssetId, PathBuf>,
+    ) {
+        let dropped_materials = self
+            .materials
+            .retain(|id, entry| materials.get(&id).is_some_and(|path| entry.path == *path));
+        for id in dropped_materials {
+            materials::release_slot_for(self.render.as_mut(), self.gpu.remove(&id));
+        }
+        let dropped_meshes = self
+            .meshes
+            .retain(|id, entry| meshes.get(&id).is_some_and(|path| entry.path == *path));
+        if let Some(render) = self.render.as_mut() {
+            for id in dropped_meshes {
+                render.free_mesh(id);
+            }
+        }
+    }
+
+    fn load_materials(&mut self, wanted: &HashMap<scene::AssetId, PathBuf>) {
+        use rayon::prelude::*;
+        let jobs: Vec<_> = wanted
+            .iter()
+            .filter(|(id, path)| !self.materials.path_matches(**id, path))
+            .map(|(id, path)| (*id, path.clone()))
+            .collect();
+        let results: Vec<_> = jobs
+            .into_par_iter()
+            .map(|(id, absolute)| {
+                let _fiber = profile::enter_fiber();
+                let _span = profile::span!("load_material", profile::COLOR_ASSET);
+                match asset::load_material(&absolute) {
+                    Ok(document) => Ok((id, absolute, document)),
+                    Err(err) => Err((id, absolute, err.to_string())),
+                }
+            })
+            .collect();
+        for result in results {
+            match result {
+                Ok((id, absolute, document)) => {
+                    self.materials.insert_loaded_doc(id, &absolute, document);
+                }
+                Err((id, absolute, err)) => {
+                    self.materials.insert_failed(id, &absolute, err);
+                }
+            }
+        }
+    }
+
+    fn load_meshes(&mut self, wanted: &HashMap<scene::AssetId, PathBuf>) {
+        use rayon::prelude::*;
+        let jobs: Vec<_> = wanted
+            .iter()
+            .filter(|(id, path)| !self.meshes.path_matches(**id, path))
+            .map(|(id, path)| (*id, path.clone()))
+            .collect();
+        let results: Vec<_> = jobs
+            .into_par_iter()
+            .map(|(id, absolute)| {
+                let _fiber = profile::enter_fiber();
+                let _span = profile::span!("read_mesh", profile::COLOR_ASSET);
+                match asset::read_mesh(&absolute) {
+                    Ok(data) => Ok((id, absolute, data)),
+                    Err(err) => Err((id, err.to_string())),
+                }
+            })
+            .collect();
+        for result in results {
+            match result {
+                Ok((id, absolute, data)) => self.meshes.insert_loaded(id, &absolute, data),
+                Err((id, err)) => {
+                    self.file_status = format!("mesh {}: {err}", id.canonical());
+                }
+            }
+        }
+    }
+
+    fn recook_textures(
+        &mut self,
+        _stored_materials: &std::collections::BTreeMap<String, String>,
+    ) -> usize {
+        use rayon::prelude::*;
+        let textures = self.materials.texture_sources();
+        textures
+            .par_iter()
+            .filter(|source| {
+                let _fiber = profile::enter_fiber();
+                let _span = profile::span!("cook", profile::COLOR_ASSET);
+                asset::ensure_cooked(source)
+                    .map(|cooked| cooked.rebuilt)
+                    .unwrap_or(false)
+            })
+            .count()
+    }
+
+    fn pick_save_path(&self, save_as: bool) -> Option<PathBuf> {
+        if !save_as && let Some(path) = self.scene_path.clone() {
+            return Some(path);
+        }
+        file_dialog(self.window.as_ref())
+            .save_file()
+            .map(ensure_ron)
+    }
+
+    fn pick_open_path(&self) -> Option<PathBuf> {
+        file_dialog(self.window.as_ref()).pick_file()
+    }
+
+    // ---- workspace -------------------------------------------------------
+
+    pub(crate) fn new_workspace(&mut self) {
+        let Some(path) = workspace_dialog(self.window.as_ref())
+            .save_file()
+            .map(workspace::ensure_anchor)
+        else {
+            return;
+        };
+        let name = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("workspace")
+            .to_string();
+        let anchor = workspace::Anchor {
+            name,
+            version: workspace::VERSION,
+            editor: workspace::DEFAULT_EDITOR.to_string(),
+            engine: workspace::DEFAULT_ENGINE.to_string(),
+            start_scene: String::new(),
+        };
+        self.persist_editor_settings();
+        self.persist_engine_settings();
+        if let Err(err) = workspace::save(&path, &anchor) {
+            eprintln!("failed to create workspace: {err}");
+            self.file_status = format!("Workspace failed: {err}");
+            return;
+        }
+        self.activate_workspace(path, anchor);
+    }
+
+    pub(crate) fn open_workspace(&mut self) {
+        let Some(path) = workspace_dialog(self.window.as_ref()).pick_file() else {
+            return;
+        };
+        self.open_workspace_at(path);
+    }
+
+    pub(crate) fn open_workspace_at(&mut self, path: PathBuf) {
+        self.persist_editor_settings();
+        self.persist_engine_settings();
+        match workspace::load(&path) {
+            Ok(anchor) => self.activate_workspace(path, anchor),
+            Err(err) => {
+                eprintln!("failed to open workspace: {err}");
+                self.file_status = format!("Workspace failed: {err}");
+            }
+        }
+    }
+
+    fn activate_workspace(&mut self, anchor_path: PathBuf, anchor: workspace::Anchor) {
+        let editor_path = workspace::editor_path(&anchor_path, &anchor.editor);
+        let engine_path = workspace::engine_path(&anchor_path, &anchor.engine);
+        let name = anchor.name;
+        let mut persist_editor = true;
+        let mut persist_engine = true;
+        let mut note = None;
+        match editor::load_settings(&editor_path) {
+            Ok(settings) => {
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.apply_settings(settings);
+                }
+            }
+            Err(editor::SettingsError::Missing) => {
+                let Some(settings) = self.editor.as_ref().map(|editor| editor.export_settings())
+                else {
+                    self.file_status = "Workspace failed: editor is not ready".to_string();
+                    return;
+                };
+                if let Err(err) = editor::save_settings(&editor_path, &settings) {
+                    eprintln!("failed to create editor settings: {err}");
+                    note = Some(err);
+                }
+            }
+            Err(editor::SettingsError::Invalid(err)) => {
+                eprintln!("failed to read editor settings: {err}");
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.apply_settings(editor::EditorSettings::fallback());
+                }
+                persist_editor = false;
+                note = Some(err);
+            }
+        }
+        match editor::load_engine_settings(&engine_path) {
+            Ok(settings) => {
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.apply_engine_settings(settings);
+                }
+            }
+            Err(editor::EngineSettingsError::Missing) => {
+                let Some(settings) = self
+                    .editor
+                    .as_ref()
+                    .map(|editor| editor.export_engine_settings())
+                else {
+                    self.file_status = "Workspace failed: editor is not ready".to_string();
+                    return;
+                };
+                if let Err(err) = editor::save_engine_settings(&engine_path, &settings) {
+                    eprintln!("failed to create engine settings: {err}");
+                    note = Some(err);
+                }
+            }
+            Err(editor::EngineSettingsError::Invalid(err)) => {
+                eprintln!("failed to read engine settings: {err}");
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.apply_engine_settings(editor::EngineSettings::fallback());
+                }
+                persist_engine = false;
+                note = Some(err);
+            }
+        }
+        self.sync_engine_settings();
+        let start_scene = anchor.start_scene.trim().to_string();
+        self.workspace = Some(workspace::Session {
+            anchor_path: anchor_path.clone(),
+            editor_path,
+            engine_path,
+            persist_editor,
+            persist_engine,
+        });
+        let opened = self
+            .workspace
+            .as_ref()
+            .map(|session| session.anchor_path.display().to_string())
+            .unwrap_or_default();
+        self.file_status = match note {
+            Some(err) if persist_editor && persist_engine => format!("Workspace failed: {err}"),
+            Some(err) => format!("Workspace {name} ({err})"),
+            None => format!("Workspace {name} ({opened})"),
+        };
+        if !start_scene.is_empty() {
+            let scene = workspace::start_scene_path(&anchor_path, &start_scene);
+            self.open_scene_at(scene);
+        }
+    }
+
+    pub(crate) fn persist_editor_settings(&mut self) {
+        let Some(session) = self.workspace.as_ref() else {
+            return;
+        };
+        if !session.persist_editor {
+            return;
+        }
+        let path = session.editor_path.clone();
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        let settings = editor.export_settings();
+        if let Err(err) = editor::save_settings(&path, &settings) {
+            eprintln!("failed to save editor settings: {err}");
+        }
+    }
+
+    pub(crate) fn persist_engine_settings(&mut self) {
+        let Some(session) = self.workspace.as_ref() else {
+            return;
+        };
+        if !session.persist_engine {
+            return;
+        }
+        let path = session.engine_path.clone();
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        let settings = editor.export_engine_settings();
+        if let Err(err) = editor::save_engine_settings(&path, &settings) {
+            eprintln!("failed to save engine settings: {err}");
+        }
+    }
+}
+
+fn file_dialog(window: Option<&Window>) -> rfd::FileDialog {
+    let dialog = rfd::FileDialog::new().add_filter("Scene", &["ron"]);
+    match window {
+        Some(window) => dialog.set_parent(window),
+        None => dialog,
+    }
+}
+
+fn model_dialog(window: &Window) -> rfd::FileDialog {
+    rfd::FileDialog::new()
+        .set_parent(window)
+        .add_filter("glTF", &["gltf", "glb"])
+}
+
+fn workspace_dialog(window: Option<&Window>) -> rfd::FileDialog {
+    let dialog = rfd::FileDialog::new().add_filter("Workspace", &["anchor"]);
+    match window {
+        Some(window) => dialog.set_parent(window),
+        None => dialog,
+    }
+}
+
+fn ensure_ron(path: PathBuf) -> PathBuf {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ron"))
+    {
+        path
+    } else {
+        path.with_extension("ron")
+    }
+}
+

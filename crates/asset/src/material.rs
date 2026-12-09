@@ -242,6 +242,7 @@ mod tests {
             nodes: Vec::new(),
             materials: std::collections::BTreeMap::new(),
             meshes: std::collections::BTreeMap::new(),
+            game_camera: None,
         };
         document
             .materials

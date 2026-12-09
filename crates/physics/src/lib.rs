@@ -183,11 +183,12 @@ impl Physics {
     ///
     /// Scene world matrices must be valid (call after [`Scene::update`]). A body whose scene pose
     /// differs from the pose physics last wrote is teleported, which is how editor edits and
-    /// undo/redo reach the simulation.
+    /// undo/redo reach the simulation. A body whose `Collider` or `RigidBody` changed is destroyed
+    /// and recreated from the new components, which resets its velocity.
     pub fn sync(&mut self, scene: &Scene) {
         let _span = profile::span!("physics sync", profile::COLOR_PHYSICS);
         self.collect(scene);
-        self.destroy_removed(scene);
+        self.destroy_stale(scene);
         self.create_missing(scene);
         self.teleport_edited(scene);
         self.sync_characters(scene);
@@ -201,11 +202,24 @@ impl Physics {
         self.scratch.sort_unstable_by_key(|entity| entity.index());
     }
 
-    fn destroy_removed(&mut self, scene: &Scene) {
+    fn destroy_stale(&mut self, scene: &Scene) {
         let mut index = 0;
         while index < self.bodies.len() {
-            let entity = self.bodies[index].entity;
-            let keep = scene.get::<Collider>(entity).ok().flatten().is_some();
+            let entry = &self.bodies[index];
+            let keep = scene
+                .get::<Collider>(entry.entity)
+                .ok()
+                .flatten()
+                .is_some_and(|collider| {
+                    *collider == entry.collider
+                        && scene
+                            .get::<RigidBody>(entry.entity)
+                            .ok()
+                            .flatten()
+                            .copied()
+                            .unwrap_or_default()
+                            == entry.rigid
+                });
             if keep {
                 index += 1;
                 continue;
@@ -311,11 +325,17 @@ impl Physics {
     }
 
     /// Creates, destroys and teleports characters to match the scene's `Character` components.
+    ///
+    /// A character whose tuning changed is recreated, so an edited `scene::Character` reaches Jolt.
     fn sync_characters(&mut self, scene: &Scene) {
         let mut index = 0;
         while index < self.characters.len() {
-            let entity = self.characters[index].entity;
-            let keep = scene.get::<scene::Character>(entity).ok().flatten().is_some();
+            let entry = &self.characters[index];
+            let keep = scene
+                .get::<scene::Character>(entry.entity)
+                .ok()
+                .flatten()
+                .is_some_and(|character| CharacterTuning::from(*character) == entry.tuning);
             if keep {
                 index += 1;
                 continue;

@@ -9,8 +9,8 @@ use crate::cook;
 use crate::document::{MeshValue, Node, Override, PrefabInstance, PrimitiveValue, TransformValue};
 use crate::pak::Pak;
 use crate::{
-    Assets, Document, Entry, Error, Kind, document_to_scene, format_document, parse_document,
-    scene_to_document, write_pak,
+    Assets, Document, Entry, Error, Kind, document_to_scene, document_to_scene_with_camera,
+    format_document, parse_document, scene_to_document, scene_to_document_with_camera, write_pak,
 };
 
 const SCENE_GUID: &str = "11111111-1111-4111-8111-111111111111";
@@ -316,6 +316,7 @@ fn prefab_override_replaces_nested_translation() {
                 ],
                 materials: std::collections::BTreeMap::new(),
                 meshes: std::collections::BTreeMap::new(),
+                game_camera: None,
             },
         )
         .unwrap();
@@ -354,6 +355,7 @@ fn prefab_override_replaces_nested_translation() {
         ],
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
+        game_camera: None,
     };
     let scene = document_to_scene(&document, &assets).unwrap();
     let root = scene.roots().next().unwrap();
@@ -392,6 +394,7 @@ fn prefab_cycle_and_unknown_material_fail() {
         }],
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
+        game_camera: None,
     };
     assets.insert_scene("loop.prefab", looping.clone()).unwrap();
     assert!(matches!(
@@ -412,6 +415,7 @@ fn prefab_cycle_and_unknown_material_fail() {
         }],
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
+        game_camera: None,
     };
     assert!(matches!(
         document_to_scene(&document, &assets),
@@ -437,6 +441,7 @@ fn cook_is_stable_and_matches_scene_worlds() {
         ],
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
+        game_camera: None,
     };
     let first = cook::cook(&document, &assets, Some("demo.scene")).unwrap();
     let second = cook::cook(&document, &assets, Some("demo.scene")).unwrap();
@@ -471,6 +476,7 @@ fn pak_roundtrip_rejects_a_bad_checksum_and_offset() {
         nodes: vec![plain(1, None, "Root", [0.0, 0.0, 0.0])],
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
+        game_camera: None,
     };
     let blob = cook::cook(&document, &assets, None).unwrap();
     let id = AssetId::parse(SCENE_GUID).unwrap();
@@ -522,6 +528,7 @@ fn parent_cycles_are_rejected() {
         ],
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
+        game_camera: None,
     };
     assert!(matches!(
         document_to_scene(&mutual, &Assets::default()),
@@ -532,6 +539,7 @@ fn parent_cycles_are_rejected() {
         nodes: vec![plain(7, Some(7), "Self", [0.0, 0.0, 0.0])],
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
+        game_camera: None,
     };
     assert!(matches!(
         document_to_scene(&itself, &Assets::default()),
@@ -553,6 +561,7 @@ fn unnormalized_rotation_is_rejected_before_cooking() {
             }],
             materials: std::collections::BTreeMap::new(),
             meshes: std::collections::BTreeMap::new(),
+            game_camera: None,
         };
         let assets = Assets::default();
         assert!(matches!(
@@ -569,6 +578,7 @@ fn unnormalized_rotation_is_rejected_before_cooking() {
         nodes: vec![plain(1, None, "Root", [0.0, 0.0, 0.0])],
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
+        game_camera: None,
     };
     assert!(cook::cook(&identity, &Assets::default(), None).is_ok());
 }
@@ -582,6 +592,7 @@ fn pak_rejects_a_duplicate_guid_and_finds_either_entry() {
             nodes: vec![plain(1, None, "Root", [0.0, 0.0, 0.0])],
             materials: std::collections::BTreeMap::new(),
             meshes: std::collections::BTreeMap::new(),
+            game_camera: None,
         },
         &assets,
         None,
@@ -651,6 +662,7 @@ fn named(left: &str, right: &str) -> Document {
         ],
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
+        game_camera: None,
     }
 }
 
@@ -849,4 +861,41 @@ fn document_without_physics_keys_still_loads() {
     let scene = document_to_scene(&document, &Assets::default()).unwrap();
     let entity = scene.roots().next().unwrap();
     assert!(scene.get::<scene::Collider>(entity).unwrap().is_none());
+}
+
+#[test]
+fn game_camera_roundtrips_and_defaults_to_none() {
+    let mut scene = Scene::new();
+    let root = scene.spawn();
+    let camera = scene.spawn_child(root).unwrap();
+    scene
+        .insert(
+            camera,
+            scene::Camera {
+                fov_y: 75.0_f32.to_radians(),
+                near: 0.05,
+                far: 500.0,
+            },
+        )
+        .unwrap();
+    scene.update();
+
+    let assets = Assets::default();
+    let document = scene_to_document_with_camera(&scene, SCENE_GUID, &assets, Some(camera)).unwrap();
+    assert_eq!(document.game_camera, Some(2));
+    let text = format_document(&document).unwrap();
+    assert!(text.contains("game_camera"));
+    let parsed = parse_document(&text).unwrap();
+    let (loaded, selected) = document_to_scene_with_camera(&parsed, &assets).unwrap();
+    let selected = selected.expect("game camera survives the round trip");
+    assert!(loaded.get::<scene::Camera>(selected).unwrap().is_some());
+    assert_eq!(loaded.local(selected).unwrap(), scene.local(camera).unwrap());
+
+    let plain = scene_to_document(&scene, SCENE_GUID, &assets).unwrap();
+    assert_eq!(plain.game_camera, None);
+    let text = format_document(&plain).unwrap();
+    assert!(!text.contains("game_camera"));
+    let (_, selected) = document_to_scene_with_camera(&parse_document(&text).unwrap(), &assets)
+        .unwrap();
+    assert!(selected.is_none());
 }

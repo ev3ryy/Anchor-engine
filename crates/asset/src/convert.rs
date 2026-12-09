@@ -12,6 +12,17 @@ use crate::resolve::{self, from_transform};
 use crate::{Assets, Error};
 
 pub fn document_to_scene(document: &Document, assets: &Assets) -> Result<Scene, Error> {
+    document_to_scene_with_camera(document, assets).map(|(scene, _)| scene)
+}
+
+/// Loads a scene and resolves [`Document::game_camera`] to the entity it names.
+///
+/// A camera on a prefab instance root cannot be selected: expansion keeps the prefab's node id,
+/// not the instance's.
+pub fn document_to_scene_with_camera(
+    document: &Document,
+    assets: &Assets,
+) -> Result<(Scene, Option<scene::Entity>), Error> {
     let resolved = resolve::resolve(document, assets, None)?;
     let mut scene = Scene::new();
     let mut spawned = Vec::with_capacity(resolved.len());
@@ -68,10 +79,23 @@ pub fn document_to_scene(document: &Document, assets: &Assets) -> Result<Scene, 
         spawned.push(entity);
     }
     scene.update();
-    Ok(scene)
+    let game_camera = document
+        .game_camera
+        .and_then(|id| resolved.iter().position(|node| node.id == id))
+        .and_then(|index| spawned.get(index).copied());
+    Ok((scene, game_camera))
 }
 
 pub fn scene_to_document(scene: &Scene, guid: &str, assets: &Assets) -> Result<Document, Error> {
+    scene_to_document_with_camera(scene, guid, assets, None)
+}
+
+pub fn scene_to_document_with_camera(
+    scene: &Scene,
+    guid: &str,
+    assets: &Assets,
+    game_camera: Option<scene::Entity>,
+) -> Result<Document, Error> {
     let guid = AssetId::parse(guid).ok_or_else(|| Error::Guid(guid.to_string()))?;
     let mut order = Vec::new();
     fn walk(scene: &Scene, entity: scene::Entity, order: &mut Vec<scene::Entity>) {
@@ -222,6 +246,7 @@ pub fn scene_to_document(scene: &Scene, guid: &str, assets: &Assets) -> Result<D
         nodes,
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
+        game_camera: game_camera.and_then(|entity| ids.get(&entity).copied()),
     })
 }
 

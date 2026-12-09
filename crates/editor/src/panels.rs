@@ -35,6 +35,8 @@ pub(crate) struct Panels<'a> {
     pub camera: &'a Camera,
     pub dt: f32,
     pub extent: [u32; 2],
+    pub playback: crate::PlaybackState,
+    pub game_camera: Option<scene::Entity>,
 }
 
 #[derive(Clone, Copy)]
@@ -102,6 +104,9 @@ impl TabViewer for Panels<'_> {
                         input.pointer.latest_pos(),
                     )
                 });
+                if self.playback != crate::PlaybackState::Stopped {
+                    return;
+                }
                 let primary = self.selection.primary();
                 let claims = self
                     .gizmo
@@ -136,6 +141,7 @@ impl TabViewer for Panels<'_> {
                     self.materials,
                     self.actions,
                     self.window,
+                    self.game_camera,
                 );
             }
             Tab::Stats => {
@@ -568,6 +574,7 @@ fn inspector(
     materials: &[MaterialBinding],
     actions: &mut Vec<EditorAction>,
     window: &Window,
+    game_camera: Option<scene::Entity>,
 ) {
     let Some(entity) = selection.primary() else {
         ui.label("No selection");
@@ -609,6 +616,7 @@ fn inspector(
             materials,
             actions,
             window,
+            game_camera,
         );
     }
     ui.separator();
@@ -700,6 +708,7 @@ fn edit_component(
     materials: &[MaterialBinding],
     actions: &mut Vec<EditorAction>,
     window: &Window,
+    game_camera: Option<scene::Entity>,
 ) {
     match id {
         scene::ComponentId::Name => {
@@ -750,67 +759,320 @@ fn edit_component(
                 window,
             );
         }
-        scene::ComponentId::Camera => edit_camera(ui, history, world, selection, materials, entity),
+        scene::ComponentId::Camera => edit_camera(
+            ui,
+            history,
+            world,
+            selection,
+            materials,
+            entity,
+            actions,
+            game_camera,
+        ),
         scene::ComponentId::Light => edit_light(ui, history, world, selection, materials, entity),
         scene::ComponentId::Environment => edit_environment(
             ui, history, world, selection, materials, entity, actions, window,
         ),
-        scene::ComponentId::Collider => edit_collider(ui, world, entity),
-        scene::ComponentId::RigidBody => edit_rigid_body(ui, world, entity),
-        scene::ComponentId::Character => edit_character(ui, world, entity),
+        scene::ComponentId::Collider => {
+            edit_collider(ui, history, world, selection, materials, entity)
+        }
+        scene::ComponentId::RigidBody => {
+            edit_rigid_body(ui, history, world, selection, materials, entity)
+        }
+        scene::ComponentId::Character => {
+            edit_character(ui, history, world, selection, materials, entity)
+        }
     }
 }
 
-fn edit_character(ui: &mut egui::Ui, world: &scene::Scene, entity: scene::Entity) {
-    let Some(character) = world.get::<scene::Character>(entity).ok().flatten() else {
+fn edit_character(
+    ui: &mut egui::Ui,
+    history: &mut History,
+    world: &mut scene::Scene,
+    selection: &Selection,
+    materials: &[MaterialBinding],
+    entity: scene::Entity,
+) {
+    let Some(character) = world.get::<scene::Character>(entity).ok().flatten().copied() else {
         return;
     };
-    ui.label(format!(
-        "Height {:.2} m, radius {:.2} m",
-        character.height, character.radius
-    ));
-    ui.label(format!("Walk {:.1} m/s", character.walk_speed));
-    ui.label(format!("Sprint {:.1} m/s", character.sprint_speed));
-    ui.label(format!("Jump {:.1} m/s", character.jump_speed));
+    let mut next = character;
+    let height = scalar_row(ui, "Height", &mut next.height, 0.01, 0.1..=10.0);
+    let radius = scalar_row(ui, "Radius", &mut next.radius, 0.01, 0.05..=5.0);
+    let eye = scalar_row(ui, "Eye height", &mut next.eye_height, 0.01, 0.0..=next.height);
+    let walk = scalar_row(ui, "Walk speed", &mut next.walk_speed, 0.05, 0.0..=50.0);
+    let sprint = scalar_row(ui, "Sprint speed", &mut next.sprint_speed, 0.05, 0.0..=50.0);
+    let jump = scalar_row(ui, "Jump speed", &mut next.jump_speed, 0.05, 0.0..=50.0);
+    let gravity = scalar_row(ui, "Gravity", &mut next.gravity, 0.05, 0.0..=100.0);
+    let responses = [height, radius, eye, walk, sprint, jump, gravity];
+    if next != character {
+        commit_drag(history, world, selection, materials, &responses);
+        let _ = world.insert(entity, next);
+    }
+    settle_drags(history, &responses);
 }
 
-fn edit_collider(ui: &mut egui::Ui, world: &scene::Scene, entity: scene::Entity) {
-    let Some(collider) = world.get::<scene::Collider>(entity).ok().flatten() else {
+fn edit_collider(
+    ui: &mut egui::Ui,
+    history: &mut History,
+    world: &mut scene::Scene,
+    selection: &Selection,
+    materials: &[MaterialBinding],
+    entity: scene::Entity,
+) {
+    let Some(collider) = world.get::<scene::Collider>(entity).ok().flatten().copied() else {
         return;
     };
-    let label = match collider.shape {
+    let mut next = collider;
+    let mut responses = Vec::new();
+
+    let mut kind = shape_kind(&next.shape);
+    ui.horizontal(|ui| {
+        ui.label("Shape");
+        egui::ComboBox::from_id_salt(("collider-shape", entity))
+            .selected_text(shape_name(kind))
+            .show_ui(ui, |ui| {
+                for value in 0..5 {
+                    ui.selectable_value(&mut kind, value, shape_name(value));
+                }
+            });
+    });
+    if shape_kind(&next.shape) != kind {
+        history.record(world, selection, materials, None);
+        switch_shape(&mut next.shape, kind);
+        let _ = world.insert(entity, next);
+        return;
+    }
+
+    match &mut next.shape {
         scene::ColliderShape::Box { half_extent } => {
-            format!("Box {:.2} x {:.2} x {:.2}", half_extent.x, half_extent.y, half_extent.z)
+            responses.extend(drag_vec3(ui, "Half extent", half_extent));
         }
-        scene::ColliderShape::Sphere { radius } => format!("Sphere r {radius:.2}"),
+        scene::ColliderShape::Sphere { radius } => {
+            responses.push(scalar_row(ui, "Radius", radius, 0.01, 0.01..=100.0));
+        }
         scene::ColliderShape::Capsule {
             half_height,
             radius,
-        } => format!("Capsule h {half_height:.2} r {radius:.2}"),
-        scene::ColliderShape::Cylinder {
+        }
+        | scene::ColliderShape::Cylinder {
             half_height,
             radius,
-        } => format!("Cylinder h {half_height:.2} r {radius:.2}"),
-        scene::ColliderShape::Plane { normal, constant } => {
-            format!("Plane {normal:?} d {constant:.2}")
+        } => {
+            responses.push(scalar_row(ui, "Half height", half_height, 0.01, 0.01..=100.0));
+            responses.push(scalar_row(ui, "Radius", radius, 0.01, 0.01..=100.0));
         }
+        scene::ColliderShape::Plane { normal, constant } => {
+            responses.extend(drag_vec3(ui, "Normal", normal));
+            responses.push(scalar_row(ui, "Constant", constant, 0.01, -1.0e4..=1.0e4));
+        }
+    }
+
+    responses.extend(drag_vec3(ui, "Offset", &mut next.offset));
+
+    let (yaw, pitch, roll) = next.rotation.to_euler(glam::EulerRot::YXZ);
+    let stored_degrees = [yaw.to_degrees(), pitch.to_degrees(), roll.to_degrees()];
+    let mut degrees = stored_degrees;
+    responses.extend(drag_euler(ui, &mut degrees));
+    // Only rebuild the quaternion when the angles changed: `from_euler` may return `-q`, which
+    // compares unequal to the stored rotation and would record an undo step every frame.
+    if degrees != stored_degrees {
+        next.rotation = scene::Quat::from_euler(
+            glam::EulerRot::YXZ,
+            degrees[0].to_radians(),
+            degrees[1].to_radians(),
+            degrees[2].to_radians(),
+        );
+    }
+
+    let sensor = ui.checkbox(&mut next.sensor, "Sensor");
+    responses.push(sensor);
+
+    let mut layer = next.layer;
+    ui.horizontal(|ui| {
+        ui.label("Layer");
+        egui::ComboBox::from_id_salt(("collider-layer", entity))
+            .selected_text(layer_name(layer))
+            .show_ui(ui, |ui| {
+                for value in scene::CollisionLayer::ALL {
+                    ui.selectable_value(&mut layer, value, layer_name(value));
+                }
+            });
+    });
+    next.layer = layer;
+
+    if next != collider {
+        commit_drag(history, world, selection, materials, &responses);
+        let _ = world.insert(entity, next);
+    }
+    settle_drags(history, &responses);
+}
+
+fn edit_rigid_body(
+    ui: &mut egui::Ui,
+    history: &mut History,
+    world: &mut scene::Scene,
+    selection: &Selection,
+    materials: &[MaterialBinding],
+    entity: scene::Entity,
+) {
+    let Some(body) = world.get::<scene::RigidBody>(entity).ok().flatten().copied() else {
+        return;
     };
-    ui.label(label);
-    ui.label(format!("Layer: {:?}", collider.layer));
-    if collider.sensor {
-        ui.label("Sensor");
+    let mut next = body;
+    let mut responses = Vec::new();
+
+    let motion_combo = ui
+        .horizontal(|ui| {
+            ui.label("Motion");
+            egui::ComboBox::from_id_salt(("rigid-motion", entity))
+                .selected_text(motion_name(next.motion))
+                .show_ui(ui, |ui| {
+                    for value in scene::MotionType::ALL {
+                        ui.selectable_value(&mut next.motion, value, motion_name(value));
+                    }
+                })
+                .response
+        })
+        .inner;
+    responses.push(motion_combo);
+
+    let mut auto_mass = next.mass.is_none();
+    let auto = ui.checkbox(&mut auto_mass, "Auto mass");
+    responses.push(auto);
+    if auto_mass {
+        next.mass = None;
+    } else {
+        let mut mass = next.mass.unwrap_or(1.0);
+        responses.push(scalar_row(ui, "Mass", &mut mass, 0.1, 0.001..=1.0e6));
+        next.mass = Some(mass);
+    }
+
+    responses.push(scalar_row(ui, "Friction", &mut next.friction, 0.01, 0.0..=1.0));
+    responses.push(scalar_row(
+        ui,
+        "Restitution",
+        &mut next.restitution,
+        0.01,
+        0.0..=1.0,
+    ));
+    responses.push(scalar_row(
+        ui,
+        "Linear damping",
+        &mut next.linear_damping,
+        0.01,
+        0.0..=10.0,
+    ));
+    responses.push(scalar_row(
+        ui,
+        "Angular damping",
+        &mut next.angular_damping,
+        0.01,
+        0.0..=10.0,
+    ));
+    responses.push(scalar_row(
+        ui,
+        "Gravity factor",
+        &mut next.gravity_factor,
+        0.01,
+        0.0..=10.0,
+    ));
+    responses.push(ui.checkbox(&mut next.allow_sleeping, "Allow sleeping"));
+    responses.push(ui.checkbox(&mut next.continuous, "Continuous collision"));
+
+    if next != body {
+        commit_drag(history, world, selection, materials, &responses);
+        let _ = world.insert(entity, next);
+    }
+    settle_drags(history, &responses);
+}
+
+fn scalar_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    speed: f64,
+    range: std::ops::RangeInclusive<f32>,
+) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.add(
+            egui::DragValue::new(value)
+                .speed(speed)
+                .range(range)
+                .fixed_decimals(2),
+        )
+    })
+    .inner
+}
+
+fn shape_kind(shape: &scene::ColliderShape) -> usize {
+    match shape {
+        scene::ColliderShape::Box { .. } => 0,
+        scene::ColliderShape::Sphere { .. } => 1,
+        scene::ColliderShape::Capsule { .. } => 2,
+        scene::ColliderShape::Cylinder { .. } => 3,
+        scene::ColliderShape::Plane { .. } => 4,
     }
 }
 
-fn edit_rigid_body(ui: &mut egui::Ui, world: &scene::Scene, entity: scene::Entity) {
-    let Some(body) = world.get::<scene::RigidBody>(entity).ok().flatten() else {
-        return;
+fn shape_name(kind: usize) -> &'static str {
+    match kind {
+        0 => "Box",
+        1 => "Sphere",
+        2 => "Capsule",
+        3 => "Cylinder",
+        _ => "Plane",
+    }
+}
+
+/// Switches the shape variant, keeping dimensions the two shapes share.
+fn switch_shape(shape: &mut scene::ColliderShape, kind: usize) {
+    let (half_height, radius) = match *shape {
+        scene::ColliderShape::Capsule {
+            half_height,
+            radius,
+        }
+        | scene::ColliderShape::Cylinder {
+            half_height,
+            radius,
+        } => (half_height, radius),
+        scene::ColliderShape::Sphere { radius } => (0.5, radius),
+        _ => (0.5, 0.5),
     };
-    ui.label(format!("Motion: {:?}", body.motion));
-    ui.label(format!("Friction: {:.2}", body.friction));
-    ui.label(format!("Restitution: {:.2}", body.restitution));
-    if let Some(mass) = body.mass {
-        ui.label(format!("Mass: {mass:.2} kg"));
+    *shape = match kind {
+        0 => scene::ColliderShape::Box {
+            half_extent: scene::Vec3::splat(0.5),
+        },
+        1 => scene::ColliderShape::Sphere { radius },
+        2 => scene::ColliderShape::Capsule {
+            half_height,
+            radius,
+        },
+        3 => scene::ColliderShape::Cylinder {
+            half_height,
+            radius,
+        },
+        _ => scene::ColliderShape::Plane {
+            normal: scene::Vec3::Y,
+            constant: 0.0,
+        },
+    };
+}
+
+fn layer_name(layer: scene::CollisionLayer) -> &'static str {
+    match layer {
+        scene::CollisionLayer::World => "World",
+        scene::CollisionLayer::Prop => "Prop",
+        scene::CollisionLayer::Character => "Character",
+    }
+}
+
+fn motion_name(motion: scene::MotionType) -> &'static str {
+    match motion {
+        scene::MotionType::Static => "Static",
+        scene::MotionType::Kinematic => "Kinematic",
+        scene::MotionType::Dynamic => "Dynamic",
     }
 }
 
@@ -1222,6 +1484,8 @@ fn edit_camera(
     selection: &Selection,
     materials: &[MaterialBinding],
     entity: scene::Entity,
+    actions: &mut Vec<EditorAction>,
+    game_camera: Option<scene::Entity>,
 ) {
     let Some(camera) = world.get::<scene::Camera>(entity).ok().flatten().copied() else {
         return;
@@ -1275,6 +1539,16 @@ fn edit_camera(
         let _ = world.insert(entity, next);
     }
     settle_drags(history, &[fov_drag, near_drag, far_drag]);
+
+    let is_game_camera = game_camera == Some(entity);
+    if ui
+        .selectable_label(is_game_camera, "Game Camera")
+        .clicked()
+    {
+        actions.push(EditorAction::SetGameCamera(
+            (!is_game_camera).then_some(entity),
+        ));
+    }
 }
 
 fn edit_light(

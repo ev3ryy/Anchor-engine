@@ -481,3 +481,96 @@ fn despawned_characters_are_removed() {
     assert_eq!(physics.character_count(), 0);
     assert!(physics.character_pose(entity).is_none());
 }
+
+#[test]
+fn editing_motion_type_rebuilds_the_body() {
+    let mut scene = Scene::new();
+    floor(&mut scene);
+    let entity = cube(&mut scene, Vec3::new(0.0, 4.0, 0.0));
+    scene.update();
+
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    for _ in 0..16 {
+        physics.step(&[]).unwrap();
+    }
+    physics.write_back(&mut scene);
+    scene.update();
+    let falling = scene.local(entity).unwrap().translation.y;
+    assert!(falling < 4.0, "cube did not fall: y = {falling}");
+
+    scene
+        .insert(entity, RigidBody::new(MotionType::Static))
+        .unwrap();
+    physics.sync(&scene);
+    assert_eq!(physics.body_count(), 2);
+    for _ in 0..16 {
+        physics.step(&[]).unwrap();
+    }
+    physics.write_back(&mut scene);
+    scene.update();
+    let frozen = scene.local(entity).unwrap().translation.y;
+    assert!((frozen - falling).abs() < 1.0e-4, "static body moved: {frozen}");
+}
+
+#[test]
+fn editing_collider_shape_rebuilds_the_body() {
+    let mut scene = Scene::new();
+    floor(&mut scene);
+    let entity = cube(&mut scene, Vec3::new(0.0, 6.0, 0.0));
+    scene.update();
+
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    let bodies = physics.body_count();
+    scene
+        .insert(
+            entity,
+            Collider {
+                shape: ColliderShape::Sphere { radius: 1.5 },
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+    physics.sync(&scene);
+    assert_eq!(physics.body_count(), bodies, "rebuild leaked a body");
+    for _ in 0..TICKS {
+        physics.step(&[]).unwrap();
+    }
+    physics.write_back(&mut scene);
+    scene.update();
+    let resting = scene.local(entity).unwrap().translation.y;
+    // A 1.5 m sphere rests with its centre 1.5 m above the floor top.
+    assert!((resting - 1.5).abs() < 0.05, "sphere rests at {resting}");
+}
+
+#[test]
+fn editing_character_tuning_rebuilds_the_character() {
+    let (mut scene, entity) = character_scene();
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    for tick in 0..32 {
+        physics.step(&[walk_cmd(crate::Tick(tick), 1.0)]).unwrap();
+    }
+    let slow = physics.character_pose(entity).unwrap().eye.z;
+
+    scene
+        .insert(
+            entity,
+            scene::Character {
+                walk_speed: 20.0,
+                ..scene::Character::default()
+            },
+        )
+        .unwrap();
+    physics.sync(&scene);
+    assert_eq!(physics.character_count(), 1);
+    for tick in 32..64 {
+        physics.step(&[walk_cmd(crate::Tick(tick), 1.0)]).unwrap();
+    }
+    let fast = physics.character_pose(entity).unwrap().eye.z;
+    assert!(
+        (fast - slow).abs() > 2.0,
+        "tuning edit did not reach the controller: slow {slow}, fast {fast}"
+    );
+}

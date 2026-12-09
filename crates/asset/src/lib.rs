@@ -11,7 +11,10 @@ mod texture;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub use convert::{document_to_scene, scene_to_document};
+pub use convert::{
+    document_to_scene, document_to_scene_with_camera, scene_to_document,
+    scene_to_document_with_camera,
+};
 pub use cook::cook;
 pub use document::{Document, Node};
 pub use gltf::{ImportReport, import_model};

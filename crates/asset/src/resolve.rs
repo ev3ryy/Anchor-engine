@@ -19,6 +19,8 @@ pub struct ResolvedMesh {
 
 #[derive(Clone, Debug)]
 pub struct ResolvedNode {
+    /// Node id from the document, kept so references like [`crate::Document::game_camera`] resolve.
+    pub id: u32,
     pub parent: Option<u32>,
     pub name: Option<String>,
     pub transform: Transform,
@@ -45,6 +47,7 @@ pub fn resolve(
     let mut resolved = Vec::with_capacity(expanded.len());
     for node in expanded {
         resolved.push(ResolvedNode {
+            id: node.id,
             parent: node.parent,
             name: node.name,
             transform: to_transform(node.id, &node.transform)?,
@@ -198,6 +201,7 @@ fn place(
             nodes: inner,
             materials: std::collections::BTreeMap::new(),
             meshes: std::collections::BTreeMap::new(),
+            game_camera: None,
         };
         expand(&nested, assets, parent, stack, output)?;
         stack.pop();

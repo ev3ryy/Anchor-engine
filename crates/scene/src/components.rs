@@ -262,6 +262,10 @@ pub enum MotionType {
     Dynamic,
 }
 
+impl MotionType {
+    pub const ALL: [Self; 3] = [Self::Static, Self::Kinematic, Self::Dynamic];
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RigidBody {
     pub motion: MotionType,

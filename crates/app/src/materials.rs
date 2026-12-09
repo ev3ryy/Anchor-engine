@@ -83,10 +83,6 @@ impl MaterialTable {
         }
     }
 
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
-
     pub fn texture_sources(&self) -> Vec<PathBuf> {
         let mut paths = Vec::new();
         for entry in self.entries.values() {
@@ -147,6 +143,7 @@ impl MaterialTable {
         Ok(id)
     }
 
+    #[cfg(test)]
     fn load_as(&mut self, id: AssetId, path: &Path) -> Result<(), String> {
         if self.entries.contains_key(&id) {
             return Ok(());
@@ -164,6 +161,7 @@ impl MaterialTable {
         }
     }
 
+    #[cfg(test)]
     pub fn load_if_absent(&mut self, id: AssetId, path: &Path) -> Result<(), String> {
         self.load_as(id, path)
     }
@@ -515,13 +513,6 @@ fn sampler(sampler: asset::MaterialSampler) -> render::SamplerId {
         asset::MaterialSampler::LinearClamp => render::SamplerId::LinearClamp,
         asset::MaterialSampler::NearestRepeat => render::SamplerId::NearestRepeat,
         asset::MaterialSampler::NearestClamp => render::SamplerId::NearestClamp,
-    }
-}
-
-pub fn release_all(render: &mut render::Context, gpu: &mut HashMap<AssetId, GpuSlot>) {
-    let slots: Vec<_> = gpu.drain().map(|(_, slot)| slot).collect();
-    for slot in slots {
-        release_slot(render, Some(slot));
     }
 }
 

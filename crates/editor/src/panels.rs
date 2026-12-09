@@ -98,6 +98,13 @@ impl TabViewer for Panels<'_> {
                         egui::Color32::WHITE,
                     );
                 }
+                crate::collider_wire::paint(
+                    &ui.painter().with_clip_rect(rect),
+                    rect,
+                    self.camera,
+                    self.world,
+                    self.selection,
+                );
                 let (pressed, pos) = ui.input(|input| {
                     (
                         input.pointer.button_pressed(egui::PointerButton::Primary),

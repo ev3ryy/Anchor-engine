@@ -44,7 +44,7 @@ void shadeMain(uint3 global_id : SV_DispatchThreadID) {
     if (global_id.x >= uint(camera.screen_size.x) || global_id.y >= uint(camera.screen_size.y)) {
         return;
     }
-    uint samples = clamp(camera.pad0, 1u, 8u);
+    uint samples = clamp(camera.msaa_samples, 1u, 8u);
     uint2 ids[8] = { uint2(0, 0), uint2(0, 0), uint2(0, 0), uint2(0, 0), uint2(0, 0), uint2(0, 0), uint2(0, 0), uint2(0, 0) };
     uint coverage[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
     float2 centroid[8] = { float2(0.0, 0.0), float2(0.0, 0.0), float2(0.0, 0.0), float2(0.0, 0.0), float2(0.0, 0.0), float2(0.0, 0.0), float2(0.0, 0.0), float2(0.0, 0.0) };
@@ -70,14 +70,17 @@ void shadeMain(uint3 global_id : SV_DispatchThreadID) {
     }
 
     float3 compressed = float3(0.0);
+    float surface = 0.0;
     for (uint slot = 0; slot < count; slot++) {
         float3 color = sample_sky(camera, float2(global_id.xy) + centroid[slot] / float(coverage[slot]));
         if (ids[slot].x != 0xFFFFFFFFu) {
             float2 pixel = float2(global_id.xy) + centroid[slot] / float(coverage[slot]);
             color = shade_surface(ids[slot], pixel, global_id.xy);
+            surface += float(coverage[slot]) * float(instances[ids[slot].x].selected);
         }
         compressed += compress_max(color) * float(coverage[slot]);
     }
     compressed /= float(samples);
-    hdr_target[global_id.xy] = float4(expand_max(compressed), 1.0);
+    // Alpha is selection coverage, consumed by the post outline; it is never displayed.
+    hdr_target[global_id.xy] = float4(expand_max(compressed), surface / float(samples));
 }

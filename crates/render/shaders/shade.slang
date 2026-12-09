@@ -12,9 +12,10 @@ void shadeMain(uint3 global_id : SV_DispatchThreadID) {
     }
     uint2 id = visibility_ids.Load(int3(global_id.xy, 0));
     if (id.x == 0xFFFFFFFFu) {
-        hdr_target[global_id.xy] = float4(sample_sky(camera, float2(global_id.xy) + 0.5), 1.0);
+        hdr_target[global_id.xy] = float4(sample_sky(camera, float2(global_id.xy) + 0.5), 0.0);
         return;
     }
     float3 color = shade_surface(id, float2(global_id.xy) + 0.5, global_id.xy);
-    hdr_target[global_id.xy] = float4(color, 1.0);
+    // Alpha is selection coverage, consumed by the post outline; it is never displayed.
+    hdr_target[global_id.xy] = float4(color, float(instances[id.x].selected));
 }

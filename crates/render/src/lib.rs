@@ -152,6 +152,24 @@ pub(crate) fn supports_vulkan_1_3(version: u32) -> bool {
     major > 1 || (major == 1 && minor >= 3)
 }
 
+/// Selection silhouette drawn over the shaded image by `post`.
+#[derive(Clone, Copy, Debug)]
+pub struct Outline {
+    /// Straight color; `a` fades the edge.
+    pub color: [f32; 4],
+    /// Edge thickness in scene pixels.
+    pub width: u32,
+}
+
+impl Default for Outline {
+    fn default() -> Self {
+        Self {
+            color: [1.0, 0.62, 0.1, 1.0],
+            width: 2,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DrawStatus {
     Ok,
@@ -197,6 +215,7 @@ pub struct Context {
     draw_order: Vec<usize>,
     draw_batches: Vec<instances::Batch>,
     draw_list: instances::DrawList,
+    outline: Outline,
     settings: RenderSettings,
     sample_support: vk::SampleCountFlags,
     current_msaa: vk::SampleCountFlags,
@@ -321,6 +340,7 @@ impl Context {
             draw_order: Vec::new(),
             draw_batches: Vec::new(),
             draw_list: instances::DrawList::new(),
+            outline: Outline::default(),
             settings,
             sample_support,
             current_msaa: vk::SampleCountFlags::TYPE_1,
@@ -489,10 +509,12 @@ impl Context {
         self.meshes.clear();
     }
 
+    /// `selection` marks draws [`Outline`] should surround; an empty slice draws no outline.
     pub fn draw(
         &mut self,
         camera: &Camera,
         draws: &[scene::Draw],
+        selection: &[scene::Entity],
         lights: &[scene::ExtractedLight],
         environment: Option<scene::ExtractedEnvironment>,
         skybox_texture: u32,
@@ -732,8 +754,8 @@ impl Context {
                     index_address: 0,
                     material_index: 0,
                     index_offset: 0,
+                    selected: 0,
                     pad0: 0,
-                    pad1: 0,
                 };
                 self.draw_order.len()
             ];
@@ -758,8 +780,8 @@ impl Context {
                     index_address: mesh.index_address,
                     material_index,
                     index_offset: 0,
+                    selected: u32::from(selection.contains(&draw.entity)),
                     pad0: 0,
-                    pad1: 0,
                 };
             }
             if scene.is_some() {
@@ -861,6 +883,8 @@ impl Context {
                     &meshes,
                     &mut push,
                     &settings,
+                    frame_extent,
+                    &mut self.outline,
                     grain_time,
                     &mut self.gpu,
                     capture,
@@ -1302,6 +1326,8 @@ fn record_frame(
     meshes: &[primitive::DrawMesh],
     frame: &mut material::FramePush,
     settings: &RenderSettings,
+    extent: vk::Extent2D,
+    outline: &Outline,
     grain_time: f32,
     gpu: &mut tracy_gpu::GpuProfiler,
     capture: tracy_gpu::CaptureSource,
@@ -1330,6 +1356,8 @@ fn record_frame(
             meshes,
             frame,
             settings,
+            extent,
+            outline,
             grain_time,
             gpu,
         )?;
@@ -1460,6 +1488,8 @@ fn record_passes(
     meshes: &[primitive::DrawMesh],
     frame: &mut material::FramePush,
     settings: &RenderSettings,
+    extent: vk::Extent2D,
+    outline: &Outline,
     grain_time: f32,
     gpu: &mut tracy_gpu::GpuProfiler,
 ) -> Result<(), Error> {
@@ -1515,6 +1545,8 @@ fn record_passes(
         targets,
         drawn,
         settings,
+        extent,
+        outline,
         grain_time,
     );
     gpu.end(&mut bloom, device, command_buffer);
@@ -1951,6 +1983,8 @@ fn record_bloom(
     targets: &mut frame::FrameTargets,
     drawn: FrameShaders,
     settings: &RenderSettings,
+    extent: vk::Extent2D,
+    outline: &Outline,
     grain_time: f32,
 ) -> Result<(), Error> {
     let mips = targets.bloom_views().len();
@@ -2029,6 +2063,7 @@ fn record_bloom(
     }
     let mut push = bloom_push(scene.extent, false, settings, grain_time);
     push.flags = settings.post_flags();
+    set_outline(&mut push, settings, extent, outline);
     if settings.fxaa_enabled {
         let (ldr_image, ldr_view, _, ldr_layout) = targets.ldr();
         let (src_stage, src_access) = color_source(ldr_layout);
@@ -2108,6 +2143,18 @@ fn record_bloom(
     Ok(())
 }
 
+fn set_outline(
+    push: &mut frame::BloomPush,
+    settings: &RenderSettings,
+    extent: vk::Extent2D,
+    outline: &Outline,
+) {
+    push.flags |= settings.outline_flags(outline.width);
+    push.outline_color = outline.color;
+    push.outline_extent = [extent.width.max(1), extent.height.max(1)];
+    push.outline_width = outline.width;
+}
+
 fn bloom_push(
     extent: vk::Extent2D,
     first: bool,
@@ -2134,6 +2181,9 @@ fn bloom_push(
         grain_time,
         tonemap_mode: settings.tonemap.as_u32(),
         flags: settings.flags(),
+        outline_color: [0.0; 4],
+        outline_extent: [extent.width.max(1), extent.height.max(1)],
+        outline_width: 0,
     }
 }
 

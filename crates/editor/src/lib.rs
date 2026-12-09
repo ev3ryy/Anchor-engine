@@ -1,3 +1,4 @@
+mod collider_wire;
 mod engine_settings;
 mod gizmo;
 mod history;
@@ -464,6 +465,11 @@ impl Editor {
 
     pub fn clear_selection(&mut self) {
         self.selection.clear();
+    }
+
+    /// Entities the last frame's viewport showed as selected, for the render outline.
+    pub fn selected_entities(&self) -> Vec<scene::Entity> {
+        self.selection.entities().to_vec()
     }
 
     pub fn clear_history(&mut self) {

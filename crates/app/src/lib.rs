@@ -500,9 +500,15 @@ impl ApplicationHandler for App {
                         profile::frame_mark();
                         return;
                     };
+                    let selection = editor
+                        .borrow()
+                        .as_ref()
+                        .map(|editor| editor.selected_entities())
+                        .unwrap_or_default();
                     render.draw(
                         &self.view.free,
                         &self.extract.draws,
+                        &selection,
                         &self.extract.lights,
                         self.extract.environment,
                         skybox_texture,

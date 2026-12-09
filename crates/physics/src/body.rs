@@ -7,6 +7,8 @@ pub struct BodyEntry {
     pub entity: Entity,
     pub body: oxijolt::BodyId,
     pub key: ShapeKey,
+    /// World scale the Jolt shape was baked for; a change rebuilds the body.
+    pub scale: Vec3,
     pub collider: Collider,
     pub rigid: RigidBody,
     /// The pose physics last wrote to the scene, used to detect edits made elsewhere.
@@ -52,6 +54,7 @@ pub(crate) fn create(
     collider: &Collider,
     rigid: &RigidBody,
     world_matrix: Mat4,
+    object_layer: oxijolt::ObjectLayer,
 ) -> Result<oxijolt::BodyId, Error> {
     let pose = Pose::from_matrix(world_matrix);
     if !pose.translation.is_finite() || !pose.rotation.is_finite() {
@@ -71,7 +74,7 @@ pub(crate) fn create(
     .gravity_factor(rigid.gravity_factor)
     .allow_sleeping(rigid.allow_sleeping)
     .sensor(collider.sensor)
-    .object_layer(object_layer(collider.layer))
+    .object_layer(object_layer)
     .motion_quality(if rigid.continuous {
         oxijolt::MotionQuality::LinearCast
     } else {
@@ -91,6 +94,16 @@ fn object_layer(layer: scene::CollisionLayer) -> oxijolt::ObjectLayer {
     }
 }
 
+/// Object layer for a body. Static props move to the `NON_MOVING` broad phase while keeping
+/// `Collider::layer` as their collision filter; a static `Character` collider is the only
+/// combination left in the moving broad phase, which no scene path produces today.
+pub(crate) fn layer_of(collider: &Collider, rigid: &RigidBody) -> oxijolt::ObjectLayer {
+    match (rigid.motion, collider.layer) {
+        (MotionType::Static, scene::CollisionLayer::Prop) => crate::STATIC_PROP_LAYER,
+        (_, layer) => object_layer(layer),
+    }
+}
+
 pub(crate) fn pose_of(
     world: &oxijolt::PhysicsWorld,
     body: oxijolt::BodyId,
@@ -101,3 +114,4 @@ pub(crate) fn pose_of(
         rotation: crate::shape::scene_quat(reference.rotation()),
     })
 }
+

@@ -9,25 +9,25 @@ const CYLINDER_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 160, 220);
 const PLANE_COLOR: egui::Color32 = egui::Color32::from_rgb(200, 200, 255);
 const PLANE_HALF_SIZE: f32 = 4.0;
 
-/// World-space wireframe of one collider. `shape` is already in world space; the physics shape
-/// and `Collider::offset`/`rotation` fold into that matrix.
-pub(crate) fn segments(world: Mat4, shape: &ColliderShape) -> Vec<[Vec3; 2]> {
+/// World-space wireframe of one collider. `pose` carries the entity's world rotation and
+/// translation only, and `shape` is already scaled into world units, so the result matches the
+/// Jolt shape the body was built from.
+pub(crate) fn segments(pose: Mat4, shape: &ColliderShape) -> Vec<[Vec3; 2]> {
     match *shape {
-        ColliderShape::Box { half_extent } => box_edges(world, half_extent),
+        ColliderShape::Box { half_extent } => box_edges(pose, half_extent),
         ColliderShape::Sphere { radius } => {
-            let center = world.w_axis.truncate();
-            let scale = world.to_scale_rotation_translation().0.abs().max_element();
-            sphere_rings(center, radius * scale)
+            let center = pose.w_axis.truncate();
+            sphere_rings(center, radius)
         }
         ColliderShape::Capsule {
             half_height,
             radius,
-        } => capsule(world, half_height, radius),
+        } => capsule(pose, half_height, radius),
         ColliderShape::Cylinder {
             half_height,
             radius,
-        } => cylinder(world, half_height, radius),
-        ColliderShape::Plane { normal, constant } => plane(world, normal, constant),
+        } => cylinder(pose, half_height, radius),
+        ColliderShape::Plane { normal, constant } => plane(pose, normal, constant),
     }
 }
 
@@ -77,11 +77,8 @@ fn sphere_rings(center: Vec3, radius: f32) -> Vec<[Vec3; 2]> {
     segments
 }
 
-fn capsule(world: Mat4, half_height: f32, radius: f32) -> Vec<[Vec3; 2]> {
-    let (scale, rotation, translation) = world.to_scale_rotation_translation();
-    let scale = scale.abs();
-    let radius = radius * scale.x.max(scale.z);
-    let half_height = half_height * scale.y;
+fn capsule(pose: Mat4, half_height: f32, radius: f32) -> Vec<[Vec3; 2]> {
+    let (_, rotation, translation) = pose.to_scale_rotation_translation();
     let axis = rotation * Vec3::Y;
     let top = translation + axis * half_height;
     let bottom = translation - axis * half_height;
@@ -114,11 +111,8 @@ fn capsule(world: Mat4, half_height: f32, radius: f32) -> Vec<[Vec3; 2]> {
     segments
 }
 
-fn cylinder(world: Mat4, half_height: f32, radius: f32) -> Vec<[Vec3; 2]> {
-    let (scale, rotation, translation) = world.to_scale_rotation_translation();
-    let scale = scale.abs();
-    let radius = radius * scale.x.max(scale.z);
-    let half_height = half_height * scale.y;
+fn cylinder(pose: Mat4, half_height: f32, radius: f32) -> Vec<[Vec3; 2]> {
+    let (_, rotation, translation) = pose.to_scale_rotation_translation();
     let mut segments = Vec::new();
     for height in [half_height, -half_height] {
         push_ring(&mut segments, |angle| {
@@ -137,12 +131,12 @@ fn cylinder(world: Mat4, half_height: f32, radius: f32) -> Vec<[Vec3; 2]> {
 }
 
 /// A half-space has no bounded extent; the wireframe is a square on the plane.
-fn plane(world: Mat4, normal: Vec3, constant: f32) -> Vec<[Vec3; 2]> {
+fn plane(pose: Mat4, normal: Vec3, constant: f32) -> Vec<[Vec3; 2]> {
     if !normal.is_finite() || !constant.is_finite() || normal.length_squared() < 1.0e-12 {
         return Vec::new();
     }
     let normal = normal.normalize();
-    let anchor = world.w_axis.truncate();
+    let anchor = pose.w_axis.truncate();
     let distance = normal.dot(anchor) + constant;
     let origin = anchor - normal * distance;
     let tangent = if normal.x.abs() < 0.9 {
@@ -214,8 +208,15 @@ pub(crate) fn paint(
         let Ok(pose) = world.world(*entity) else {
             continue;
         };
-        let matrix = pose * Mat4::from_rotation_translation(collider.rotation, collider.offset);
-        if !matrix.is_finite() {
+        let scale = scene::world_scale(pose);
+        if !scale.is_finite() || scale.min_element() <= 0.0 {
+            continue;
+        }
+        let shape = collider.shape.scaled_by(scale);
+        let (_, rotation, translation) = pose.to_scale_rotation_translation();
+        let pose = Mat4::from_rotation_translation(rotation, translation)
+            * Mat4::from_rotation_translation(collider.rotation, collider.offset * scale);
+        if !pose.is_finite() {
             continue;
         }
         let color = match collider.shape {
@@ -225,7 +226,7 @@ pub(crate) fn paint(
             ColliderShape::Cylinder { .. } => CYLINDER_COLOR,
             ColliderShape::Plane { .. } => PLANE_COLOR,
         };
-        for [a, b] in segments(matrix, &collider.shape) {
+        for [a, b] in segments(pose, &shape) {
             line(a, b, color);
         }
     }
@@ -255,7 +256,7 @@ mod tests {
 
     #[test]
     fn every_shape_yields_world_space_segments() {
-        let world = glam::Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0));
+        let pose = glam::Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0));
         let shapes = [
             ColliderShape::Box {
                 half_extent: Vec3::new(0.5, 1.0, 0.25),
@@ -275,7 +276,7 @@ mod tests {
             },
         ];
         for shape in shapes {
-            let points = segments(world, &shape);
+            let points = segments(pose, &shape);
             assert!(!points.is_empty(), "{shape:?}");
             assert!(finite(&points), "{shape:?}");
         }
@@ -283,18 +284,13 @@ mod tests {
 
     #[test]
     fn scaled_capsule_follows_the_scale() {
-        let world = glam::Mat4::from_scale_rotation_translation(
-            Vec3::new(2.0, 3.0, 2.0),
-            glam::Quat::IDENTITY,
-            Vec3::ZERO,
-        );
-        let points = segments(
-            world,
-            &ColliderShape::Capsule {
-                half_height: 1.0,
-                radius: 0.5,
-            },
-        );
+        let scale = Vec3::new(2.0, 3.0, 2.0);
+        let shape = ColliderShape::Capsule {
+            half_height: 1.0,
+            radius: 0.5,
+        }
+        .scaled_by(scale);
+        let points = segments(glam::Mat4::IDENTITY, &shape);
         let top = points
             .iter()
             .flatten()

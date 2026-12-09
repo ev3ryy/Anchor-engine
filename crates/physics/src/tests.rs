@@ -28,7 +28,9 @@ fn floor(scene: &mut Scene) -> scene::Entity {
     scene
         .insert(entity, RigidBody::new(MotionType::Static))
         .unwrap();
-    scene.set_local_position(entity, Vec3::new(0.0, -0.5, 0.0)).unwrap();
+    scene
+        .set_local_position(entity, Vec3::new(0.0, -0.5, 0.0))
+        .unwrap();
     entity
 }
 
@@ -228,7 +230,9 @@ fn kinematic_bodies_follow_the_scene_pose() {
     physics.sync(&scene);
     for tick in 0..32 {
         let x = tick as f32 * 0.05;
-        scene.set_local_position(platform, Vec3::new(x, 0.0, 0.0)).unwrap();
+        scene
+            .set_local_position(platform, Vec3::new(x, 0.0, 0.0))
+            .unwrap();
         scene.update();
         physics.sync(&scene);
         physics.step(&[]).unwrap();
@@ -248,7 +252,10 @@ fn driver_runs_whole_ticks_and_drops_backlog() {
     assert_eq!(physics.advance(0.0, &[]).unwrap(), 0);
     assert_eq!(physics.advance(crate::TICK_INTERVAL * 0.5, &[]).unwrap(), 0);
     assert_eq!(physics.advance(crate::TICK_INTERVAL * 0.5, &[]).unwrap(), 1);
-    assert_eq!(physics.advance(crate::TICK_INTERVAL * 10.0, &[]).unwrap(), 4);
+    assert_eq!(
+        physics.advance(crate::TICK_INTERVAL * 10.0, &[]).unwrap(),
+        4
+    );
 }
 
 #[test]
@@ -376,24 +383,27 @@ fn character_walks_forward_and_stops_at_a_wall() {
             },
         )
         .unwrap();
-    scene.insert(wall, RigidBody::new(MotionType::Static)).unwrap();
-    scene.set_local_position(wall, Vec3::new(0.0, 2.0, -3.0)).unwrap();
+    scene
+        .insert(wall, RigidBody::new(MotionType::Static))
+        .unwrap();
+    scene
+        .set_local_position(wall, Vec3::new(0.0, 2.0, -3.0))
+        .unwrap();
     scene.update();
 
     let mut physics = Physics::new(&settings()).unwrap();
     physics.sync(&scene);
     for tick in 0..200 {
-        physics
-            .step(&[walk_cmd(crate::Tick(tick), 1.0)])
-            .unwrap();
+        physics.step(&[walk_cmd(crate::Tick(tick), 1.0)]).unwrap();
     }
     let walked = physics.character_pose(entity).unwrap().eye.z;
-    assert!(walked < -1.0, "character did not walk forward: z = {walked}");
+    assert!(
+        walked < -1.0,
+        "character did not walk forward: z = {walked}"
+    );
 
     for tick in 200..400 {
-        physics
-            .step(&[walk_cmd(crate::Tick(tick), 1.0)])
-            .unwrap();
+        physics.step(&[walk_cmd(crate::Tick(tick), 1.0)]).unwrap();
     }
     let stopped = physics.character_pose(entity).unwrap().eye.z;
     assert!(
@@ -510,7 +520,10 @@ fn editing_motion_type_rebuilds_the_body() {
     physics.write_back(&mut scene);
     scene.update();
     let frozen = scene.local(entity).unwrap().translation.y;
-    assert!((frozen - falling).abs() < 1.0e-4, "static body moved: {frozen}");
+    assert!(
+        (frozen - falling).abs() < 1.0e-4,
+        "static body moved: {frozen}"
+    );
 }
 
 #[test]
@@ -573,4 +586,242 @@ fn editing_character_tuning_rebuilds_the_character() {
         (fast - slow).abs() > 2.0,
         "tuning edit did not reach the controller: slow {slow}, fast {fast}"
     );
+}
+
+/// A floor built from the unit collider and a world scale, which is how the editor authors one.
+fn scaled_floor(scene: &mut Scene, scale: Vec3) -> scene::Entity {
+    let entity = scene.spawn();
+    scene.insert(entity, Collider::default()).unwrap();
+    scene
+        .insert(entity, RigidBody::new(MotionType::Static))
+        .unwrap();
+    scene.set_local_scale(entity, scale).unwrap();
+    entity
+}
+
+#[test]
+fn scaled_floor_stops_a_cube() {
+    let mut scene = Scene::new();
+    scaled_floor(&mut scene, Vec3::new(10.0, 0.5, 10.0));
+    let falling = cube(&mut scene, Vec3::new(0.0, 5.0, 0.0));
+    scene.update();
+
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    for _ in 0..TICKS {
+        physics.step(&[]).unwrap();
+    }
+    physics.write_back(&mut scene);
+    scene.update();
+
+    // The floor top is at 0.25 (half extent 0.5 scaled by 0.5), so the cube's centre rests at
+    // 0.75. Without entity scale it would rest at 0.5 instead.
+    let y = scene.local(falling).unwrap().translation.y;
+    assert!((0.7..0.8).contains(&y), "cube rests at {y}, expected ~0.75");
+}
+
+#[test]
+fn scaled_floor_holds_a_cube_outside_the_unit_footprint() {
+    let mut scene = Scene::new();
+    scaled_floor(&mut scene, Vec3::new(10.0, 0.5, 10.0));
+    let falling = cube(&mut scene, Vec3::new(3.0, 5.0, 0.0));
+    scene.update();
+
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    for _ in 0..TICKS {
+        physics.step(&[]).unwrap();
+    }
+    physics.write_back(&mut scene);
+    scene.update();
+
+    let y = scene.local(falling).unwrap().translation.y;
+    assert!(y > 0.5, "cube fell through the scaled floor: y = {y}");
+}
+
+#[test]
+fn editing_scale_rebuilds_the_body() {
+    let mut scene = Scene::new();
+    let platform = scaled_floor(&mut scene, Vec3::new(10.0, 0.5, 10.0));
+    let falling = cube(&mut scene, Vec3::new(0.0, 5.0, 0.0));
+    scene.update();
+
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    for _ in 0..TICKS {
+        physics.step(&[]).unwrap();
+    }
+    physics.write_back(&mut scene);
+    scene.update();
+    let resting = scene.local(falling).unwrap().translation.y;
+
+    // Thicken the floor: its top rises by 0.25 m and the cube must be pushed up.
+    scene
+        .set_local_scale(platform, Vec3::new(10.0, 1.0, 10.0))
+        .unwrap();
+    scene.update();
+    physics.sync(&scene);
+    for _ in 0..TICKS {
+        physics.step(&[]).unwrap();
+    }
+    physics.write_back(&mut scene);
+    scene.update();
+
+    let lifted = scene.local(falling).unwrap().translation.y;
+    assert!(
+        lifted - resting > 0.2,
+        "scale edit did not rebuild the body: {resting} -> {lifted}"
+    );
+}
+
+#[test]
+fn shape_keys_distinguish_scale() {
+    let key = |scale: f32| {
+        let shape = ColliderShape::Box {
+            half_extent: Vec3::splat(0.5),
+        }
+        .scaled_by(Vec3::splat(scale));
+        crate::ShapeKey::new(&shape, Vec3::ZERO, scene::Quat::IDENTITY)
+    };
+    assert_eq!(key(1.0), key(1.0));
+    assert_ne!(key(1.0), key(2.0));
+}
+
+#[test]
+fn degenerate_scale_skips_the_body_instead_of_panicking() {
+    let mut scene = Scene::new();
+    let floor = scaled_floor(&mut scene, Vec3::new(10.0, 0.0, 10.0));
+    scene.update();
+
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    assert_eq!(physics.body_count(), 0);
+    physics.step(&[]).unwrap();
+
+    scene.set_local_scale(floor, Vec3::splat(1.0)).unwrap();
+    scene.update();
+    physics.sync(&scene);
+    assert_eq!(physics.body_count(), 1);
+}
+
+#[test]
+fn a_scaled_parent_scales_a_child_collider_and_its_offset() {
+    let mut scene = Scene::new();
+    let root = scene.spawn();
+    scene.set_local_scale(root, Vec3::splat(3.0)).unwrap();
+
+    let platform = scene.spawn_child(root).unwrap();
+    scene
+        .insert(
+            platform,
+            Collider {
+                shape: ColliderShape::Box {
+                    half_extent: Vec3::new(5.0, 0.5, 5.0),
+                },
+                layer: scene::CollisionLayer::World,
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+    scene
+        .insert(platform, RigidBody::new(MotionType::Static))
+        .unwrap();
+    // Local offset 1 m becomes 3 m in the world and the half extent 0.5 becomes 1.5 m, so the
+    // floor top is at 4.5 m and the cube's centre rests at 5.0 m.
+    scene
+        .set_local_position(platform, Vec3::new(0.0, 1.0, 0.0))
+        .unwrap();
+
+    let falling = cube(&mut scene, Vec3::new(0.0, 9.0, 0.0));
+    scene.update();
+
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    for _ in 0..TICKS {
+        physics.step(&[]).unwrap();
+    }
+    physics.write_back(&mut scene);
+    scene.update();
+
+    let y = scene.local(falling).unwrap().translation.y;
+    assert!((4.9..5.1).contains(&y), "cube rests at {y}, expected ~5.0");
+}
+
+#[test]
+fn the_demo_scene_cube_lands_on_the_visible_floor() {
+    // Values from `DemoGame/scenes/1.ron`: a unit-cube floor scaled into an 11 x 0.46 x 12 m
+    // slab, and a unit cube dropped 3 m above it.
+    let mut scene = Scene::new();
+    let floor = scene.spawn();
+    scene.insert(floor, Collider::default()).unwrap();
+    scene
+        .insert(floor, RigidBody::new(MotionType::Static))
+        .unwrap();
+    scene
+        .set_local_position(floor, Vec3::new(1.0, -0.168, 0.0))
+        .unwrap();
+    scene
+        .set_local_scale(floor, Vec3::new(11.176, 0.463, 12.25))
+        .unwrap();
+    let falling = cube(&mut scene, Vec3::new(1.0, 2.921, 0.0));
+    scene.update();
+
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    for _ in 0..TICKS {
+        physics.step(&[]).unwrap();
+    }
+    physics.write_back(&mut scene);
+    scene.update();
+
+    // Floor top: -0.168 + 0.5 * 0.463 = 0.0635. The cube's centre rests half an extent higher.
+    let y = scene.local(falling).unwrap().translation.y;
+    assert!((0.5..0.6).contains(&y), "cube rests at {y}, expected ~0.563");
+}
+
+#[test]
+fn removing_a_floor_collider_drops_the_body_above_it() {
+    let mut scene = Scene::new();
+    let platform = floor(&mut scene);
+    let falling = cube(&mut scene, Vec3::new(0.0, 8.0, 0.0));
+    scene.update();
+
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    for _ in 0..TICKS {
+        physics.step(&[]).unwrap();
+    }
+    physics.write_back(&mut scene);
+    scene.update();
+    let resting = scene.local(falling).unwrap().translation.y;
+    assert!((0.4..0.6).contains(&resting), "cube rests at {resting}");
+
+    // `remove_body` destroys the Jolt body and wakes the bodies sleeping around it. A destroy
+    // that silently failed left an invisible floor behind.
+    scene.remove::<Collider>(platform).unwrap();
+    scene.update();
+    physics.sync(&scene);
+    assert_eq!(physics.body_count(), 1);
+    for _ in 0..TICKS {
+        physics.step(&[]).unwrap();
+    }
+    physics.write_back(&mut scene);
+    scene.update();
+    let fallen = scene.local(falling).unwrap().translation.y;
+    assert!(fallen < -1.0, "cube stayed on the removed floor: y = {fallen}");
+}
+
+#[test]
+fn clear_really_removes_every_body() {
+    let scene = stack_scene();
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    assert_eq!(physics.body_count(), 9);
+    physics.clear();
+    // A leaked body would keep colliding with the replacement scene's floor.
+    let mut replacement = Scene::new();
+    floor(&mut replacement);
+    replacement.update();
+    physics.sync(&replacement);
+    assert_eq!(physics.body_count(), 1);
 }

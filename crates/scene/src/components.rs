@@ -180,6 +180,38 @@ pub enum ColliderShape {
     },
 }
 
+impl ColliderShape {
+    /// The shape in world units. `scale` is a world scale, so its components are taken as
+    /// absolute values; a non-uniform scale is approximated for the round shapes, which Jolt can
+    /// only represent uniformly. `Plane` ignores the scale: its half-space is in world units.
+    pub fn scaled_by(self, scale: Vec3) -> Self {
+        let scale = scale.abs();
+        match self {
+            Self::Box { half_extent } => Self::Box {
+                half_extent: half_extent * scale,
+            },
+            Self::Sphere { radius } => Self::Sphere {
+                radius: radius * scale.max_element(),
+            },
+            Self::Capsule {
+                half_height,
+                radius,
+            } => Self::Capsule {
+                half_height: half_height * scale.y,
+                radius: radius * scale.x.max(scale.z),
+            },
+            Self::Cylinder {
+                half_height,
+                radius,
+            } => Self::Cylinder {
+                half_height: half_height * scale.y,
+                radius: radius * scale.x.max(scale.z),
+            },
+            Self::Plane { .. } => self,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Collider {
     pub shape: ColliderShape,

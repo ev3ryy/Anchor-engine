@@ -24,3 +24,16 @@ pub(crate) fn local_matrix(transform: &Transform) -> Mat4 {
         transform.translation,
     )
 }
+
+/// World scale of an affine matrix: the lengths of its basis columns.
+///
+/// Unlike `Mat4::to_scale_rotation_translation`, this never divides by the determinant, so a
+/// degenerate matrix yields zeros rather than `NaN`. A sheared matrix (a rotated child under a
+/// non-uniformly scaled parent) has no single scale; the column lengths overestimate it.
+pub fn world_scale(matrix: Mat4) -> Vec3 {
+    Vec3::new(
+        matrix.x_axis.length(),
+        matrix.y_axis.length(),
+        matrix.z_axis.length(),
+    )
+}

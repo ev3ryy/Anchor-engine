@@ -17,7 +17,7 @@ pub use components::{
 pub use entity::{Entity, Error};
 pub use glam::{Mat4, Quat, Vec3};
 pub use mesh::{Aabb, MeshData, MeshVertex};
-pub use transform::Transform;
+pub use transform::{Transform, world_scale};
 
 use components::basis;
 use entity::{NONE, next_generation};

@@ -706,12 +706,16 @@ fn set_world_pose_keeps_local_scale_under_a_transformed_parent() {
     let mut scene = Scene::new();
     let parent = scene.spawn();
     let child = scene.spawn_child(parent).unwrap();
-    scene.set_local_position(parent, Vec3::new(3.0, 0.0, 0.0)).unwrap();
+    scene
+        .set_local_position(parent, Vec3::new(3.0, 0.0, 0.0))
+        .unwrap();
     scene
         .set_local_rotation(parent, Quat::from_rotation_y(std::f32::consts::FRAC_PI_2))
         .unwrap();
     scene.set_local_scale(parent, Vec3::splat(2.0)).unwrap();
-    scene.set_local_scale(child, Vec3::new(1.0, 3.0, 0.5)).unwrap();
+    scene
+        .set_local_scale(child, Vec3::new(1.0, 3.0, 0.5))
+        .unwrap();
     scene.update();
 
     let rotation = Quat::from_rotation_z(0.75);
@@ -768,8 +772,14 @@ fn collider_and_body_survive_snapshot_and_clear_on_despawn() {
     let snapshot = scene.snapshot();
     let mut restored = Scene::new();
     restored.restore(snapshot);
-    assert_eq!(restored.get::<super::Collider>(entity).unwrap(), Some(&collider));
-    assert_eq!(restored.get::<super::RigidBody>(entity).unwrap(), Some(&body));
+    assert_eq!(
+        restored.get::<super::Collider>(entity).unwrap(),
+        Some(&collider)
+    );
+    assert_eq!(
+        restored.get::<super::RigidBody>(entity).unwrap(),
+        Some(&body)
+    );
     assert_eq!(
         restored.get::<super::Character>(entity).unwrap(),
         Some(&character)
@@ -843,4 +853,80 @@ fn dense_pose_writes_reject_out_of_range_slots() {
         scene.set_world_pose_dense(99, Vec3::ZERO, Quat::IDENTITY),
         Err(Error::StaleEntity)
     ));
+}
+
+#[test]
+fn scaled_box_multiplies_every_half_extent() {
+    let shape = super::ColliderShape::Box {
+        half_extent: Vec3::new(1.0, 2.0, 3.0),
+    };
+    let scaled = shape.scaled_by(Vec3::new(2.0, 0.5, 10.0));
+    assert_eq!(
+        scaled,
+        super::ColliderShape::Box {
+            half_extent: Vec3::new(2.0, 1.0, 30.0)
+        }
+    );
+}
+
+#[test]
+fn scaled_round_shapes_follow_the_wireframe_rules() {
+    let uniform = Vec3::new(2.0, 4.0, 2.0);
+    assert_eq!(
+        super::ColliderShape::Sphere { radius: 0.5 }.scaled_by(uniform),
+        super::ColliderShape::Sphere { radius: 2.0 }
+    );
+    assert_eq!(
+        super::ColliderShape::Capsule {
+            half_height: 1.0,
+            radius: 0.5
+        }
+        .scaled_by(uniform),
+        super::ColliderShape::Capsule {
+            half_height: 4.0,
+            radius: 1.0
+        }
+    );
+    assert_eq!(
+        super::ColliderShape::Cylinder {
+            half_height: 1.0,
+            radius: 0.5
+        }
+        .scaled_by(uniform),
+        super::ColliderShape::Cylinder {
+            half_height: 4.0,
+            radius: 1.0
+        }
+    );
+}
+
+#[test]
+fn scaling_a_shape_ignores_the_sign_and_plane_scale() {
+    let mirrored = super::ColliderShape::Box {
+        half_extent: Vec3::splat(0.5),
+    }
+    .scaled_by(Vec3::new(-2.0, 2.0, -2.0));
+    assert_eq!(
+        mirrored,
+        super::ColliderShape::Box {
+            half_extent: Vec3::splat(1.0)
+        }
+    );
+
+    let plane = super::ColliderShape::Plane {
+        normal: Vec3::Y,
+        constant: -1.0,
+    };
+    assert_eq!(plane.scaled_by(Vec3::splat(8.0)), plane);
+}
+
+#[test]
+fn world_scale_reads_column_lengths_and_survives_a_degenerate_matrix() {
+    let scaled = Mat4::from_scale_rotation_translation(
+        Vec3::new(2.0, 0.5, 3.0),
+        Quat::from_rotation_y(0.7),
+        Vec3::new(1.0, 2.0, 3.0),
+    );
+    close(super::world_scale(scaled), Vec3::new(2.0, 0.5, 3.0));
+    close(super::world_scale(Mat4::ZERO), Vec3::ZERO);
 }

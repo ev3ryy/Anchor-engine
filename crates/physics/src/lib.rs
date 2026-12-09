@@ -20,9 +20,21 @@ pub use tick::Tick;
 use character::CharacterEntry;
 use scene::{Collider, Entity, RigidBody, Scene};
 
+/// Smallest world scale a collider may have. A zero or inverted-degenerate scale cannot be
+/// represented as a Jolt shape, and `to_scale_rotation_translation` would divide by it.
+const MIN_WORLD_SCALE: f32 = 1.0e-6;
+
+fn valid_scale(scale: scene::Vec3) -> bool {
+    scale.is_finite() && scale.min_element() > MIN_WORLD_SCALE
+}
+
 /// Simulation rate. Every step advances the world by exactly [`TICK_INTERVAL`].
 pub const TICK_HZ: u32 = 64;
 pub const TICK_INTERVAL: f32 = 1.0 / TICK_HZ as f32;
+
+/// Object layer for static props, kept in Jolt's `NON_MOVING` broad phase. Its index is the
+/// one [`Physics::new`] creates after the three scene layers.
+const STATIC_PROP_LAYER: oxijolt::ObjectLayer = oxijolt::ObjectLayer::new(3);
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PhysicsSettings {
@@ -135,12 +147,17 @@ impl Physics {
         let world_layer = layers.add_object_layer(oxijolt::BroadPhaseLayer::NON_MOVING);
         let prop_layer = layers.add_object_layer(oxijolt::BroadPhaseLayer::MOVING);
         let character_layer = layers.add_object_layer(oxijolt::BroadPhaseLayer::MOVING);
+        let static_prop_layer = layers.add_object_layer(oxijolt::BroadPhaseLayer::NON_MOVING);
+        debug_assert_eq!(STATIC_PROP_LAYER, static_prop_layer);
         layers
             .enable_collision(prop_layer, world_layer)
             .enable_collision(prop_layer, prop_layer)
             .enable_collision(prop_layer, character_layer)
             .enable_collision(character_layer, world_layer)
-            .enable_collision(character_layer, character_layer);
+            .enable_collision(character_layer, character_layer)
+            // Both sides of a NON_MOVING pair never generate contacts, so `world` is left out.
+            .enable_collision(prop_layer, static_prop_layer)
+            .enable_collision(character_layer, static_prop_layer);
 
         let world_settings = oxijolt::WorldSettings::default()
             .gravity(shape::vec3(scene::Vec3::from_array(settings.gravity)))
@@ -165,8 +182,13 @@ impl Physics {
     /// Destroys every body and drops the shape cache. Call when the scene is replaced wholesale:
     /// a fresh scene restarts entity generations, so old `Entity` keys could collide.
     pub fn clear(&mut self) {
-        for entry in self.bodies.drain(..) {
-            let _ = self.world.destroy_body(entry.body);
+        // `remove_body` refuses an id it cannot find and would stop a one-by-one loop, so the
+        // batch variant, which checks every id before touching any, removes what survives.
+        let bodies: Vec<oxijolt::BodyId> = self.bodies.drain(..).map(|entry| entry.body).collect();
+        if self.world.remove_bodies(&bodies).is_err() {
+            for body in bodies {
+                let _ = self.world.remove_body(body);
+            }
         }
         for entry in self.characters.drain(..) {
             let _ = self.world.remove_character(entry.id);
@@ -206,6 +228,9 @@ impl Physics {
         let mut index = 0;
         while index < self.bodies.len() {
             let entry = &self.bodies[index];
+            let scale = scene
+                .dense_of(entry.entity)
+                .map(|dense| scene::world_scale(scene.world_dense(dense)));
             let keep = scene
                 .get::<Collider>(entry.entity)
                 .ok()
@@ -219,6 +244,7 @@ impl Physics {
                             .copied()
                             .unwrap_or_default()
                             == entry.rigid
+                        && scale == Some(entry.scale)
                 });
             if keep {
                 index += 1;
@@ -226,8 +252,9 @@ impl Physics {
             }
             let entry = self.bodies.remove(index);
             self.lookup.remove(&entry.entity);
-            // A failed destroy leaves an id behind; the world is rebuilt on the next scene load.
-            let _ = self.world.destroy_body(entry.body);
+            // `remove_body` also wakes the bodies sleeping around it, so an edited or deleted
+            // floor does not leave a stack hanging in mid-air.
+            let _ = self.world.remove_body(entry.body);
         }
         // `remove` shifts later entries down, so the lookup indices must be rebuilt.
         for (slot, entry) in self.bodies.iter().enumerate() {
@@ -254,7 +281,13 @@ impl Physics {
                 continue;
             };
             let world_matrix = scene.world_dense(dense);
-            let key = ShapeKey::new(&collider.shape, collider.offset, collider.rotation);
+            let scale = scene::world_scale(world_matrix);
+            if !valid_scale(scale) {
+                continue;
+            }
+            let shape = collider.shape.scaled_by(scale);
+            let offset = collider.offset * scale;
+            let key = ShapeKey::new(&shape, offset, collider.rotation);
             let shape = match self.shapes.get(&key) {
                 Some(shape) => shape,
                 None => {
@@ -264,8 +297,15 @@ impl Physics {
                     self.shapes.entry(key).or_insert(shape)
                 }
             };
-            let Ok(body) = body::create(&mut self.world, shape, &collider, &rigid, world_matrix)
-            else {
+            let layer = body::layer_of(&collider, &rigid);
+            let Ok(body) = body::create(
+                &mut self.world,
+                shape,
+                &collider,
+                &rigid,
+                world_matrix,
+                layer,
+            ) else {
                 continue;
             };
             let pose = body::pose_of(&self.world, body).unwrap_or(body::Pose::IDENTITY);
@@ -274,6 +314,7 @@ impl Physics {
                 entity,
                 body,
                 key,
+                scale,
                 collider,
                 rigid,
                 last_pose: pose,
@@ -288,6 +329,9 @@ impl Physics {
                 continue;
             };
             let world_matrix = scene.world_dense(dense);
+            if !valid_scale(scene::world_scale(world_matrix)) {
+                continue;
+            }
             let pose = body::Pose::from_matrix(world_matrix);
             if entry.rigid.motion == scene::MotionType::Kinematic {
                 entry.target = pose;
@@ -387,7 +431,11 @@ impl Physics {
             let Some(dense) = scene.dense_of(entry.entity) else {
                 continue;
             };
-            let pose = body::Pose::from_matrix(scene.world_dense(dense));
+            let world_matrix = scene.world_dense(dense);
+            if !valid_scale(scene::world_scale(world_matrix)) {
+                continue;
+            }
+            let pose = body::Pose::from_matrix(world_matrix);
             if pose.close_enough(&entry.last_pose) {
                 continue;
             }

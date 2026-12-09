@@ -4,6 +4,10 @@ use crate::Error;
 
 /// A collider shape reduced to the values that define it, so equal shapes share one Jolt shape.
 ///
+/// Values are post-scale: `Physics::sync` scales the collider by the entity's world scale
+/// before building the key, so two entities with different local shapes but the same world
+/// geometry share one Jolt shape.
+///
 /// Floats are stored as bit patterns: `f32` is not `Eq`/`Hash`, and the backend treats two
 /// shapes with identical bits as identical. `offset` and `rotation` are part of the key because
 /// they are baked into the Jolt shape rather than applied per body.

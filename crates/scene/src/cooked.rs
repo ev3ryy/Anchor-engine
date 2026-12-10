@@ -5,8 +5,8 @@ use glam::Mat4;
 
 use crate::{
     AssetId, Camera, Character, Collider, ColliderShape, CollisionLayer, ComponentId, Environment,
-    Light, MeshRenderer, Model, MotionType, Name, Primitive, Quat, RigidBody, Scene, Transform,
-    Vec3,
+    Light, MeshRenderer, Model, MotionType, Name, Primitive, Quat, RigidBody, Scene, Script,
+    Transform, Vec3,
 };
 
 pub const ALIGN: usize = 64;
@@ -43,7 +43,8 @@ const KNOWN_MASK: u32 = ComponentId::Name as u32
     | ComponentId::Environment as u32
     | ComponentId::Collider as u32
     | ComponentId::RigidBody as u32
-    | ComponentId::Character as u32;
+    | ComponentId::Character as u32
+    | ComponentId::Script as u32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
@@ -73,8 +74,11 @@ pub struct Header {
     pub rigid_bodies: u32,
     pub character_count: u32,
     pub characters: u32,
-    pub _pad1: [u8; 16],
-    pub _pad2: [u8; 8],
+    pub script_count: u32,
+    pub scripts: u32,
+    /// Zero in files written before scripts existed; the old pads were always written as zero.
+    pub _pad1: [u8; 12],
+    pub _pad2: [u8; 4],
     pub _pad3: [u8; 4],
 }
 
@@ -391,6 +395,15 @@ impl CookedCharacter {
     }
 }
 
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct CookedScript {
+    pub entity: u32,
+    /// Index into the string table. Never `NONE`: a script with no module is invalid.
+    pub module: u32,
+    pub _pad: [u8; 8],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct CookedStr {
@@ -455,6 +468,7 @@ const _: () =
 const _: () = assert!(size_of::<CookedCollider>() == 80 && align_of::<CookedCollider>() == 16);
 const _: () = assert!(size_of::<CookedRigidBody>() == 48 && align_of::<CookedRigidBody>() == 16);
 const _: () = assert!(size_of::<CookedCharacter>() == 48 && align_of::<CookedCharacter>() == 16);
+const _: () = assert!(size_of::<CookedScript>() == 16 && align_of::<CookedScript>() == 16);
 const _: () = assert!(size_of::<CookedStr>() == 8 && align_of::<CookedStr>() == 4);
 const _: () = assert!(size_of::<Mat4>() == 64 && align_of::<Mat4>() == 16);
 
@@ -521,6 +535,7 @@ pub struct Flat<'a> {
     pub colliders: &'a [CookedCollider],
     pub rigid_bodies: &'a [CookedRigidBody],
     pub characters: &'a [CookedCharacter],
+    pub scripts: &'a [CookedScript],
     pub strings: &'a [CookedStr],
     pub string_bytes: &'a [u8],
 }
@@ -540,6 +555,7 @@ pub fn write(flat: &Flat<'_>) -> Result<AlignedBytes, Error> {
     let colliders = write_section(&mut buf, align_of::<CookedCollider>(), flat.colliders)?;
     let rigid_bodies = write_section(&mut buf, align_of::<CookedRigidBody>(), flat.rigid_bodies)?;
     let characters = write_section(&mut buf, align_of::<CookedCharacter>(), flat.characters)?;
+    let scripts = write_section(&mut buf, align_of::<CookedScript>(), flat.scripts)?;
     let strings = write_section(&mut buf, align_of::<CookedStr>(), flat.strings)?;
     let string_data = write_raw(&mut buf, flat.string_bytes)?;
     let header = Header {
@@ -568,8 +584,10 @@ pub fn write(flat: &Flat<'_>) -> Result<AlignedBytes, Error> {
         rigid_bodies,
         character_count: count(flat.characters)?,
         characters,
-        _pad1: [0; 16],
-        _pad2: [0; 8],
+        script_count: count(flat.scripts)?,
+        scripts,
+        _pad1: [0; 12],
+        _pad2: [0; 4],
         _pad3: [0; 4],
     };
     buf[..HEADER_SIZE].copy_from_slice(bytes_of(&header));
@@ -619,6 +637,7 @@ pub struct CookedScene<'a> {
     colliders: &'a [CookedCollider],
     rigid_bodies: &'a [CookedRigidBody],
     characters: &'a [CookedCharacter],
+    scripts: &'a [CookedScript],
     strings: &'a [CookedStr],
     string_bytes: &'a [u8],
 }
@@ -679,6 +698,13 @@ impl<'a> CookedScene<'a> {
             bytes,
             header.characters,
             header.character_count,
+            &mut spans,
+            len,
+        )?;
+        let scripts = section::<CookedScript>(
+            bytes,
+            header.scripts,
+            header.script_count,
             &mut spans,
             len,
         )?;
@@ -749,9 +775,20 @@ impl<'a> CookedScene<'a> {
             ComponentId::Character as u32,
             &mut masks,
         )?;
+        column(
+            scripts,
+            header.entity_count,
+            ComponentId::Script as u32,
+            &mut masks,
+        )?;
         for mesh in meshes {
             if Primitive::from_kind(mesh.kind).is_none() {
                 return Err(Error::Kind);
+            }
+        }
+        for script in scripts {
+            if script.module >= header.string_count {
+                return Err(Error::Range);
             }
         }
         for collider in colliders {
@@ -803,6 +840,7 @@ impl<'a> CookedScene<'a> {
             colliders,
             rigid_bodies,
             characters,
+            scripts,
             strings,
             string_bytes,
         })
@@ -842,6 +880,10 @@ impl<'a> CookedScene<'a> {
 
     pub fn characters(&self) -> &'a [CookedCharacter] {
         self.characters
+    }
+
+    pub fn scripts(&self) -> &'a [CookedScript] {
+        self.scripts
     }
 
     pub fn name(&self, entity: u32) -> Option<&'a str> {
@@ -965,6 +1007,19 @@ impl<'a> CookedScene<'a> {
         for character in self.characters {
             scene
                 .insert(spawned[character.entity as usize], character.to_character())
+                .expect("fresh entity");
+        }
+        for script in self.scripts {
+            scene
+                .insert(
+                    spawned[script.entity as usize],
+                    Script {
+                        module: self
+                            .string(script.module)
+                            .expect("validated script module")
+                            .to_string(),
+                    },
+                )
                 .expect("fresh entity");
         }
         scene.update();
@@ -1124,6 +1179,12 @@ impl ColumnRecord for CookedRigidBody {
 }
 
 impl ColumnRecord for CookedCharacter {
+    fn entity(&self) -> u32 {
+        self.entity
+    }
+}
+
+impl ColumnRecord for CookedScript {
     fn entity(&self) -> u32 {
         self.entity
     }
@@ -1328,6 +1389,7 @@ mod tests {
             colliders: &[],
             rigid_bodies: &[],
             characters: &[],
+            scripts: &[],
             strings: &strings,
             string_bytes: &string_bytes,
         })
@@ -1406,6 +1468,7 @@ mod tests {
             colliders: &[],
             rigid_bodies: &[],
             characters: &[],
+            scripts: &[],
             strings: &strings,
             string_bytes: &string_bytes,
         })
@@ -1442,6 +1505,7 @@ mod tests {
             colliders: &[],
             rigid_bodies: &[],
             characters: &[],
+            scripts: &[],
             strings: &strings,
             string_bytes: &string_bytes,
         })
@@ -1474,6 +1538,7 @@ mod tests {
             colliders: &[],
             rigid_bodies: &[],
             characters: &[],
+            scripts: &[],
             strings: &strings,
             string_bytes: &string_bytes,
         })
@@ -1538,6 +1603,7 @@ mod tests {
             colliders: &[],
             rigid_bodies: &[],
             characters: &[],
+            scripts: &[],
             strings: &[],
             string_bytes: &[],
         })
@@ -1565,6 +1631,7 @@ mod tests {
             colliders: &[],
             rigid_bodies: &[],
             characters: &[],
+            scripts: &[],
             strings: &[],
             string_bytes: &[],
         })
@@ -1589,6 +1656,7 @@ mod tests {
             colliders: &[],
             rigid_bodies: &[],
             characters: &[],
+            scripts: &[],
             strings: &strings,
             string_bytes: &[0xff],
         })
@@ -1634,6 +1702,49 @@ mod tests {
         (entities, locals, worlds)
     }
 
+    #[test]
+    fn script_column_roundtrips_with_its_module_string() {
+        let entities = [CookedEntity {
+            parent: NONE,
+            first_child: NONE,
+            next_sibling: NONE,
+            name: NONE,
+            mask: ComponentId::Script as u32,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        }];
+        let module = "door.luau";
+        let strings = [CookedStr {
+            offset: 0,
+            len: module.len() as u32,
+        }];
+        let bytes = write(&Flat {
+            scripts: &[CookedScript {
+                entity: 0,
+                module: 0,
+                _pad: [0; 8],
+            }],
+            strings: &strings,
+            string_bytes: module.as_bytes(),
+            ..empty_flat(
+                &entities,
+                &[CookedTransform::from_transform(Transform::default())],
+                &[Mat4::IDENTITY],
+                0,
+            )
+        })
+        .unwrap();
+        let cooked = CookedScene::validate(bytes.as_slice()).unwrap();
+        assert_eq!(cooked.scripts().len(), 1);
+        let scene = cooked.instantiate();
+        let entity = scene.roots().next().unwrap();
+        assert_eq!(
+            scene.get::<Script>(entity).unwrap().map(|s| s.module.as_str()),
+            Some(module)
+        );
+    }
+
     fn empty_flat<'a>(
         entities: &'a [CookedEntity],
         locals: &'a [CookedTransform],
@@ -1652,6 +1763,7 @@ mod tests {
             colliders: &[],
             rigid_bodies: &[],
             characters: &[],
+            scripts: &[],
             strings: &[],
             string_bytes: &[],
         }

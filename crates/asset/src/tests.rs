@@ -41,6 +41,7 @@ fn plain(id: u32, parent: Option<u32>, name: &str, translation: [f32; 3]) -> Nod
         collider: None,
         rigid_body: None,
         character: None,
+        script: None,
         prefab: None,
     }
 }
@@ -336,6 +337,7 @@ fn prefab_override_replaces_nested_translation() {
                 collider: None,
                 rigid_body: None,
                 character: None,
+                script: None,
                 prefab: Some(PrefabInstance {
                     source: "crate.prefab".to_string(),
                     overrides: vec![Override {
@@ -349,6 +351,7 @@ fn prefab_override_replaces_nested_translation() {
                         collider: None,
                         rigid_body: None,
                         character: None,
+                        script: None,
                     }],
                 }),
             },
@@ -898,4 +901,59 @@ fn game_camera_roundtrips_and_defaults_to_none() {
     let (_, selected) = document_to_scene_with_camera(&parse_document(&text).unwrap(), &assets)
         .unwrap();
     assert!(selected.is_none());
+}
+
+#[test]
+fn script_roundtrips_through_document_and_cooked() {
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene
+        .insert(
+            entity,
+            scene::Script {
+                module: "scripts/door.luau".to_string(),
+            },
+        )
+        .unwrap();
+    scene.update();
+
+    let assets = Assets::default();
+    let document = scene_to_document(&scene, SCENE_GUID, &assets).unwrap();
+    let text = format_document(&document).unwrap();
+    let (loaded, _) = document_to_scene_with_camera(&parse_document(&text).unwrap(), &assets)
+        .unwrap();
+    let root = loaded.roots().next().unwrap();
+    assert_eq!(
+        loaded.get::<scene::Script>(root).unwrap().map(|s| s.module.as_str()),
+        Some("scripts/door.luau")
+    );
+
+    let bytes = cook(&document, &assets, None).unwrap();
+    let cooked = CookedScene::validate(bytes.as_slice()).unwrap();
+    assert_eq!(cooked.scripts().len(), 1);
+    let instantiated = cooked.instantiate();
+    let root = instantiated.roots().next().unwrap();
+    assert!(instantiated.get::<scene::Script>(root).unwrap().is_some());
+}
+
+#[test]
+fn script_module_outside_the_scene_folder_is_rejected() {
+    let assets = Assets::default();
+    for module in ["../outside.luau", "/abs/path.luau", "scripts/plain.txt"] {
+        let mut node = plain(1, None, "Root", [0.0, 0.0, 0.0]);
+        node.script = Some(crate::document::ScriptValue {
+            module: module.to_string(),
+        });
+        let document = Document {
+            guid: SCENE_GUID.to_string(),
+            nodes: vec![node],
+            materials: std::collections::BTreeMap::new(),
+            meshes: std::collections::BTreeMap::new(),
+            game_camera: None,
+        };
+        assert!(
+            document_to_scene(&document, &assets).is_err(),
+            "module {module:?} must be rejected"
+        );
+    }
 }

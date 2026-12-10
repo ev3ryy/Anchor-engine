@@ -90,6 +90,8 @@ impl App {
                 self.scene_guid = loaded.guid;
                 self.scene_path = Some(path.clone());
                 self.playback.reset();
+                self.game.set_scene_root(directory);
+                self.game.stop(&mut self.scene);
                 self.view.game = loaded.game_camera;
                 if let Some(physics) = self.physics.as_mut() {
                     physics.clear();

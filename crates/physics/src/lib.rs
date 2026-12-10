@@ -500,6 +500,11 @@ impl Physics {
         self.characters.get(slot).map(CharacterEntry::pose)
     }
 
+    /// Slot of the character attached to `entity` in the command slice [`Self::step`] reads.
+    pub fn character_slot(&self, entity: Entity) -> Option<u32> {
+        self.character_lookup.get(&entity).copied()
+    }
+
     /// Applies settings that can change at runtime. `worker_threads` is read when the world is
     /// created, so changing it needs a restart.
     pub fn apply_settings(&mut self, settings: &PhysicsSettings) -> Result<(), Error> {

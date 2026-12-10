@@ -38,6 +38,7 @@ pub struct App {
     skybox_gpu: Option<(scene::AssetId, render::TextureId)>,
     extract: scene::Extract,
     physics: Option<physics::Physics>,
+    game: game::Game,
     playback: Playback,
     last_frame: Option<std::time::Instant>,
     looking: bool,
@@ -143,6 +144,15 @@ impl App {
         {
             eprintln!("failed to apply physics settings: {err}");
         }
+        let game_settings = self
+            .editor
+            .as_ref()
+            .map(|editor| editor.game_settings().clone());
+        if let Some(settings) = game_settings
+            && let Err(err) = self.game.apply_settings(&settings)
+        {
+            eprintln!("failed to apply game settings: {err}");
+        }
     }
 
     /// Enters, pauses or stops the simulation.
@@ -152,17 +162,27 @@ impl App {
     fn set_playback(&mut self, next: editor::PlaybackState) {
         let entering = self.playback.state == editor::PlaybackState::Stopped
             && next == editor::PlaybackState::Playing;
+        if entering
+            && let Some(editor) = self.editor.as_mut()
+        {
+            editor.clear_history();
+        }
+        if next == editor::PlaybackState::Stopped && self.playback.state != next {
+            self.game.stop(&mut self.scene);
+        }
         if self.playback.set(&mut self.scene, next) {
-            if entering
-                && let Some(editor) = self.editor.as_mut()
-            {
-                editor.clear_history();
-            }
             if let Some(physics) = self.physics.as_mut() {
                 physics.clear();
                 physics.sync(&self.scene);
             }
         }
+        if entering
+            && let Err(err) = self.game.start(&mut self.scene)
+        {
+            self.file_status = err.to_string();
+        }
+        self.game
+            .set_playing(next == editor::PlaybackState::Playing);
         self.request_redraw();
     }
 
@@ -386,6 +406,7 @@ impl ApplicationHandler for App {
                         file_status,
                         meshes,
                         playback,
+                        game,
                         ..
                     } = self;
                     if let (Some(editor), Some(window)) = (editor.as_mut(), window.as_ref()) {
@@ -402,6 +423,7 @@ impl ApplicationHandler for App {
                                 meshes: meshes,
                                 playback: playback.state,
                                 game_camera: view.game,
+                                debug_lines: game.debug_lines(),
                             },
                         )
                     } else {
@@ -420,12 +442,38 @@ impl ApplicationHandler for App {
                     let _span = profile::span!("scene", profile::COLOR_FRAME);
                     self.scene.update();
                 }
-                // temp hack: physics stepped from the redraw loop until the sim layer exists
+                {
+                    let _span = profile::span!("game", profile::COLOR_GAME);
+                    #[cfg(debug_assertions)]
+                    if self.playback.playing()
+                        && let Some(status) = self.game.poll_reload(&mut self.scene)
+                        && self.file_status.is_empty()
+                    {
+                        self.file_status = status;
+                    }
+                    if let Err(err) = self.game.update(
+                        &mut self.scene,
+                        &self.input,
+                        self.looking,
+                        keyboard_captured,
+                        dt,
+                    ) {
+                        if self.file_status.is_empty() {
+                            self.file_status = err.to_string();
+                        }
+                    }
+                    if let Some(status) = self.game.take_status()
+                        && self.file_status.is_empty()
+                    {
+                        self.file_status = status;
+                    }
+                    self.game.write_commands(self.physics.as_ref());
+                }
                 if let Some(physics) = self.physics.as_mut() {
                     let _span = profile::span!("physics", profile::COLOR_PHYSICS);
                     physics.sync(&self.scene);
                     if self.playback.playing() {
-                        match physics.advance(dt, &[]) {
+                        match physics.advance(dt, self.game.commands()) {
                             Ok(steps) if steps > 0 => {
                                 physics.write_back(&mut self.scene);
                                 self.scene.update();
@@ -440,10 +488,17 @@ impl ApplicationHandler for App {
                         }
                     }
                 }
-                self.view.apply_game(
-                    &self.scene,
-                    self.playback.state != editor::PlaybackState::Stopped,
-                );
+                let playing = self.playback.state != editor::PlaybackState::Stopped;
+                self.view.apply_game(&self.scene, playing);
+                if playing
+                    && let Some(entity) = self.game.local_player()
+                    && let Some(pose) = self
+                        .physics
+                        .as_ref()
+                        .and_then(|physics| physics.character_pose(entity))
+                {
+                    self.view.apply_character(pose.eye, self.game.view());
+                }
                 {
                     let _span = profile::span!("materials", profile::COLOR_FRAME);
                     self.sync_materials();
@@ -585,6 +640,7 @@ impl ApplicationHandler for App {
                             .physics
                             .as_ref()
                             .is_some_and(|physics| physics.is_active()))
+                    || (self.playback.playing() && self.game.active())
                 {
                     let size = self
                         .window
@@ -729,6 +785,7 @@ pub fn run() -> Result<(), window::winit::error::EventLoopError> {
         skybox_gpu: None,
         extract: scene::Extract::default(),
         physics,
+        game: game::Game::new(&game::GameSettings::default()).expect("game host init"),
         playback: Playback::new(),
         last_frame: None,
         looking: false,

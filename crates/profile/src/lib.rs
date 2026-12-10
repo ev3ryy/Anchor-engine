@@ -12,6 +12,7 @@ pub const COLOR_RENDER: u32 = 0xFFA726;
 pub const COLOR_EDITOR: u32 = 0xAB47BC;
 pub const COLOR_ASSET: u32 = 0xFFEE58;
 pub const COLOR_PHYSICS: u32 = 0x26C6DA;
+pub const COLOR_GAME: u32 = 0xEC407A;
 
 #[cfg(feature = "tracy")]
 mod enabled {

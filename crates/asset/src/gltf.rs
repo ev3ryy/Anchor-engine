@@ -146,6 +146,7 @@ impl<'a> Importer<'a> {
             collider: None,
             rigid_body: None,
             character: None,
+            script: None,
             prefab: None,
         });
         if kept.len() > 1 {
@@ -168,6 +169,7 @@ impl<'a> Importer<'a> {
                     collider: None,
                     rigid_body: None,
                     character: None,
+                    script: None,
                     prefab: None,
                 });
             }

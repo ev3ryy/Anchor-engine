@@ -10,6 +10,8 @@ use crate::{EditorAction, MaterialBinding};
 
 use std::path::{Path, PathBuf};
 
+use glam::Vec3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Tab {
@@ -20,6 +22,7 @@ pub(crate) enum Tab {
 }
 
 pub(crate) struct Panels<'a> {
+    pub debug_lines: &'a [(Vec3, Vec3, [f32; 4])],
     pub viewport: &'a mut Option<egui::Rect>,
     pub viewport_px: &'a mut [u32; 2],
     pub scene: Option<egui::TextureId>,
@@ -98,12 +101,19 @@ impl TabViewer for Panels<'_> {
                         egui::Color32::WHITE,
                     );
                 }
+                let painter = ui.painter().with_clip_rect(rect);
                 crate::collider_wire::paint(
-                    &ui.painter().with_clip_rect(rect),
+                    &painter,
                     rect,
                     self.camera,
                     self.world,
                     self.selection,
+                );
+                crate::collider_wire::paint_lines(
+                    &painter,
+                    rect,
+                    self.camera,
+                    self.debug_lines,
                 );
                 let (pressed, pos) = ui.input(|input| {
                     (
@@ -568,6 +578,12 @@ fn copy_components(world: &mut scene::Scene, from: scene::Entity, to: scene::Ent
                 };
                 let _ = world.insert(to, character);
             }
+            scene::ComponentId::Script => {
+                let Some(script) = world.get::<scene::Script>(from).ok().flatten() else {
+                    continue;
+                };
+                let _ = world.insert(to, script.clone());
+            }
         }
     }
 }
@@ -639,6 +655,7 @@ fn inspector(
         scene::ComponentId::Collider,
         scene::ComponentId::RigidBody,
         scene::ComponentId::Character,
+        scene::ComponentId::Script,
     ]
     .into_iter()
     .filter(|id| !mask.contains(*id))
@@ -789,6 +806,38 @@ fn edit_component(
         scene::ComponentId::Character => {
             edit_character(ui, history, world, selection, materials, entity)
         }
+        scene::ComponentId::Script => {
+            edit_script(ui, history, world, selection, materials, entity)
+        }
+    }
+}
+
+fn edit_script(
+    ui: &mut egui::Ui,
+    history: &mut History,
+    world: &mut scene::Scene,
+    selection: &Selection,
+    materials: &[MaterialBinding],
+    entity: scene::Entity,
+) {
+    let Some(script) = world.get::<scene::Script>(entity).ok().flatten() else {
+        return;
+    };
+    let stored = script.module.clone();
+    let mut text = stored.clone();
+    ui.label("Module (.luau, relative to the scene)");
+    let response = ui.text_edit_singleline(&mut text);
+    if text != stored {
+        history.record(
+            world,
+            selection,
+            materials,
+            Some(Gesture::Text(response.id)),
+        );
+        let _ = world.insert(entity, scene::Script { module: text });
+    }
+    if response.lost_focus() {
+        history.end_text(response.id);
     }
 }
 
@@ -1895,6 +1944,14 @@ fn add_component(
         scene::ComponentId::Character => {
             let _ = world.insert(entity, scene::Character::default());
         }
+        scene::ComponentId::Script => {
+            let _ = world.insert(
+                entity,
+                scene::Script {
+                    module: String::new(),
+                },
+            );
+        }
     }
 }
 
@@ -1924,6 +1981,9 @@ fn remove_component(world: &mut scene::Scene, entity: scene::Entity, id: scene::
         scene::ComponentId::Character => {
             let _ = world.remove::<scene::Character>(entity);
         }
+        scene::ComponentId::Script => {
+            let _ = world.remove::<scene::Script>(entity);
+        }
     }
 }
 
@@ -1937,6 +1997,7 @@ fn component_label(id: scene::ComponentId) -> &'static str {
         scene::ComponentId::Collider => "Collider",
         scene::ComponentId::RigidBody => "Rigid Body",
         scene::ComponentId::Character => "Character",
+        scene::ComponentId::Script => "Script",
     }
 }
 

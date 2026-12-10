@@ -42,7 +42,16 @@ pub struct Node {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character: Option<CharacterValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<ScriptValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefab: Option<PrefabInstance>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptValue {
+    /// Module path relative to the scene file. Empty disables the script.
+    #[serde(default)]
+    pub module: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -430,6 +439,8 @@ pub struct Override {
     pub rigid_body: Option<RigidBodyValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character: Option<CharacterValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<ScriptValue>,
 }
 
 pub fn parse(text: &str) -> Result<Document, ron::error::SpannedError> {

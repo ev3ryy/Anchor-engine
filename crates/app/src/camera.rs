@@ -70,6 +70,11 @@ impl Viewer {
             .min_by_key(|entity| entity.index())
     }
 
+    /// Places the free camera exactly, for a first-person view driven by a character controller.
+    pub fn apply_character(&mut self, eye: scene::Vec3, view: [f32; 2]) {
+        self.free.set_pose(eye, view[0], view[1]);
+    }
+
     /// Places the free camera on the game camera. Does nothing while stopped, so the editor keeps
     /// its own view outside play mode.
     pub fn apply_game(&mut self, scene: &scene::Scene, active: bool) {

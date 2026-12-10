@@ -12,7 +12,7 @@ pub use components::{
     AssetId, Camera, Character, Collider, ColliderShape, CollisionLayer, Component, ComponentId,
     ComponentMask, ComponentMaskIter, Draw, Environment, Extract, ExtractedCamera,
     ExtractedEnvironment, ExtractedLight, Light, MaterialRef, MeshRenderer, Model, MotionType, Name,
-    Primitive, RigidBody,
+    Primitive, RigidBody, Script,
 };
 pub use entity::{Entity, Error};
 pub use glam::{Mat4, Quat, Vec3};
@@ -47,6 +47,7 @@ pub struct Scene {
     colliders: Column<Collider>,
     bodies: Column<RigidBody>,
     characters: Column<Character>,
+    scripts: Column<Script>,
     structure_dirty: bool,
     transforms_dirty: bool,
 }
@@ -72,6 +73,7 @@ impl Scene {
             colliders: Column::new(),
             bodies: Column::new(),
             characters: Column::new(),
+            scripts: Column::new(),
             structure_dirty: false,
             transforms_dirty: false,
         }
@@ -394,6 +396,7 @@ impl Scene {
             colliders: self.colliders.clone(),
             bodies: self.bodies.clone(),
             characters: self.characters.clone(),
+            scripts: self.scripts.clone(),
             structure_dirty: true,
             transforms_dirty: true,
         }
@@ -560,6 +563,9 @@ impl Scene {
                 }
                 ComponentId::Character => {
                     self.characters.remove(entity);
+                }
+                ComponentId::Script => {
+                    self.scripts.remove(entity);
                 }
             }
         }

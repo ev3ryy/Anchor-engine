@@ -368,6 +368,12 @@ impl Default for Character {
     }
 }
 
+/// A script instance bound to an entity. `module` is a `.luau` path relative to the scene file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Script {
+    pub module: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Name {
     value: String,
@@ -426,9 +432,10 @@ pub enum ComponentId {
     Collider = 1 << 5,
     RigidBody = 1 << 6,
     Character = 1 << 7,
+    Script = 1 << 8,
 }
 
-const COMPONENT_IDS: [ComponentId; 8] = [
+const COMPONENT_IDS: [ComponentId; 9] = [
     ComponentId::Name,
     ComponentId::Mesh,
     ComponentId::Camera,
@@ -437,6 +444,7 @@ const COMPONENT_IDS: [ComponentId; 8] = [
     ComponentId::Collider,
     ComponentId::RigidBody,
     ComponentId::Character,
+    ComponentId::Script,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -811,6 +819,45 @@ impl sealed::Ops for Character {
 
 impl Component for Character {    const ID: ComponentId = ComponentId::Character;
     const MASK: ComponentMask = ComponentMask(ComponentId::Character as u32);
+}
+
+impl sealed::Sealed for Script {}
+
+impl sealed::Ops for Script {
+    fn insert(scene: &mut Scene, entity: Entity, value: Self) -> Option<Self> {
+        scene.scripts.insert(entity, value)
+    }
+
+    fn get<'a>(scene: &'a Scene, entity: Entity) -> Option<&'a Self> {
+        scene.scripts.get(entity)
+    }
+
+    fn get_mut<'a>(scene: &'a mut Scene, entity: Entity) -> Option<&'a mut Self> {
+        scene.scripts.get_mut(entity)
+    }
+
+    fn remove(scene: &mut Scene, entity: Entity) -> Option<Self> {
+        scene.scripts.remove(entity)
+    }
+
+    fn iter<'a>(scene: &'a Scene) -> impl Iterator<Item = (Entity, &'a Self)>
+    where
+        Self: 'a,
+    {
+        scene.scripts.iter()
+    }
+
+    fn iter_mut<'a>(scene: &'a mut Scene) -> impl Iterator<Item = (Entity, &'a mut Self)>
+    where
+        Self: 'a,
+    {
+        scene.scripts.iter_mut()
+    }
+}
+
+impl Component for Script {
+    const ID: ComponentId = ComponentId::Script;
+    const MASK: ComponentMask = ComponentMask(ComponentId::Script as u32);
 }
 
 impl Scene {

@@ -41,6 +41,8 @@ pub struct FrameView<'a> {
     pub meshes: &'a dyn pick::MeshLookup,
     pub playback: PlaybackState,
     pub game_camera: Option<scene::Entity>,
+    /// Script debug lines in world space: `(a, b, rgba)`.
+    pub debug_lines: &'a [(glam::Vec3, glam::Vec3, [f32; 4])],
 }
 
 /// Whether the simulation is running. `Paused` keeps the scene as it is and stops stepping.
@@ -256,6 +258,10 @@ impl Editor {
         &self.engine.physics
     }
 
+    pub fn game_settings(&self) -> &game::GameSettings {
+        &self.engine.game
+    }
+
     pub fn set_msaa_supported(&mut self, supported: vk::SampleCountFlags) {
         self.msaa_supported = supported;
     }
@@ -410,6 +416,7 @@ impl Editor {
                 );
             }
             let mut panels = Panels {
+                debug_lines: view.debug_lines,
                 viewport: &mut viewport_rect,
                 viewport_px: &mut viewport_px,
                 scene,

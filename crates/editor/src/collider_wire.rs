@@ -232,8 +232,32 @@ pub(crate) fn paint(
     }
 }
 
-fn project(view_proj: Mat4, point: Vec3) -> Vec3 {
-    let clip = view_proj * point.extend(1.0);
+/// Draws script debug lines: `(a, b, rgba)` in world space.
+pub(crate) fn paint_lines(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    camera: &render::Camera,
+    lines: &[(Vec3, Vec3, [f32; 4])],
+) {
+    let view_proj = camera.projection(rect.aspect_ratio()) * camera.view();
+    for (a, b, rgba) in lines {
+        let Some(a) = clip_to_rect(project(view_proj, *a), rect) else {
+            continue;
+        };
+        let Some(b) = clip_to_rect(project(view_proj, *b), rect) else {
+            continue;
+        };
+        let color = egui::Color32::from_rgba_unmultiplied(
+            (rgba[0].clamp(0.0, 1.0) * 255.0) as u8,
+            (rgba[1].clamp(0.0, 1.0) * 255.0) as u8,
+            (rgba[2].clamp(0.0, 1.0) * 255.0) as u8,
+            (rgba[3].clamp(0.0, 1.0) * 255.0) as u8,
+        );
+        painter.line_segment([a, b], egui::Stroke::new(1.0, color));
+    }
+}
+
+fn project(view_proj: Mat4, point: Vec3) -> Vec3 {    let clip = view_proj * point.extend(1.0);
     if clip.w.abs() < 1.0e-6 {
         return Vec3::splat(f32::NAN);
     }

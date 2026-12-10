@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use scene::cooked::{
     self, CookedCamera, CookedCharacter, CookedCollider, CookedEntity, CookedEnvironment,
-    CookedLight, CookedMesh, CookedRigidBody, CookedStr, CookedTransform, Flat, NONE,
+    CookedLight, CookedMesh, CookedRigidBody, CookedScript, CookedStr, CookedTransform, Flat, NONE,
 };
 use scene::{ComponentId, Mat4};
 
@@ -43,6 +43,7 @@ fn emit(nodes: &[ResolvedNode]) -> Result<cooked::AlignedBytes, Error> {
     let mut colliders = Vec::new();
     let mut rigid_bodies = Vec::new();
     let mut characters = Vec::new();
+    let mut scripts = Vec::new();
     for (index, node) in nodes.iter().enumerate() {
         let local = Mat4::from_scale_rotation_translation(
             node.transform.scale,
@@ -80,6 +81,9 @@ fn emit(nodes: &[ResolvedNode]) -> Result<cooked::AlignedBytes, Error> {
         }
         if node.character.is_some() {
             mask |= ComponentId::Character as u32;
+        }
+        if node.script.is_some() {
+            mask |= ComponentId::Script as u32;
         }
         entities.push(CookedEntity {
             parent: node.parent.unwrap_or(NONE),
@@ -173,6 +177,13 @@ fn emit(nodes: &[ResolvedNode]) -> Result<cooked::AlignedBytes, Error> {
         if let Some(character) = &node.character {
             characters.push(CookedCharacter::from_character(index as u32, character));
         }
+        if let Some(module) = &node.script {
+            scripts.push(CookedScript {
+                entity: index as u32,
+                module: strings.intern(module),
+                _pad: [0; 8],
+            });
+        }
     }
     link(&mut entities, &roots);
     for children in &child_lists {
@@ -185,6 +196,7 @@ fn emit(nodes: &[ResolvedNode]) -> Result<cooked::AlignedBytes, Error> {
     colliders.sort_by_key(|collider| collider.entity);
     rigid_bodies.sort_by_key(|body| body.entity);
     characters.sort_by_key(|character| character.entity);
+    scripts.sort_by_key(|script| script.entity);
     let bytes = cooked::write(&Flat {
         first_root: roots.first().copied().unwrap_or(NONE),
         entities: &entities,
@@ -197,6 +209,7 @@ fn emit(nodes: &[ResolvedNode]) -> Result<cooked::AlignedBytes, Error> {
         colliders: &colliders,
         rigid_bodies: &rigid_bodies,
         characters: &characters,
+        scripts: &scripts,
         strings: &strings.entries,
         string_bytes: &strings.bytes,
     })?;

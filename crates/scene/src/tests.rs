@@ -1,6 +1,6 @@
 use super::{
     AssetId, Camera, Column, ComponentId, ComponentMask, Entity, Error, Extract, Light, Mat4,
-    MaterialRef, MeshRenderer, Model, Name, Primitive, Quat, Scene, Vec3,
+    MaterialRef, MeshRenderer, Model, Name, Primitive, Quat, Scene, Script, Vec3,
 };
 
 fn any_material(_: AssetId) -> Option<MaterialRef> {
@@ -508,6 +508,33 @@ fn extract_without_update_panics() {
     scene.update();
     scene.set_local_position(entity, Vec3::X).unwrap();
     scene.extract_into(&mut Extract::default(), any_material);
+}
+
+#[test]
+fn script_component_survives_snapshot_and_despawn() {
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene
+        .insert(
+            entity,
+            Script {
+                module: "scripts/door.luau".to_string(),
+            },
+        )
+        .unwrap();
+    assert!(scene.components(entity).unwrap().contains(ComponentId::Script));
+
+    let snapshot = scene.snapshot();
+    scene.remove::<Script>(entity).unwrap();
+    assert!(!scene.has::<Script>(entity).unwrap());
+    scene.restore(snapshot);
+    assert_eq!(
+        scene.get::<Script>(entity).unwrap().map(|s| s.module.as_str()),
+        Some("scripts/door.luau")
+    );
+
+    scene.despawn(entity).unwrap();
+    assert!(scene.get::<Script>(entity).is_err());
 }
 
 #[test]

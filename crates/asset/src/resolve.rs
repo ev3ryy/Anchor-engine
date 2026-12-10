@@ -31,6 +31,8 @@ pub struct ResolvedNode {
     pub collider: Option<Collider>,
     pub rigid_body: Option<RigidBody>,
     pub character: Option<Character>,
+    /// Validated module path, or `None` when the script is absent or disabled.
+    pub script: Option<String>,
 }
 
 pub fn resolve(
@@ -101,6 +103,11 @@ pub fn resolve(
                     skybox_rotation: environment.skybox_rotation,
                 }),
             },
+            script: match &node.script {
+                None => None,
+                Some(script) if script.module.trim().is_empty() => None,
+                Some(script) => Some(script_path(node.id, &script.module)?),
+            },
         });
     }
     Ok(resolved)
@@ -118,10 +125,38 @@ struct Expanded {
     collider: Option<crate::document::ColliderValue>,
     rigid_body: Option<crate::document::RigidBodyValue>,
     character: Option<crate::document::CharacterValue>,
+    script: Option<crate::document::ScriptValue>,
 }
 
-fn mesh_model(assets: &Assets, mesh: &crate::document::MeshValue) -> Result<Model, Error> {
-    if let Some(source) = &mesh.source {
+/// Validates a script module path from an untrusted document.
+///
+/// The path must be relative, contain no parent or current-directory components, and name a
+/// `.luau` file, so a scene can never point the host outside the workspace.
+fn script_path(id: u32, module: &str) -> Result<String, Error> {
+    let path = std::path::Path::new(module);
+    if path.is_absolute() {
+        return Err(Error::Script(format!("node {id}: module path is absolute")));
+    }
+    let mut named = false;
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                named |= !part.is_empty();
+            }
+            _ => {
+                return Err(Error::Script(format!(
+                    "node {id}: module path leaves the scene folder"
+                )));
+            }
+        }
+    }
+    if !named || !path.extension().is_some_and(|ext| ext == "luau") {
+        return Err(Error::Script(format!("node {id}: module must be a .luau file")));
+    }
+    Ok(module.to_string())
+}
+
+fn mesh_model(assets: &Assets, mesh: &crate::document::MeshValue) -> Result<Model, Error> {    if let Some(source) = &mesh.source {
         return Ok(Model::Mesh(assets.material(source)?));
     }
     Ok(Model::Primitive(mesh.primitive.to_primitive()))
@@ -220,6 +255,7 @@ fn place(
         collider: node.collider,
         rigid_body: node.rigid_body,
         character: node.character,
+        script: node.script.clone(),
     });
     for child in nodes
         .iter()
@@ -263,6 +299,9 @@ fn apply_override(nodes: &mut [Node], replacement: &Override) -> Result<(), Erro
     }
     if let Some(character) = &replacement.character {
         node.character = Some(*character);
+    }
+    if let Some(script) = &replacement.script {
+        node.script = Some(script.clone());
     }
     Ok(())
 }

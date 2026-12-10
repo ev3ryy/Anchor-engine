@@ -49,6 +49,7 @@ pub enum Error {
     Material(String),
     Mesh(String),
     Import(String),
+    Script(String),
 }
 
 impl std::fmt::Display for Error {
@@ -71,6 +72,7 @@ impl std::fmt::Display for Error {
             Self::Material(message) => write!(f, "material: {message}"),
             Self::Mesh(message) => write!(f, "mesh: {message}"),
             Self::Import(message) => write!(f, "import: {message}"),
+            Self::Script(message) => write!(f, "script: {message}"),
         }
     }
 }

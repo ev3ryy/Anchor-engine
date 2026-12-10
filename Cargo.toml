@@ -9,6 +9,8 @@ members = [
     "crates/asset",
     "crates/profile",
     "crates/physics",
+    "crates/game",
+    "crates/script",
 ]
 resolver = "3"
 

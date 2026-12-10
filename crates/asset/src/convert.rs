@@ -1,12 +1,12 @@
 use scene::{
     AssetId, Camera, Character, Collider, ColliderShape, CollisionLayer, Environment, Light,
-    MeshRenderer, Model, MotionType, Name, RigidBody, Scene,
+    MeshRenderer, Model, MotionType, Name, RigidBody, Scene, Script,
 };
 
 use crate::document::{
     CameraValue, CharacterValue, ColliderShapeValue, ColliderValue, CollisionLayerValue, Document,
     EnvironmentValue, LightKind, LightValue, MeshValue, MotionTypeValue, Node, PrimitiveValue,
-    RigidBodyValue,
+    RigidBodyValue, ScriptValue,
 };
 use crate::resolve::{self, from_transform};
 use crate::{Assets, Error};
@@ -75,6 +75,11 @@ pub fn document_to_scene_with_camera(
         }
         if let Some(character) = node.character {
             scene.insert(entity, character).expect("fresh entity");
+        }
+        if let Some(module) = &node.script {
+            scene
+                .insert(entity, Script { module: module.clone() })
+                .expect("fresh entity");
         }
         spawned.push(entity);
     }
@@ -223,6 +228,12 @@ pub fn scene_to_document_with_camera(
             .expect("live entity")
             .copied()
             .map(from_character);
+        let script = scene
+            .get::<Script>(entity)
+            .expect("live entity")
+            .map(|script| ScriptValue {
+                module: script.module.clone(),
+            });
         nodes.push(Node {
             id: ids[&entity],
             parent,
@@ -238,6 +249,7 @@ pub fn scene_to_document_with_camera(
             collider,
             rigid_body,
             character,
+            script,
             prefab: None,
         });
     }

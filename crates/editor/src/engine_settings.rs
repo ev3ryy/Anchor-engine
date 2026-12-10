@@ -15,6 +15,9 @@ pub struct EngineSettings {
     /// Defaulted so settings files written before physics existed still load.
     #[serde(default)]
     pub physics: physics::PhysicsSettings,
+    /// Defaulted so settings files written before the game layer existed still load.
+    #[serde(default)]
+    pub game: game::GameSettings,
 }
 
 #[derive(Debug)]
@@ -40,6 +43,7 @@ impl EngineSettings {
             version: VERSION,
             render: RenderSettings::default(),
             physics: physics::PhysicsSettings::default(),
+            game: game::GameSettings::default(),
         }
     }
 }
@@ -102,6 +106,10 @@ pub(crate) fn show_window(
                 ui.heading("Physics");
                 ui.separator();
                 physics_section(ui, &mut settings.physics);
+                ui.add_space(12.0);
+                ui.heading("Game");
+                ui.separator();
+                game_section(ui, &mut settings.game);
             });
         });
 }
@@ -249,7 +257,25 @@ fn physics_section(ui: &mut egui::Ui, settings: &mut physics::PhysicsSettings) {
     });
 }
 
-fn msaa_choices(supported: vk::SampleCountFlags, current: MsaaSamples) -> Vec<MsaaSamples> {    let mut choices = Vec::new();
+fn game_section(ui: &mut egui::Ui, settings: &mut game::GameSettings) {
+    ui.checkbox(&mut settings.scripts_enabled, "Scripts enabled");
+    ui.add_enabled_ui(settings.scripts_enabled, |ui| {
+        ui.add(
+            egui::DragValue::new(&mut settings.max_step_ms)
+                .speed(0.1)
+                .range(0.1..=100.0)
+                .prefix("Frame budget (ms): "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut settings.memory_limit_mb)
+                .range(1..=1024)
+                .prefix("Memory limit (MiB): "),
+        );
+    });
+}
+
+fn msaa_choices(supported: vk::SampleCountFlags, current: MsaaSamples) -> Vec<MsaaSamples> {
+    let mut choices = Vec::new();
     for mode in MsaaSamples::all() {
         if mode == MsaaSamples::Off || supported.contains(mode.as_vk()) || mode == current {
             choices.push(mode);

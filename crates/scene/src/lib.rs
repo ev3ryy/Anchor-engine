@@ -12,7 +12,7 @@ pub use components::{
     AssetId, Camera, Character, Collider, ColliderShape, CollisionLayer, Component, ComponentId,
     ComponentMask, ComponentMaskIter, Draw, Environment, Extract, ExtractedCamera,
     ExtractedEnvironment, ExtractedLight, Light, MaterialRef, MeshRenderer, Model, MotionType, Name,
-    Primitive, RigidBody, Script,
+    Primitive, RigidBody, Script, DEFAULT_MATERIAL,
 };
 pub use entity::{Entity, Error};
 pub use glam::{Mat4, Quat, Vec3};
@@ -373,6 +373,17 @@ impl Scene {
 
     pub fn is_empty(&self) -> bool {
         self.dense_to_slot.is_empty()
+    }
+
+    /// Every live entity in ascending slot order, which is also ascending [`Entity::index`].
+    ///
+    /// Deterministic regardless of dense packing, so script iteration is stable across frames.
+    pub fn live_entities(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.live
+            .iter()
+            .enumerate()
+            .filter(|(_, live)| **live)
+            .map(|(slot, _)| Entity::new(slot as u32, self.generations[slot]))
     }
 
     /// Authoritative copy. `world` and `parent_dense` are omitted; [`Self::restore`] rebuilds them.

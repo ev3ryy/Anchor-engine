@@ -7,8 +7,11 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use scene::{Entity, Scene};
-use script::{Command, Frame, SandboxConfig, ScriptHost};
+use scene::{Character, Collider, Entity, Light, Scene};
+use script::{
+    CharacterDescriptor, ColliderDescriptor, Command, Frame, LightDescriptor, SandboxConfig,
+    ScriptHost, Target,
+};
 
 use player::InputSampler;
 
@@ -87,6 +90,9 @@ pub struct Game {
     instances: HashMap<Entity, script::Instance>,
     failed: HashMap<Entity, String>,
     emitted: Vec<Command>,
+    /// Spawn tokens resolved this session. A handle a script keeps across frames keeps pointing at
+    /// the same entity; a token reused by a later `Game::start` is replaced there.
+    resolved: Vec<(u64, Entity)>,
     status: Option<String>,
     tick: u64,
     time: f32,
@@ -108,6 +114,7 @@ impl Game {
             instances: HashMap::new(),
             failed: HashMap::new(),
             emitted: Vec::new(),
+            resolved: Vec::new(),
             status: None,
             tick: 0,
             time: 0.0,
@@ -154,6 +161,7 @@ impl Game {
         self.instances.clear();
         self.failed.clear();
         self.emitted.clear();
+        self.resolved.clear();
         self.tick = 0;
         self.time = 0.0;
         self.status = None;
@@ -161,13 +169,22 @@ impl Game {
         if !self.settings.scripts_enabled {
             return Ok(());
         }
+        // `start` runs before the first frame's `scene.update`; applying commands needs valid
+        // world matrices (see `apply`), so make them valid now.
+        scene.update();
         let root = self.scene_root.join(script::DEFAULT_ROOT);
         let mut host = ScriptHost::new(&root, &self.settings.sandbox())?;
-        if let Err(err) = host.start_global(scene) {
+        host.reset_tokens();
+        let frame = Frame {
+            dt: 0.0,
+            tick: 0,
+            time: 0.0,
+        };
+        if let Err(err) = host.start_global(scene, frame) {
             host.note_failure(&err);
         }
         for (entity, module) in bound_scripts(scene) {
-            match host.start_instance(scene, entity, &module) {
+            match host.start_instance(scene, entity, &module, frame) {
                 Ok(instance) => {
                     self.instances.insert(entity, instance);
                 }
@@ -179,7 +196,13 @@ impl Game {
         let mut out = Vec::new();
         host.drain_commands(&mut out);
         let mut lines = Vec::new();
-        apply(&mut out, &mut lines, scene);
+        apply(
+            &mut out,
+            &mut self.resolved,
+            scene,
+            &mut lines,
+            &mut self.status,
+        );
         self.host = Some(host);
         self.resolve_local_player(scene);
         Ok(())
@@ -247,7 +270,6 @@ impl Game {
                 self.status = Some(err.to_string());
             }
         }
-
         let stale: Vec<Entity> = self
             .instances
             .keys()
@@ -271,7 +293,7 @@ impl Game {
                 let Some(host) = self.host.as_mut() else {
                     return Ok(());
                 };
-                match host.start_instance(scene, *entity, module) {
+                match host.start_instance(scene, *entity, module, frame) {
                     Ok(instance) => {
                         fresh = Some(instance);
                     }
@@ -300,7 +322,13 @@ impl Game {
         if let Some(host) = self.host.as_ref() {
             host.drain_commands(&mut self.emitted);
         }
-        apply(&mut self.emitted, &mut self.debug_lines, scene);
+        apply(
+            &mut self.emitted,
+            &mut self.resolved,
+            scene,
+            &mut self.debug_lines,
+            &mut self.status,
+        );
         self.tick += 1;
         self.time += dt;
         Ok(())
@@ -424,60 +452,314 @@ fn bound_scripts(scene: &Scene) -> Vec<(Entity, String)> {
     bound
 }
 
-/// Applies emitted commands in order. Stale handles are dropped: a script may despawn or lose its
-/// entity between frames.
+/// Applies emitted commands in two phases, so world-pose writes always see valid matrices.
+///
+/// Structural commands (spawn, despawn, reparent, component writes) can dirty the dense order and
+/// every child's cached world matrix. Pose commands then need `set_world_pose`, which requires the
+/// matrices to be valid. One `scene.update()` between the phases satisfies both, and keeps the
+/// order between two writes of the same kind.
 fn apply(
     commands: &mut Vec<Command>,
-    lines: &mut Vec<(scene::Vec3, scene::Vec3, [f32; 4])>,
+    resolved: &mut Vec<(u64, Entity)>,
     scene: &mut Scene,
+    lines: &mut Vec<(scene::Vec3, scene::Vec3, [f32; 4])>,
+    status: &mut Option<String>,
 ) {
-    let mut changed = false;
+    let mut structural = false;
+    let mut poses = Vec::new();
     for command in commands.drain(..) {
-        if let Command::DebugLine { a, b, color } = command {
-            lines.push((a, b, color));
-            continue;
-        }
-        if apply_one(command, scene) {
-            changed = true;
+        match command {
+            Command::DebugLine { a, b, color } => lines.push((a, b, color)),
+            Command::SetPosition { .. } | Command::SetRotation { .. } | Command::SetScale { .. } => {
+                poses.push(command)
+            }
+            other => {
+                if apply_structural(other, resolved, scene, status) {
+                    structural = true;
+                }
+            }
         }
     }
-    if changed {
+    if structural {
+        scene.update();
+    }
+    let mut moved = false;
+    for command in poses {
+        if apply_pose(command, resolved, scene) {
+            moved = true;
+        }
+    }
+    if moved {
         scene.update();
     }
 }
 
-fn apply_one(command: Command, scene: &mut Scene) -> bool {
+/// Returns whether the scene structure changed and needs `update()` before pose writes.
+fn apply_structural(
+    command: Command,
+    resolved: &mut Vec<(u64, Entity)>,
+    scene: &mut Scene,
+    status: &mut Option<String>,
+) -> bool {
     match command {
-        Command::SetPosition { entity, value } => {
-            scene.set_local_position(entity, value).is_ok()
-        }
-        Command::SetRotation { entity, value } => {
-            scene.set_local_rotation(entity, value).is_ok()
-        }
-        Command::SetName { entity, value } => {
-            scene.insert(entity, scene::Name::new(value)).is_ok()
-        }
-        Command::Spawn {
-            parent,
-            position,
-            rotation,
-        } => {
-            let entity = match parent {
-                Some(parent) => match scene.spawn_child(parent) {
-                    Ok(entity) => entity,
-                    Err(_) => return false,
-                },
-                None => scene.spawn(),
-            };
-            if scene.set_local_position(entity, position).is_err()
-                || scene.set_local_rotation(entity, rotation).is_err()
-            {
+        Command::Spawn { token, descriptor } => {
+            let Some(entity) = spawn(descriptor, resolved, scene) else {
+                note(status, "script: spawn failed (stale parent)");
                 return false;
-            }
+            };
+            resolved.retain(|(existing, _)| *existing != token);
+            resolved.push((token, entity));
             true
         }
-        Command::Despawn { entity } => scene.despawn(entity).is_ok(),
-        Command::DebugLine { .. } => false,
+        Command::Despawn { target } => match resolve(target, resolved) {
+            Some(entity) => scene.despawn(entity).is_ok(),
+            None => {
+                note(status, "script: despawn of an unresolved entity");
+                false
+            }
+        },
+        Command::SetParent { target, parent } => {
+            let Some(entity) = resolve(target, resolved) else {
+                return false;
+            };
+            let parent = match parent {
+                Some(parent) => match resolve(parent, resolved) {
+                    Some(parent) => Some(parent),
+                    None => {
+                        note(status, "script: set_parent target is unresolved");
+                        return false;
+                    }
+                },
+                None => None,
+            };
+            scene.set_parent(entity, parent).is_ok()
+        }
+        Command::SetName { target, value } => resolve(target, resolved)
+            .is_some_and(|entity| scene.insert(entity, scene::Name::new(value)).is_ok()),
+        Command::SetMesh { target, value } => resolve(target, resolved).is_some_and(|entity| {
+            let current = scene.get::<scene::MeshRenderer>(entity).ok().flatten().copied();
+            let mesh = merge_mesh(current, value);
+            scene.insert(entity, mesh).is_ok()
+        }),
+        Command::SetLight { target, value } => resolve(target, resolved).is_some_and(|entity| {
+            let current = scene.get::<Light>(entity).ok().flatten().copied();
+            scene.insert(entity, merge_light(current, value)).is_ok()
+        }),
+        Command::SetCollider { target, value } => resolve(target, resolved).is_some_and(|entity| {
+            let current = scene.get::<Collider>(entity).ok().flatten().copied();
+            scene.insert(entity, merge_collider(current, value)).is_ok()
+        }),
+        Command::SetRigidBody { target, value } => resolve(target, resolved).is_some_and(|entity| {
+            let current = scene.get::<scene::RigidBody>(entity).ok().flatten().copied();
+            scene.insert(entity, merge_rigid_body(current, value)).is_ok()
+        }),
+        Command::SetCharacter { target, value } => resolve(target, resolved).is_some_and(|entity| {
+            let current = scene.get::<Character>(entity).ok().flatten().copied();
+            scene.insert(entity, merge_character(current, value)).is_ok()
+        }),
+        Command::Remove { target, component } => resolve(target, resolved).is_some_and(|entity| {
+            remove_component(scene, entity, component)
+        }),
+        Command::SetPosition { .. }
+        | Command::SetRotation { .. }
+        | Command::SetScale { .. }
+        | Command::DebugLine { .. } => false,
+    }
+}
+
+fn apply_pose(command: Command, resolved: &[(u64, Entity)], scene: &mut Scene) -> bool {
+    match command {
+        Command::SetPosition { target, value } => {
+            let Some(entity) = resolve(target, resolved) else {
+                return false;
+            };
+            let Ok(world) = scene.world(entity) else {
+                return false;
+            };
+            let (_, rotation, _) = world.to_scale_rotation_translation();
+            scene.set_world_pose(entity, value, rotation).is_ok()
+        }
+        Command::SetRotation { target, value } => {
+            let Some(entity) = resolve(target, resolved) else {
+                return false;
+            };
+            let Ok(world) = scene.world(entity) else {
+                return false;
+            };
+            let (_, _, translation) = world.to_scale_rotation_translation();
+            scene.set_world_pose(entity, translation, value).is_ok()
+        }
+        Command::SetScale { target, value } => {
+            let Some(entity) = resolve(target, resolved) else {
+                return false;
+            };
+            scene.set_local_scale(entity, value).is_ok()
+        }
+        _ => false,
+    }
+}
+
+fn resolve(target: Target, resolved: &[(u64, Entity)]) -> Option<Entity> {
+    match target {
+        Target::Entity(entity) => Some(entity),
+        Target::Token(token) => resolved
+            .iter()
+            .find(|(existing, _)| *existing == token)
+            .map(|(_, entity)| *entity),
+    }
+}
+
+fn note(status: &mut Option<String>, message: &str) {
+    if status.is_none() {
+        *status = Some(message.to_string());
+    }
+}
+
+fn spawn(
+    descriptor: script::SpawnDescriptor,
+    resolved: &[(u64, Entity)],
+    scene: &mut Scene,
+) -> Option<Entity> {
+    let parent = descriptor.parent.and_then(|parent| resolve(parent, resolved));
+    let entity = match parent {
+        Some(parent) => scene.spawn_child(parent).ok()?,
+        None => scene.spawn(),
+    };
+    let _ = scene.set_local_position(entity, descriptor.position);
+    let _ = scene.set_local_rotation(entity, descriptor.rotation);
+    let _ = scene.set_local_scale(entity, descriptor.scale);
+    if let Some(name) = descriptor.name {
+        let _ = scene.insert(entity, scene::Name::new(name));
+    }
+    if let Some(mesh) = descriptor.mesh {
+        let _ = scene.insert(entity, merge_mesh(None, mesh));
+    }
+    if let Some(light) = descriptor.light {
+        let _ = scene.insert(entity, merge_light(None, light));
+    }
+    if let Some(collider) = descriptor.collider {
+        let _ = scene.insert(entity, merge_collider(None, collider));
+    }
+    if let Some(rigid) = descriptor.rigid_body {
+        let _ = scene.insert(entity, merge_rigid_body(None, rigid));
+    }
+    if let Some(character) = descriptor.character {
+        let _ = scene.insert(entity, merge_character(None, character));
+    }
+    Some(entity)
+}
+
+fn merge_mesh(
+    current: Option<scene::MeshRenderer>,
+    value: script::MeshDescriptor,
+) -> scene::MeshRenderer {
+    let current = current.unwrap_or(scene::MeshRenderer {
+        model: scene::Model::Primitive(scene::Primitive::Cube),
+        material: scene::DEFAULT_MATERIAL,
+    });
+    let model = match value.primitive {
+        Some(primitive) => scene::Model::Primitive(primitive),
+        None => current.model,
+    };
+    scene::MeshRenderer {
+        model,
+        material: value.material.unwrap_or(current.material),
+    }
+}
+
+fn merge_light(current: Option<Light>, value: LightDescriptor) -> Light {
+    let current = current.unwrap_or(Light::Directional {
+        color: scene::Vec3::ONE,
+        intensity: std::f32::consts::PI,
+    });
+    let kind = value
+        .kind
+        .unwrap_or_else(|| match current {
+            Light::Directional { .. } => script::LightKind::Directional,
+            Light::Point { .. } => script::LightKind::Point,
+            Light::Spot { .. } => script::LightKind::Spot,
+        });
+    let (color, intensity, range, inner, outer) = match current {
+        Light::Directional { color, intensity } => (color, intensity, 8.0, 0.0, 0.0),
+        Light::Point {
+            color,
+            intensity,
+            range,
+        } => (color, intensity, range, 0.0, 0.0),
+        Light::Spot {
+            color,
+            intensity,
+            range,
+            inner_cone_cos,
+            outer_cone_cos,
+        } => (color, intensity, range, inner_cone_cos, outer_cone_cos),
+    };
+    let color = value.color.unwrap_or(color);
+    let intensity = value.intensity.unwrap_or(intensity);
+    let range = value.range.unwrap_or(range);
+    let inner = value.inner_cone_cos.unwrap_or(inner);
+    let outer = value.outer_cone_cos.unwrap_or(outer);
+    match kind {
+        script::LightKind::Directional => Light::Directional { color, intensity },
+        script::LightKind::Point => Light::Point {
+            color,
+            intensity,
+            range,
+        },
+        script::LightKind::Spot => Light::Spot {
+            color,
+            intensity,
+            range,
+            inner_cone_cos: inner,
+            outer_cone_cos: outer,
+        },
+    }
+}
+
+fn merge_collider(current: Option<Collider>, value: ColliderDescriptor) -> Collider {
+    let current = current.unwrap_or_default();
+    Collider {
+        shape: value.shape.unwrap_or(current.shape),
+        offset: current.offset,
+        rotation: value.rotation.unwrap_or(current.rotation),
+        sensor: value.sensor.unwrap_or(current.sensor),
+        layer: value.layer.unwrap_or(current.layer),
+    }
+}
+
+fn merge_rigid_body(current: Option<scene::RigidBody>, value: script::RigidBodyDescriptor) -> scene::RigidBody {
+    let current = current.unwrap_or_default();
+    scene::RigidBody {
+        motion: value.motion.unwrap_or(current.motion),
+        mass: value.mass.or(current.mass),
+        friction: value.friction.unwrap_or(current.friction),
+        restitution: value.restitution.unwrap_or(current.restitution),
+        ..current
+    }
+}
+
+fn merge_character(current: Option<Character>, value: CharacterDescriptor) -> Character {
+    let current = current.unwrap_or_default();
+    Character {
+        height: value.height.unwrap_or(current.height),
+        radius: value.radius.unwrap_or(current.radius),
+        eye_height: value.eye_height.unwrap_or(current.eye_height),
+        walk_speed: value.walk_speed.unwrap_or(current.walk_speed),
+        sprint_speed: value.sprint_speed.unwrap_or(current.sprint_speed),
+        jump_speed: value.jump_speed.unwrap_or(current.jump_speed),
+        gravity: value.gravity.unwrap_or(current.gravity),
+    }
+}
+
+fn remove_component(scene: &mut Scene, entity: Entity, component: script::ComponentName) -> bool {
+    use script::ComponentName as Name;
+    match component {
+        Name::Name => scene.remove::<scene::Name>(entity).is_ok(),
+        Name::Mesh => scene.remove::<scene::MeshRenderer>(entity).is_ok(),
+        Name::Light => scene.remove::<Light>(entity).is_ok(),
+        Name::Collider => scene.remove::<Collider>(entity).is_ok(),
+        Name::RigidBody => scene.remove::<scene::RigidBody>(entity).is_ok(),
+        Name::Character => scene.remove::<Character>(entity).is_ok(),
     }
 }
 

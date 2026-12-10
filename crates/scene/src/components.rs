@@ -67,6 +67,12 @@ pub struct MaterialRef {
 )]
 pub struct AssetId(pub [u8; 16]);
 
+/// Placeholder id for the editor's built-in grey material, used by meshes that name no material.
+/// `app` maps it to that material; it is never written into a scene's material table.
+pub const DEFAULT_MATERIAL: AssetId = AssetId([
+    0xc0, 0xff, 0xee, 0x00, 0x00, 0x00, 0x40, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+]);
+
 impl AssetId {
     pub fn parse(text: &str) -> Option<Self> {
         let hyphenated = text.len() == 36;

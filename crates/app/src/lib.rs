@@ -18,9 +18,7 @@ use window::winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use window::winit::keyboard::PhysicalKey;
 use window::winit::window::{Window, WindowId};
 
-const DEFAULT: scene::AssetId = scene::AssetId([
-    0xc0, 0xff, 0xee, 0x00, 0x00, 0x00, 0x40, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
-]);
+use scene::DEFAULT_MATERIAL as DEFAULT;
 
 pub struct App {
     editor: Option<editor::Editor>,

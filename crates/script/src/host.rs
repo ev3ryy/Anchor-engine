@@ -87,6 +87,8 @@ pub struct ScriptHost {
     global: Option<Table>,
     budget: Rc<Cell<u64>>,
     queue: Rc<RefCell<Vec<Command>>>,
+    tokens: Rc<Cell<u64>>,
+    printed: Rc<RefCell<Option<String>>>,
     status: Option<String>,
 }
 
@@ -117,13 +119,16 @@ impl ScriptHost {
         lua.set_compiler(Compiler::new().set_type_info_level(0));
         let limit = (config.memory_limit_mb as usize).saturating_mul(1024 * 1024);
         lua.set_memory_limit(limit).map_err(Error::from)?;
-        // Seed, then drop `randomseed`: `sandbox` freezes the library, so this must precede it.
+        // Seed and install `print` before `sandbox`: it freezes the globals, and the base library's
+        // `print` writes to stdout, which the editor never shows.
         lua.load(format!(
             "math.randomseed({}); math.randomseed = nil",
             config.seed
         ))
         .exec()
         .map_err(Error::from)?;
+        let printed = Rc::new(RefCell::new(None));
+        install_print(&lua, &printed)?;
         lua.sandbox(true).map_err(Error::from)?;
         // `sandbox` removes `require`; scripts still need sibling modules, so it is reinstalled
         // here and reads only under `root`.
@@ -157,8 +162,16 @@ impl ScriptHost {
             global: None,
             budget,
             queue: Rc::new(RefCell::new(Vec::new())),
+            tokens: Rc::new(Cell::new(0)),
+            printed,
             status: None,
         })
+    }
+
+    /// Resets the spawn-token counter. Tokens are only valid within one drain, so a new play
+    /// session must not hand out numbers that old handles still carry.
+    pub fn reset_tokens(&self) {
+        self.tokens.set(0);
     }
 
     /// Compiles `text` as a module once, so a reload can replace it without touching the scene.
@@ -178,7 +191,7 @@ impl ScriptHost {
     /// Loads `scripts/game.luau` if it exists and calls its `start`.
     ///
     /// A missing file is not an error: the global module is optional.
-    pub fn start_global(&mut self, scene: &Scene) -> Result<(), Error> {
+    pub fn start_global(&mut self, scene: &Scene, frame: Frame) -> Result<(), Error> {
         let path = self.root.join(GLOBAL_MODULE);
         if !path.is_file() {
             self.global = None;
@@ -194,7 +207,7 @@ impl ScriptHost {
         let start = module.get::<Option<mlua::Function>>("start").ok().flatten();
         self.global = Some(module);
         if let Some(start) = start {
-            self.scoped(scene, |_host, world| start.call::<()>((world,)))?;
+            self.scoped(scene, frame, |_host, world| start.call::<()>((world,)))?;
         }
         Ok(())
     }
@@ -208,6 +221,7 @@ impl ScriptHost {
         scene: &Scene,
         entity: Entity,
         module: &str,
+        frame: Frame,
     ) -> Result<Instance, Error> {
         let index = self.module_index(module)?;
         let factory: mlua::Function = self.lua.registry_value(&self.modules[index].chunk)?;
@@ -220,7 +234,7 @@ impl ScriptHost {
         // name lookup; it is the same `EntityRef` userdata scripts get from `world:find`.
         let instance_ref = crate::api::entity_ref(&self.lua, entity, &self.queue)?;
         let outcome = match start {
-            Some(start) => self.scoped(scene, |host, world| {
+            Some(start) => self.scoped(scene, frame, |host, world| {
                 let state: Table = host.lua.registry_value(&state)?;
                 start.call::<()>((world.clone(), state, instance_ref.clone()))
             }),
@@ -255,7 +269,7 @@ impl ScriptHost {
             return Ok(());
         };
         let update = self.lua.registry_value::<mlua::Function>(update)?;
-        self.scoped(scene, |host, world| {
+        self.scoped(scene, frame, |host, world| {
             let state: Table = host.lua.registry_value(&instance.state)?;
             update.call::<()>((world.clone(), state, frame.dt, instance.handle.clone()))
         })
@@ -272,7 +286,7 @@ impl ScriptHost {
         let Some(update) = update else {
             return Ok(());
         };
-        self.scoped(scene, |_host, world| {
+        self.scoped(scene, frame, |_host, world| {
             update.call::<()>((world, frame.dt))
         })
     }
@@ -319,8 +333,12 @@ impl ScriptHost {
         out.append(&mut self.queue.borrow_mut());
     }
 
-    /// One line describing the most recent failure, for the status bar.
+    /// One line describing the most recent failure, for the status bar. A `print` from this frame
+    /// takes precedence: it is the script author talking, not the host.
     pub fn take_status(&mut self) -> Option<String> {
+        if let Some(line) = self.printed.borrow_mut().take() {
+            return Some(format!("script print: {line}"));
+        }
         self.status.take()
     }
 
@@ -333,14 +351,16 @@ impl ScriptHost {
     fn scoped<R>(
         &mut self,
         scene: &Scene,
+        frame: Frame,
         run: impl FnOnce(&ScriptHost, &mlua::AnyUserData) -> mlua::Result<R>,
     ) -> Result<R, Error> {
         self.budget.set(0);
         let lua = self.lua.clone();
         let queue = Rc::clone(&self.queue);
+        let tokens = Rc::clone(&self.tokens);
         let host = &*self;
         lua.scope(|scope| {
-            let world = api::install(scope, scene, &queue)?;
+            let world = api::install(scope, scene, &queue, &tokens, frame)?;
             run(host, &world)
         })
         .map_err(Error::from)
@@ -360,6 +380,47 @@ impl ScriptHost {
         });
         Ok(self.modules.len() - 1)
     }
+}
+
+/// Replaces the base library's `print`, which writes to stdout where the editor never shows it.
+///
+/// Only the first line of a frame is kept: the status bar has room for one line, and the step
+/// budget already limits how much a script can produce.
+fn install_print(lua: &Lua, printed: &Rc<RefCell<Option<String>>>) -> Result<(), Error> {
+    let tostring: mlua::Function = lua
+        .globals()
+        .get("tostring")
+        .map_err(Error::from)?;
+    let tostring = lua
+        .create_registry_value(tostring)
+        .map_err(Error::from)?;
+    let printed = Rc::clone(printed);
+    lua.globals()
+        .set(
+            "print",
+            lua.create_function(move |lua, args: mlua::MultiValue| {
+                let Ok(tostring) = lua.registry_value::<mlua::Function>(&tostring) else {
+                    return Ok(());
+                };
+                let mut line = String::new();
+                for value in args {
+                    if !line.is_empty() {
+                        line.push('\t');
+                    }
+                    match tostring.call::<mlua::LuaString>(value) {
+                        Ok(text) => line.push_str(&text.to_string_lossy()),
+                        Err(_) => line.push_str("<value>"),
+                    }
+                }
+                let mut slot = printed.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(line);
+                }
+                Ok(())
+            })?,
+        )
+        .map_err(Error::from)?;
+    Ok(())
 }
 
 /// Resolves `require("sibling")` against the script root, compiling it on first use.

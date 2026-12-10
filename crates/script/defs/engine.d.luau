@@ -1,0 +1,153 @@
+--!strict
+-- Consumed by `luau-analyze --defs`. Not shipped documentation: the reference lives in Docs/scripting.
+
+export type Entity = {
+    set_position: (self: Entity, value: vector) -> (),
+    set_rotation: (self: Entity, x: number, y: number, z: number, w: number) -> (),
+    set_scale: (self: Entity, value: vector) -> (),
+    set_yaw: (self: Entity, radians: number) -> (),
+    set_name: (self: Entity, name: string) -> (),
+    set_parent: (self: Entity, parent: Entity?) -> (),
+    set_mesh: (self: Entity, mesh: MeshDescriptor) -> (),
+    set_light: (self: Entity, light: LightDescriptor) -> (),
+    set_collider: (self: Entity, collider: ColliderDescriptor) -> (),
+    set_rigid_body: (self: Entity, rigid_body: RigidBodyDescriptor) -> (),
+    set_character: (self: Entity, character: CharacterDescriptor) -> (),
+    remove: (self: Entity, component: ComponentName) -> (),
+    despawn: (self: Entity) -> (),
+}
+
+export type ComponentName = "name" | "mesh" | "light" | "collider" | "rigid_body" | "character"
+
+export type MeshDescriptor = {
+    primitive: Primitive?,
+    material: string?,
+}
+
+export type Primitive = "cube" | "sphere" | "cylinder" | "capsule" | "plane" | "cone" | "wedge"
+
+export type LightDescriptor = {
+    kind: LightKind?,
+    color: vector?,
+    intensity: number?,
+    range: number?,
+    inner_cone_cos: number?,
+    outer_cone_cos: number?,
+}
+
+export type LightKind = "directional" | "point" | "spot"
+
+export type ColliderDescriptor = {
+    shape: ColliderShapeKind?,
+    half_extent: vector?,
+    radius: number?,
+    half_height: number?,
+    normal: vector?,
+    constant: number?,
+    rotation: { number }?,
+    sensor: boolean?,
+    layer: CollisionLayer?,
+}
+
+export type ColliderShapeKind = "box" | "sphere" | "capsule" | "cylinder" | "plane"
+
+export type CollisionLayer = "world" | "prop" | "character"
+
+export type RigidBodyDescriptor = {
+    motion: MotionKind?,
+    mass: number?,
+    friction: number?,
+    restitution: number?,
+}
+
+export type MotionKind = "static" | "kinematic" | "dynamic"
+
+export type CharacterDescriptor = {
+    height: number?,
+    radius: number?,
+    eye_height: number?,
+    walk_speed: number?,
+    sprint_speed: number?,
+    jump_speed: number?,
+    gravity: number?,
+}
+
+export type SpawnDescriptor = {
+    name: string?,
+    parent: Entity?,
+    position: vector?,
+    rotation: { number }?,
+    scale: vector?,
+    mesh: MeshDescriptor?,
+    light: LightDescriptor?,
+    collider: ColliderDescriptor?,
+    rigid_body: RigidBodyDescriptor?,
+    character: CharacterDescriptor?,
+}
+
+export type MeshInfo = {
+    primitive: Primitive?,
+    material: string?,
+}
+
+export type LightInfo = {
+    kind: LightKind,
+    color: vector,
+    intensity: number,
+    range: number?,
+    inner_cone_cos: number?,
+    outer_cone_cos: number?,
+}
+
+export type ColliderInfo = {
+    shape: ColliderShapeKind,
+    half_extent: vector?,
+    radius: number?,
+    half_height: number?,
+    normal: vector?,
+    constant: number?,
+    sensor: boolean,
+    layer: CollisionLayer,
+}
+
+export type RigidBodyInfo = {
+    motion: MotionKind,
+    mass: number?,
+    friction: number,
+    restitution: number,
+}
+
+export type CharacterInfo = {
+    height: number,
+    radius: number,
+    eye_height: number,
+    walk_speed: number,
+    sprint_speed: number,
+    jump_speed: number,
+    gravity: number,
+}
+
+export type World = {
+    time: number,
+    tick: number,
+    dt: number,
+    entity: (self: World, handle: Entity) -> (),
+    alive: (self: World, handle: Entity) -> boolean,
+    position: (self: World, handle: Entity) -> vector,
+    rotation: (self: World, handle: Entity) -> (number, number, number, number),
+    scale: (self: World, handle: Entity) -> vector,
+    yaw: (self: World, handle: Entity) -> number,
+    name: (self: World, handle: Entity) -> string?,
+    find: (self: World, name: string) -> Entity?,
+    parent: (self: World, handle: Entity) -> Entity?,
+    children: (self: World, handle: Entity) -> { Entity },
+    entities: (self: World) -> { Entity },
+    has: (self: World, handle: Entity, component: ComponentName) -> boolean,
+    mesh: (self: World, handle: Entity) -> MeshInfo?,
+    light: (self: World, handle: Entity) -> LightInfo?,
+    collider: (self: World, handle: Entity) -> ColliderInfo?,
+    rigid_body: (self: World, handle: Entity) -> RigidBodyInfo?,
+    character: (self: World, handle: Entity) -> CharacterInfo?,
+    spawn: (self: World, descriptor: SpawnDescriptor?) -> Entity,
+    debug_line: (self: World, a: vector, b: vector, color: vector?) -> (),
+}

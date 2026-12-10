@@ -146,6 +146,17 @@ fn temp_scene(name: &str, text: &str) -> (std::path::PathBuf, Scene, scene::Enti
     (folder, scene, entity)
 }
 
+fn play(folder: &std::path::Path, scene: &mut Scene, frames: usize) -> Game {
+    let mut game = Game::new(&settings()).unwrap();
+    game.set_scene_root(folder);
+    game.set_playing(true);
+    for _ in 0..frames {
+        game.update(scene, &input::Input::default(), false, false, 1.0 / 64.0)
+            .unwrap();
+    }
+    game
+}
+
 fn state_hash(scene: &Scene) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     let mut entities: Vec<_> = scene
@@ -179,7 +190,7 @@ fn script_moves_its_entity_during_play() {
 local M = { t = 0 }
 function M.update(world, self, dt)
     self.t += dt
-    world:find("Door"):set_position(0, self.t, 0)
+    world:find("Door"):set_position(vector.create(0, self.t, 0))
 end
 return M
 "#,
@@ -202,7 +213,7 @@ local M = { t = 0 }
 function M.update(world, self, dt)
     self.t += dt
     local x = math.sin(self.t) * 3
-    world:find("Door"):set_position(x, self.t, 0)
+    world:find("Door"):set_position(vector.create(x, self.t, 0))
 end
 return M
 "#;
@@ -231,7 +242,7 @@ local M = { spawned = false }
 function M.update(world, self, dt)
     if not self.spawned then
         self.spawned = true
-        world:spawn(nil, 5, 0, 0)
+        world:spawn({ position = vector.create(5, 0, 0) })
     end
 end
 return M
@@ -313,5 +324,149 @@ return M
         .unwrap()
         .map(|name| name.as_str().to_string());
     assert_eq!(name.as_deref(), Some("After"));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn world_position_is_world_space_under_a_scaled_parent() {
+    let (folder, mut scene, _) = temp_scene(
+        "world-space",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    local parent = world:find("Parent")
+    local child = world:children(parent)[1]
+    world:find("Door"):set_position(vector.create(0, 10, 0))
+end
+return M
+"#,
+    );
+    let parent = scene.spawn();
+    scene.insert(parent, scene::Name::new("Parent")).unwrap();
+    scene.set_local_scale(parent, Vec3::splat(2.0)).unwrap();
+    let child = scene.spawn_child(parent).unwrap();
+    scene.set_local_position(child, Vec3::new(1.0, 0.0, 0.0)).unwrap();
+    scene.update();
+    assert_eq!(scene.world(child).unwrap().w_axis.truncate(), Vec3::new(2.0, 0.0, 0.0));
+
+    play(&folder, &mut scene, 1);
+
+    let door = scene
+        .iter::<scene::Name>()
+        .find(|(_, name)| name.as_str() == "Door")
+        .map(|(entity, _)| entity)
+        .unwrap();
+    assert_eq!(scene.world(door).unwrap().w_axis.truncate(), Vec3::new(0.0, 10.0, 0.0));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn a_token_from_start_can_be_written_in_update() {
+    let (folder, mut scene, _) = temp_scene(
+        "token-session",
+        r#"
+local M = { part = nil }
+function M.start(world, self)
+    self.part = world:spawn({ name = "Part" })
+end
+function M.update(world, self, dt)
+    self.part:set_position(vector.create(0, self.n or 3, 0))
+    self.n = (self.n or 3) - 1
+end
+return M
+"#,
+    );
+    play(&folder, &mut scene, 2);
+
+    let part = scene
+        .iter::<scene::Name>()
+        .find(|(_, name)| name.as_str() == "Part")
+        .map(|(entity, _)| entity)
+        .expect("the part spawned in start must exist");
+    assert_eq!(scene.world(part).unwrap().w_axis.truncate(), Vec3::new(0.0, 2.0, 0.0));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn set_parent_and_set_position_in_one_drain_use_the_new_parent() {
+    let (folder, mut scene, entity) = temp_scene(
+        "reparent",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local parent = world:spawn({ name = "Holder", position = vector.create(0, 5, 0) })
+    me:set_parent(parent)
+    me:set_position(vector.create(1, 0, 0))
+end
+return M
+"#,
+    );
+    play(&folder, &mut scene, 1);
+
+    assert_eq!(
+        scene.local(entity).unwrap().translation,
+        Vec3::new(1.0, -5.0, 0.0),
+        "the world position must resolve against the new parent"
+    );
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn spawn_with_a_collider_and_rigid_body_gets_both_components() {
+    let (folder, mut scene, _) = temp_scene(
+        "spawn-prop",
+        r#"
+local M = { once = false }
+function M.update(world, self, dt)
+    if self.once then return end
+    self.once = true
+    world:spawn({
+        name = "Crate",
+        mesh = { primitive = "cube" },
+        collider = { shape = "box", half_extent = vector.create(0.5, 1, 0.5) },
+        rigid_body = { motion = "dynamic", mass = 12 },
+    })
+end
+return M
+"#,
+    );
+    play(&folder, &mut scene, 1);
+
+    let crate_entity = scene
+        .iter::<scene::Name>()
+        .find(|(_, name)| name.as_str() == "Crate")
+        .map(|(entity, _)| entity)
+        .expect("the crate must exist");
+    assert!(scene.has::<scene::MeshRenderer>(crate_entity).unwrap());
+    assert!(scene.has::<Collider>(crate_entity).unwrap());
+    let body = scene.get::<RigidBody>(crate_entity).unwrap().unwrap();
+    assert_eq!(body.motion, MotionType::Dynamic);
+    assert_eq!(body.mass, Some(12.0));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn despawn_of_a_spawn_from_the_same_drain_removes_it() {
+    let (folder, mut scene, _) = temp_scene(
+        "spawn-despawn",
+        r#"
+local M = { once = false }
+function M.update(world, self, dt)
+    if self.once then return end
+    self.once = true
+    local temp = world:spawn({ name = "Temp" })
+    temp:despawn()
+end
+return M
+"#,
+    );
+    let before = scene.len();
+    play(&folder, &mut scene, 1);
+    assert_eq!(scene.len(), before);
+    assert!(
+        scene
+            .iter::<scene::Name>()
+            .all(|(_, name)| name.as_str() != "Temp")
+    );
     let _ = std::fs::remove_dir_all(&folder);
 }

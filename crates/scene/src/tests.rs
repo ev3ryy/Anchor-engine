@@ -957,3 +957,34 @@ fn world_scale_reads_column_lengths_and_survives_a_degenerate_matrix() {
     close(super::world_scale(scaled), Vec3::new(2.0, 0.5, 3.0));
     close(super::world_scale(Mat4::ZERO), Vec3::ZERO);
 }
+
+#[test]
+fn live_entities_lists_slots_in_ascending_index_skipping_freed_slots() {
+    let mut scene = Scene::new();
+    let first = scene.spawn();
+    let second = scene.spawn();
+    let third = scene.spawn();
+    scene.update();
+
+    let listed: Vec<Entity> = scene.live_entities().collect();
+    assert_eq!(listed, vec![first, second, third]);
+
+    scene.despawn(second).unwrap();
+    scene.update();
+    let listed: Vec<Entity> = scene.live_entities().collect();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].index(), first.index());
+    assert_eq!(listed[1].index(), third.index());
+
+    let reused = scene.spawn();
+    scene.update();
+    let listed: Vec<Entity> = scene.live_entities().collect();
+    assert_eq!(listed.len(), 3);
+    assert!(listed.contains(&reused));
+    assert!(!listed.contains(&second), "a despawned generation must not be listed");
+}
+
+#[test]
+fn default_material_is_a_fixed_id() {
+    assert_eq!(crate::DEFAULT_MATERIAL.canonical(), "c0ffee00-0000-4000-8000-000000000001");
+}

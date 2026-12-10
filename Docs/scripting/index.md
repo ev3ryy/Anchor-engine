@@ -1,0 +1,110 @@
+# Scripting
+
+Gameplay is written in Luau. Scripts are files on disk next to the scene, not data inside it: the scene only stores a module path.## Where a script lives
+
+A scene node carries a `Script` component with a module path relative to the scene file, or relative to the script folder:
+
+```ron
+(id: 5, name: Some("Door"), script: Some((module: "door.luau")))
+```
+
+`door.luau` and `scripts/door.luau` name the same file when the script folder is `scripts/`.
+
+Modules are resolved only under `<scene folder>/scripts/`. An absolute path, `..`, or a file that is not `.luau` is rejected before anything runs.
+
+## Module shape
+
+A module returns a table. All callbacks are optional.
+
+```lua
+--!strict
+local Door = {}
+
+export type DoorState = { open: boolean, timer: number }
+
+function Door.start(world: World, self: DoorState, me: Entity): ()
+    self.open = false
+    self.timer = 0
+end
+
+function Door.update(world: World, self: DoorState, dt: number, me: Entity): ()
+    self.timer += dt
+end
+
+return Door
+```
+
+| Callback | When | Arguments |
+|---|---|---|
+| `start` | when the instance is created | `world`, `self`, `me` |
+| `update` | every frame | `world`, `self`, `dt`, `me` |
+| `stop` | when the instance is dropped or Play stops | `self`, `me` |
+
+`self` is the table the module returned, unique per instance: two entities with the same module do not share state. `me` is an `Entity` handle to the entity the script is bound to. A module that returns no table runs once at `start` and never gets `update`.
+
+Any `error(...)` inside a callback disables that instance for the rest of the session; other instances keep running. The first failure is reported in the editor status bar.
+
+## Global module
+
+`scripts/game.luau` is optional and runs once per frame, after every instance:
+
+```lua
+local Game = {}
+
+function Game.update(world: World, dt: number): ()
+    -- world:time, world:entities() are available here
+end
+
+return Game
+```
+
+A missing file is not an error.
+
+## Frame model
+
+Scripts run once per frame before the physics step. Order, for one frame:
+
+1. `scene.update()` — world matrices are current.
+2. every instance's `update`, then the global module's `update`, in ascending entity order;
+3. commands are applied to the scene (structural changes first, then positions and rotations);
+4. `physics.sync`, then the fixed-rate physics step.
+
+Consequences:
+
+- All scripts in a frame read the same scene state. A write made by one script is not visible to another until the next frame.
+- A write is applied after all scripts have run. Two scripts writing the same field: the later one in emission order wins.
+- Scripts are authoritative, not predicted. They may spawn, despawn, teleport and configure; continuous player movement stays with the fixed-tick simulation.
+
+## Coordinates
+
+Positions, rotations and colors use Luau's built-in `vector` type:
+
+```lua
+local p = vector.create(1, 2, 3)
+local q = p * 2 + vector.create(0, 1, 0)
+print(vector.magnitude(q))
+```
+
+**Positions and rotations are world-space. Scale is local.** Reading and writing use the same space, so a read after a write returns what was written.
+
+## Commands, not direct writes
+
+Scripts never hold `&mut Scene`; they queue commands. A command that targets an entity that no longer exists is dropped at apply time. Use `world:alive(handle)` before relying on a handle across frames; a read on a dead handle raises a Lua error instead of returning stale data.
+
+## Sandbox
+
+- `os`, `io`, `dofile`, `loadfile` are unavailable.
+- `require` resolves only under `scripts/`.
+- `math.random` is seeded from the engine settings. `math.randomseed` is removed.
+- Memory and per-frame step budgets come from the editor's Game settings; a script that exceeds them is disabled.
+- `print` writes to the editor status bar, not stdout.
+
+## Where the API docs are
+
+- [`world.md`](world.md) — reads: transforms, hierarchy, components, time.
+- [`entity.md`](entity.md) — writes: handles returned by `world:find`, `world:spawn`, `world:children`.
+- [`components.md`](components.md) — component descriptor tables and which fields each accepts.
+- [`modules.md`](modules.md) — module contract details, `require`, lifecycle and errors.
+- `crates/script/defs/engine.d.luau` — the same types, checked by `luau-analyze --defs` in strict mode.
+
+Not exposed to scripts: raycasts, overlaps, contact events, body impulses, input polling, and the Camera, Environment and Script components. These need `physics` or `app` changes first.

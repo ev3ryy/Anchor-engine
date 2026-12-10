@@ -7,17 +7,19 @@ export type DoorState = {
     timer: number,
 }
 
-function Door.start(world: any, self: DoorState, me: any): ()
+function Door.start(world: World, self: DoorState, me: Entity): ()
     self.open = false
     self.timer = 0
 end
 
-function Door.update(world: any, self: DoorState, dt: number, me: any): ()
+function Door.update(world: World, self: DoorState, dt: number, me: Entity): ()
     self.timer += dt
     if self.timer > 2 then
         self.open = not self.open
         self.timer = 0
     end
+    local lift = if self.open then 2 else 0
+    me:set_position(vector.create(0, lift, 0))
 end
 
 return Door

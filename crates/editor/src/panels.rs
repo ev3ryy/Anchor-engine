@@ -40,6 +40,7 @@ pub(crate) struct Panels<'a> {
     pub extent: [u32; 2],
     pub playback: crate::PlaybackState,
     pub game_camera: Option<scene::Entity>,
+    pub failed_scripts: &'a [(String, String)],
 }
 
 #[derive(Clone, Copy)]
@@ -190,6 +191,13 @@ impl TabViewer for Panels<'_> {
                     "window    {:>7} × {}",
                     self.extent[0], self.extent[1]
                 ));
+                if !self.failed_scripts.is_empty() {
+                    ui.separator();
+                    ui.label(format!("scripts failed: {}", self.failed_scripts.len()));
+                    for (name, error) in self.failed_scripts {
+                        ui.colored_label(egui::Color32::RED, format!("{name}: {error}"));
+                    }
+                }
             }
         }
     }

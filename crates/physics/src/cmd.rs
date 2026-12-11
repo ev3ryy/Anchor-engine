@@ -1,3 +1,5 @@
+use scene::{Entity, Vec3};
+
 use crate::Tick;
 
 /// Buttons held during one tick, packed so the command stays `Copy` and cheap to hash.
@@ -49,4 +51,25 @@ impl UserCmd {
     pub const fn at(self, tick: Tick) -> Self {
         Self { tick, ..self }
     }
+}
+
+/// A change to a body that applies at the start of the next [`Physics::step`](crate::Physics::step),
+/// before the solver runs.
+///
+/// A frame can cover several ticks; a command applies once, in the first of them, because
+/// re-applying an impulse every tick would multiply it. Only dynamic bodies take one: a static or
+/// kinematic body, or an entity with no body, is skipped without an error.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BodyCommand {
+    /// Impulse in N·s at the centre of mass. The velocity changes by `impulse / mass` and the body
+    /// wakes.
+    Impulse { entity: Entity, impulse: Vec3 },
+    /// Impulse in N·s at a world-space point, which also spins the body.
+    ImpulseAt {
+        entity: Entity,
+        impulse: Vec3,
+        point: Vec3,
+    },
+    /// Sets the linear velocity in m/s, replacing whatever the body had.
+    SetLinearVelocity { entity: Entity, velocity: Vec3 },
 }

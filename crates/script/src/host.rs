@@ -15,6 +15,9 @@ pub const DEFAULT_ROOT: &str = "scripts";
 pub const GLOBAL_MODULE: &str = "game.luau";
 
 const BUDGET: &str = "script step budget exhausted";
+/// Lines one frame may queue for the console before further `print` calls are dropped. The step
+/// budget bounds the work, this bounds the memory a runaway loop can hold between drains.
+const MAX_PRINT_LINES: usize = 256;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SandboxConfig {
@@ -191,7 +194,12 @@ impl ScriptHost {
     /// Loads `scripts/game.luau` if it exists and calls its `start`.
     ///
     /// A missing file is not an error: the global module is optional.
-    pub fn start_global(&mut self, scene: &Scene, frame: Frame) -> Result<(), Error> {
+    pub fn start_global(
+        &mut self,
+        scene: &Scene,
+        queries: &dyn crate::Query,
+        frame: Frame,
+    ) -> Result<(), Error> {
         let path = self.root.join(GLOBAL_MODULE);
         if !path.is_file() {
             self.global = None;
@@ -207,7 +215,9 @@ impl ScriptHost {
         let start = module.get::<Option<mlua::Function>>("start").ok().flatten();
         self.global = Some(module);
         if let Some(start) = start {
-            self.scoped(scene, frame, |_host, world| start.call::<()>((world,)))?;
+            self.scoped(scene, queries, frame, |_host, world| {
+                start.call::<()>((world,))
+            })?;
         }
         Ok(())
     }
@@ -219,6 +229,7 @@ impl ScriptHost {
     pub fn start_instance(
         &mut self,
         scene: &Scene,
+        queries: &dyn crate::Query,
         entity: Entity,
         module: &str,
         frame: Frame,
@@ -234,7 +245,7 @@ impl ScriptHost {
         // name lookup; it is the same `EntityRef` userdata scripts get from `world:find`.
         let instance_ref = crate::api::entity_ref(&self.lua, entity, &self.queue)?;
         let outcome = match start {
-            Some(start) => self.scoped(scene, frame, |host, world| {
+            Some(start) => self.scoped(scene, queries, frame, |host, world| {
                 let state: Table = host.lua.registry_value(&state)?;
                 start.call::<()>((world.clone(), state, instance_ref.clone()))
             }),
@@ -263,19 +274,25 @@ impl ScriptHost {
         &mut self,
         instance: &Instance,
         scene: &Scene,
+        queries: &dyn crate::Query,
         frame: Frame,
     ) -> Result<(), Error> {
         let Some(update) = instance.update.as_ref() else {
             return Ok(());
         };
         let update = self.lua.registry_value::<mlua::Function>(update)?;
-        self.scoped(scene, frame, |host, world| {
+        self.scoped(scene, queries, frame, |host, world| {
             let state: Table = host.lua.registry_value(&instance.state)?;
             update.call::<()>((world.clone(), state, frame.dt, instance.handle.clone()))
         })
     }
 
-    pub fn update_global(&mut self, scene: &Scene, frame: Frame) -> Result<(), Error> {
+    pub fn update_global(
+        &mut self,
+        scene: &Scene,
+        queries: &dyn crate::Query,
+        frame: Frame,
+    ) -> Result<(), Error> {
         let Some(module) = self.global.as_ref() else {
             return Ok(());
         };
@@ -286,7 +303,7 @@ impl ScriptHost {
         let Some(update) = update else {
             return Ok(());
         };
-        self.scoped(scene, frame, |_host, world| {
+        self.scoped(scene, queries, frame, |_host, world| {
             update.call::<()>((world, frame.dt))
         })
     }
@@ -351,6 +368,7 @@ impl ScriptHost {
     fn scoped<R>(
         &mut self,
         scene: &Scene,
+        queries: &dyn crate::Query,
         frame: Frame,
         run: impl FnOnce(&ScriptHost, &mlua::AnyUserData) -> mlua::Result<R>,
     ) -> Result<R, Error> {
@@ -360,7 +378,7 @@ impl ScriptHost {
         let tokens = Rc::clone(&self.tokens);
         let host = &*self;
         lua.scope(|scope| {
-            let world = api::install(scope, scene, &queue, &tokens, frame)?;
+            let world = api::install(scope, scene, queries, &queue, &tokens, frame)?;
             run(host, &world)
         })
         .map_err(Error::from)

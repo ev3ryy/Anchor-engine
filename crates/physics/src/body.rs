@@ -51,6 +51,7 @@ impl Pose {
 pub(crate) fn create(
     world: &mut oxijolt::PhysicsWorld,
     shape: &oxijolt::Shape,
+    entity: Entity,
     collider: &Collider,
     rigid: &RigidBody,
     world_matrix: Mat4,
@@ -75,6 +76,7 @@ pub(crate) fn create(
     .allow_sleeping(rigid.allow_sleeping)
     .sensor(collider.sensor)
     .object_layer(object_layer)
+    .user_data(entity.packed())
     .motion_quality(if rigid.continuous {
         oxijolt::MotionQuality::LinearCast
     } else {

@@ -42,7 +42,7 @@ return Door
 
 `self` is the table the module returned, unique per instance: two entities with the same module do not share state. `me` is an `Entity` handle to the entity the script is bound to. A module that returns no table runs once at `start` and never gets `update`.
 
-Any `error(...)` inside a callback disables that instance for the rest of the session; other instances keep running. The first failure is reported in the editor status bar.
+Any `error(...)` inside a callback disables that instance for the rest of the session; other instances keep running. Every failed script is listed with its error in the editor's Stats panel, and the first failure is reported in the status bar.
 
 ## Global module
 
@@ -97,7 +97,7 @@ Scripts never hold `&mut Scene`; they queue commands. A command that targets an 
 - `require` resolves only under `scripts/`.
 - `math.random` is seeded from the engine settings. `math.randomseed` is removed.
 - Memory and per-frame step budgets come from the editor's Game settings; a script that exceeds them is disabled.
-- `print` writes to the editor status bar, not stdout.
+- `print` writes to the editor status bar, not stdout; the line clears after 5 seconds.
 
 ## Where the API docs are
 
@@ -107,4 +107,4 @@ Scripts never hold `&mut Scene`; they queue commands. A command that targets an 
 - [`modules.md`](modules.md) — module contract details, `require`, lifecycle and errors.
 - `crates/script/defs/engine.d.luau` — the same types, checked by `luau-analyze --defs` in strict mode.
 
-Not exposed to scripts: raycasts, overlaps, contact events, body impulses, input polling, and the Camera, Environment and Script components. These need `physics` or `app` changes first.
+Not exposed to scripts: shape casts, input polling, and the Camera, Environment and Script components. These need `physics` or `app` changes first.

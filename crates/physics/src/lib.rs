@@ -2,6 +2,7 @@ mod body;
 mod character;
 mod cmd;
 mod driver;
+mod query;
 mod shape;
 mod tick;
 
@@ -13,7 +14,7 @@ use std::fmt;
 
 pub use body::BodyEntry;
 pub use character::{CharacterPose, CharacterState, CharacterTuning, process_user_cmd};
-pub use cmd::{Buttons, UserCmd};
+pub use cmd::{BodyCommand, Buttons, UserCmd};
 pub use shape::ShapeKey;
 pub use tick::Tick;
 
@@ -136,6 +137,18 @@ pub struct Physics {
     character_lookup: HashMap<Entity, u32>,
     /// Entities seen last sync, ascending by index, reused to avoid per-frame allocation.
     scratch: Vec<Entity>,
+    /// Contacts of the last step, cleared and refilled by [`Physics::step`].
+    contacts: Vec<scene::Contact>,
+    /// Bodies destroyed since the last contact drain, with the entity they belonged to and how
+    /// many drains ago that happened. A `Removed` contact names a body that no longer exists, so
+    /// its user data is gone; this is the only way to report which entity stopped touching
+    /// something.
+    retired: Vec<(oxijolt::BodyId, Entity, u8)>,
+    /// Body commands waiting for the next [`Physics::step`]; drained there, so a frame with
+    /// several ticks applies each one once.
+    body_commands: Vec<BodyCommand>,
+    /// Commands reused to retarget one frame's input at each tick in [`Physics::advance`].
+    retargeted: Vec<UserCmd>,
     driver: driver::Driver,
     tick: Tick,
     settings: PhysicsSettings,
@@ -163,7 +176,10 @@ impl Physics {
             .gravity(shape::vec3(scene::Vec3::from_array(settings.gravity)))
             .layers(layers)
             .worker_threads(settings.worker_threads.max(1));
-        let world = oxijolt::PhysicsWorld::new(world_settings)?;
+        let mut world = oxijolt::PhysicsWorld::new(world_settings)?;
+        // Only contacts are needed for scripts; body activation would grow the event queue for
+        // nothing and is never read.
+        world.set_event_settings(oxijolt::EventSettings::default().contacts(true));
 
         Ok(Self {
             world,
@@ -173,6 +189,10 @@ impl Physics {
             characters: Vec::new(),
             character_lookup: HashMap::new(),
             scratch: Vec::new(),
+            contacts: Vec::new(),
+            retired: Vec::new(),
+            body_commands: Vec::new(),
+            retargeted: Vec::new(),
             driver: driver::Driver::new(settings.max_steps_per_frame.max(1)),
             tick: Tick::ZERO,
             settings: settings.clone(),
@@ -190,6 +210,9 @@ impl Physics {
                 let _ = self.world.remove_body(body);
             }
         }
+        self.retired.clear();
+        self.body_commands.clear();
+        self.retargeted.clear();
         for entry in self.characters.drain(..) {
             let _ = self.world.remove_character(entry.id);
         }
@@ -197,6 +220,7 @@ impl Physics {
         self.character_lookup.clear();
         self.shapes.clear();
         self.scratch.clear();
+        self.contacts.clear();
         self.driver.reset();
         self.tick = Tick::ZERO;
     }
@@ -252,6 +276,7 @@ impl Physics {
             }
             let entry = self.bodies.remove(index);
             self.lookup.remove(&entry.entity);
+            self.retired.push((entry.body, entry.entity, 0));
             // `remove_body` also wakes the bodies sleeping around it, so an edited or deleted
             // floor does not leave a stack hanging in mid-air.
             let _ = self.world.remove_body(entry.body);
@@ -301,6 +326,7 @@ impl Physics {
             let Ok(body) = body::create(
                 &mut self.world,
                 shape,
+                entity,
                 &collider,
                 &rigid,
                 world_matrix,
@@ -409,7 +435,7 @@ impl Physics {
                 continue;
             };
             let feet = scene.world_dense(dense).w_axis.truncate();
-            let Ok(id) = character::create(&mut self.world, &tuning.into(), feet, 0.0) else {
+            let Ok(id) = character::create(&mut self.world, entity, &tuning.into(), feet, 0.0) else {
                 continue;
             };
             self.character_lookup
@@ -456,6 +482,58 @@ impl Physics {
         Ok(())
     }
 
+    /// Queues body changes for the next [`Self::step`]. The queue is applied there and emptied, so
+    /// a frame with several ticks applies each command in the first of them.
+    ///
+    /// Commands stay in queue order. Non-finite values are dropped when applied, not here: the
+    /// caller is a script or the app, and a bad value must not stop the queue.
+    pub fn queue_body_commands(&mut self, commands: &[BodyCommand]) {
+        self.body_commands.extend_from_slice(commands);
+    }
+
+    /// Applies queued body changes. Runs before the solver, so a velocity set here is integrated
+    /// in the same tick.
+    fn apply_body_commands(&mut self) {
+        for command in self.body_commands.drain(..) {
+            let entity = match command {
+                BodyCommand::Impulse { entity, .. }
+                | BodyCommand::ImpulseAt { entity, .. }
+                | BodyCommand::SetLinearVelocity { entity, .. } => entity,
+            };
+            let Some(slot) = self.lookup.get(&entity).copied() else {
+                continue;
+            };
+            let Some(entry) = self.bodies.get(slot as usize) else {
+                continue;
+            };
+            if entry.rigid.motion != scene::MotionType::Dynamic {
+                continue;
+            }
+            let body = entry.body;
+            let Ok(mut body) = self.world.body_mut(body) else {
+                continue;
+            };
+            match command {
+                BodyCommand::Impulse { impulse, .. } => {
+                    if impulse.is_finite() {
+                        let _ = body.add_impulse(shape::vec3(impulse));
+                    }
+                }
+                BodyCommand::ImpulseAt { impulse, point, .. } => {
+                    if impulse.is_finite() && point.is_finite() {
+                        let _ = body
+                            .add_impulse_at_point(shape::vec3(impulse), shape::rvec3(point));
+                    }
+                }
+                BodyCommand::SetLinearVelocity { velocity, .. } => {
+                    if velocity.is_finite() {
+                        let _ = body.set_linear_velocity(shape::vec3(velocity));
+                    }
+                }
+            }
+        }
+    }
+
     /// Runs `dt` seconds of fixed steps. Returns how many ticks ran.
     ///
     /// Every tick reuses `commands` with its `tick` retargeted, so one frame's input sample
@@ -466,12 +544,19 @@ impl Physics {
         }
         self.driver.accumulate(dt);
         let mut steps = 0;
+        let mut retargeted = std::mem::take(&mut self.retargeted);
         while steps < self.driver.max_steps() && self.driver.consume() {
             let tick = self.tick;
-            let retargeted: Vec<UserCmd> = commands.iter().map(|cmd| cmd.at(tick)).collect();
-            self.step(&retargeted)?;
+            retargeted.clear();
+            retargeted.extend(commands.iter().map(|cmd| cmd.at(tick)));
+            let result = self.step(&retargeted);
             steps += 1;
+            if result.is_err() {
+                self.retargeted = retargeted;
+                return result.map(|()| steps);
+            }
         }
+        self.retargeted = retargeted;
         if steps == self.driver.max_steps() {
             self.driver.drop_backlog();
         }
@@ -483,8 +568,10 @@ impl Physics {
         let _span = profile::span!("physics step", profile::COLOR_PHYSICS);
         self.drive_kinematic();
         self.update_characters(commands)?;
+        self.apply_body_commands();
         let report = self.world.step(TICK_INTERVAL)?;
         debug_assert!(report.is_complete(), "physics step dropped work");
+        self.drain_contacts();
         self.tick = self.tick.next();
         Ok(())
     }

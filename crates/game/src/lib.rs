@@ -18,6 +18,55 @@ use player::InputSampler;
 /// Radians the view turns per mouse pixel, matching `render::Camera`'s fly speed.
 const LOOK_SENSITIVITY: f32 = 0.002;
 
+/// [`script::Query`] over the current physics state.
+///
+/// Built per frame from the physics world the app passes in; no physics handle outlives the
+/// frame. Without physics (`None`) every query reports nothing, so a scene built without the
+/// backend still runs its scripts.
+struct QueryView<'a> {
+    physics: Option<&'a physics::Physics>,
+}
+
+impl script::Query for QueryView<'_> {
+    fn raycast(
+        &self,
+        origin: scene::Vec3,
+        direction: scene::Vec3,
+        max_distance: f32,
+        layer: Option<scene::CollisionLayer>,
+    ) -> Result<Option<scene::RayHit>, script::Error> {
+        let Some(physics) = self.physics else {
+            return Ok(None);
+        };
+        physics
+            .raycast(origin, direction, max_distance, layer)
+            .map_err(|err| script::Error::Runtime(err.to_string()))
+    }
+
+    fn overlaps_sphere(
+        &self,
+        center: scene::Vec3,
+        radius: f32,
+        layer: Option<scene::CollisionLayer>,
+        out: &mut Vec<Entity>,
+    ) -> Result<(), script::Error> {
+        let Some(physics) = self.physics else {
+            return Ok(());
+        };
+        physics
+            .overlaps_sphere(center, radius, layer, out)
+            .map_err(|err| script::Error::Runtime(err.to_string()))
+    }
+
+    fn contacts(&self) -> &[scene::Contact] {
+        self.physics.map_or(&[], physics::Physics::contacts)
+    }
+
+    fn linear_velocity(&self, entity: Entity) -> Option<scene::Vec3> {
+        self.physics?.linear_velocity(entity)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GameSettings {
     pub scripts_enabled: bool,
@@ -84,6 +133,8 @@ pub struct Game {
     local_player: Option<Entity>,
     commands: Vec<physics::UserCmd>,
     debug_lines: Vec<(scene::Vec3, scene::Vec3, [f32; 4])>,
+    /// Body writes scripts requested this frame, handed to `physics` before it steps.
+    body_commands: Vec<physics::BodyCommand>,
     playing: bool,
     scene_root: PathBuf,
     host: Option<ScriptHost>,
@@ -108,6 +159,7 @@ impl Game {
             local_player: None,
             commands: Vec::new(),
             debug_lines: Vec::new(),
+            body_commands: Vec::new(),
             playing: false,
             scene_root: PathBuf::from("."),
             host: None,
@@ -157,7 +209,13 @@ impl Game {
 
     /// Starts every script bound to the scene. Play snapshots the scene first, so Stop restores
     /// exactly the state this call saw.
-    pub fn start(&mut self, scene: &mut Scene) -> Result<(), Error> {
+    ///
+    /// `physics` is the world scripts query; passing `None` makes every query report nothing.
+    pub fn start(
+        &mut self,
+        scene: &mut Scene,
+        physics: Option<&physics::Physics>,
+    ) -> Result<(), Error> {
         self.instances.clear();
         self.failed.clear();
         self.emitted.clear();
@@ -180,11 +238,12 @@ impl Game {
             tick: 0,
             time: 0.0,
         };
-        if let Err(err) = host.start_global(scene, frame) {
+        let query = QueryView { physics };
+        if let Err(err) = host.start_global(scene, &query, frame) {
             host.note_failure(&err);
         }
         for (entity, module) in bound_scripts(scene) {
-            match host.start_instance(scene, entity, &module, frame) {
+            match host.start_instance(scene, &query, entity, &module, frame) {
                 Ok(instance) => {
                     self.instances.insert(entity, instance);
                 }
@@ -201,6 +260,7 @@ impl Game {
             &mut self.resolved,
             scene,
             &mut lines,
+            &mut self.body_commands,
             &mut self.status,
         );
         self.host = Some(host);
@@ -220,12 +280,17 @@ impl Game {
         self.instances.clear();
         self.failed.clear();
         self.emitted.clear();
+        self.body_commands.clear();
     }
 
     /// Runs one frame of scripts. `scene.update()` must have run, so world matrices are valid.
+    ///
+    /// `physics` is the simulation scripts query and read velocities from; `None` when the app
+    /// has no backend, in which case queries report nothing.
     pub fn update(
         &mut self,
         scene: &mut Scene,
+        physics: Option<&physics::Physics>,
         input: &input::Input,
         look: bool,
         keyboard_captured: bool,
@@ -237,18 +302,24 @@ impl Game {
         self.resolve_local_player(scene);
         self.sampler
             .sample(input, look, keyboard_captured, LOOK_SENSITIVITY);
-        self.run_scripts(scene, dt)?;
+        let query = QueryView { physics };
+        self.run_scripts(scene, &query, dt)?;
         Ok(())
     }
 
-    fn run_scripts(&mut self, scene: &mut Scene, dt: f32) -> Result<(), Error> {
+    fn run_scripts(
+        &mut self,
+        scene: &mut Scene,
+        query: &QueryView<'_>,
+        dt: f32,
+    ) -> Result<(), Error> {
         let _span = profile::span!("game scripts", profile::COLOR_GAME);
         if self.host.is_none() {
             if !self.settings.scripts_enabled {
                 return Ok(());
             }
             // A scene loaded or Play entered without an explicit start: bring the host up now.
-            self.start(scene)?;
+            self.start(scene, query.physics)?;
             if self.host.is_none() {
                 return Ok(());
             }
@@ -260,13 +331,14 @@ impl Game {
         };
         self.emitted.clear();
         self.debug_lines.clear();
+        self.body_commands.clear();
 
         let wanted = bound_scripts(scene);
         {
             let Some(host) = self.host.as_mut() else {
                 return Ok(());
             };
-            if let Err(err) = host.update_global(scene, frame) {
+            if let Err(err) = host.update_global(scene, query, frame) {
                 self.status = Some(err.to_string());
             }
         }
@@ -293,7 +365,7 @@ impl Game {
                 let Some(host) = self.host.as_mut() else {
                     return Ok(());
                 };
-                match host.start_instance(scene, *entity, module, frame) {
+                match host.start_instance(scene, query, *entity, module, frame) {
                     Ok(instance) => {
                         fresh = Some(instance);
                     }
@@ -313,7 +385,7 @@ impl Game {
             let Some(instance) = instance else {
                 continue;
             };
-            if let Err(err) = host.update_instance(instance, scene, frame) {
+            if let Err(err) = host.update_instance(instance, scene, query, frame) {
                 host.note_failure(&err);
                 self.failed.insert(*entity, err.to_string());
             }
@@ -327,6 +399,7 @@ impl Game {
             &mut self.resolved,
             scene,
             &mut self.debug_lines,
+            &mut self.body_commands,
             &mut self.status,
         );
         self.tick += 1;
@@ -391,6 +464,13 @@ impl Game {
 
     pub fn commands(&self) -> &[physics::UserCmd] {
         &self.commands
+    }
+
+    /// Body writes scripts requested this frame, in emission order. `app` hands them to
+    /// [`physics::Physics::queue_body_commands`] before advancing, so they apply once at the
+    /// first tick of the frame.
+    pub fn body_commands(&self) -> &[physics::BodyCommand] {
+        &self.body_commands
     }
 
     /// First character in entity order: the entity the local input drives.
@@ -463,6 +543,7 @@ fn apply(
     resolved: &mut Vec<(u64, Entity)>,
     scene: &mut Scene,
     lines: &mut Vec<(scene::Vec3, scene::Vec3, [f32; 4])>,
+    body_commands: &mut Vec<physics::BodyCommand>,
     status: &mut Option<String>,
 ) {
     let mut structural = false;
@@ -472,6 +553,13 @@ fn apply(
             Command::DebugLine { a, b, color } => lines.push((a, b, color)),
             Command::SetPosition { .. } | Command::SetRotation { .. } | Command::SetScale { .. } => {
                 poses.push(command)
+            }
+            Command::ApplyImpulse { .. }
+            | Command::ApplyImpulseAt { .. }
+            | Command::SetLinearVelocity { .. } => {
+                if let Some(body) = body_command(command, resolved) {
+                    body_commands.push(body);
+                }
             }
             other => {
                 if apply_structural(other, resolved, scene, status) {
@@ -491,6 +579,34 @@ fn apply(
     }
     if moved {
         scene.update();
+    }
+}
+
+/// Translates a body write into the physics command queue. Returns `None` when the target was
+/// spawned this frame and has not applied yet; the body does not exist to receive it.
+fn body_command(command: Command, resolved: &[(u64, Entity)]) -> Option<physics::BodyCommand> {
+    match command {
+        Command::ApplyImpulse { target, impulse } => {
+            let entity = resolve(target, resolved)?;
+            Some(physics::BodyCommand::Impulse { entity, impulse })
+        }
+        Command::ApplyImpulseAt {
+            target,
+            impulse,
+            point,
+        } => {
+            let entity = resolve(target, resolved)?;
+            Some(physics::BodyCommand::ImpulseAt {
+                entity,
+                impulse,
+                point,
+            })
+        }
+        Command::SetLinearVelocity { target, velocity } => {
+            let entity = resolve(target, resolved)?;
+            Some(physics::BodyCommand::SetLinearVelocity { entity, velocity })
+        }
+        _ => None,
     }
 }
 
@@ -563,7 +679,10 @@ fn apply_structural(
         Command::SetPosition { .. }
         | Command::SetRotation { .. }
         | Command::SetScale { .. }
-        | Command::DebugLine { .. } => false,
+        | Command::DebugLine { .. }
+        | Command::ApplyImpulse { .. }
+        | Command::ApplyImpulseAt { .. }
+        | Command::SetLinearVelocity { .. } => false,
     }
 }
 

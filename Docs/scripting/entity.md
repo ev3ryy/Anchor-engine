@@ -4,6 +4,8 @@ An `Entity` handle is the write side of the scene. Handles come from `world:find
 
 Writes are queued, not immediate. They apply after every script in the frame has run, so a write is not visible to other scripts until the next frame. A write to a despawned entity is dropped; `world:alive` tells you whether the handle still works.
 
+Two handles to the same entity are equal under `==`. A handle that has not been resolved yet (a spawn in this frame) is not equal to any entity handle.
+
 All methods return nothing.
 
 ## Space
@@ -223,4 +225,55 @@ Destroys the entity and its children at the end of the frame. Handles to it beco
 
 ```lua
 me:despawn()
+```
+
+## Entity.apply_impulse
+
+**Signature**
+
+```lua
+handle:apply_impulse(impulse: vector): ()
+```
+
+Queues an impulse in newton-seconds at the body's centre of mass. The velocity changes by `impulse / mass`; the body wakes. Applies at the first physics tick after the frame, once, even when the frame covers several ticks. A static or kinematic body, or an entity without one, ignores it.
+
+**Example**
+
+```lua
+me:apply_impulse(vector.create(0, 5, 0))
+```
+
+## Entity.apply_impulse_at
+
+**Signature**
+
+```lua
+handle:apply_impulse_at(point: vector, impulse: vector): ()
+```
+
+Queues an impulse in newton-seconds at a world-space point, which also spins the body: the off-centre part of the impulse becomes angular velocity. Same timing and rules as [apply_impulse](#entityapply_impulse).
+
+**Example**
+
+```lua
+local hit = world:raycast(eye, forward, 50)
+if hit then
+    world:find("Crate"):apply_impulse_at(hit.point, forward * 20)
+end
+```
+
+## Entity.set_linear_velocity
+
+**Signature**
+
+```lua
+handle:set_linear_velocity(velocity: vector): ()
+```
+
+Replaces the body's linear velocity in metres per second, instead of adding to it. Same timing and rules as [apply_impulse](#entityapply_impulse). To change a character's velocity, write the `Character` component; the controller overwrites it every tick.
+
+**Example**
+
+```lua
+me:set_linear_velocity(vector.create(0, 0, 0))
 ```

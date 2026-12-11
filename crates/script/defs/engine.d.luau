@@ -15,6 +15,9 @@ export type Entity = {
     set_character: (self: Entity, character: CharacterDescriptor) -> (),
     remove: (self: Entity, component: ComponentName) -> (),
     despawn: (self: Entity) -> (),
+    apply_impulse: (self: Entity, impulse: vector) -> (),
+    apply_impulse_at: (self: Entity, point: vector, impulse: vector) -> (),
+    set_linear_velocity: (self: Entity, velocity: vector) -> (),
 }
 
 export type ComponentName = "name" | "mesh" | "light" | "collider" | "rigid_body" | "character"
@@ -127,6 +130,20 @@ export type CharacterInfo = {
     gravity: number,
 }
 
+export type RayHit = {
+    entity: Entity,
+    point: vector,
+    normal: vector,
+    distance: number,
+}
+
+export type Contact = {
+    a: Entity,
+    b: Entity,
+    began: boolean,
+    sensor: boolean,
+}
+
 export type World = {
     time: number,
     tick: number,
@@ -148,6 +165,10 @@ export type World = {
     collider: (self: World, handle: Entity) -> ColliderInfo?,
     rigid_body: (self: World, handle: Entity) -> RigidBodyInfo?,
     character: (self: World, handle: Entity) -> CharacterInfo?,
+    raycast: (self: World, origin: vector, direction: vector, max_distance: number, layer: CollisionLayer?) -> RayHit?,
+    overlaps_sphere: (self: World, center: vector, radius: number, layer: CollisionLayer?) -> { Entity },
+    linear_velocity: (self: World, handle: Entity) -> vector?,
+    contacts: (self: World) -> { Contact },
     spawn: (self: World, descriptor: SpawnDescriptor?) -> Entity,
     debug_line: (self: World, a: vector, b: vector, color: vector?) -> (),
 }

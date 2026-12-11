@@ -131,6 +131,7 @@ impl CharacterEntry {
 
 pub(crate) fn create(
     world: &mut oxijolt::PhysicsWorld,
+    entity: Entity,
     tuning: &CharacterTuning,
     feet: Vec3,
     yaw: f32,
@@ -138,7 +139,8 @@ pub(crate) fn create(
     if !feet.is_finite() || !yaw.is_finite() {
         return Err(Error::Invalid("character pose is not finite"));
     }
-    let settings = oxijolt::CharacterSettings::humanoid(tuning.height, tuning.radius)?;
+    let settings = oxijolt::CharacterSettings::humanoid(tuning.height, tuning.radius)?
+        .user_data(entity.packed());
     let rotation = scene::Quat::from_rotation_y(yaw);
     let id = world.create_character(&settings, shape::rvec3(feet), shape::quat(rotation))?;
     // A new character reports `InAir` until its contacts are first found, and stick-to-floor

@@ -44,7 +44,7 @@ fn idle_input_is_an_empty_command() {
     physics.sync(&scene);
 
     game.set_playing(true);
-    game.update(&mut scene, &input, false, false, 1.0 / 64.0)
+    game.update(&mut scene, None, &input, false, false, 1.0 / 64.0)
         .unwrap();
     game.write_commands(Some(&physics));
 
@@ -66,7 +66,7 @@ fn moving_the_mouse_and_pressing_w_samples_a_forward_command() {
     let mut physics = physics::Physics::new(&physics::PhysicsSettings::default()).unwrap();
     physics.sync(&scene);
     game.set_playing(true);
-    game.update(&mut scene, &input, true, false, 1.0 / 64.0).unwrap();
+    game.update(&mut scene, Some(&physics), &input, true, false, 1.0 / 64.0).unwrap();
     game.write_commands(Some(&physics));
 
     let cmd = *game.commands().first().expect("one character slot");
@@ -82,7 +82,7 @@ fn pausing_clears_the_sampled_command() {
     let mut input = input::Input::default();
     input.set_key(input::Key::W, true, false);
     game.set_playing(true);
-    game.update(&mut scene, &input, false, false, 1.0 / 64.0).unwrap();
+    game.update(&mut scene, None, &input, false, false, 1.0 / 64.0).unwrap();
     game.set_playing(false);
     assert!(game.commands().is_empty());
 }
@@ -93,11 +93,11 @@ fn stale_local_player_is_re_resolved_after_despawn() {
     let mut game = Game::new(&settings()).unwrap();
     let input = input::Input::default();
     game.set_playing(true);
-    game.update(&mut scene, &input, false, false, 1.0 / 64.0).unwrap();
+    game.update(&mut scene, None, &input, false, false, 1.0 / 64.0).unwrap();
     assert_eq!(game.local_player(), Some(entity));
 
     scene.despawn(entity).unwrap();
-    game.update(&mut scene, &input, false, false, 1.0 / 64.0).unwrap();
+    game.update(&mut scene, None, &input, false, false, 1.0 / 64.0).unwrap();
     assert_eq!(game.local_player(), None);
 }
 
@@ -114,7 +114,7 @@ fn commands_are_laid_out_per_character_slot() {
 
     let mut game = Game::new(&settings()).unwrap();
     game.set_playing(true);
-    game.update(&mut scene, &input::Input::default(), false, false, 1.0 / 64.0)
+    game.update(&mut scene, None, &input::Input::default(), false, false, 1.0 / 64.0)
         .unwrap();
     game.write_commands(Some(&physics));
 
@@ -151,7 +151,7 @@ fn play(folder: &std::path::Path, scene: &mut Scene, frames: usize) -> Game {
     game.set_scene_root(folder);
     game.set_playing(true);
     for _ in 0..frames {
-        game.update(scene, &input::Input::default(), false, false, 1.0 / 64.0)
+        game.update(scene, None, &input::Input::default(), false, false, 1.0 / 64.0)
             .unwrap();
     }
     game
@@ -198,7 +198,7 @@ return M
     let mut game = Game::new(&settings()).unwrap();
     game.set_scene_root(&folder);
     game.set_playing(true);
-    game.update(&mut scene, &input::Input::default(), false, false, 1.0 / 64.0)
+    game.update(&mut scene, None, &input::Input::default(), false, false, 1.0 / 64.0)
         .unwrap();
     assert!(scene.local(entity).unwrap().translation.y > 0.0);
 
@@ -223,7 +223,7 @@ return M
         game.set_scene_root(&folder);
         game.set_playing(true);
         for _ in 0..120 {
-            game.update(&mut scene, &input::Input::default(), false, false, 1.0 / 64.0)
+            game.update(&mut scene, None, &input::Input::default(), false, false, 1.0 / 64.0)
                 .unwrap();
         }
         let hash = state_hash(&scene);
@@ -252,7 +252,7 @@ return M
     let mut game = Game::new(&settings()).unwrap();
     game.set_scene_root(&folder);
     game.set_playing(true);
-    game.update(&mut scene, &input::Input::default(), false, false, 1.0 / 64.0)
+    game.update(&mut scene, None, &input::Input::default(), false, false, 1.0 / 64.0)
         .unwrap();
     assert_eq!(scene.len(), before + 1);
     let _ = std::fs::remove_dir_all(&folder);
@@ -264,7 +264,7 @@ fn failing_script_is_quarantined_and_reported_once() {
     let mut game = Game::new(&settings()).unwrap();
     game.set_scene_root(&folder);
     game.set_playing(true);
-    game.update(&mut scene, &input::Input::default(), false, false, 1.0 / 64.0)
+    game.update(&mut scene, None, &input::Input::default(), false, false, 1.0 / 64.0)
         .unwrap();
     assert_eq!(game.failed_scripts().len(), 1);
     assert!(game.take_status().is_none(), "start failures are per-entity");
@@ -279,7 +279,7 @@ fn disabled_scripts_never_start() {
     let mut game = Game::new(&settings).unwrap();
     game.set_scene_root(&folder);
     game.set_playing(true);
-    game.update(&mut scene, &input::Input::default(), false, false, 1.0 / 64.0)
+    game.update(&mut scene, None, &input::Input::default(), false, false, 1.0 / 64.0)
         .unwrap();
     assert!(game.failed_scripts().is_empty());
     let _ = std::fs::remove_dir_all(&folder);
@@ -301,7 +301,7 @@ return M
     let mut game = Game::new(&settings()).unwrap();
     game.set_scene_root(&folder);
     game.set_playing(true);
-    game.update(&mut scene, &input::Input::default(), false, false, 1.0 / 64.0)
+    game.update(&mut scene, None, &input::Input::default(), false, false, 1.0 / 64.0)
         .unwrap();
 
     std::fs::write(
@@ -316,7 +316,7 @@ return M
     )
     .unwrap();
     game.reload_scripts(&scene);
-    game.update(&mut scene, &input::Input::default(), false, false, 1.0 / 64.0)
+    game.update(&mut scene, None, &input::Input::default(), false, false, 1.0 / 64.0)
         .unwrap();
 
     let name = scene
@@ -468,5 +468,111 @@ return M
             .iter::<scene::Name>()
             .all(|(_, name)| name.as_str() != "Temp")
     );
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn scripts_raycast_into_the_physics_world() {
+    let (folder, mut scene, entity) = temp_scene(
+        "raycast",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local hit = world:raycast(vector.create(0, 5, 0), vector.create(0, -1, 0), 20)
+    if hit == nil then
+        error("the ray must hit the floor")
+    end
+    if world:name(hit.entity) ~= "Floor" then
+        error("hit " .. tostring(world:name(hit.entity)))
+    end
+    me:set_position(vector.create(0, hit.distance, 0))
+end
+return M
+"#,
+    );
+    let floor = scene.spawn();
+    scene.insert(floor, scene::Name::new("Floor")).unwrap();
+    scene
+        .insert(
+            floor,
+            Collider {
+                shape: ColliderShape::Box {
+                    half_extent: Vec3::new(10.0, 0.5, 10.0),
+                },
+                layer: scene::CollisionLayer::World,
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+    scene
+        .insert(floor, RigidBody::new(MotionType::Static))
+        .unwrap();
+    scene
+        .set_local_position(floor, Vec3::new(0.0, -0.5, 0.0))
+        .unwrap();
+    scene.update();
+
+    let mut physics = physics::Physics::new(&physics::PhysicsSettings::default()).unwrap();
+    physics.sync(&scene);
+
+    let mut game = Game::new(&settings()).unwrap();
+    game.set_scene_root(&folder);
+    game.set_playing(true);
+    game.update(&mut scene, Some(&physics), &input::Input::default(), false, false, 1.0 / 64.0)
+        .unwrap();
+    assert!(game.failed_scripts().is_empty(), "{:?}", game.failed_scripts());
+
+    // The ray starts 5 m above the floor's top face at y = 0.
+    let y = scene.local(entity).unwrap().translation.y;
+    assert!((y - 5.0).abs() < 0.01, "raycast reported the wrong distance: {y}");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn a_script_impulse_reaches_the_physics_body() {
+    let (folder, mut scene, _) = temp_scene(
+        "impulse",
+        r#"
+local M = { once = false }
+function M.update(world, self, dt)
+    if self.once then return end
+    self.once = true
+    world:find("Crate"):apply_impulse(vector.create(0, 0, 6))
+end
+return M
+"#,
+    );
+    let prop = scene.spawn();
+    scene.insert(prop, scene::Name::new("Crate")).unwrap();
+    scene.insert(prop, Collider::default()).unwrap();
+    scene
+        .insert(
+            prop,
+            RigidBody {
+                mass: Some(1.0),
+                gravity_factor: 0.0,
+                allow_sleeping: false,
+                ..RigidBody::default()
+            },
+        )
+        .unwrap();
+    scene.set_local_position(prop, Vec3::new(0.0, 10.0, 0.0)).unwrap();
+    scene.update();
+
+    let mut physics = physics::Physics::new(&physics::PhysicsSettings::default()).unwrap();
+    physics.sync(&scene);
+
+    let mut game = Game::new(&settings()).unwrap();
+    game.set_scene_root(&folder);
+    game.set_playing(true);
+    game.update(&mut scene, Some(&physics), &input::Input::default(), false, false, 1.0 / 64.0)
+        .unwrap();
+    assert!(game.failed_scripts().is_empty(), "{:?}", game.failed_scripts());
+    assert_eq!(game.body_commands().len(), 1, "the impulse must reach the game queue");
+
+    physics.queue_body_commands(game.body_commands());
+    physics.step(&[]).unwrap();
+    let velocity = physics.linear_velocity(prop).expect("the prop is dynamic");
+    assert!((velocity.z - 6.0).abs() < 0.01, "{velocity:?}");
     let _ = std::fs::remove_dir_all(&folder);
 }

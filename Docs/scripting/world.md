@@ -2,7 +2,9 @@
 
 `world` is the read side of the scene. It is valid for one callback; do not store it in module state.
 
-Handles passed in are `Entity` values from `world:find`, `world:spawn`, `world:children`, `world:entities` or the `me` argument. A handle that is not alive raises a Lua error.
+Handles passed in are `Entity` values from `world:find`, `world:spawn`, `world:children`, `world:entities` or the `me` argument. A handle that is not alive raises a Lua error. Two handles to the same entity are equal under `==`.
+
+Physics queries (`raycast`, `overlaps_sphere`, `linear_velocity`, `contacts`) report the last simulated tick, not the scene's current transforms: scripts run before the step, so an entity moved by this frame's commands is not yet where a query finds it.
 
 ## Fields
 
@@ -294,6 +296,100 @@ world:character(handle: Entity): CharacterInfo?
 ```lua
 local character = world:character(me)
 ```
+
+## world.raycast
+
+**Signature**
+
+```lua
+world:raycast(origin: vector, direction: vector, max_distance: number, layer: CollisionLayer?): RayHit?
+```
+
+**Returns** the closest hit, or `nil` when nothing is within `max_distance`. `direction` is normalised: only its sign matters, and `max_distance` is the ray's length in metres. Without `layer` the ray tests every collider. Character controllers are not colliders and are never hit. **Throws** if `direction` is zero, `max_distance` is not positive, or `layer` is not a `CollisionLayer`.
+
+**Example**
+
+```lua
+local hit = world:raycast(world:position(me) + vector.create(0, 1.6, 0), vector.create(0, -1, 0), 10, "world")
+if hit then
+    print(hit.distance, hit.entity)
+end
+```
+
+### RayHit
+
+| Field | Type | Meaning |
+|---|---|---|
+| `entity` | `Entity` | The entity whose collider was hit. |
+| `point` | `vector` | Hit point, world space. |
+| `normal` | `vector` | Outward surface normal, unit length. |
+| `distance` | `number` | Metres from the origin along the ray. |
+
+## world.overlaps_sphere
+
+**Signature**
+
+```lua
+world:overlaps_sphere(center: vector, radius: number, layer: CollisionLayer?): { Entity }
+```
+
+**Returns** the entities whose collider overlaps the sphere, in ascending entity index. A body with several colliders appears once. **Throws** if `radius` is not positive or `layer` is not a `CollisionLayer`.
+
+**Example**
+
+```lua
+for _, entity in world:overlaps_sphere(world:position(me), 3, "prop") do
+    print(world:name(entity))
+end
+```
+
+## world.linear_velocity
+
+**Signature**
+
+```lua
+world:linear_velocity(handle: Entity): vector?
+```
+
+**Returns** the entity's velocity in metres per second, or `nil` when it has none: static and kinematic bodies, and entities without a simulated body. A character controller reports its own velocity.
+
+**Example**
+
+```lua
+local velocity = world:linear_velocity(me)
+local speed = velocity and vector.magnitude(velocity) or 0
+```
+
+## world.contacts
+
+**Signature**
+
+```lua
+world:contacts(): { Contact }
+```
+
+**Returns** the contacts of the last simulated tick: pairs that appeared, and pairs that ended. A contact that merely lasts is not repeated, so a script that wants to react to a touch stores the pair itself. Both sides are world entities; compare with `==` against handles.
+
+A pair ends when the bodies separate, when one falls asleep, or when one is destroyed while still awake. A resting body that falls asleep and is then removed reports nothing.
+
+**Example**
+
+```lua
+for _, contact in world:contacts() do
+    if contact.began and contact.a == me then
+        print("touched", world:name(contact.b))
+    end
+end
+```
+
+### Contact
+
+| Field | Type | Meaning |
+|---|---|---|
+| `a` | `Entity` | First side, by physics body order — not by script relevance. |
+| `b` | `Entity` | Second side. |
+| `began` | `boolean` | `true` when the pair appeared in this tick, `false` when it ended. |
+| `sensor` | `boolean` | The contact involves a sensor collider, so nothing was pushed apart. |
 
 ## world.spawn
 

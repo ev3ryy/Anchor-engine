@@ -35,6 +35,14 @@ impl EntityRef {
 
 impl UserData for EntityRef {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        // Without this, every handle is a distinct userdata and `a == b` is false even for the
+        // same entity, which makes the sides of a contact table impossible to compare.
+        methods.add_meta_method(mlua::MetaMethod::Eq, |_, this, other: AnyUserData| {
+            let Ok(other) = other.borrow::<EntityRef>() else {
+                return Ok(false);
+            };
+            Ok(this.target == other.target)
+        });
         methods.add_method("set_position", |_, this, value: Vector| {
             let position = to_vec3(value);
             if !position.is_finite() {
@@ -158,12 +166,53 @@ impl UserData for EntityRef {
             });
             Ok(())
         });
+
+        methods.add_method("apply_impulse", |_, this, impulse: Vector| {
+            let impulse = to_vec3(impulse);
+            if !impulse.is_finite() {
+                return Err(mlua::Error::runtime("entity: invalid impulse"));
+            }
+            this.push(crate::Command::ApplyImpulse {
+                target: this.target,
+                impulse,
+            });
+            Ok(())
+        });
+
+        methods.add_method(
+            "apply_impulse_at",
+            |_, this, (point, impulse): (Vector, Vector)| {
+                let (point, impulse) = (to_vec3(point), to_vec3(impulse));
+                if !(point.is_finite() && impulse.is_finite()) {
+                    return Err(mlua::Error::runtime("entity: invalid impulse"));
+                }
+                this.push(crate::Command::ApplyImpulseAt {
+                    target: this.target,
+                    impulse,
+                    point,
+                });
+                Ok(())
+            },
+        );
+
+        methods.add_method("set_linear_velocity", |_, this, velocity: Vector| {
+            let velocity = to_vec3(velocity);
+            if !velocity.is_finite() {
+                return Err(mlua::Error::runtime("entity: invalid velocity"));
+            }
+            this.push(crate::Command::SetLinearVelocity {
+                target: this.target,
+                velocity,
+            });
+            Ok(())
+        });
     }
 }
 
 /// Handle to one frame's scene and command queue, exposed to scripts as `world`.
 struct WorldView<'a> {
     scene: &'a Scene,
+    queries: &'a dyn crate::Query,
     queue: Rc<RefCell<Vec<crate::Command>>>,
     tokens: Rc<Cell<u64>>,
     frame: Frame,
@@ -420,6 +469,74 @@ impl UserData for WorldView<'_> {
             Ok(Value::Table(table))
         });
 
+        methods.add_method(
+            "raycast",
+            |lua,
+             world,
+             (origin, direction, max_distance, layer): (
+                Vector,
+                Vector,
+                f32,
+                Option<String>,
+            )| {
+                let origin = to_vec3(origin);
+                let direction = to_vec3(direction);
+                if !(origin.is_finite() && direction.is_finite()) {
+                    return Err(mlua::Error::runtime("world: invalid ray"));
+                }
+                let layer = layer.map(|text| read_layer(&text)).transpose()?;
+                let hit = world
+                    .queries
+                    .raycast(origin, direction, max_distance, layer)
+                    .map_err(|err| mlua::Error::runtime(format!("world: {err}")))?;
+                let Some(hit) = hit else {
+                    return Ok(Value::Nil);
+                };
+                let table = lua.create_table()?;
+                table.set("entity", world.handle(hit.entity))?;
+                table.set("point", vector(hit.point))?;
+                table.set("normal", vector(hit.normal))?;
+                table.set("distance", hit.distance)?;
+                Ok(Value::Table(table))
+            },
+        );
+
+        methods.add_method(
+            "overlaps_sphere",
+            |_, world, (center, radius, layer): (Vector, f32, Option<String>)| {
+                let layer = layer.map(|text| read_layer(&text)).transpose()?;
+                let mut hits = Vec::new();
+                world
+                    .queries
+                    .overlaps_sphere(to_vec3(center), radius, layer, &mut hits)
+                    .map_err(|err| mlua::Error::runtime(format!("world: {err}")))?;
+                let handles: Vec<EntityRef> = hits
+                    .into_iter()
+                    .map(|hit| world.handle(hit))
+                    .collect();
+                Ok(handles)
+            },
+        );
+
+        methods.add_method("linear_velocity", |_, world, handle: AnyUserData| {
+            let entity = world.entity(handle)?;
+            Ok(world.queries.linear_velocity(entity).map(vector))
+        });
+
+        methods.add_method("contacts", |lua, world, ()| {
+            let contacts = world.queries.contacts();
+            let mut tables = Vec::with_capacity(contacts.len());
+            for contact in contacts {
+                let table = lua.create_table()?;
+                table.set("a", world.handle(contact.a))?;
+                table.set("b", world.handle(contact.b))?;
+                table.set("began", contact.began)?;
+                table.set("sensor", contact.sensor)?;
+                tables.push(table);
+            }
+            Ok(tables)
+        });
+
         methods.add_method("spawn", |lua, world, table: Table| {
             let descriptor = read_spawn(&table)?;
             let handle = world.spawn_handle();
@@ -467,12 +584,14 @@ pub(crate) fn entity_ref(
 pub(crate) fn install<'s, 'e: 's>(
     scope: &'s Scope<'s, 'e>,
     scene: &'e Scene,
+    queries: &'e dyn crate::Query,
     queue: &Rc<RefCell<Vec<crate::Command>>>,
     tokens: &Rc<Cell<u64>>,
     frame: Frame,
 ) -> mlua::Result<AnyUserData> {
     scope.create_userdata(WorldView {
         scene,
+        queries,
         queue: Rc::clone(queue),
         tokens: Rc::clone(tokens),
         frame,
@@ -531,6 +650,11 @@ fn layer_from(text: &str) -> Option<CollisionLayer> {
     CollisionLayer::ALL
         .into_iter()
         .find(|layer| layer_name(*layer) == text)
+}
+
+fn read_layer(text: &str) -> mlua::Result<CollisionLayer> {
+    layer_from(text)
+        .ok_or_else(|| mlua::Error::runtime(format!("world: unknown collision layer: {text}")))
 }
 
 fn has_component(scene: &Scene, entity: Entity, component: ComponentName) -> bool {

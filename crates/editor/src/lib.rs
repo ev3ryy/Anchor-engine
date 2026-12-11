@@ -43,6 +43,8 @@ pub struct FrameView<'a> {
     pub game_camera: Option<scene::Entity>,
     /// Script debug lines in world space: `(a, b, rgba)`.
     pub debug_lines: &'a [(glam::Vec3, glam::Vec3, [f32; 4])],
+    /// Scripts skipped for the rest of the session, as `(entity name, error)`.
+    pub failed_scripts: &'a [(String, String)],
 }
 
 /// Whether the simulation is running. `Paused` keeps the scene as it is and stops stepping.
@@ -434,6 +436,7 @@ impl Editor {
                 extent: view.extent,
                 playback: view.playback,
                 game_camera: view.game_camera,
+                failed_scripts: view.failed_scripts,
             };
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)

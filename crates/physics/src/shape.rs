@@ -174,6 +174,10 @@ pub(crate) fn scene_rvec3(value: oxijolt::RVec3) -> scene::Vec3 {
     scene::Vec3::new(value.x, value.y, value.z)
 }
 
+pub(crate) fn scene_vec3(value: oxijolt::Vec3) -> scene::Vec3 {
+    scene::Vec3::new(value.x, value.y, value.z)
+}
+
 pub(crate) fn scene_quat(value: oxijolt::Quat) -> scene::Quat {
     scene::Quat::from_xyzw(value.x, value.y, value.z, value.w)
 }

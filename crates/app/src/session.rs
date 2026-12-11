@@ -20,15 +20,15 @@ impl App {
             self.view.game,
         ) {
             Ok(warning) => {
-                self.file_status = match warning {
+                self.file_status.set(match warning {
                     Some(warning) => format!("Saved {} ({warning})", path.display()),
                     None => format!("Saved {}", path.display()),
-                };
+                });
                 self.scene_path = Some(path);
             }
             Err(err) => {
                 eprintln!("failed to save scene: {err}");
-                self.file_status = format!("Save failed: {err}");
+                self.file_status.set(format!("Save failed: {err}"));
             }
         }
     }
@@ -52,12 +52,13 @@ impl App {
                 let warnings = report.warnings.join("; ");
                 self.open_scene_at(report.scene);
                 if !warnings.is_empty() {
-                    self.file_status = format!("{} ({warnings})", self.file_status);
+                    let line = format!("{} ({warnings})", self.file_status.text());
+                    self.file_status.set(line);
                 }
             }
             Err(err) => {
                 eprintln!("failed to import model: {err}");
-                self.file_status = format!("Import failed: {err}");
+                self.file_status.set(format!("Import failed: {err}"));
             }
         }
     }
@@ -106,11 +107,12 @@ impl App {
                     "open {} in {elapsed:?} (parse {parsed:?}, assets {assets:?}, {texture_count} textures)",
                     path.display()
                 );
-                self.file_status = format!("Opened {} ({elapsed:.1?})", path.display());
+                self.file_status
+                    .set(format!("Opened {} ({elapsed:.1?})", path.display()));
             }
             Err(err) => {
                 eprintln!("failed to open scene: {err}");
-                self.file_status = format!("Open failed: {err}");
+                self.file_status.set(format!("Open failed: {err}"));
             }
         }
     }
@@ -139,7 +141,7 @@ impl App {
         let mut wanted = HashMap::new();
         for (guid, stored) in &loaded.meshes {
             let Some(id) = scene::AssetId::parse(guid) else {
-                self.file_status = format!("mesh guid: {guid}");
+                self.file_status.set(format!("mesh guid: {guid}"));
                 continue;
             };
             wanted.insert(id, asset::resolve_stored(stored, directory));
@@ -220,7 +222,8 @@ impl App {
             match result {
                 Ok((id, absolute, data)) => self.meshes.insert_loaded(id, &absolute, data),
                 Err((id, err)) => {
-                    self.file_status = format!("mesh {}: {err}", id.canonical());
+                    self.file_status
+                        .set(format!("mesh {}: {err}", id.canonical()));
                 }
             }
         }
@@ -282,7 +285,7 @@ impl App {
         self.persist_engine_settings();
         if let Err(err) = workspace::save(&path, &anchor) {
             eprintln!("failed to create workspace: {err}");
-            self.file_status = format!("Workspace failed: {err}");
+            self.file_status.set(format!("Workspace failed: {err}"));
             return;
         }
         self.activate_workspace(path, anchor);
@@ -302,7 +305,7 @@ impl App {
             Ok(anchor) => self.activate_workspace(path, anchor),
             Err(err) => {
                 eprintln!("failed to open workspace: {err}");
-                self.file_status = format!("Workspace failed: {err}");
+                self.file_status.set(format!("Workspace failed: {err}"));
             }
         }
     }
@@ -323,7 +326,8 @@ impl App {
             Err(editor::SettingsError::Missing) => {
                 let Some(settings) = self.editor.as_ref().map(|editor| editor.export_settings())
                 else {
-                    self.file_status = "Workspace failed: editor is not ready".to_string();
+                    self.file_status
+                        .set("Workspace failed: editor is not ready");
                     return;
                 };
                 if let Err(err) = editor::save_settings(&editor_path, &settings) {
@@ -352,7 +356,8 @@ impl App {
                     .as_ref()
                     .map(|editor| editor.export_engine_settings())
                 else {
-                    self.file_status = "Workspace failed: editor is not ready".to_string();
+                    self.file_status
+                        .set("Workspace failed: editor is not ready");
                     return;
                 };
                 if let Err(err) = editor::save_engine_settings(&engine_path, &settings) {
@@ -383,11 +388,11 @@ impl App {
             .as_ref()
             .map(|session| session.anchor_path.display().to_string())
             .unwrap_or_default();
-        self.file_status = match note {
+        self.file_status.set(match note {
             Some(err) if persist_editor && persist_engine => format!("Workspace failed: {err}"),
             Some(err) => format!("Workspace {name} ({err})"),
             None => format!("Workspace {name} ({opened})"),
-        };
+        });
         if !start_scene.is_empty() {
             let scene = workspace::start_scene_path(&anchor_path, &start_scene);
             self.open_scene_at(scene);
@@ -461,4 +466,3 @@ fn ensure_ron(path: PathBuf) -> PathBuf {
         path.with_extension("ron")
     }
 }
-

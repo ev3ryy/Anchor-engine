@@ -825,3 +825,359 @@ fn clear_really_removes_every_body() {
     physics.sync(&replacement);
     assert_eq!(physics.body_count(), 1);
 }
+
+#[test]
+fn raycast_hits_the_nearest_body_and_reports_its_entity() {
+    let mut scene = Scene::new();
+    floor(&mut scene);
+    let cube = cube(&mut scene, Vec3::new(0.0, 3.0, 0.0));
+    scene.update();
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+
+    let hit = physics
+        .raycast(Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_Y, 100.0, None)
+        .unwrap()
+        .expect("the ray must hit the cube and the floor");
+    assert_eq!(hit.entity, cube);
+    assert!((hit.distance - 6.5).abs() < 0.01, "{hit:?}");
+    assert!(hit.normal.y > 0.99, "{hit:?}");
+    assert!((hit.point.y - 3.5).abs() < 0.01, "{hit:?}");
+}
+
+#[test]
+fn raycast_respects_the_layer_filter_and_the_length() {
+    let mut scene = Scene::new();
+    let ground = floor(&mut scene);
+    let cube = cube(&mut scene, Vec3::new(0.0, 3.0, 0.0));
+    scene.update();
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+
+    let through_cube = physics
+        .raycast(Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_Y, 100.0, Some(scene::CollisionLayer::World))
+        .unwrap()
+        .expect("the world layer must see the floor");
+    assert_eq!(through_cube.entity, ground);
+
+    let prop_only = physics
+        .raycast(Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_Y, 2.0, Some(scene::CollisionLayer::Prop))
+        .unwrap();
+    assert!(prop_only.is_none(), "the cube is farther than the short ray");
+
+    let short = physics
+        .raycast(Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_Y, 1.0, None)
+        .unwrap();
+    assert!(short.is_none());
+
+    let prop = physics
+        .raycast(Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_Y, 100.0, Some(scene::CollisionLayer::Prop))
+        .unwrap()
+        .expect("the prop layer must see the cube");
+    assert_eq!(prop.entity, cube);
+}
+
+#[test]
+fn raycast_rejects_non_finite_and_zero_length_input() {
+    let mut scene = Scene::new();
+    floor(&mut scene);
+    scene.update();
+    let physics = Physics::new(&settings()).unwrap();
+    assert!(physics.raycast(Vec3::NAN, Vec3::NEG_Y, 1.0, None).is_err());
+    assert!(physics.raycast(Vec3::ZERO, Vec3::NEG_Y, 0.0, None).is_err());
+    assert!(physics.raycast(Vec3::ZERO, Vec3::ZERO, 1.0, None).is_err());
+}
+
+#[test]
+fn overlaps_sphere_is_sorted_and_deduplicated() {
+    let mut scene = Scene::new();
+    floor(&mut scene);
+    let first = cube(&mut scene, Vec3::new(-1.0, 0.5, 0.0));
+    let second = cube(&mut scene, Vec3::new(1.0, 0.5, 0.0));
+    scene.update();
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+
+    let mut hits = Vec::new();
+    physics
+        .overlaps_sphere(Vec3::new(0.0, 0.5, 0.0), 2.0, None, &mut hits)
+        .unwrap();
+    assert!(hits.contains(&first) && hits.contains(&second), "{hits:?}");
+    let mut sorted = hits.clone();
+    sorted.sort_unstable_by_key(|entity| entity.index());
+    assert_eq!(hits, sorted);
+    let mut unique = hits.clone();
+    unique.dedup();
+    assert_eq!(unique.len(), hits.len());
+
+    let mut none = Vec::new();
+    physics
+        .overlaps_sphere(Vec3::new(100.0, 0.0, 0.0), 1.0, None, &mut none)
+        .unwrap();
+    assert!(none.is_empty());
+}
+
+#[test]
+fn a_dynamic_body_pushes_a_sensor_and_the_contact_is_reported() {
+    let mut scene = Scene::new();
+    let sensor = scene.spawn();
+    scene
+        .insert(
+            sensor,
+            Collider {
+                shape: ColliderShape::Box {
+                    half_extent: Vec3::new(2.0, 0.5, 2.0),
+                },
+                sensor: true,
+                layer: scene::CollisionLayer::Prop,
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+    scene.insert(sensor, RigidBody::new(MotionType::Static)).unwrap();
+    scene.set_local_position(sensor, Vec3::new(0.0, 1.0, 0.0)).unwrap();
+    let falling = cube(&mut scene, Vec3::new(0.0, 4.0, 0.0));
+    scene.update();
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+
+    let mut began = false;
+    for _ in 0..120 {
+        physics.step(&[]).unwrap();
+        for contact in physics.contacts() {
+            if contact.began
+                && contact.sensor
+                && [contact.a, contact.b].contains(&sensor)
+                && [contact.a, contact.b].contains(&falling)
+            {
+                began = true;
+            }
+        }
+    }
+    assert!(began, "the falling cube must trigger the sensor");
+}
+
+#[test]
+fn a_destroyed_body_reports_its_contact_as_ended() {
+    let mut scene = Scene::new();
+    let ground = floor(&mut scene);
+    let resting = cube(&mut scene, Vec3::new(0.0, 0.5, 0.0));
+    scene.update();
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+
+    for _ in 0..10 {
+        physics.step(&[]).unwrap();
+    }
+
+    // Despawning the entity removes its body; `sync` sees the component gone. Jolt reports the
+    // removed body in the step after the removal, so the drain has to resolve it from the
+    // retired list rather than from user data that no longer exists.
+    scene.despawn(resting).unwrap();
+    scene.update();
+    physics.sync(&scene);
+    let mut ended = false;
+    for _ in 0..3 {
+        physics.step(&[]).unwrap();
+        ended |= physics
+            .contacts()
+            .iter()
+            .any(|contact| !contact.began && [contact.a, contact.b].contains(&ground));
+    }
+    assert!(ended, "removing a body must report the contact as ended");
+}
+
+#[test]
+fn linear_velocity_reads_the_dynamic_body() {
+    let mut scene = Scene::new();
+    floor(&mut scene);
+    let falling = cube(&mut scene, Vec3::new(0.0, 5.0, 0.0));
+    let ground = scene.iter::<Collider>().next().map(|(entity, _)| entity).unwrap();
+    scene.update();
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    assert!(physics.linear_velocity(ground).is_none(), "static bodies have no velocity");
+
+    for _ in 0..10 {
+        physics.step(&[]).unwrap();
+    }
+    let velocity = physics.linear_velocity(falling).expect("a falling body has velocity");
+    assert!(velocity.y < 0.0, "{velocity:?}");
+}
+
+#[test]
+fn contacts_are_identical_across_a_replay() {
+    let run = || {
+        let scene = stack_scene();
+        let mut physics = Physics::new(&settings()).unwrap();
+        physics.sync(&scene);
+        let mut log = Vec::new();
+        for _ in 0..120 {
+            physics.step(&[]).unwrap();
+            log.extend_from_slice(physics.contacts());
+        }
+        log
+    };
+    assert_eq!(run(), run());
+}
+
+fn free_body() -> (Scene, Physics, scene::Entity) {
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene
+        .insert(
+            entity,
+            Collider {
+                shape: ColliderShape::Box {
+                    half_extent: Vec3::splat(0.5),
+                },
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+    scene
+        .insert(
+            entity,
+            RigidBody {
+                mass: Some(1.0),
+                gravity_factor: 0.0,
+                allow_sleeping: false,
+                ..RigidBody::default()
+            },
+        )
+        .unwrap();
+    scene.set_local_position(entity, Vec3::new(0.0, 10.0, 0.0)).unwrap();
+    scene.update();
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    (scene, physics, entity)
+}
+
+#[test]
+fn an_impulse_changes_velocity_immediately() {
+    let (_scene, mut physics, entity) = free_body();
+    physics.queue_body_commands(&[crate::BodyCommand::Impulse {
+        entity,
+        impulse: Vec3::new(0.0, 0.0, 10.0),
+    }]);
+    physics.step(&[]).unwrap();
+
+    let velocity = physics.linear_velocity(entity).expect("a dynamic body has velocity");
+    assert!((velocity.z - 10.0).abs() < 0.01, "{velocity:?}");
+    assert!((velocity.y).abs() < 0.01, "{velocity:?}");
+}
+
+#[test]
+fn a_queued_command_applies_once_per_step_and_empties_the_queue() {
+    let (_scene, mut physics, entity) = free_body();
+    physics.queue_body_commands(&[crate::BodyCommand::SetLinearVelocity {
+        entity,
+        velocity: Vec3::new(0.0, 1.0, 0.0),
+    }]);
+    physics.step(&[]).unwrap();
+    let after_first = physics.linear_velocity(entity).unwrap();
+
+    // The body keeps flying: nothing re-applies the command, so the second step only integrates.
+    physics.step(&[]).unwrap();
+    let after_second = physics.linear_velocity(entity).unwrap();
+    assert!((after_first.y - 1.0).abs() < 0.01, "{after_first:?}");
+    assert!(
+        (after_second.y - after_first.y).abs() < 0.01,
+        "the velocity was reset again: {after_second:?}"
+    );
+    assert!((after_second.y - 1.0).abs() < 0.01, "{after_second:?}");
+}
+
+#[test]
+fn an_impulse_at_a_point_spins_the_body() {
+    fn after_hit(point: Vec3) -> (Vec3, [f32; 4]) {
+        let (mut scene, mut physics, entity) = free_body();
+        physics.queue_body_commands(&[crate::BodyCommand::ImpulseAt {
+            entity,
+            impulse: Vec3::new(0.0, 0.0, 10.0),
+            point,
+        }]);
+        physics.step(&[]).unwrap();
+        physics.write_back(&mut scene);
+        let rotation = scene.local(entity).unwrap().rotation;
+        (physics.linear_velocity(entity).unwrap(), rotation.to_array())
+    }
+
+    let centre = Vec3::new(0.0, 10.0, 0.0);
+    let (off_linear, off_rotation) = after_hit(centre + Vec3::new(0.5, 0.0, 0.0));
+    let (centre_linear, centre_rotation) = after_hit(centre);
+
+    assert!((off_linear - centre_linear).length() < 0.01, "{off_linear:?} vs {centre_linear:?}");
+    assert!(
+        off_rotation != centre_rotation,
+        "an off-centre impulse must rotate the body"
+    );
+}
+
+#[test]
+fn commands_for_static_bodies_and_strangers_are_skipped() {
+    let mut scene = Scene::new();
+    let ground = floor(&mut scene);
+    scene.update();
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    let stranger = {
+        let mut other = Scene::new();
+        let entity = other.spawn();
+        other.update();
+        entity
+    };
+
+    physics.queue_body_commands(&[
+        crate::BodyCommand::Impulse {
+            entity: ground,
+            impulse: Vec3::splat(100.0),
+        },
+        crate::BodyCommand::SetLinearVelocity {
+            entity: stranger,
+            velocity: Vec3::splat(1.0),
+        },
+        crate::BodyCommand::Impulse {
+            entity: ground,
+            impulse: Vec3::new(f32::NAN, 0.0, 0.0),
+        },
+    ]);
+    // A static body and an entity this world never saw must not stop the step.
+    physics.step(&[]).unwrap();
+}
+
+#[test]
+fn body_commands_are_applied_deterministically_across_a_replay() {
+    let run = || {
+        let (scene, mut physics, entity) = free_body();
+        physics.queue_body_commands(&[crate::BodyCommand::Impulse {
+            entity,
+            impulse: Vec3::new(3.0, 0.0, 1.0),
+        }]);
+        for _ in 0..30 {
+            physics.step(&[]).unwrap();
+        }
+        let mut hash = state_hash(&physics, &scene);
+        for byte in physics.linear_velocity(entity).unwrap().to_array().iter().flat_map(|v| v.to_bits().to_le_bytes()) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+        hash
+    };
+    assert_eq!(run(), run());
+}
+
+#[test]
+fn an_impulse_applies_in_the_first_tick_of_a_multi_tick_frame() {
+    let (_scene, mut physics, entity) = free_body();
+    physics.queue_body_commands(&[crate::BodyCommand::Impulse {
+        entity,
+        impulse: Vec3::new(0.0, 0.0, 10.0),
+    }]);
+    // Two ticks in one frame: the impulse is 10 m/s, not 20. Linear damping shaves a little
+    // off the second tick, so the bound allows it but not a second application.
+    let steps = physics.advance(2.0 * crate::TICK_INTERVAL, &[]).unwrap();
+    assert_eq!(steps, 2);
+    let velocity = physics.linear_velocity(entity).unwrap();
+    assert!(velocity.z > 9.9 && velocity.z < 10.0, "{velocity:?}");
+}

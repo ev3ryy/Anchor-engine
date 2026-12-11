@@ -2,7 +2,52 @@ use std::path::Path;
 
 use scene::{Name, Scene, Vec3};
 
-use crate::{Command, SandboxConfig, ScriptHost};
+use crate::{Command, Query, SandboxConfig, ScriptHost};
+
+/// Fixed answers for `world`'s physics methods, so their Lua tests need no `physics` dependency.
+#[derive(Default)]
+struct StubQuery {
+    hit: Option<scene::RayHit>,
+    overlaps: Vec<scene::Entity>,
+    contacts: Vec<scene::Contact>,
+    velocities: Vec<(scene::Entity, Vec3)>,
+}
+
+impl Query for StubQuery {
+    fn raycast(
+        &self,
+        _origin: Vec3,
+        _direction: Vec3,
+        max_distance: f32,
+        _layer: Option<scene::CollisionLayer>,
+    ) -> Result<Option<scene::RayHit>, crate::Error> {
+        Ok(self
+            .hit
+            .filter(|hit| hit.distance <= max_distance))
+    }
+
+    fn overlaps_sphere(
+        &self,
+        _center: Vec3,
+        _radius: f32,
+        _layer: Option<scene::CollisionLayer>,
+        out: &mut Vec<scene::Entity>,
+    ) -> Result<(), crate::Error> {
+        out.extend_from_slice(&self.overlaps);
+        Ok(())
+    }
+
+    fn contacts(&self) -> &[scene::Contact] {
+        &self.contacts
+    }
+
+    fn linear_velocity(&self, entity: scene::Entity) -> Option<Vec3> {
+        self.velocities
+            .iter()
+            .find(|(candidate, _)| *candidate == entity)
+            .map(|(_, velocity)| *velocity)
+    }
+}
 
 fn temp_root(name: &str) -> std::path::PathBuf {
     let root = std::env::temp_dir().join(format!("engine-script-{}-{name}", std::process::id()));
@@ -31,6 +76,10 @@ fn frame(dt: f32) -> crate::Frame {
     }
 }
 
+fn no_query() -> StubQuery {
+    StubQuery::default()
+}
+
 fn named_scene(name: &str) -> (Scene, scene::Entity) {
     let mut scene = Scene::new();
     let entity = scene.spawn();
@@ -57,9 +106,9 @@ return M
     let (scene, box_entity) = named_scene("Box");
     let mut host = host(&root);
     let instance = host
-        .start_instance(&scene, box_entity, "mover.luau", frame(1.0 / 64.0))
+        .start_instance(&scene, &no_query(), box_entity, "mover.luau", frame(1.0 / 64.0))
         .unwrap();
-    host.update_instance(&instance, &scene, frame(1.0 / 64.0))
+    host.update_instance(&instance, &scene, &no_query(), frame(1.0 / 64.0))
         .unwrap();
     let mut out = Vec::new();
     host.drain_commands(&mut out);
@@ -90,7 +139,7 @@ return M
     );
     let (scene, root_entity) = named_scene("Root");
     let mut host = host(&root);
-    host.start_instance(&scene, root_entity, "native.luau", frame(0.0))
+    host.start_instance(&scene, &no_query(), root_entity, "native.luau", frame(0.0))
         .unwrap();
     let mut out = Vec::new();
     host.drain_commands(&mut out);
@@ -103,7 +152,7 @@ fn parse_errors_are_reported_not_panicked() {
     write(&root, "bad.luau", "function (");
     let (scene, entity) = named_scene("Root");
     let mut host = host(&root);
-    let err = match host.start_instance(&scene, entity, "bad.luau", frame(0.0)) {
+    let err = match host.start_instance(&scene, &no_query(), entity, "bad.luau", frame(0.0)) {
         Ok(_) => panic!("a broken module must not load"),
         Err(err) => err,
     };
@@ -115,8 +164,8 @@ fn path_outside_the_root_is_rejected() {
     let root = temp_root("escape");
     let (scene, entity) = named_scene("Root");
     let mut host = host(&root);
-    assert!(host.start_instance(&scene, entity, "../evil.luau", frame(0.0)).is_err());
-    assert!(host.start_instance(&scene, entity, "plain.txt", frame(0.0)).is_err());
+    assert!(host.start_instance(&scene, &no_query(), entity, "../evil.luau", frame(0.0)).is_err());
+    assert!(host.start_instance(&scene, &no_query(), entity, "plain.txt", frame(0.0)).is_err());
 }
 
 #[test]
@@ -136,8 +185,8 @@ return M
     );
     let (scene, entity) = named_scene("Root");
     let mut host = host(&root);
-    let instance = host.start_instance(&scene, entity, "spin.luau", frame(0.0)).unwrap();
-    let err = host.update_instance(&instance, &scene, frame(0.0)).unwrap_err();
+    let instance = host.start_instance(&scene, &no_query(), entity, "spin.luau", frame(0.0)).unwrap();
+    let err = host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap_err();
     assert!(matches!(err, crate::Error::Limit(_)), "{err:?}");
 }
 
@@ -159,8 +208,8 @@ return M
     );
     let (scene, entity) = named_scene("Root");
     let mut host = host(&root);
-    let instance = host.start_instance(&scene, entity, "probe.luau", frame(0.0)).unwrap();
-    host.update_instance(&instance, &scene, frame(0.0)).unwrap();
+    let instance = host.start_instance(&scene, &no_query(), entity, "probe.luau", frame(0.0)).unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
 }
 
 #[test]
@@ -179,8 +228,8 @@ return G
     );
     let (scene, _) = named_scene("Root");
     let mut host = host(&root);
-    host.start_global(&scene, frame(0.0)).unwrap();
-    host.update_global(&scene, frame(0.0)).unwrap();
+    host.start_global(&scene, &no_query(), frame(0.0)).unwrap();
+    host.update_global(&scene, &no_query(), frame(0.0)).unwrap();
     let mut out = Vec::new();
     host.drain_commands(&mut out);
     assert!(matches!(&out[0], Command::SetName { .. }));
@@ -202,9 +251,9 @@ return Door
     );
     let (scene, entity) = named_scene("Door");
     let mut host = host(&root);
-    let first = host.start_instance(&scene, entity, "door.luau", frame(0.0)).unwrap();
-    let _second = host.start_instance(&scene, entity, "door.luau", frame(0.0)).unwrap();
-    host.update_instance(&first, &scene, frame(0.0)).unwrap();
+    let first = host.start_instance(&scene, &no_query(), entity, "door.luau", frame(0.0)).unwrap();
+    let _second = host.start_instance(&scene, &no_query(), entity, "door.luau", frame(0.0)).unwrap();
+    host.update_instance(&first, &scene, &no_query(), frame(0.0)).unwrap();
     let mut out = Vec::new();
     host.drain_commands(&mut out);
     assert!(matches!(&out[0], Command::SetName { .. }));
@@ -238,8 +287,8 @@ return M
     );
     let (scene, entity) = named_scene("Root");
     let mut host = host(&root);
-    let instance = host.start_instance(&scene, entity, "main.luau", frame(0.0)).unwrap();
-    host.update_instance(&instance, &scene, frame(0.0)).unwrap();
+    let instance = host.start_instance(&scene, &no_query(), entity, "main.luau", frame(0.0)).unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
 }
 
 #[test]
@@ -258,8 +307,8 @@ return M
     );
     let (scene, entity) = named_scene("Root");
     let mut host = host(&root);
-    let instance = host.start_instance(&scene, entity, "main.luau", frame(0.0)).unwrap();
-    assert!(host.update_instance(&instance, &scene, frame(0.0)).is_err());
+    let instance = host.start_instance(&scene, &no_query(), entity, "main.luau", frame(0.0)).unwrap();
+    assert!(host.update_instance(&instance, &scene, &no_query(), frame(0.0)).is_err());
 }
 
 #[test]
@@ -278,8 +327,8 @@ return M
     );
     let (scene, entity) = named_scene("Root");
     let mut host = host(&root);
-    let instance = host.start_instance(&scene, entity, "door.luau", frame(0.0)).unwrap();
-    host.update_instance(&instance, &scene, frame(0.0)).unwrap();
+    let instance = host.start_instance(&scene, &no_query(), entity, "door.luau", frame(0.0)).unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
     let mut before = Vec::new();
     host.drain_commands(&mut before);
     assert!(matches!(
@@ -298,8 +347,8 @@ return M
 "#,
     )
     .unwrap();
-    let fresh = host.start_instance(&scene, entity, "door.luau", frame(0.0)).unwrap();
-    host.update_instance(&fresh, &scene, frame(0.0)).unwrap();
+    let fresh = host.start_instance(&scene, &no_query(), entity, "door.luau", frame(0.0)).unwrap();
+    host.update_instance(&fresh, &scene, &no_query(), frame(0.0)).unwrap();
     let mut out = Vec::new();
     host.drain_commands(&mut out);
     assert!(matches!(
@@ -405,8 +454,8 @@ fn a_prefixed_module_path_is_not_resolved_twice() {
     let (scene, entity) = named_scene("Root");
     let mut host = ScriptHost::new(&root, &SandboxConfig::default()).unwrap();
     // `scripts/door.luau` is relative to the scene, while the host root already ends in `scripts`.
-    assert!(host.start_instance(&scene, entity, "scripts/door.luau", frame(0.0)).is_ok());
-    assert!(host.start_instance(&scene, entity, "door.luau", frame(0.0)).is_ok());
+    assert!(host.start_instance(&scene, &no_query(), entity, "scripts/door.luau", frame(0.0)).is_ok());
+    assert!(host.start_instance(&scene, &no_query(), entity, "door.luau", frame(0.0)).is_ok());
 }
 
 fn drain(host: &ScriptHost) -> Vec<Command> {
@@ -434,9 +483,9 @@ return M
     let (scene, entity) = named_scene("Root");
     let mut host = host(&root);
     let instance = host
-        .start_instance(&scene, entity, "v.luau", frame(0.0))
+        .start_instance(&scene, &no_query(), entity, "v.luau", frame(0.0))
         .unwrap();
-    host.update_instance(&instance, &scene, frame(0.0)).unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
     assert_eq!(
         drain(&host),
         vec![Command::SetPosition {
@@ -465,14 +514,14 @@ return M
     let (scene, entity) = named_scene("Root");
     let mut host = host(&root);
     let instance = host
-        .start_instance(&scene, entity, "t.luau", frame(0.0))
+        .start_instance(&scene, &no_query(), entity, "t.luau", frame(0.0))
         .unwrap();
     let frame = crate::Frame {
         dt: 0.25,
         tick: 7,
         time: 1.5,
     };
-    host.update_instance(&instance, &scene, frame).unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame).unwrap();
 }
 
 #[test]
@@ -512,9 +561,9 @@ return M
     scene.update();
     let mut host = host(&root);
     let instance = host
-        .start_instance(&scene, entity, "r.luau", frame(0.0))
+        .start_instance(&scene, &no_query(), entity, "r.luau", frame(0.0))
         .unwrap();
-    host.update_instance(&instance, &scene, frame(0.0)).unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
 }
 
 #[test]
@@ -534,9 +583,9 @@ return M
     let (scene, entity) = named_scene("Root");
     let mut host = host(&root);
     let instance = host
-        .start_instance(&scene, entity, "c.luau", frame(0.0))
+        .start_instance(&scene, &no_query(), entity, "c.luau", frame(0.0))
         .unwrap();
-    host.update_instance(&instance, &scene, frame(0.0)).unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
     let out = drain(&host);
     match &out[0] {
         Command::SetCharacter { value, target } => {
@@ -567,9 +616,9 @@ return M
     let (scene, entity) = named_scene("Root");
     let mut host = host(&root);
     let instance = host
-        .start_instance(&scene, entity, "s.luau", frame(0.0))
+        .start_instance(&scene, &no_query(), entity, "s.luau", frame(0.0))
         .unwrap();
-    host.update_instance(&instance, &scene, frame(0.0)).unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
     let out = drain(&host);
     assert!(matches!(&out[0], Command::Spawn { token: 0, .. }));
     assert!(matches!(&out[1], Command::Spawn { token: 1, .. }));
@@ -597,9 +646,9 @@ return M
     let (scene, entity) = named_scene("Root");
     let mut host = host(&root);
     let instance = host
-        .start_instance(&scene, entity, "s.luau", frame(0.0))
+        .start_instance(&scene, &no_query(), entity, "s.luau", frame(0.0))
         .unwrap();
-    assert!(host.update_instance(&instance, &scene, frame(0.0)).is_err());
+    assert!(host.update_instance(&instance, &scene, &no_query(), frame(0.0)).is_err());
 }
 
 #[test]
@@ -620,9 +669,9 @@ return M
     let (scene, entity) = named_scene("Root");
     let mut host = host(&root);
     let instance = host
-        .start_instance(&scene, entity, "p.luau", frame(0.0))
+        .start_instance(&scene, &no_query(), entity, "p.luau", frame(0.0))
         .unwrap();
-    host.update_instance(&instance, &scene, frame(0.0)).unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
     let status = host.take_status().expect("print must reach the status");
     assert!(status.contains("1\ta"), "{status}");
     assert!(status.contains("1, 2, 3"), "{status}");
@@ -646,9 +695,9 @@ return M
     let (scene, entity) = named_scene("Root");
     let mut host = host(&root);
     let instance = host
-        .start_instance(&scene, entity, "u.luau", frame(0.0))
+        .start_instance(&scene, &no_query(), entity, "u.luau", frame(0.0))
         .unwrap();
-    assert!(host.update_instance(&instance, &scene, frame(0.0)).is_err());
+    assert!(host.update_instance(&instance, &scene, &no_query(), frame(0.0)).is_err());
 }
 
 #[test]
@@ -680,7 +729,262 @@ return M
 
     let mut host = host(&root);
     let instance = host
-        .start_instance(&scene, third, "f.luau", frame(0.0))
+        .start_instance(&scene, &no_query(), third, "f.luau", frame(0.0))
         .unwrap();
-    host.update_instance(&instance, &scene, frame(0.0)).unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
+}
+
+#[test]
+fn raycast_returns_the_hit_as_a_table() {
+    let root = temp_root("raycast");
+    write(
+        &root,
+        "probe.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local hit = world:raycast(vector.create(0, 10, 0), vector.create(0, -1, 0), 20, "world")
+    if hit == nil then error("ray missed") end
+    if hit.entity ~= me then error("hit the wrong entity") end
+    if hit.distance ~= 10 then error("wrong distance: " .. hit.distance) end
+    if hit.point.y ~= 0 then error("wrong point") end
+    if hit.normal.y ~= 1 then error("wrong normal") end
+    if world:raycast(vector.create(0, 10, 0), vector.create(0, -1, 0), 5) ~= nil then
+        error("a short ray must miss")
+    end
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let queries = StubQuery {
+        hit: Some(scene::RayHit {
+            entity,
+            point: Vec3::ZERO,
+            normal: Vec3::Y,
+            distance: 10.0,
+        }),
+        ..StubQuery::default()
+    };
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &queries, entity, "probe.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &queries, frame(0.0))
+        .unwrap();
+}
+
+#[test]
+fn an_unknown_collision_layer_is_a_lua_error() {
+    let root = temp_root("raycast-layer");
+    write(
+        &root,
+        "probe.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    world:raycast(vector.create(0, 0, 0), vector.create(0, -1, 0), 10, "lava")
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "probe.luau", frame(0.0))
+        .unwrap();
+    assert!(host.update_instance(&instance, &scene, &no_query(), frame(0.0)).is_err());
+}
+
+#[test]
+fn overlaps_sphere_returns_handles_in_query_order() {
+    let root = temp_root("overlaps");
+    write(
+        &root,
+        "probe.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local hits = world:overlaps_sphere(vector.create(0, 0, 0), 2, "prop")
+    if #hits ~= 1 then error("expected one overlap, got " .. #hits) end
+    if hits[1] ~= me then error("wrong entity") end
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let queries = StubQuery {
+        overlaps: vec![entity],
+        ..StubQuery::default()
+    };
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &queries, entity, "probe.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &queries, frame(0.0))
+        .unwrap();
+}
+
+#[test]
+fn linear_velocity_is_nil_without_a_simulated_body() {
+    let root = temp_root("velocity");
+    write(
+        &root,
+        "probe.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    if world:linear_velocity(me) ~= nil then error("expected nil velocity") end
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "probe.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+}
+
+#[test]
+fn linear_velocity_reports_the_query_velocity() {
+    let root = temp_root("velocity-hit");
+    write(
+        &root,
+        "probe.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local velocity = world:linear_velocity(me)
+    if velocity == nil then error("expected a velocity") end
+    if velocity.x ~= 3 or velocity.y ~= -1 then error("wrong velocity") end
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let queries = StubQuery {
+        velocities: vec![(entity, Vec3::new(3.0, -1.0, 0.0))],
+        ..StubQuery::default()
+    };
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &queries, entity, "probe.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &queries, frame(0.0))
+        .unwrap();
+}
+
+#[test]
+fn contacts_expose_both_sides_and_the_kind() {
+    let root = temp_root("contacts");
+    write(
+        &root,
+        "probe.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local contacts = world:contacts()
+    if #contacts ~= 1 then error("expected one contact, got " .. #contacts) end
+    local contact = contacts[1]
+    if contact.a ~= me then error("a must be the first side") end
+    if contact.b == me then error("b must be the other side") end
+    if contact.began ~= true then error("contact must have begun") end
+    if contact.sensor ~= true then error("contact must be a sensor") end
+end
+return M
+"#,
+    );
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene.insert(entity, Name::new("Root")).unwrap();
+    let other = scene.spawn();
+    scene.insert(other, Name::new("Other")).unwrap();
+    scene.update();
+
+    let queries = StubQuery {
+        contacts: vec![scene::Contact {
+            a: entity,
+            b: other,
+            began: true,
+            sensor: true,
+        }],
+        ..StubQuery::default()
+    };
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &queries, entity, "probe.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &queries, frame(0.0))
+        .unwrap();
+}
+
+#[test]
+fn body_writes_reach_the_command_queue() {
+    let root = temp_root("body-writes");
+    write(
+        &root,
+        "gun.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    me:apply_impulse(vector.create(0, 4, 0))
+    me:apply_impulse_at(vector.create(1, 2, 3), vector.create(0, 0, -6))
+    me:set_linear_velocity(vector.create(2, 0, 0))
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "gun.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    assert_eq!(
+        drain(&host),
+        vec![
+            Command::ApplyImpulse {
+                target: crate::Target::Entity(entity),
+                impulse: Vec3::new(0.0, 4.0, 0.0),
+            },
+            Command::ApplyImpulseAt {
+                target: crate::Target::Entity(entity),
+                impulse: Vec3::new(0.0, 0.0, -6.0),
+                point: Vec3::new(1.0, 2.0, 3.0),
+            },
+            Command::SetLinearVelocity {
+                target: crate::Target::Entity(entity),
+                velocity: Vec3::new(2.0, 0.0, 0.0),
+            },
+        ]
+    );
+}
+
+#[test]
+fn a_non_finite_body_write_is_a_lua_error_and_queues_nothing() {
+    let root = temp_root("bad-impulse");
+    write(
+        &root,
+        "gun.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    me:apply_impulse(vector.create(0, 1 / 0, 0))
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "gun.luau", frame(0.0))
+        .unwrap();
+    assert!(host
+        .update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .is_err());
+    assert!(drain(&host).is_empty());
 }

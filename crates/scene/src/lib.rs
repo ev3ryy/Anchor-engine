@@ -5,6 +5,7 @@ mod components;
 mod entity;
 mod hierarchy;
 mod mesh;
+mod query;
 mod transform;
 
 pub(crate) use column::Column;
@@ -17,6 +18,7 @@ pub use components::{
 pub use entity::{Entity, Error};
 pub use glam::{Mat4, Quat, Vec3};
 pub use mesh::{Aabb, MeshData, MeshVertex};
+pub use query::{Contact, RayHit};
 pub use transform::{Transform, world_scale};
 
 use components::basis;

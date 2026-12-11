@@ -18,6 +18,38 @@ use window::winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use window::winit::keyboard::PhysicalKey;
 use window::winit::window::{Window, WindowId};
 
+/// How long a status-bar line stays readable before it clears itself.
+const NOTICE_SECONDS: f32 = 5.0;
+
+/// One status-bar line with a deadline.
+///
+/// Each source owns a line so a long-lived notice cannot swallow a script print; lines expire
+/// instead of blocking the others.
+#[derive(Default)]
+struct Notice {
+    text: String,
+    shown: Option<std::time::Instant>,
+}
+
+impl Notice {
+    fn set(&mut self, text: impl Into<String>) {
+        self.text = text.into();
+        self.shown = Some(std::time::Instant::now());
+    }
+
+    fn deadline(&self) -> Option<std::time::Instant> {
+        self.shown
+            .map(|at| at + std::time::Duration::from_secs_f32(NOTICE_SECONDS))
+    }
+
+    fn text(&self) -> &str {
+        match self.shown {
+            Some(at) if at.elapsed().as_secs_f32() < NOTICE_SECONDS => &self.text,
+            _ => "",
+        }
+    }
+}
+
 use scene::DEFAULT_MATERIAL as DEFAULT;
 
 pub struct App {
@@ -42,7 +74,14 @@ pub struct App {
     looking: bool,
     scene_path: Option<PathBuf>,
     scene_guid: String,
-    file_status: String,
+    /// Session and document notices: opened, saved, asset failures.
+    file_status: Notice,
+    /// Script prints, script failures, reloads and physics errors.
+    game_status: Notice,
+    /// Both notices joined, rebuilt once per frame so the editor borrows one line.
+    status_line: String,
+    /// Failed scripts as `(name, error)`, sorted; reused every frame.
+    script_failures: Vec<(String, String)>,
     workspace: Option<workspace::Session>,
     pending_workspace: Option<PathBuf>,
 }
@@ -52,6 +91,54 @@ impl App {
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
         }
+    }
+
+    fn refresh_status_line(&mut self) {
+        let file = self.file_status.text();
+        let game = self.game_status.text();
+        self.status_line.clear();
+        self.status_line.push_str(file);
+        if !game.is_empty() {
+            if !self.status_line.is_empty() {
+                self.status_line.push_str("  |  ");
+            }
+            self.status_line.push_str(game);
+        }
+        self.script_failures.clear();
+        for (entity, error) in self.game.failed_scripts() {
+            let name = self
+                .scene
+                .get::<scene::Name>(*entity)
+                .ok()
+                .flatten()
+                .map(|name| name.as_str().to_string())
+                .unwrap_or_else(|| format!("entity {}", entity.index()));
+            self.script_failures.push((name, error.clone()));
+        }
+        self.script_failures.sort_unstable();
+    }
+
+    /// Earliest time a notice on screen expires, so `about_to_wait` can wake the loop for it.
+    fn status_deadline(&self) -> Option<std::time::Instant> {
+        let file = self
+            .file_status
+            .deadline()
+            .filter(|_| !self.file_status.text().is_empty());
+        let game = self
+            .game_status
+            .deadline()
+            .filter(|_| !self.game_status.text().is_empty());
+        match (file, game) {
+            (Some(file), Some(game)) => Some(file.min(game)),
+            (file, game) => file.or(game),
+        }
+    }
+
+    /// The line on screen outlived every notice that fed it; one more frame clears it.
+    fn status_expired(&self) -> bool {
+        !self.status_line.is_empty()
+            && self.file_status.text().is_empty()
+            && self.game_status.text().is_empty()
     }
 
     fn resize_surface(&mut self, width: u32, height: u32) -> Result<(), ()> {
@@ -111,7 +198,7 @@ impl App {
                 }
                 editor::EditorAction::NewWorkspace => self.new_workspace(),
                 editor::EditorAction::OpenWorkspace => self.open_workspace(),
-                editor::EditorAction::Status(message) => self.file_status = message,
+                editor::EditorAction::Status(message) => self.file_status.set(message),
             }
         }
     }
@@ -175,9 +262,9 @@ impl App {
             }
         }
         if entering
-            && let Err(err) = self.game.start(&mut self.scene)
+            && let Err(err) = self.game.start(&mut self.scene, self.physics.as_ref())
         {
-            self.file_status = err.to_string();
+            self.game_status.set(err.to_string());
         }
         self.game
             .set_playing(next == editor::PlaybackState::Playing);
@@ -232,14 +319,14 @@ impl App {
             let cooked = match asset::ensure_cooked(&path) {
                 Ok(cooked) => cooked,
                 Err(err) => {
-                    self.file_status = err.to_string();
+                    self.file_status.set(err.to_string());
                     return u32::MAX;
                 }
             };
             match render.request_texture(id, render::TextureClass::Linear, &cooked.ktx2) {
                 Ok(texture) => self.skybox_gpu = Some((id, texture)),
                 Err(err) => {
-                    self.file_status = err.to_string();
+                    self.file_status.set(err.to_string());
                     return u32::MAX;
                 }
             }
@@ -393,6 +480,7 @@ impl ApplicationHandler for App {
                     .as_ref()
                     .map(|window| window.inner_size())
                     .unwrap_or_default();
+                self.refresh_status_line();
                 let views = material_bindings(&self.materials);
                 let actions = {
                     let _span = profile::span!("editor", profile::COLOR_FRAME);
@@ -401,7 +489,8 @@ impl ApplicationHandler for App {
                         view,
                         scene,
                         window,
-                        file_status,
+                        status_line,
+                        script_failures,
                         meshes,
                         playback,
                         game,
@@ -417,11 +506,12 @@ impl ApplicationHandler for App {
                                 materials: &views,
                                 dt,
                                 extent: [extent.width, extent.height],
-                                status: file_status,
+                                status: status_line,
                                 meshes: meshes,
                                 playback: playback.state,
                                 game_camera: view.game,
                                 debug_lines: game.debug_lines(),
+                                failed_scripts: &script_failures,
                             },
                         )
                     } else {
@@ -445,25 +535,21 @@ impl ApplicationHandler for App {
                     #[cfg(debug_assertions)]
                     if self.playback.playing()
                         && let Some(status) = self.game.poll_reload(&mut self.scene)
-                        && self.file_status.is_empty()
                     {
-                        self.file_status = status;
+                        self.game_status.set(status);
                     }
                     if let Err(err) = self.game.update(
                         &mut self.scene,
+                        self.physics.as_ref(),
                         &self.input,
                         self.looking,
                         keyboard_captured,
                         dt,
                     ) {
-                        if self.file_status.is_empty() {
-                            self.file_status = err.to_string();
-                        }
+                        self.game_status.set(err.to_string());
                     }
-                    if let Some(status) = self.game.take_status()
-                        && self.file_status.is_empty()
-                    {
-                        self.file_status = status;
+                    if let Some(status) = self.game.take_status() {
+                        self.game_status.set(status);
                     }
                     self.game.write_commands(self.physics.as_ref());
                 }
@@ -471,6 +557,7 @@ impl ApplicationHandler for App {
                     let _span = profile::span!("physics", profile::COLOR_PHYSICS);
                     physics.sync(&self.scene);
                     if self.playback.playing() {
+                        physics.queue_body_commands(self.game.body_commands());
                         match physics.advance(dt, self.game.commands()) {
                             Ok(steps) if steps > 0 => {
                                 physics.write_back(&mut self.scene);
@@ -479,9 +566,7 @@ impl ApplicationHandler for App {
                             Ok(_) => {}
                             Err(err) => {
                                 // One report per frame at the boundary, never inside the tick loop.
-                                if self.file_status.is_empty() {
-                                    self.file_status = format!("Physics: {err}");
-                                }
+                                self.game_status.set(format!("Physics: {err}"));
                             }
                         }
                     }
@@ -733,6 +818,19 @@ impl ApplicationHandler for App {
         }
     }
 
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // The loop sleeps in `Wait`; a notice that expires while idle still needs the frame that
+        // clears it, so wake on its deadline rather than keeping a redraw queued every frame.
+        if self.status_expired() {
+            self.request_redraw();
+        }
+        let flow = match self.status_deadline() {
+            Some(deadline) => ControlFlow::WaitUntil(deadline),
+            None => ControlFlow::Wait,
+        };
+        event_loop.set_control_flow(flow);
+    }
+
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.persist_editor_settings();
         self.persist_engine_settings();
@@ -789,7 +887,10 @@ pub fn run() -> Result<(), window::winit::error::EventLoopError> {
         looking: false,
         scene_path: None,
         scene_guid: asset::new_guid(),
-        file_status: String::new(),
+        file_status: Notice::default(),
+        game_status: Notice::default(),
+        status_line: String::new(),
+        script_failures: Vec::new(),
         workspace: None,
         pending_workspace,
     })
@@ -823,6 +924,6 @@ fn sync_materials_of(app: &mut App) {
         }
     }
     if let Some(status) = app.materials.take_status() {
-        app.file_status = status;
+        app.file_status.set(status);
     }
 }

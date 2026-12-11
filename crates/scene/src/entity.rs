@@ -19,6 +19,23 @@ impl Entity {
     pub(crate) fn generation(self) -> u32 {
         self.generation
     }
+
+    /// Index and generation in one `u64`, for storing next to a foreign handle such as a physics
+    /// body's user data. [`Self::unpacked`] is the inverse.
+    pub fn packed(self) -> u64 {
+        (u64::from(self.generation) << 32) | u64::from(self.index)
+    }
+
+    /// The entity `packed` describes, or `None` when the bits name no live generation: a zero
+    /// generation is never handed out, and a slot is never `u32::MAX`.
+    pub fn unpacked(packed: u64) -> Option<Self> {
+        let generation = (packed >> 32) as u32;
+        let index = packed as u32;
+        if generation == 0 || index == NONE {
+            return None;
+        }
+        Some(Self { index, generation })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

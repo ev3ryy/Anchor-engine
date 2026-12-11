@@ -78,7 +78,8 @@ Entities and components created by scripts during Play disappear on Stop, becaus
 - A syntax error in a module disables only the instances bound to it; the error appears once in the status bar.
 - A runtime error disables that instance for the rest of the session. Other instances continue.
 - A script that exceeds the per-frame step budget or the memory limit is disabled the same way.
-- `print` shows one line per frame in the status bar; further lines in that frame are dropped.
+- Every failed script stays listed, with its entity name and error, in the Stats panel until Play stops.
+- `print` shows one line per frame in the status bar; further lines in that frame are dropped, and the line clears after 5 seconds.
 
 Budgets are set in the editor's Game settings: memory limit in MiB, step budget in milliseconds.
 

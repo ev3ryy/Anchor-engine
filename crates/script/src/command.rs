@@ -125,6 +125,16 @@ pub enum Command {
     Remove { target: Target, component: ComponentName },
     Despawn { target: Target },
     DebugLine { a: Vec3, b: Vec3, color: [f32; 4] },
+    /// Impulse in N·s at the centre of mass. Applied by `game` to `physics` at the next tick.
+    ApplyImpulse { target: Target, impulse: Vec3 },
+    /// Impulse in N·s at a world-space point, which also spins the body.
+    ApplyImpulseAt {
+        target: Target,
+        impulse: Vec3,
+        point: Vec3,
+    },
+    /// Replaces the body's linear velocity, in m/s.
+    SetLinearVelocity { target: Target, velocity: Vec3 },
 }
 
 /// Components a script may remove or probe. Camera, environment and script stay editor-owned.

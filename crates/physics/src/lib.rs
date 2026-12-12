@@ -2,6 +2,7 @@ mod body;
 mod character;
 mod cmd;
 mod driver;
+mod hook;
 mod query;
 mod shape;
 mod tick;
@@ -13,8 +14,11 @@ use std::collections::HashMap;
 use std::fmt;
 
 pub use body::BodyEntry;
-pub use character::{CharacterPose, CharacterState, CharacterTuning, process_user_cmd};
+pub use character::{
+    CharacterPose, CharacterState, CharacterTuning, PITCH_LIMIT, process_user_cmd,
+};
 pub use cmd::{BodyCommand, Buttons, UserCmd};
+pub use hook::{SimView, TickHook};
 pub use shape::ShapeKey;
 pub use tick::Tick;
 
@@ -27,6 +31,17 @@ const MIN_WORLD_SCALE: f32 = 1.0e-6;
 
 fn valid_scale(scale: scene::Vec3) -> bool {
     scale.is_finite() && scale.min_element() > MIN_WORLD_SCALE
+}
+
+/// A `Character` is moved by the controller, which builds its own shape from the tuning and never
+/// reads the `Collider`. A body for the same entity would put a second capsule at the same spot,
+/// and the two would push each other apart every step.
+fn is_character(scene: &Scene, entity: Entity) -> bool {
+    scene
+        .get::<scene::Character>(entity)
+        .ok()
+        .flatten()
+        .is_some()
 }
 
 /// Simulation rate. Every step advances the world by exactly [`TICK_INTERVAL`].
@@ -149,6 +164,9 @@ pub struct Physics {
     body_commands: Vec<BodyCommand>,
     /// Commands reused to retarget one frame's input at each tick in [`Physics::advance`].
     retargeted: Vec<UserCmd>,
+    /// Body writes the project's tick hook produced last tick, reused to keep the hook
+    /// allocation-free.
+    hook_commands: Vec<BodyCommand>,
     driver: driver::Driver,
     tick: Tick,
     settings: PhysicsSettings,
@@ -193,6 +211,7 @@ impl Physics {
             retired: Vec::new(),
             body_commands: Vec::new(),
             retargeted: Vec::new(),
+            hook_commands: Vec::new(),
             driver: driver::Driver::new(settings.max_steps_per_frame.max(1)),
             tick: Tick::ZERO,
             settings: settings.clone(),
@@ -243,6 +262,9 @@ impl Physics {
     fn collect(&mut self, scene: &Scene) {
         self.scratch.clear();
         for (entity, _) in scene.iter::<Collider>() {
+            if is_character(scene, entity) {
+                continue;
+            }
             self.scratch.push(entity);
         }
         self.scratch.sort_unstable_by_key(|entity| entity.index());
@@ -255,7 +277,8 @@ impl Physics {
             let scale = scene
                 .dense_of(entry.entity)
                 .map(|dense| scene::world_scale(scene.world_dense(dense)));
-            let keep = scene
+            let keep = !is_character(scene, entry.entity)
+                && scene
                 .get::<Collider>(entry.entity)
                 .ok()
                 .flatten()
@@ -539,17 +562,35 @@ impl Physics {
     /// Every tick reuses `commands` with its `tick` retargeted, so one frame's input sample
     /// drives all the ticks it covers.
     pub fn advance(&mut self, dt: f32, commands: &[UserCmd]) -> Result<u32, Error> {
+        self.advance_with(dt, commands, None, None)
+    }
+
+    /// [`Self::advance`] with a project hook, run inside every fixed tick before the world moves.
+    ///
+    /// `scene` is the frame's snapshot: physics writes body poses back only after the last tick,
+    /// so a hook that needs mid-tick state reads `physics` in [`SimView`], not the scene.
+    pub fn advance_with(
+        &mut self,
+        dt: f32,
+        commands: &[UserCmd],
+        scene: Option<&Scene>,
+        hook: Option<&mut dyn TickHook>,
+    ) -> Result<u32, Error> {
         if !self.settings.enabled {
             return Ok(0);
         }
         self.driver.accumulate(dt);
         let mut steps = 0;
         let mut retargeted = std::mem::take(&mut self.retargeted);
+        let mut hook = hook;
         while steps < self.driver.max_steps() && self.driver.consume() {
             let tick = self.tick;
             retargeted.clear();
             retargeted.extend(commands.iter().map(|cmd| cmd.at(tick)));
-            let result = self.step(&retargeted);
+            let result = match (hook.as_mut(), scene) {
+                (Some(hook), Some(scene)) => self.step_with(&retargeted, scene, *hook),
+                _ => self.step(&retargeted),
+            };
             steps += 1;
             if result.is_err() {
                 self.retargeted = retargeted;
@@ -566,6 +607,36 @@ impl Physics {
     /// Advances the world by exactly one tick. The only entry point that changes simulation state.
     pub fn step(&mut self, commands: &[UserCmd]) -> Result<(), Error> {
         let _span = profile::span!("physics step", profile::COLOR_PHYSICS);
+        self.drive_kinematic();
+        self.update_characters(commands)?;
+        self.apply_body_commands();
+        let report = self.world.step(TICK_INTERVAL)?;
+        debug_assert!(report.is_complete(), "physics step dropped work");
+        self.drain_contacts();
+        self.tick = self.tick.next();
+        Ok(())
+    }
+
+    /// [`Self::step`] with a project hook, run before kinematic bodies and characters move.
+    pub fn step_with(
+        &mut self,
+        commands: &[UserCmd],
+        scene: &Scene,
+        hook: &mut dyn TickHook,
+    ) -> Result<(), Error> {
+        let _span = profile::span!("physics step", profile::COLOR_PHYSICS);
+        let mut out = std::mem::take(&mut self.hook_commands);
+        out.clear();
+        {
+            let sim = SimView {
+                tick: self.tick,
+                physics: &*self,
+                scene,
+            };
+            hook.tick(&sim, &mut out);
+        }
+        self.body_commands.append(&mut out);
+        self.hook_commands = out;
         self.drive_kinematic();
         self.update_characters(commands)?;
         self.apply_body_commands();

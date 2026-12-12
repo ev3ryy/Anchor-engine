@@ -1,0 +1,18 @@
+[package]
+name = "anchor"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+tracy = ["profile/tracy", "app/tracy"]
+
+[dependencies]
+app = { path = "../app" }
+game = { path = "../game" }
+input = { path = "../input" }
+physics = { path = "../physics" }
+profile = { path = "../profile" }
+render = { path = "../render" }
+scene = { path = "../scene" }
+script = { path = "../script" }
+window = { path = "../window" }

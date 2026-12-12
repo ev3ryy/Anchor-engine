@@ -5,7 +5,7 @@ use window::winit::window::Window;
 
 use crate::{App, materials, scene_io, workspace};
 
-impl App {
+impl<P: game::Project> App<P> {
     pub(crate) fn save_scene(&mut self, save_as: bool) {
         let Some(path) = self.pick_save_path(save_as) else {
             return;
@@ -91,7 +91,7 @@ impl App {
                 self.scene_guid = loaded.guid;
                 self.scene_path = Some(path.clone());
                 self.playback.reset();
-                self.game.set_scene_root(directory);
+                self.game.set_script_root(&self.script_root(directory));
                 self.game.stop(&mut self.scene);
                 self.view.game = loaded.game_camera;
                 if let Some(physics) = self.physics.as_mut() {
@@ -117,18 +117,38 @@ impl App {
         }
     }
 
+    /// Script folder for a scene: the project's, or `<scene folder>/scripts` without one.
+    fn script_root(&self, scene_directory: &Path) -> PathBuf {
+        match self.workspace.as_ref() {
+            Some(session) => session.scripts.clone(),
+            None => scene_directory.join(workspace::DEFAULT_SCRIPTS),
+        }
+    }
+
+    /// Roots an asset path stored in a scene may resolve against: the scene's folder first, then
+    /// the project's asset folder.
+    fn asset_roots(&self, scene_directory: &Path) -> Vec<PathBuf> {
+        let mut roots = vec![scene_directory.to_path_buf()];
+        if let Some(session) = self.workspace.as_ref() {
+            roots.push(session.assets.clone());
+        }
+        roots
+    }
+
     fn wanted_materials(
         &mut self,
         loaded: &scene_io::Loaded,
         directory: &Path,
     ) -> HashMap<scene::AssetId, PathBuf> {
         let mut wanted = HashMap::new();
+        let roots = self.asset_roots(directory);
+        let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
         for (guid, stored) in &loaded.materials {
             let Some(id) = scene::AssetId::parse(guid) else {
                 self.materials.note(format!("asset guid: {guid}"));
                 continue;
             };
-            wanted.insert(id, asset::resolve_stored(stored, directory));
+            wanted.insert(id, asset::resolve_stored_in(stored, &roots));
         }
         wanted
     }
@@ -139,12 +159,14 @@ impl App {
         directory: &Path,
     ) -> HashMap<scene::AssetId, PathBuf> {
         let mut wanted = HashMap::new();
+        let roots = self.asset_roots(directory);
+        let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
         for (guid, stored) in &loaded.meshes {
             let Some(id) = scene::AssetId::parse(guid) else {
                 self.file_status.set(format!("mesh guid: {guid}"));
                 continue;
             };
-            wanted.insert(id, asset::resolve_stored(stored, directory));
+            wanted.insert(id, asset::resolve_stored_in(stored, &roots));
         }
         wanted
     }
@@ -260,60 +282,99 @@ impl App {
         file_dialog(self.window.as_ref()).pick_file()
     }
 
-    // ---- workspace -------------------------------------------------------
+    // ---- project ---------------------------------------------------------
 
-    pub(crate) fn new_workspace(&mut self) {
+    pub(crate) fn new_project(&mut self) {
         let Some(path) = workspace_dialog(self.window.as_ref())
             .save_file()
-            .map(workspace::ensure_anchor)
+            .map(workspace::ensure_project)
         else {
             return;
         };
         let name = path
             .file_stem()
             .and_then(|stem| stem.to_str())
-            .unwrap_or("workspace")
+            .unwrap_or("project")
             .to_string();
-        let anchor = workspace::Anchor {
-            name,
+        let project = workspace::Project {
+            name: name.clone(),
             version: workspace::VERSION,
             editor: workspace::DEFAULT_EDITOR.to_string(),
             engine: workspace::DEFAULT_ENGINE.to_string(),
             start_scene: String::new(),
+            scripts: workspace::DEFAULT_SCRIPTS.to_string(),
+            assets: workspace::DEFAULT_ASSETS.to_string(),
+            rust: workspace::Rust::default(),
+            game: None,
         };
         self.persist_editor_settings();
         self.persist_engine_settings();
-        if let Err(err) = workspace::save(&path, &anchor) {
-            eprintln!("failed to create workspace: {err}");
-            self.file_status.set(format!("Workspace failed: {err}"));
+        if let Err(err) = workspace::save(&path, &project) {
+            eprintln!("failed to create project: {err}");
+            self.file_status.set(format!("Project failed: {err}"));
             return;
         }
-        self.activate_workspace(path, anchor);
+        self.activate_project(path, project);
     }
 
-    pub(crate) fn open_workspace(&mut self) {
+    pub(crate) fn open_project(&mut self) {
         let Some(path) = workspace_dialog(self.window.as_ref()).pick_file() else {
             return;
         };
-        self.open_workspace_at(path);
+        self.open_project_at(path);
     }
 
-    pub(crate) fn open_workspace_at(&mut self, path: PathBuf) {
+    /// Writes a runnable project into a chosen folder and opens it. The folder is the project: it
+    /// gets its own `Cargo.toml`, `src/`, `scripts/`, `scenes/` and `assets/`.
+    pub(crate) fn scaffold_project(&mut self) {
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        let Some(root) = rfd::FileDialog::new()
+            .set_parent(window)
+            .set_title("New project folder")
+            .pick_folder()
+        else {
+            return;
+        };
+        let name = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("game")
+            .replace(' ', "_");
+        let engine_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new("."))
+            .display()
+            .to_string();
+        if let Err(err) = crate::scaffold::create(&root, &name, &engine_root) {
+            eprintln!("failed to scaffold project: {err}");
+            self.file_status.set(format!("Project failed: {err}"));
+            return;
+        }
+        self.open_project_at(root.join("project.ron"));
+    }
+
+    pub(crate) fn open_project_at(&mut self, path: PathBuf) {
         self.persist_editor_settings();
         self.persist_engine_settings();
+        let path = workspace::locate(&path).unwrap_or(path);
         match workspace::load(&path) {
-            Ok(anchor) => self.activate_workspace(path, anchor),
+            Ok(project) => self.activate_project(path, project),
             Err(err) => {
-                eprintln!("failed to open workspace: {err}");
-                self.file_status.set(format!("Workspace failed: {err}"));
+                eprintln!("failed to open project: {err}");
+                self.file_status.set(format!("Project failed: {err}"));
             }
         }
     }
 
-    fn activate_workspace(&mut self, anchor_path: PathBuf, anchor: workspace::Anchor) {
-        let editor_path = workspace::editor_path(&anchor_path, &anchor.editor);
-        let engine_path = workspace::engine_path(&anchor_path, &anchor.engine);
-        let name = anchor.name;
+    fn activate_project(&mut self, project_path: PathBuf, project: workspace::Project) {
+        let editor_path = workspace::editor_path(&project_path, &project.editor);
+        let engine_path = workspace::engine_path(&project_path, &project.engine);
+        let scripts = workspace::resolve_path(&project_path, &project.scripts);
+        let assets = workspace::resolve_path(&project_path, &project.assets);
+        let name = project.name;
         let mut persist_editor = true;
         let mut persist_engine = true;
         let mut note = None;
@@ -327,7 +388,7 @@ impl App {
                 let Some(settings) = self.editor.as_ref().map(|editor| editor.export_settings())
                 else {
                     self.file_status
-                        .set("Workspace failed: editor is not ready");
+                        .set("Project failed: editor is not ready");
                     return;
                 };
                 if let Err(err) = editor::save_settings(&editor_path, &settings) {
@@ -357,7 +418,7 @@ impl App {
                     .map(|editor| editor.export_engine_settings())
                 else {
                     self.file_status
-                        .set("Workspace failed: editor is not ready");
+                        .set("Project failed: editor is not ready");
                     return;
                 };
                 if let Err(err) = editor::save_engine_settings(&engine_path, &settings) {
@@ -374,27 +435,35 @@ impl App {
                 note = Some(err);
             }
         }
+        // The project owns gameplay settings; the editor shows and edits its copy.
+        if let Some(game) = project.game.as_ref()
+            && let Some(editor) = self.editor.as_mut()
+        {
+            editor.apply_game_settings(game.clone());
+        }
         self.sync_engine_settings();
-        let start_scene = anchor.start_scene.trim().to_string();
+        let start_scene = project.start_scene.trim().to_string();
         self.workspace = Some(workspace::Session {
-            anchor_path: anchor_path.clone(),
+            project_path: project_path.clone(),
             editor_path,
             engine_path,
+            scripts,
+            assets,
             persist_editor,
             persist_engine,
         });
         let opened = self
             .workspace
             .as_ref()
-            .map(|session| session.anchor_path.display().to_string())
+            .map(|session| session.project_path.display().to_string())
             .unwrap_or_default();
         self.file_status.set(match note {
-            Some(err) if persist_editor && persist_engine => format!("Workspace failed: {err}"),
-            Some(err) => format!("Workspace {name} ({err})"),
-            None => format!("Workspace {name} ({opened})"),
+            Some(err) if persist_editor && persist_engine => format!("Project failed: {err}"),
+            Some(err) => format!("Project {name} ({err})"),
+            None => format!("Project {name} ({opened})"),
         });
         if !start_scene.is_empty() {
-            let scene = workspace::start_scene_path(&anchor_path, &start_scene);
+            let scene = workspace::start_scene_path(&project_path, &start_scene);
             self.open_scene_at(scene);
         }
     }
@@ -432,6 +501,28 @@ impl App {
             eprintln!("failed to save engine settings: {err}");
         }
     }
+
+    /// Writes the Game panel's gameplay settings back into `project.ron`, which owns them.
+    pub(crate) fn persist_project_game_settings(&mut self) {
+        let Some(session) = self.workspace.as_ref() else {
+            return;
+        };
+        let path = session.project_path.clone();
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        let game = editor.game_settings().clone();
+        let Ok(mut project) = workspace::load(&path) else {
+            return;
+        };
+        if project.game.as_ref() == Some(&game) {
+            return;
+        }
+        project.game = Some(game);
+        if let Err(err) = workspace::save(&path, &project) {
+            eprintln!("failed to save project settings: {err}");
+        }
+    }
 }
 
 fn file_dialog(window: Option<&Window>) -> rfd::FileDialog {
@@ -449,7 +540,9 @@ fn model_dialog(window: &Window) -> rfd::FileDialog {
 }
 
 fn workspace_dialog(window: Option<&Window>) -> rfd::FileDialog {
-    let dialog = rfd::FileDialog::new().add_filter("Workspace", &["anchor"]);
+    let dialog = rfd::FileDialog::new()
+        .add_filter("Project", &["ron"])
+        .add_filter("Anchor workspace", &["anchor"]);
     match window {
         Some(window) => dialog.set_parent(window),
         None => dialog,

@@ -7,7 +7,7 @@ use mlua::chunk::Compiler;
 use mlua::{Lua, LuaOptions, RegistryKey, StdLib, Table, VmState};
 use scene::{Entity, Scene};
 
-use crate::{Command, InputState, api};
+use crate::{Command, InputState, api, bridge::Bridge};
 
 /// Folder under the scene (or workspace) that `Script.module` is resolved against.
 pub const DEFAULT_ROOT: &str = "scripts";
@@ -92,6 +92,7 @@ pub struct ScriptHost {
     global: Option<Table>,
     budget: Rc<Cell<u64>>,
     queue: Rc<RefCell<Vec<Command>>>,
+    bridge: Option<Bridge>,
     tokens: Rc<Cell<u64>>,
     printed: Rc<RefCell<Vec<String>>>,
     status: Option<String>,
@@ -119,6 +120,15 @@ impl Instance {
 
 impl ScriptHost {
     pub fn new(root: &Path, config: &SandboxConfig) -> Result<Self, Error> {
+        Self::with_bridge(root, config, None)
+    }
+
+    /// [`Self::new`] with a project's Rust → Lua bridge, installed as the global `game` table.
+    pub fn with_bridge(
+        root: &Path,
+        config: &SandboxConfig,
+        api: Option<&dyn crate::GameApi>,
+    ) -> Result<Self, Error> {
         let lua = Lua::new_with(StdLib::ALL_SAFE & !StdLib::OS, LuaOptions::default())
             .map_err(Error::from)?;
         lua.set_compiler(Compiler::new().set_type_info_level(0));
@@ -134,6 +144,11 @@ impl ScriptHost {
         .map_err(Error::from)?;
         let printed = Rc::new(RefCell::new(Vec::new()));
         install_print(&lua, &printed)?;
+        let bridge = api.map(crate::bridge::Bridge::new);
+        if let Some(bridge) = bridge.as_ref() {
+            let table = bridge.install(&lua).map_err(Error::from)?;
+            lua.globals().set("game", table).map_err(Error::from)?;
+        }
         lua.sandbox(true).map_err(Error::from)?;
         // `sandbox` removes `require`; scripts still need sibling modules, so it is reinstalled
         // here and reads only under `root`.
@@ -167,6 +182,7 @@ impl ScriptHost {
             global: None,
             budget,
             queue: Rc::new(RefCell::new(Vec::new())),
+            bridge,
             tokens: Rc::new(Cell::new(0)),
             printed,
             status: None,
@@ -352,6 +368,21 @@ impl ScriptHost {
         out.append(&mut self.queue.borrow_mut());
     }
 
+    /// Refreshes the `game` table's snapshot from the project. Called once per frame before the
+    /// scripts run, so they read this frame's state.
+    pub fn refresh_bridge(&self, api: &dyn crate::GameApi) {
+        if let Some(bridge) = self.bridge.as_ref() {
+            bridge.refresh(api);
+        }
+    }
+
+    /// Collects the bridge calls scripts queued since the last drain into `out`.
+    pub fn drain_calls(&self, out: &mut Vec<crate::BridgeCall>) {
+        if let Some(bridge) = self.bridge.as_ref() {
+            bridge.drain(out);
+        }
+    }
+
     /// One line describing the most recent failure, for the status bar.
     pub fn take_status(&mut self) -> Option<String> {
         self.status.take()
@@ -360,6 +391,15 @@ impl ScriptHost {
     /// Moves every `print` line queued since the last call into `out`.
     pub fn take_prints(&self, out: &mut Vec<String>) {
         out.append(&mut self.printed.borrow_mut());
+    }
+
+    /// Queues a line from the engine side, so a project's Rust layer writes to the same console
+    /// `print` does. Subject to the same per-frame cap.
+    pub fn log(&self, line: String) {
+        let mut lines = self.printed.borrow_mut();
+        if lines.len() < MAX_PRINT_LINES {
+            lines.push(line);
+        }
     }
 
     pub fn note_failure(&mut self, err: &Error) {

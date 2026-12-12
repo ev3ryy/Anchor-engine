@@ -1,4 +1,5 @@
 mod api;
+mod bridge;
 mod command;
 mod host;
 mod input;
@@ -7,6 +8,7 @@ mod query;
 #[cfg(test)]
 mod tests;
 
+pub use bridge::{BridgeCall, BridgeValue, GameApi};
 pub use command::{
     CharacterDescriptor, ColliderDescriptor, Command, ComponentName, LightDescriptor, LightKind,
     MeshDescriptor, RigidBodyDescriptor, SpawnDescriptor, Target,

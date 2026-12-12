@@ -1,4 +1,5 @@
 mod player;
+mod project;
 
 #[cfg(test)]
 mod tests;
@@ -14,9 +15,11 @@ use script::{
 };
 
 use player::InputSampler;
+pub use project::{Bindings, Context, DebugLine, Empty, Project, ProjectHook};
 
-/// Radians the view turns per mouse pixel, matching `render::Camera`'s fly speed.
-const LOOK_SENSITIVITY: f32 = 0.002;
+/// Radians the view turns per mouse pixel, matching `render::Camera`'s fly speed. A project may
+/// override it in its [`Bindings`].
+pub const LOOK_SENSITIVITY: f32 = 0.002;
 
 /// [`script::Query`] over the current physics state.
 ///
@@ -113,6 +116,7 @@ fn snapshot(input: &input::Input, capture: Capture) -> script::InputState {
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct GameSettings {
     pub scripts_enabled: bool,
     /// Per-frame budget handed to the Lua host's interrupt handler.
@@ -181,7 +185,7 @@ pub struct Game {
     /// Body writes scripts requested this frame, handed to `physics` before it steps.
     body_commands: Vec<physics::BodyCommand>,
     playing: bool,
-    scene_root: PathBuf,
+    script_root: PathBuf,
     host: Option<ScriptHost>,
     instances: HashMap<Entity, script::Instance>,
     failed: HashMap<Entity, String>,
@@ -189,6 +193,8 @@ pub struct Game {
     /// Spawn tokens resolved this session. A handle a script keeps across frames keeps pointing at
     /// the same entity; a token reused by a later `Game::start` is replaced there.
     resolved: Vec<(u64, Entity)>,
+    /// Calls scripts made into the project this frame, drained by the app after the scripts run.
+    calls: Vec<script::BridgeCall>,
     status: Option<String>,
     tick: u64,
     time: f32,
@@ -206,12 +212,13 @@ impl Game {
             debug_lines: Vec::new(),
             body_commands: Vec::new(),
             playing: false,
-            scene_root: PathBuf::from("."),
+            script_root: PathBuf::from(script::DEFAULT_ROOT),
             host: None,
             instances: HashMap::new(),
             failed: HashMap::new(),
             emitted: Vec::new(),
             resolved: Vec::new(),
+            calls: Vec::new(),
             status: None,
             tick: 0,
             time: 0.0,
@@ -227,13 +234,15 @@ impl Game {
         &self.settings
     }
 
-    /// Folder `Script.module` resolves against: the scene's own folder. In debug builds this also
-    /// arms the hot-reload watcher over the script folder.
-    pub fn set_scene_root(&mut self, folder: &Path) {
-        self.scene_root = folder.to_path_buf();
+    /// Folder `Script.module` and `require` resolve against. A project passes its own root; without
+    /// one the default is `<scene folder>/scripts`, which `app` resolves before calling this.
+    ///
+    /// In debug builds this also arms the hot-reload watcher over the folder.
+    pub fn set_script_root(&mut self, root: &Path) {
+        self.script_root = root.to_path_buf();
         #[cfg(debug_assertions)]
         {
-            self.watcher = start_watcher(&self.scene_root.join(script::DEFAULT_ROOT));
+            self.watcher = start_watcher(&self.script_root);
         }
     }
 
@@ -252,6 +261,11 @@ impl Game {
         self.playing
     }
 
+    /// Frames of scripts run since Play started.
+    pub fn tick(&self) -> u64 {
+        self.tick
+    }
+
     /// Starts every script bound to the scene. Play snapshots the scene first, so Stop restores
     /// exactly the state this call saw.
     ///
@@ -261,9 +275,20 @@ impl Game {
         scene: &mut Scene,
         physics: Option<&physics::Physics>,
     ) -> Result<(), Error> {
+        self.start_with(scene, physics, None)
+    }
+
+    /// [`Self::start`] with the project's bridge, installed as the global `game` table.
+    pub fn start_with(
+        &mut self,
+        scene: &mut Scene,
+        physics: Option<&physics::Physics>,
+        api: Option<&dyn script::GameApi>,
+    ) -> Result<(), Error> {
         self.instances.clear();
         self.failed.clear();
         self.emitted.clear();
+        self.calls.clear();
         self.resolved.clear();
         self.tick = 0;
         self.time = 0.0;
@@ -275,8 +300,8 @@ impl Game {
         // `start` runs before the first frame's `scene.update`; applying commands needs valid
         // world matrices (see `apply`), so make them valid now.
         scene.update();
-        let root = self.scene_root.join(script::DEFAULT_ROOT);
-        let mut host = ScriptHost::new(&root, &self.settings.sandbox())?;
+        let root = self.script_root.clone();
+        let mut host = ScriptHost::with_bridge(&root, &self.settings.sandbox(), api)?;
         host.reset_tokens();
         let frame = Frame {
             dt: 0.0,
@@ -326,6 +351,7 @@ impl Game {
         self.instances.clear();
         self.failed.clear();
         self.emitted.clear();
+        self.calls.clear();
         self.body_commands.clear();
     }
 
@@ -342,15 +368,53 @@ impl Game {
         look: bool,
         dt: f32,
     ) -> Result<(), Error> {
+        self.update_with(
+            scene,
+            physics,
+            input,
+            capture,
+            look,
+            dt,
+            &Bindings::default(),
+        )
+    }
+
+    /// [`Self::update`] with the project's key bindings and look sensitivity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_with(
+        &mut self,
+        scene: &mut Scene,
+        physics: Option<&physics::Physics>,
+        input: &input::Input,
+        capture: Capture,
+        look: bool,
+        dt: f32,
+        bindings: &Bindings,
+    ) -> Result<(), Error> {
+        self.update_with_bridge(scene, physics, input, capture, look, dt, bindings, None)
+    }
+
+    /// [`Self::update_with`] with the project's bridge, refreshed before the scripts run.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_with_bridge(
+        &mut self,
+        scene: &mut Scene,
+        physics: Option<&physics::Physics>,
+        input: &input::Input,
+        capture: Capture,
+        look: bool,
+        dt: f32,
+        bindings: &Bindings,
+        api: Option<&dyn script::GameApi>,
+    ) -> Result<(), Error> {
         if !self.playing {
             return Ok(());
         }
         self.resolve_local_player(scene);
-        self.sampler
-            .sample(input, look, capture.keyboard, LOOK_SENSITIVITY);
+        self.sampler.sample(input, bindings, look, capture.keyboard);
         let state = snapshot(input, capture);
         let query = QueryView { physics };
-        self.run_scripts(scene, &query, state, dt)?;
+        self.run_scripts(scene, &query, state, dt, api)?;
         Ok(())
     }
 
@@ -360,6 +424,7 @@ impl Game {
         query: &QueryView<'_>,
         input: script::InputState,
         dt: f32,
+        api: Option<&dyn script::GameApi>,
     ) -> Result<(), Error> {
         let _span = profile::span!("game scripts", profile::COLOR_GAME);
         if self.host.is_none() {
@@ -367,10 +432,13 @@ impl Game {
                 return Ok(());
             }
             // A scene loaded or Play entered without an explicit start: bring the host up now.
-            self.start(scene, query.physics)?;
+            self.start_with(scene, query.physics, api)?;
             if self.host.is_none() {
                 return Ok(());
             }
+        }
+        if let (Some(host), Some(api)) = (self.host.as_ref(), api) {
+            host.refresh_bridge(api);
         }
         let frame = Frame {
             dt,
@@ -442,6 +510,7 @@ impl Game {
 
         if let Some(host) = self.host.as_ref() {
             host.drain_commands(&mut self.emitted);
+            host.drain_calls(&mut self.calls);
         }
         apply(
             &mut self.emitted,
@@ -471,7 +540,7 @@ impl Game {
     /// Recompiles every bound module from disk and restarts its instances on the next frame.
     pub fn reload_scripts(&mut self, scene: &Scene) -> Option<String> {
         let host = self.host.as_mut()?;
-        let root = self.scene_root.join(script::DEFAULT_ROOT);
+        let root = self.script_root.clone();
         let mut touched = Vec::new();
         for (entity, module) in bound_scripts(scene) {
             let path = root.join(&module);
@@ -511,8 +580,20 @@ impl Game {
         }
     }
 
+    /// Replaces the sampled command's view and buttons for this frame, for a project that drives
+    /// the local player itself.
+    pub fn set_sampled_view(&mut self, view: [f32; 2]) {
+        self.sampler.set_view(view);
+    }
+
     pub fn commands(&self) -> &[physics::UserCmd] {
         &self.commands
+    }
+
+    /// Calls scripts made into the project this frame, in call order. The project drains them in
+    /// its own `update`.
+    pub fn take_calls(&mut self) -> Vec<script::BridgeCall> {
+        std::mem::take(&mut self.calls)
     }
 
     /// Body writes scripts requested this frame, in emission order. `app` hands them to
@@ -520,6 +601,11 @@ impl Game {
     /// first tick of the frame.
     pub fn body_commands(&self) -> &[physics::BodyCommand] {
         &self.body_commands
+    }
+
+    /// Entity the local input drives. Without a project that is the first [`scene::Character`].
+    pub fn set_local_player(&mut self, entity: Option<Entity>) {
+        self.local_player = entity;
     }
 
     /// First character in entity order: the entity the local input drives.
@@ -550,6 +636,14 @@ impl Game {
         }
     }
 
+    /// Appends one line to the console, next to what `print` writes. A project's Rust layer logs
+    /// through this; `eprintln!` goes to stdout, which the editor never shows.
+    pub fn log(&self, line: impl Into<String>) {
+        if let Some(host) = self.host.as_ref() {
+            host.log(line.into());
+        }
+    }
+
     /// One line describing the most recent script failure, for the status bar.
     pub fn take_status(&mut self) -> Option<String> {
         let host_status = self.host.as_mut().and_then(ScriptHost::take_status);
@@ -571,11 +665,17 @@ impl Game {
         {
             return;
         }
-        self.local_player = scene
-            .iter::<scene::Character>()
-            .map(|(entity, _)| entity)
-            .min_by_key(|entity| entity.index());
+        self.local_player = first_character(scene);
     }
+}
+
+/// First character in entity order: the entity local input drives when the project does not pick
+/// one.
+pub fn first_character(scene: &Scene) -> Option<Entity> {
+    scene
+        .iter::<scene::Character>()
+        .map(|(entity, _)| entity)
+        .min_by_key(|entity| entity.index())
 }
 
 /// Script bindings in entity order, skipping disabled modules.

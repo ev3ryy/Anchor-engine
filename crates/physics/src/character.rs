@@ -66,7 +66,9 @@ pub struct CharacterPose {
     pub on_ground: bool,
 }
 
-const PITCH_LIMIT: f32 = std::f32::consts::FRAC_PI_2 - 1.0e-3;
+/// Largest pitch the controller accepts, in radians. Input sampling clamps to the same limit so
+/// the accumulated view never sits outside it.
+pub const PITCH_LIMIT: f32 = std::f32::consts::FRAC_PI_2 - 1.0e-3;
 
 /// Turns one command into a desired linear velocity and updates the controller state.
 ///

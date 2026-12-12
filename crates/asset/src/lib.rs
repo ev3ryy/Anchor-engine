@@ -20,7 +20,7 @@ pub use document::{Document, Node};
 pub use gltf::{ImportReport, import_model};
 pub use material::{
     Material, MaterialSampler, absolute_path, load_material, new_guid, parse_material, relative_to,
-    resolve_stored, save_material, scene_material_path,
+    resolve_stored, resolve_stored_in, save_material, scene_material_path,
 };
 pub use mesh::{parse as parse_mesh, read as read_mesh, write as write_mesh};
 pub use pak::{Entry, Kind, Pak, PakFile};

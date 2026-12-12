@@ -148,7 +148,7 @@ fn temp_scene(name: &str, text: &str) -> (std::path::PathBuf, Scene, scene::Enti
 
 fn play(folder: &std::path::Path, scene: &mut Scene, frames: usize) -> Game {
     let mut game = Game::new(&settings()).unwrap();
-    game.set_scene_root(folder);
+    game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
     for _ in 0..frames {
         game.update(scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
@@ -196,7 +196,7 @@ return M
 "#,
     );
     let mut game = Game::new(&settings()).unwrap();
-    game.set_scene_root(&folder);
+    game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
     game.update(&mut scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
         .unwrap();
@@ -220,7 +220,7 @@ return M
     let run = || {
         let (folder, mut scene, _) = temp_scene("replay", source);
         let mut game = Game::new(&settings()).unwrap();
-        game.set_scene_root(&folder);
+        game.set_script_root(&folder.join(script::DEFAULT_ROOT));
         game.set_playing(true);
         for _ in 0..120 {
             game.update(&mut scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
@@ -250,7 +250,7 @@ return M
     );
     let before = scene.len();
     let mut game = Game::new(&settings()).unwrap();
-    game.set_scene_root(&folder);
+    game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
     game.update(&mut scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
         .unwrap();
@@ -272,7 +272,7 @@ return M
 "#,
     );
     let mut game = Game::new(&settings()).unwrap();
-    game.set_scene_root(&folder);
+    game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
     let mut lines = Vec::new();
     for _ in 0..2 {
@@ -289,7 +289,7 @@ return M
 fn failing_script_is_quarantined_and_reported_once() {
     let (folder, mut scene, _) = temp_scene("fail", "error('boom')");
     let mut game = Game::new(&settings()).unwrap();
-    game.set_scene_root(&folder);
+    game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
     game.update(&mut scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
         .unwrap();
@@ -304,7 +304,7 @@ fn disabled_scripts_never_start() {
     let mut settings = settings();
     settings.scripts_enabled = false;
     let mut game = Game::new(&settings).unwrap();
-    game.set_scene_root(&folder);
+    game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
     game.update(&mut scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
         .unwrap();
@@ -326,7 +326,7 @@ return M
 "#,
     );
     let mut game = Game::new(&settings()).unwrap();
-    game.set_scene_root(&folder);
+    game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
     game.update(&mut scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
         .unwrap();
@@ -543,7 +543,7 @@ return M
     physics.sync(&scene);
 
     let mut game = Game::new(&settings()).unwrap();
-    game.set_scene_root(&folder);
+    game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
     game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
         .unwrap();
@@ -590,7 +590,7 @@ return M
     physics.sync(&scene);
 
     let mut game = Game::new(&settings()).unwrap();
-    game.set_scene_root(&folder);
+    game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
     game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
         .unwrap();
@@ -656,7 +656,7 @@ fn sampled_input_reaches_a_script() {
     device.add_scroll(0.0, 1.0);
 
     let mut game = Game::new(&settings()).unwrap();
-    game.set_scene_root(&folder);
+    game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
     game.update(&mut scene, None, &device, Capture::default(), false, 1.0 / 64.0)
         .unwrap();
@@ -673,7 +673,7 @@ fn captured_keyboard_is_hidden_from_scripts() {
     device.set_key(input::Key::Space, true, false);
 
     let mut game = Game::new(&settings()).unwrap();
-    game.set_scene_root(&folder);
+    game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
     let capture = Capture {
         keyboard: true,
@@ -695,7 +695,7 @@ fn captured_pointer_is_hidden_from_scripts() {
     device.add_scroll(0.0, 1.0);
 
     let mut game = Game::new(&settings()).unwrap();
-    game.set_scene_root(&folder);
+    game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
     let capture = Capture {
         keyboard: false,
@@ -706,4 +706,23 @@ fn captured_pointer_is_hidden_from_scripts() {
 
     assert_eq!(reported_input(&scene, entity), "");
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn rust_log_and_lua_print_share_the_console() {
+    let (folder, mut scene, _) = temp_scene(
+        "log",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    print("from lua")
+end
+return M
+"#,
+    );
+    let mut game = play(&folder, &mut scene, 1);
+    game.log("from rust");
+    let mut lines = Vec::new();
+    game.take_console(&mut lines);
+    assert_eq!(lines, vec!["from lua".to_string(), "from rust".to_string()]);
 }

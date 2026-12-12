@@ -1,6 +1,10 @@
 # Scripting
 
-Gameplay is written in Luau. Scripts are files on disk next to the scene, not data inside it: the scene only stores a module path.## Where a script lives
+Gameplay is written in Luau. Scripts are files on disk next to the scene, not data inside it: the scene only stores a module path.
+
+The script folder is the project's `scripts` folder (`project.ron`), or `<scene folder>/scripts` when no project is open.
+
+## Where a script lives
 
 A scene node carries a `Script` component with a module path relative to the scene file, or relative to the script folder:
 
@@ -10,7 +14,7 @@ A scene node carries a `Script` component with a module path relative to the sce
 
 `door.luau` and `scripts/door.luau` name the same file when the script folder is `scripts/`.
 
-Modules are resolved only under `<scene folder>/scripts/`. An absolute path, `..`, or a file that is not `.luau` is rejected before anything runs.
+Modules are resolved only under the script folder. An absolute path, `..`, or a file that is not `.luau` is rejected before anything runs.
 
 ## Module shape
 

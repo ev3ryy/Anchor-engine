@@ -118,6 +118,8 @@ Read from `world:rigid_body`.
 
 ## CharacterDescriptor
 
+A character is simulated by the controller, not as a rigid body: its [collider](#colliderdescriptor) is ignored while the component is present, and its shape comes from `height` and `radius`. A scene may still carry `collider` on the entity for its mesh and editor gizmo. Removing `character` gives the collider back to rigid-body simulation.
+
 | Field | Type | Default |
 |---|---|---|
 | `height` | `number?` | `1.8` |

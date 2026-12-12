@@ -2,11 +2,11 @@
 
 ## Loading
 
-A module path comes from the `Script` component on a scene node. Resolution rules:
+A module path comes from the `Script` component on a scene node. The script folder is the project's `scripts` folder, or `<scene folder>/scripts` without a project. Resolution rules:
 
 | Input | Resolves to |
 |---|---|
-| `door.luau` | `<scene folder>/scripts/door.luau` |
+| `door.luau` | `<script folder>/door.luau` |
 | `scripts/door.luau` | the same file |
 | `../door.luau` | rejected |
 | `/abs/door.luau` | rejected |
@@ -43,7 +43,7 @@ local Util = require("util")
 local Part = require("parts/part")
 ```
 
-Paths resolve under `scripts/`, with the same validation as a module path. `require` cannot reach outside the script folder and cannot load anything that is not `.luau`.
+Paths resolve under the script folder, with the same validation as a module path. `require` cannot reach outside the script folder and cannot load anything that is not `.luau`.
 
 The module body runs on every `require` call; the engine keeps no require cache. Store the result where it is used, not inside a per-frame loop.
 
@@ -85,7 +85,7 @@ Budgets are set in the editor's Game settings: memory limit in MiB, step budget 
 
 ## Console
 
-`print` writes to the editor's Console tab, not stdout. Lines appear in the order they were printed, and the tab keeps the history until Clear is pressed or Play restarts.
+`print` writes to the editor's Console tab, not stdout, in the same history the project's Rust layer writes to through `Game::log`. Lines appear in the order they were printed, and the tab keeps the history until Clear is pressed or Play restarts.
 
 ```lua
 print("health", 100, vector.create(1, 2, 3))
@@ -95,7 +95,7 @@ Arguments are joined with a tab, each converted with `tostring`. A frame that pr
 
 ## Hot reload
 
-While Play is running, editing a `.luau` file under `scripts/` reloads every instance of the changed module. Each instance gets a fresh table and `start` runs again; the scene is not touched, so component changes made by the previous version stay. Hot reload is a debug-build feature.
+While Play is running, editing a `.luau` file under the script folder reloads every instance of the changed module. Each instance gets a fresh table and `start` runs again; the scene is not touched, so component changes made by the previous version stay. Hot reload is a debug-build feature.
 
 ## Strict typing
 

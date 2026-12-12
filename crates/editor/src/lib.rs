@@ -84,8 +84,9 @@ pub enum EditorAction {
     RestoreMaterials {
         entries: Vec<(std::path::PathBuf, asset::Material)>,
     },
-    NewWorkspace,
-    OpenWorkspace,
+    NewProject,
+    OpenProject,
+    ScaffoldProject,
     Status(String),
 }
 
@@ -268,6 +269,11 @@ impl Editor {
         &self.engine.game
     }
 
+    /// Replaces the gameplay settings the Game panel edits, for a project that owns them.
+    pub fn apply_game_settings(&mut self, settings: game::GameSettings) {
+        self.engine.game = settings;
+    }
+
     pub fn set_msaa_supported(&mut self, supported: vk::SampleCountFlags) {
         self.msaa_supported = supported;
     }
@@ -324,11 +330,14 @@ impl Editor {
                 }
                 ui.horizontal(|ui| {
                     ui.menu_button("File", |ui| {
-                        if ui.button("New Workspace...").clicked() {
-                            actions.push(EditorAction::NewWorkspace);
+                        if ui.button("New Project...").clicked() {
+                            actions.push(EditorAction::NewProject);
                         }
-                        if ui.button("Open Workspace...").clicked() {
-                            actions.push(EditorAction::OpenWorkspace);
+                        if ui.button("New Project from Template...").clicked() {
+                            actions.push(EditorAction::ScaffoldProject);
+                        }
+                        if ui.button("Open Project...").clicked() {
+                            actions.push(EditorAction::OpenProject);
                         }
                         ui.separator();
                         if ui.button("Open...").clicked() {

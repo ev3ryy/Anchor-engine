@@ -191,3 +191,12 @@ export type World = {
     mouse_delta: (self: World) -> (number, number),
     scroll: (self: World) -> (number, number),
 }
+
+-- Project bridge. Optional: an engine-only build has no `game` global, so a script that may run
+-- under both must check for nil before calling it.
+export type Game = {
+    call: (self: Game, name: string, ...any) -> (),
+    state: (self: Game, handle: Entity) -> { [string]: any },
+}
+
+declare game: Game?

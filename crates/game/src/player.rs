@@ -9,8 +9,6 @@ pub(crate) struct InputSampler {
     cmd: physics::UserCmd,
 }
 
-const PITCH_LIMIT: f32 = std::f32::consts::FRAC_PI_2 - 1.0e-3;
-
 impl InputSampler {
     pub(crate) fn new() -> Self {
         Self {
@@ -29,35 +27,36 @@ impl InputSampler {
     pub(crate) fn sample(
         &mut self,
         input: &input::Input,
+        bindings: &crate::Bindings,
         look: bool,
         keyboard_captured: bool,
-        sensitivity: f32,
     ) {
         if look {
             let delta = input.mouse_delta();
-            self.yaw += delta[0] * sensitivity;
-            self.pitch = (self.pitch - delta[1] * sensitivity).clamp(-PITCH_LIMIT, PITCH_LIMIT);
+            self.yaw += delta[0] * bindings.look_sensitivity;
+            self.pitch = (self.pitch - delta[1] * bindings.look_sensitivity)
+                .clamp(-physics::PITCH_LIMIT, physics::PITCH_LIMIT);
         }
 
         let mut axis = [0.0; 2];
         let mut buttons = physics::Buttons::NONE;
         if !keyboard_captured {
-            if input.key(input::Key::W) {
+            if input.key(bindings.forward) {
                 axis[1] += 1.0;
             }
-            if input.key(input::Key::S) {
+            if input.key(bindings.back) {
                 axis[1] -= 1.0;
             }
-            if input.key(input::Key::D) {
+            if input.key(bindings.right) {
                 axis[0] += 1.0;
             }
-            if input.key(input::Key::A) {
+            if input.key(bindings.left) {
                 axis[0] -= 1.0;
             }
-            if input.key(input::Key::Space) {
+            if input.key(bindings.jump) {
                 buttons = buttons.with(physics::Buttons::JUMP);
             }
-            if input.key(input::Key::ShiftLeft) || input.key(input::Key::ShiftRight) {
+            if input.key(bindings.sprint) || input.key(input::Key::ShiftRight) {
                 buttons = buttons.with(physics::Buttons::SPRINT);
             }
         }
@@ -73,5 +72,13 @@ impl InputSampler {
 
     pub(crate) fn view(&self) -> [f32; 2] {
         [self.yaw, self.pitch]
+    }
+
+    /// Overwrites the accumulated view, so a project that drives the camera itself keeps the
+    /// command and the camera on the same angles.
+    pub(crate) fn set_view(&mut self, view: [f32; 2]) {
+        self.yaw = view[0];
+        self.pitch = view[1].clamp(-physics::PITCH_LIMIT, physics::PITCH_LIMIT);
+        self.cmd.view = [self.yaw, self.pitch];
     }
 }

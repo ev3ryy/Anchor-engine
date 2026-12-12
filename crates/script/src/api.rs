@@ -31,6 +31,14 @@ impl EntityRef {
     fn push(&self, command: crate::Command) {
         self.queue.borrow_mut().push(command);
     }
+
+    /// The entity this handle names, or an error for a spawn token that has not been applied.
+    pub(crate) fn entity(&self) -> mlua::Result<Entity> {
+        match self.target {
+            Target::Entity(entity) => Ok(entity),
+            Target::Token(_) => Err(mlua::Error::runtime("world: entity not created yet")),
+        }
+    }
 }
 
 impl UserData for EntityRef {

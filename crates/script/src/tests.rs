@@ -541,12 +541,29 @@ return M
 fn defs_and_strict_fixtures_parse_with_the_vendored_compiler() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let lua = mlua::Lua::new();
-    for path in [
-        manifest.join("defs/engine.d.luau"),
-        manifest.join("tests/fixtures/door.luau"),
-        manifest.join("tests/fixtures/gun.luau"),
-    ] {
+    let fixtures: Vec<std::path::PathBuf> = std::fs::read_dir(manifest.join("tests/fixtures"))
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "luau"))
+                .collect()
+        })
+        .unwrap_or_default();
+    for path in std::iter::once(manifest.join("defs/engine.d.luau")).chain(fixtures) {
         let text = std::fs::read_to_string(&path).unwrap();
+        // `declare` is analyzer-only syntax: `luau-analyze --defs` reads it, the compiler does not.
+        let text: String = text
+            .lines()
+            .map(|line| {
+                if line.trim_start().starts_with("declare ") {
+                    "-- declare"
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         if let Err(err) = lua.load(&text).set_name(path.display().to_string()).into_function() {
             panic!("{} does not parse: {err}", path.display());
         }
@@ -1130,4 +1147,116 @@ return M
         .update_instance(&instance, &scene, &no_query(), frame(0.0))
         .is_err());
     assert!(drain(&host).is_empty());
+}
+
+struct BridgeStub {
+    entity: scene::Entity,
+}
+
+impl crate::GameApi for BridgeStub {
+    fn calls(&self) -> &'static [&'static str] {
+        &["damage", "heal"]
+    }
+
+    fn snapshot(&self, out: &mut Vec<(scene::Entity, &'static str, crate::BridgeValue)>) {
+        out.push((self.entity, "health", crate::BridgeValue::Number(42.0)));
+    }
+}
+
+#[test]
+fn game_call_reaches_the_project_and_state_reads_the_snapshot() {
+    let root = temp_root("bridge");
+    let (mut scene, entity) = named_scene("Player");
+    let api = BridgeStub { entity };
+    let mut host = ScriptHost::with_bridge(&root, &SandboxConfig::default(), Some(&api)).unwrap();
+    write(
+        &root,
+        "m.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    local me = world:find("Player")
+    game:call("damage", 5, true)
+    game:call("heal", 2.0)
+    local state = game:state(me)
+    if state.health ~= 42 then error("health " .. tostring(state.health)) end
+end
+return M
+"#,
+    );
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "m.luau", frame(0.0))
+        .unwrap();
+    host.refresh_bridge(&api);
+    host.update_instance(&instance, &scene, &no_query(), frame(0.1))
+        .unwrap();
+    let mut calls = Vec::new();
+    host.drain_calls(&mut calls);
+    assert_eq!(
+        calls,
+        vec![
+            crate::BridgeCall {
+                call: 0,
+                args: vec![crate::BridgeValue::Number(5.0), crate::BridgeValue::Bool(true)],
+            },
+            crate::BridgeCall {
+                call: 1,
+                args: vec![crate::BridgeValue::Number(2.0)],
+            },
+        ]
+    );
+    let _ = &mut scene;
+}
+
+#[test]
+fn an_unknown_game_call_is_a_lua_error() {
+    let root = temp_root("bridge-unknown");
+    let (mut scene, entity) = named_scene("Player");
+    let api = BridgeStub { entity };
+    let mut host = ScriptHost::with_bridge(&root, &SandboxConfig::default(), Some(&api)).unwrap();
+    write(
+        &root,
+        "m.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    game:call("explode")
+end
+return M
+"#,
+    );
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "m.luau", frame(0.0))
+        .unwrap();
+    host.refresh_bridge(&api);
+    let err = host
+        .update_instance(&instance, &scene, &no_query(), frame(0.1))
+        .unwrap_err();
+    assert!(err.to_string().contains("unknown call"), "{err}");
+    let _ = &mut scene;
+}
+
+#[test]
+fn without_a_bridge_there_is_no_game_table() {
+    let root = temp_root("bridge-absent");
+    let (scene, entity) = named_scene("Player");
+    write(
+        &root,
+        "m.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    game:call("damage", 1)
+end
+return M
+"#,
+    );
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "m.luau", frame(0.0))
+        .unwrap();
+    let err = host
+        .update_instance(&instance, &scene, &no_query(), frame(0.1))
+        .unwrap_err();
+    assert!(err.to_string().contains("nil"), "{err}");
 }

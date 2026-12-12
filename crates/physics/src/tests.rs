@@ -451,6 +451,76 @@ fn character_jumps_and_lands() {
     assert!(landed, "character never landed");
 }
 
+/// A scene authors a character as `collider` + `character`. The collider describes the controller's
+/// shape and must not also become a dynamic body: two capsules at the same spot push each other
+/// apart, which reads as the character being thrown around and falling through the floor.
+#[test]
+fn a_character_entity_with_a_collider_does_not_become_a_body() {
+    let (mut scene, entity) = character_scene();
+    scene
+        .insert(
+            entity,
+            Collider {
+                shape: ColliderShape::Capsule {
+                    half_height: 0.51,
+                    radius: 0.5,
+                },
+                layer: scene::CollisionLayer::Character,
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+    scene.update();
+
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    assert_eq!(physics.body_count(), 1, "only the floor is a body");
+    assert_eq!(physics.character_count(), 1);
+
+    let start = physics.character_pose(entity).unwrap().eye;
+    for tick in 0..u64::from(TICKS) {
+        physics.step(&[walk_cmd(crate::Tick(tick), 0.0)]).unwrap();
+        physics.write_back(&mut scene);
+        scene.update();
+        physics.sync(&scene);
+    }
+    let resting = physics.character_pose(entity).unwrap().eye;
+    assert!(
+        (resting - start).length() < 0.2,
+        "character drifted while idle: {start} -> {resting}"
+    );
+    assert!(resting.y > 0.0, "character fell through the floor: {resting}");
+}
+
+#[test]
+fn removing_the_character_component_hands_the_entity_back_to_rigid_body_simulation() {
+    let (mut scene, entity) = character_scene();
+    scene
+        .insert(
+            entity,
+            Collider {
+                shape: ColliderShape::Capsule {
+                    half_height: 0.51,
+                    radius: 0.5,
+                },
+                layer: scene::CollisionLayer::Character,
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+    scene.update();
+
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    assert_eq!(physics.body_count(), 1);
+
+    scene.remove::<scene::Character>(entity).unwrap();
+    scene.update();
+    physics.sync(&scene);
+    assert_eq!(physics.character_count(), 0);
+    assert_eq!(physics.body_count(), 2, "the collider becomes a body again");
+}
+
 #[test]
 fn step_advances_the_tick_and_advance_counts_ticks() {
     let (scene, _) = character_scene();
@@ -1180,4 +1250,67 @@ fn an_impulse_applies_in_the_first_tick_of_a_multi_tick_frame() {
     assert_eq!(steps, 2);
     let velocity = physics.linear_velocity(entity).unwrap();
     assert!(velocity.z > 9.9 && velocity.z < 10.0, "{velocity:?}");
+}
+
+/// Applies one impulse on its first tick and nothing afterwards.
+struct Kick {
+    entity: scene::Entity,
+    impulse: Vec3,
+    fired: bool,
+    seen_ticks: u32,
+}
+
+impl crate::TickHook for Kick {
+    fn tick(&mut self, sim: &crate::SimView<'_>, out: &mut Vec<crate::BodyCommand>) {
+        self.seen_ticks += 1;
+        assert_eq!(sim.tick, sim.physics.tick());
+        if self.fired {
+            return;
+        }
+        self.fired = true;
+        out.push(crate::BodyCommand::Impulse {
+            entity: self.entity,
+            impulse: self.impulse,
+        });
+    }
+}
+
+#[test]
+fn a_tick_hook_runs_once_per_tick_and_its_writes_land_in_that_tick() {
+    let (mut scene, mut physics, entity) = free_body();
+    let mut hook = Kick {
+        entity,
+        impulse: Vec3::new(4.0, 0.0, 0.0),
+        fired: false,
+        seen_ticks: 0,
+    };
+    let steps = physics
+        .advance_with(3.0 * crate::TICK_INTERVAL, &[], Some(&scene), Some(&mut hook))
+        .unwrap();
+    assert_eq!(steps, 3);
+    assert_eq!(hook.seen_ticks, 3);
+    // 4 m/s, not 12: the impulse was applied in the first tick only.
+    let velocity = physics.linear_velocity(entity).unwrap();
+    assert!(velocity.x > 3.5 && velocity.x < 4.0, "{velocity:?}");
+}
+
+#[test]
+fn a_tick_hook_does_not_change_the_state_hash_of_an_empty_replay() {
+    let (scene, _physics, _entity) = free_body();
+    let mut first = Physics::new(&settings()).unwrap();
+    first.sync(&scene);
+    let mut second = Physics::new(&settings()).unwrap();
+    second.sync(&scene);
+    for _ in 0..30 {
+        first.step(&[]).unwrap();
+    }
+    for _ in 0..30 {
+        second.step_with(&[], &scene, &mut Kick {
+            entity: scene.live_entities().next().unwrap(),
+            impulse: Vec3::ZERO,
+            fired: true,
+            seen_ticks: 0,
+        }).unwrap();
+    }
+    assert_eq!(state_hash(&first, &scene), state_hash(&second, &scene));
 }

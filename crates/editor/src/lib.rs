@@ -45,6 +45,8 @@ pub struct FrameView<'a> {
     pub debug_lines: &'a [(glam::Vec3, glam::Vec3, [f32; 4])],
     /// Scripts skipped for the rest of the session, as `(entity name, error)`.
     pub failed_scripts: &'a [(String, String)],
+    /// Console history, oldest first; `app` appends and the Console tab shows it.
+    pub console: &'a mut Vec<String>,
 }
 
 /// Whether the simulation is running. `Paused` keeps the scene as it is and stops stepping.
@@ -234,7 +236,9 @@ impl Editor {
     }
 
     pub fn apply_settings(&mut self, settings: EditorSettings) {
-        self.dock = Some(settings.layout());
+        let mut layout = settings.layout();
+        panels::ensure_console(&mut layout);
+        self.dock = Some(layout);
     }
 
     pub fn export_settings(&self) -> EditorSettings {
@@ -437,6 +441,7 @@ impl Editor {
                 playback: view.playback,
                 game_camera: view.game_camera,
                 failed_scripts: view.failed_scripts,
+                console: view.console,
             };
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)

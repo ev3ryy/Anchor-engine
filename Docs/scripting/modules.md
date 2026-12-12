@@ -79,9 +79,19 @@ Entities and components created by scripts during Play disappear on Stop, becaus
 - A runtime error disables that instance for the rest of the session. Other instances continue.
 - A script that exceeds the per-frame step budget or the memory limit is disabled the same way.
 - Every failed script stays listed, with its entity name and error, in the Stats panel until Play stops.
-- `print` shows one line per frame in the status bar; further lines in that frame are dropped, and the line clears after 5 seconds.
+- `print` appends a line to the Console tab; the history stays readable and up to 256 lines per frame are kept.
 
 Budgets are set in the editor's Game settings: memory limit in MiB, step budget in milliseconds.
+
+## Console
+
+`print` writes to the editor's Console tab, not stdout. Lines appear in the order they were printed, and the tab keeps the history until Clear is pressed or Play restarts.
+
+```lua
+print("health", 100, vector.create(1, 2, 3))
+```
+
+Arguments are joined with a tab, each converted with `tostring`. A frame that prints more than 256 lines has the rest dropped; the step budget normally stops a runaway loop first.
 
 ## Hot reload
 

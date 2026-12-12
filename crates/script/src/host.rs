@@ -91,7 +91,7 @@ pub struct ScriptHost {
     budget: Rc<Cell<u64>>,
     queue: Rc<RefCell<Vec<Command>>>,
     tokens: Rc<Cell<u64>>,
-    printed: Rc<RefCell<Option<String>>>,
+    printed: Rc<RefCell<Vec<String>>>,
     status: Option<String>,
 }
 
@@ -130,7 +130,7 @@ impl ScriptHost {
         ))
         .exec()
         .map_err(Error::from)?;
-        let printed = Rc::new(RefCell::new(None));
+        let printed = Rc::new(RefCell::new(Vec::new()));
         install_print(&lua, &printed)?;
         lua.sandbox(true).map_err(Error::from)?;
         // `sandbox` removes `require`; scripts still need sibling modules, so it is reinstalled
@@ -350,13 +350,14 @@ impl ScriptHost {
         out.append(&mut self.queue.borrow_mut());
     }
 
-    /// One line describing the most recent failure, for the status bar. A `print` from this frame
-    /// takes precedence: it is the script author talking, not the host.
+    /// One line describing the most recent failure, for the status bar.
     pub fn take_status(&mut self) -> Option<String> {
-        if let Some(line) = self.printed.borrow_mut().take() {
-            return Some(format!("script print: {line}"));
-        }
         self.status.take()
+    }
+
+    /// Moves every `print` line queued since the last call into `out`.
+    pub fn take_prints(&self, out: &mut Vec<String>) {
+        out.append(&mut self.printed.borrow_mut());
     }
 
     pub fn note_failure(&mut self, err: &Error) {
@@ -402,9 +403,9 @@ impl ScriptHost {
 
 /// Replaces the base library's `print`, which writes to stdout where the editor never shows it.
 ///
-/// Only the first line of a frame is kept: the status bar has room for one line, and the step
-/// budget already limits how much a script can produce.
-fn install_print(lua: &Lua, printed: &Rc<RefCell<Option<String>>>) -> Result<(), Error> {
+/// Lines accumulate until the console drains them; past [`MAX_PRINT_LINES`] per frame the rest are
+/// dropped, so a print loop cannot grow the queue faster than the console can show it.
+fn install_print(lua: &Lua, printed: &Rc<RefCell<Vec<String>>>) -> Result<(), Error> {
     let tostring: mlua::Function = lua
         .globals()
         .get("tostring")
@@ -430,9 +431,9 @@ fn install_print(lua: &Lua, printed: &Rc<RefCell<Option<String>>>) -> Result<(),
                         Err(_) => line.push_str("<value>"),
                     }
                 }
-                let mut slot = printed.borrow_mut();
-                if slot.is_none() {
-                    *slot = Some(line);
+                let mut lines = printed.borrow_mut();
+                if lines.len() < MAX_PRINT_LINES {
+                    lines.push(line);
                 }
                 Ok(())
             })?,

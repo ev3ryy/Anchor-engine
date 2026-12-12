@@ -652,7 +652,7 @@ return M
 }
 
 #[test]
-fn print_lands_in_the_status_once_per_frame() {
+fn print_lines_reach_the_console_in_call_order() {
     let root = temp_root("print");
     write(
         &root,
@@ -661,7 +661,7 @@ fn print_lands_in_the_status_once_per_frame() {
 local M = {}
 function M.update(world, self, dt)
     print(1, "a", vector.create(1, 2, 3))
-    print("second line is dropped")
+    print("second line")
 end
 return M
 "#,
@@ -672,10 +672,45 @@ return M
         .start_instance(&scene, &no_query(), entity, "p.luau", frame(0.0))
         .unwrap();
     host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
-    let status = host.take_status().expect("print must reach the status");
-    assert!(status.contains("1\ta"), "{status}");
-    assert!(status.contains("1, 2, 3"), "{status}");
-    assert!(!status.contains("second"), "{status}");
+    let mut lines = Vec::new();
+    host.take_prints(&mut lines);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].contains("1\ta"), "{lines:?}");
+    assert!(lines[0].contains("1, 2, 3"), "{lines:?}");
+    assert_eq!(lines[1], "second line");
+    assert!(host.take_status().is_none(), "prints are not host failures");
+    let mut empty = Vec::new();
+    host.take_prints(&mut empty);
+    assert!(empty.is_empty(), "a drained host repeats nothing");
+}
+
+#[test]
+fn a_print_loop_is_capped_per_drain() {
+    let root = temp_root("print-cap");
+    write(
+        &root,
+        "p.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    for i = 1, 1000 do
+        print(i)
+    end
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "p.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
+    let mut lines = Vec::new();
+    host.take_prints(&mut lines);
+    assert_eq!(lines.len(), 256);
+    assert_eq!(lines[0], "1");
+    assert_eq!(lines[255], "256");
 }
 
 #[test]

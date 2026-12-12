@@ -259,6 +259,33 @@ return M
 }
 
 #[test]
+fn print_lines_reach_the_console_once_per_frame() {
+    let (folder, mut scene, _) = temp_scene(
+        "console",
+        r#"
+local M = { frame = 0 }
+function M.update(world, self, dt)
+    self.frame += 1
+    print("frame", self.frame)
+end
+return M
+"#,
+    );
+    let mut game = Game::new(&settings()).unwrap();
+    game.set_scene_root(&folder);
+    game.set_playing(true);
+    let mut lines = Vec::new();
+    for _ in 0..2 {
+        game.update(&mut scene, None, &input::Input::default(), false, false, 1.0 / 64.0)
+            .unwrap();
+        game.take_console(&mut lines);
+    }
+    assert_eq!(lines, ["frame\t1", "frame\t2"]);
+    assert!(game.take_status().is_none(), "prints are not failures");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
 fn failing_script_is_quarantined_and_reported_once() {
     let (folder, mut scene, _) = temp_scene("fail", "error('boom')");
     let mut game = Game::new(&settings()).unwrap();

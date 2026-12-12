@@ -97,7 +97,7 @@ Scripts never hold `&mut Scene`; they queue commands. A command that targets an 
 - `require` resolves only under `scripts/`.
 - `math.random` is seeded from the engine settings. `math.randomseed` is removed.
 - Memory and per-frame step budgets come from the editor's Game settings; a script that exceeds them is disabled.
-- `print` writes to the editor status bar, not stdout; the line clears after 5 seconds.
+- `print` writes to the editor's Console tab, not stdout; the history stays until Clear is pressed.
 
 ## Where the API docs are
 

@@ -493,6 +493,14 @@ impl Game {
         self.playing && (self.local_player.is_some() || self.host.is_some())
     }
 
+    /// Moves `print` lines queued since the last call into `out`, in call order. The editor owns
+    /// the history; the host only holds the lines nobody has read yet.
+    pub fn take_console(&self, out: &mut Vec<String>) {
+        if let Some(host) = self.host.as_ref() {
+            host.take_prints(out);
+        }
+    }
+
     /// One line describing the most recent script failure, for the status bar.
     pub fn take_status(&mut self) -> Option<String> {
         let host_status = self.host.as_mut().and_then(ScriptHost::take_status);

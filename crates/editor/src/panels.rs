@@ -19,6 +19,7 @@ pub(crate) enum Tab {
     Viewport,
     Inspector,
     Stats,
+    Console,
 }
 
 pub(crate) struct Panels<'a> {
@@ -41,6 +42,8 @@ pub(crate) struct Panels<'a> {
     pub playback: crate::PlaybackState,
     pub game_camera: Option<scene::Entity>,
     pub failed_scripts: &'a [(String, String)],
+    /// Console history, oldest first; the app appends `print` lines.
+    pub console: &'a mut Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -56,9 +59,56 @@ pub(crate) fn dock_state() -> DockState<Tab> {
     let surface = dock.main_surface_mut();
     surface.split_left(NodeIndex::root(), 0.21796943, vec![Tab::Hierarchy]);
     surface.split_right(NodeIndex::root(), 0.8270833, vec![Tab::Inspector]);
-    surface.split_below(NodeIndex::root(), 0.7944734, vec![Tab::Stats]);
+    surface.split_below(NodeIndex::root(), 0.7944734, vec![Tab::Stats, Tab::Console]);
     surface.set_focused_node(NodeIndex(8));
     dock
+}
+
+/// Adds the Console tab to a saved layout that predates it, after Stats and without stealing the
+/// active tab.
+pub(crate) fn ensure_console(dock: &mut DockState<Tab>) {
+    if dock.find_tab(&Tab::Console).is_some() {
+        return;
+    }
+    let surface = dock.main_surface_mut();
+    match surface.find_tab(&Tab::Stats) {
+        Some((node, tab)) => {
+            let Ok(leaf) = surface.leaf_mut(node) else {
+                return;
+            };
+            let active = leaf.active;
+            let insert = tab.0 + 1;
+            leaf.insert_tab(insert, Tab::Console);
+            let restored = if active.0 >= insert {
+                egui_dock::TabIndex(active.0 + 1)
+            } else {
+                active
+            };
+            let _ = leaf.set_active_tab(restored);
+        }
+        None => surface.push_to_first_leaf(Tab::Console),
+    }
+}
+
+/// Scrolling history of `print` lines. Rows are laid out by index so a long session costs the
+/// visible lines only.
+fn console_panel(ui: &mut egui::Ui, lines: &mut Vec<String>) {
+    ui.horizontal(|ui| {
+        if ui.button("Clear").clicked() {
+            lines.clear();
+        }
+        ui.label(format!("{} lines", lines.len()));
+    });
+    ui.separator();
+    let row = ui.text_style_height(&egui::TextStyle::Monospace);
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .stick_to_bottom(true)
+        .show_rows(ui, row, lines.len(), |ui, range| {
+            for line in &lines[range] {
+                ui.add(egui::Label::new(egui::RichText::new(line).monospace()).selectable(true));
+            }
+        });
 }
 
 impl TabViewer for Panels<'_> {
@@ -74,6 +124,7 @@ impl TabViewer for Panels<'_> {
             Tab::Viewport => "Viewport",
             Tab::Inspector => "Inspector",
             Tab::Stats => "Stats",
+            Tab::Console => "Console",
         }
         .into()
     }
@@ -198,6 +249,9 @@ impl TabViewer for Panels<'_> {
                         ui.colored_label(egui::Color32::RED, format!("{name}: {error}"));
                     }
                 }
+            }
+            Tab::Console => {
+                console_panel(ui, self.console);
             }
         }
     }
@@ -2080,5 +2134,45 @@ fn settle_drags(history: &mut History, responses: &[egui::Response]) {
         } else if response.dragged() {
             history.keep(response.id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn studio_layout_without_console() -> DockState<Tab> {
+        let mut dock = DockState::new(vec![Tab::Viewport]);
+        let surface = dock.main_surface_mut();
+        surface.split_left(NodeIndex::root(), 0.2, vec![Tab::Hierarchy]);
+        surface.split_right(NodeIndex::root(), 0.8, vec![Tab::Inspector]);
+        surface.split_below(NodeIndex::root(), 0.8, vec![Tab::Stats]);
+        dock
+    }
+
+    #[test]
+    fn ensure_console_adds_the_tab_once_next_to_stats() {
+        let mut dock = studio_layout_without_console();
+        ensure_console(&mut dock);
+        ensure_console(&mut dock);
+
+        let surface = dock.main_surface();
+        let (stats, _) = surface.find_tab(&Tab::Stats).expect("stats survives");
+        let (console, _) = surface.find_tab(&Tab::Console).expect("console is added");
+        assert_eq!(stats, console);
+        let leaf = surface.leaf(stats).unwrap();
+        assert_eq!(leaf.tabs(), [Tab::Stats, Tab::Console]);
+        assert_eq!(
+            leaf.active,
+            egui_dock::TabIndex(0),
+            "Stats stays the visible tab"
+        );
+    }
+
+    #[test]
+    fn console_panel_renders_the_history() {
+        let mut lines: Vec<String> = vec!["first".to_string(), "second".to_string()];
+        egui::__run_test_ui(|ui| console_panel(ui, &mut lines));
+        assert_eq!(lines.len(), 2, "rendering does not drain the history");
     }
 }

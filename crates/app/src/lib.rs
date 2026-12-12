@@ -23,8 +23,8 @@ const NOTICE_SECONDS: f32 = 5.0;
 
 /// One status-bar line with a deadline.
 ///
-/// Each source owns a line so a long-lived notice cannot swallow a script print; lines expire
-/// instead of blocking the others.
+/// Each source owns a line so a long-lived notice cannot swallow another source's message; lines
+/// expire instead of blocking the others.
 #[derive(Default)]
 struct Notice {
     text: String,
@@ -82,6 +82,8 @@ pub struct App {
     status_line: String,
     /// Failed scripts as `(name, error)`, sorted; reused every frame.
     script_failures: Vec<(String, String)>,
+    /// Script console history, oldest first; the Console tab shows it.
+    console: Vec<String>,
     workspace: Option<workspace::Session>,
     pending_workspace: Option<PathBuf>,
 }
@@ -251,6 +253,9 @@ impl App {
             && let Some(editor) = self.editor.as_mut()
         {
             editor.clear_history();
+        }
+        if entering {
+            self.console.clear();
         }
         if next == editor::PlaybackState::Stopped && self.playback.state != next {
             self.game.stop(&mut self.scene);
@@ -480,6 +485,7 @@ impl ApplicationHandler for App {
                     .as_ref()
                     .map(|window| window.inner_size())
                     .unwrap_or_default();
+                self.game.take_console(&mut self.console);
                 self.refresh_status_line();
                 let views = material_bindings(&self.materials);
                 let actions = {
@@ -491,6 +497,7 @@ impl ApplicationHandler for App {
                         window,
                         status_line,
                         script_failures,
+                        console,
                         meshes,
                         playback,
                         game,
@@ -512,6 +519,7 @@ impl ApplicationHandler for App {
                                 game_camera: view.game,
                                 debug_lines: game.debug_lines(),
                                 failed_scripts: &script_failures,
+                                console,
                             },
                         )
                     } else {
@@ -891,6 +899,7 @@ pub fn run() -> Result<(), window::winit::error::EventLoopError> {
         game_status: Notice::default(),
         status_line: String::new(),
         script_failures: Vec::new(),
+        console: Vec::new(),
         workspace: None,
         pending_workspace,
     })

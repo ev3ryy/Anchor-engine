@@ -7,7 +7,7 @@ use mlua::chunk::Compiler;
 use mlua::{Lua, LuaOptions, RegistryKey, StdLib, Table, VmState};
 use scene::{Entity, Scene};
 
-use crate::{Command, api};
+use crate::{Command, InputState, api};
 
 /// Folder under the scene (or workspace) that `Script.module` is resolved against.
 pub const DEFAULT_ROOT: &str = "scripts";
@@ -42,6 +42,8 @@ pub struct Frame {
     pub dt: f32,
     pub tick: u64,
     pub time: f32,
+    /// Local input sampled for this frame; empty before the first update or while scripts start.
+    pub input: InputState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

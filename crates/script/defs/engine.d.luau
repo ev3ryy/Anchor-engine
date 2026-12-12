@@ -144,6 +144,17 @@ export type Contact = {
     sensor: boolean,
 }
 
+export type Key =
+    "a" | "b" | "c" | "d" | "e" | "f" | "g" | "h" | "i" | "j" | "k" | "l" | "m"
+    | "n" | "o" | "p" | "q" | "r" | "s" | "t" | "u" | "v" | "w" | "x" | "y" | "z"
+    | "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+    | "arrow_left" | "arrow_right" | "arrow_up" | "arrow_down"
+    | "shift_left" | "shift_right" | "control_left" | "control_right"
+    | "alt_left" | "alt_right" | "super_left" | "super_right"
+    | "escape" | "space"
+
+export type MouseButton = "left" | "right" | "middle" | "back" | "forward"
+
 export type World = {
     time: number,
     tick: number,
@@ -171,4 +182,12 @@ export type World = {
     contacts: (self: World) -> { Contact },
     spawn: (self: World, descriptor: SpawnDescriptor?) -> Entity,
     debug_line: (self: World, a: vector, b: vector, color: vector?) -> (),
+    key_down: (self: World, name: Key) -> boolean,
+    key_pressed: (self: World, name: Key) -> boolean,
+    key_released: (self: World, name: Key) -> boolean,
+    mouse_down: (self: World, button: MouseButton) -> boolean,
+    mouse_pressed: (self: World, button: MouseButton) -> boolean,
+    mouse_released: (self: World, button: MouseButton) -> boolean,
+    mouse_delta: (self: World) -> (number, number),
+    scroll: (self: World) -> (number, number),
 }

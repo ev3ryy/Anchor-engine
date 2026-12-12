@@ -73,6 +73,16 @@ fn frame(dt: f32) -> crate::Frame {
         dt,
         tick: 0,
         time: 0.0,
+        input: crate::InputState::default(),
+    }
+}
+
+fn frame_with_input(dt: f32, input: crate::InputState) -> crate::Frame {
+    crate::Frame {
+        dt,
+        tick: 0,
+        time: 0.0,
+        input,
     }
 }
 
@@ -447,6 +457,103 @@ return M
 }
 
 #[test]
+fn world_reads_one_frames_input_sample() {
+    let root = temp_root("input");
+    write(
+        &root,
+        "listener.luau",
+        r#"
+--!strict
+local M = {}
+function M.update(world, self, dt, me)
+    assert(world:key_down("w"), "w must be held")
+    assert(world:key_pressed("shift_left"), "left shift must be fresh")
+    assert(world:key_released("s"), "s must have been released")
+    assert(not world:key_down("q"), "q must be up")
+    assert(world:mouse_pressed("left"), "left must be fresh")
+    assert(not world:mouse_down("right"), "right must be up")
+    assert(world:mouse_released("middle"), "middle must have been released")
+    local dx, dy = world:mouse_delta()
+    local wheel_x, wheel_y = world:scroll()
+    assert(dx == 3.0 and dy == -1.5, "mouse delta must round-trip")
+    assert(wheel_x == 0.0 and wheel_y == 2.0, "scroll must round-trip")
+    me:set_position(vector.create(dx, wheel_y, dy))
+end
+return M
+"#,
+    );
+    let input = crate::InputState {
+        down: 1 << crate::key_index("w").unwrap(),
+        pressed: 1 << crate::key_index("shift_left").unwrap(),
+        released: 1 << crate::key_index("s").unwrap(),
+        mouse_pressed: 1 << crate::mouse_index("left").unwrap(),
+        mouse_released: 1 << crate::mouse_index("middle").unwrap(),
+        mouse_delta: [3.0, -1.5],
+        scroll: [0.0, 2.0],
+        ..crate::InputState::default()
+    };
+    let (scene, entity) = named_scene("Listener");
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "listener.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame_with_input(1.0 / 64.0, input))
+        .unwrap();
+    let out = drain(&host);
+    assert!(
+        matches!(
+            &out[0],
+            Command::SetPosition { value, .. } if *value == Vec3::new(3.0, 2.0, -1.5)
+        ),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn an_unknown_key_name_is_a_lua_error() {
+    let root = temp_root("unknown-key");
+    write(
+        &root,
+        "typo.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    world:key_down("shift")
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Typo");
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "typo.luau", frame(0.0))
+        .unwrap();
+    let err = host
+        .update_instance(&instance, &scene, &no_query(), frame(1.0 / 64.0))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("world: unknown key: shift"),
+        "{err}"
+    );
+}
+
+#[test]
+fn defs_and_strict_fixtures_parse_with_the_vendored_compiler() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let lua = mlua::Lua::new();
+    for path in [
+        manifest.join("defs/engine.d.luau"),
+        manifest.join("tests/fixtures/door.luau"),
+        manifest.join("tests/fixtures/gun.luau"),
+    ] {
+        let text = std::fs::read_to_string(&path).unwrap();
+        if let Err(err) = lua.load(&text).set_name(path.display().to_string()).into_function() {
+            panic!("{} does not parse: {err}", path.display());
+        }
+    }
+}
+
+#[test]
 fn a_prefixed_module_path_is_not_resolved_twice() {
     let root = temp_root("prefixed").join("scripts");
     std::fs::create_dir_all(&root).unwrap();
@@ -520,6 +627,7 @@ return M
         dt: 0.25,
         tick: 7,
         time: 1.5,
+        input: crate::InputState::default(),
     };
     host.update_instance(&instance, &scene, &no_query(), frame).unwrap();
 }

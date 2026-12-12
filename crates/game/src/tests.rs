@@ -1,6 +1,6 @@
 use scene::{Collider, ColliderShape, MotionType, RigidBody, Scene, Vec3};
 
-use crate::{Game, GameSettings};
+use crate::{Capture, Game, GameSettings};
 
 fn settings() -> GameSettings {
     GameSettings::default()
@@ -44,7 +44,7 @@ fn idle_input_is_an_empty_command() {
     physics.sync(&scene);
 
     game.set_playing(true);
-    game.update(&mut scene, None, &input, false, false, 1.0 / 64.0)
+    game.update(&mut scene, None, &input, Capture::default(), false, 1.0 / 64.0)
         .unwrap();
     game.write_commands(Some(&physics));
 
@@ -66,7 +66,7 @@ fn moving_the_mouse_and_pressing_w_samples_a_forward_command() {
     let mut physics = physics::Physics::new(&physics::PhysicsSettings::default()).unwrap();
     physics.sync(&scene);
     game.set_playing(true);
-    game.update(&mut scene, Some(&physics), &input, true, false, 1.0 / 64.0).unwrap();
+    game.update(&mut scene, Some(&physics), &input, Capture::default(), true, 1.0 / 64.0).unwrap();
     game.write_commands(Some(&physics));
 
     let cmd = *game.commands().first().expect("one character slot");
@@ -82,7 +82,7 @@ fn pausing_clears_the_sampled_command() {
     let mut input = input::Input::default();
     input.set_key(input::Key::W, true, false);
     game.set_playing(true);
-    game.update(&mut scene, None, &input, false, false, 1.0 / 64.0).unwrap();
+    game.update(&mut scene, None, &input, Capture::default(), false, 1.0 / 64.0).unwrap();
     game.set_playing(false);
     assert!(game.commands().is_empty());
 }
@@ -93,11 +93,11 @@ fn stale_local_player_is_re_resolved_after_despawn() {
     let mut game = Game::new(&settings()).unwrap();
     let input = input::Input::default();
     game.set_playing(true);
-    game.update(&mut scene, None, &input, false, false, 1.0 / 64.0).unwrap();
+    game.update(&mut scene, None, &input, Capture::default(), false, 1.0 / 64.0).unwrap();
     assert_eq!(game.local_player(), Some(entity));
 
     scene.despawn(entity).unwrap();
-    game.update(&mut scene, None, &input, false, false, 1.0 / 64.0).unwrap();
+    game.update(&mut scene, None, &input, Capture::default(), false, 1.0 / 64.0).unwrap();
     assert_eq!(game.local_player(), None);
 }
 
@@ -114,7 +114,7 @@ fn commands_are_laid_out_per_character_slot() {
 
     let mut game = Game::new(&settings()).unwrap();
     game.set_playing(true);
-    game.update(&mut scene, None, &input::Input::default(), false, false, 1.0 / 64.0)
+    game.update(&mut scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
         .unwrap();
     game.write_commands(Some(&physics));
 
@@ -151,7 +151,7 @@ fn play(folder: &std::path::Path, scene: &mut Scene, frames: usize) -> Game {
     game.set_scene_root(folder);
     game.set_playing(true);
     for _ in 0..frames {
-        game.update(scene, None, &input::Input::default(), false, false, 1.0 / 64.0)
+        game.update(scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
             .unwrap();
     }
     game
@@ -198,7 +198,7 @@ return M
     let mut game = Game::new(&settings()).unwrap();
     game.set_scene_root(&folder);
     game.set_playing(true);
-    game.update(&mut scene, None, &input::Input::default(), false, false, 1.0 / 64.0)
+    game.update(&mut scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
         .unwrap();
     assert!(scene.local(entity).unwrap().translation.y > 0.0);
 
@@ -223,7 +223,7 @@ return M
         game.set_scene_root(&folder);
         game.set_playing(true);
         for _ in 0..120 {
-            game.update(&mut scene, None, &input::Input::default(), false, false, 1.0 / 64.0)
+            game.update(&mut scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
                 .unwrap();
         }
         let hash = state_hash(&scene);
@@ -252,7 +252,7 @@ return M
     let mut game = Game::new(&settings()).unwrap();
     game.set_scene_root(&folder);
     game.set_playing(true);
-    game.update(&mut scene, None, &input::Input::default(), false, false, 1.0 / 64.0)
+    game.update(&mut scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
         .unwrap();
     assert_eq!(scene.len(), before + 1);
     let _ = std::fs::remove_dir_all(&folder);
@@ -276,7 +276,7 @@ return M
     game.set_playing(true);
     let mut lines = Vec::new();
     for _ in 0..2 {
-        game.update(&mut scene, None, &input::Input::default(), false, false, 1.0 / 64.0)
+        game.update(&mut scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
             .unwrap();
         game.take_console(&mut lines);
     }
@@ -291,7 +291,7 @@ fn failing_script_is_quarantined_and_reported_once() {
     let mut game = Game::new(&settings()).unwrap();
     game.set_scene_root(&folder);
     game.set_playing(true);
-    game.update(&mut scene, None, &input::Input::default(), false, false, 1.0 / 64.0)
+    game.update(&mut scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
         .unwrap();
     assert_eq!(game.failed_scripts().len(), 1);
     assert!(game.take_status().is_none(), "start failures are per-entity");
@@ -306,7 +306,7 @@ fn disabled_scripts_never_start() {
     let mut game = Game::new(&settings).unwrap();
     game.set_scene_root(&folder);
     game.set_playing(true);
-    game.update(&mut scene, None, &input::Input::default(), false, false, 1.0 / 64.0)
+    game.update(&mut scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
         .unwrap();
     assert!(game.failed_scripts().is_empty());
     let _ = std::fs::remove_dir_all(&folder);
@@ -328,7 +328,7 @@ return M
     let mut game = Game::new(&settings()).unwrap();
     game.set_scene_root(&folder);
     game.set_playing(true);
-    game.update(&mut scene, None, &input::Input::default(), false, false, 1.0 / 64.0)
+    game.update(&mut scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
         .unwrap();
 
     std::fs::write(
@@ -343,7 +343,7 @@ return M
     )
     .unwrap();
     game.reload_scripts(&scene);
-    game.update(&mut scene, None, &input::Input::default(), false, false, 1.0 / 64.0)
+    game.update(&mut scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
         .unwrap();
 
     let name = scene
@@ -545,7 +545,7 @@ return M
     let mut game = Game::new(&settings()).unwrap();
     game.set_scene_root(&folder);
     game.set_playing(true);
-    game.update(&mut scene, Some(&physics), &input::Input::default(), false, false, 1.0 / 64.0)
+    game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
         .unwrap();
     assert!(game.failed_scripts().is_empty(), "{:?}", game.failed_scripts());
 
@@ -592,7 +592,7 @@ return M
     let mut game = Game::new(&settings()).unwrap();
     game.set_scene_root(&folder);
     game.set_playing(true);
-    game.update(&mut scene, Some(&physics), &input::Input::default(), false, false, 1.0 / 64.0)
+    game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
         .unwrap();
     assert!(game.failed_scripts().is_empty(), "{:?}", game.failed_scripts());
     assert_eq!(game.body_commands().len(), 1, "the impulse must reach the game queue");
@@ -601,5 +601,109 @@ return M
     physics.step(&[]).unwrap();
     let velocity = physics.linear_velocity(prop).expect("the prop is dynamic");
     assert!((velocity.z - 6.0).abs() < 0.01, "{velocity:?}");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn input_names_match_the_snapshot_layout() {
+    let keys: Vec<_> = input::Key::ALL.into_iter().map(input::Key::name).collect();
+    assert_eq!(keys, script::KEY_NAMES);
+    let buttons: Vec<_> = input::MouseButton::ALL
+        .into_iter()
+        .map(input::MouseButton::name)
+        .collect();
+    assert_eq!(buttons, script::MOUSE_NAMES);
+}
+
+/// Records what `world` reported for input this frame into the entity's name, so a test can read
+/// one string per frame.
+const INPUT_PROBE: &str = r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local parts = {}
+    if world:key_down("w") then parts[#parts + 1] = "w" end
+    if world:key_pressed("space") then parts[#parts + 1] = "space" end
+    if world:mouse_pressed("left") then parts[#parts + 1] = "left" end
+    local dx, dy = world:mouse_delta()
+    if dx ~= 0 or dy ~= 0 then parts[#parts + 1] = "move" end
+    local _, wheel = world:scroll()
+    if wheel ~= 0 then parts[#parts + 1] = "wheel" end
+    me:set_name(table.concat(parts, ","))
+end
+return M
+"#;
+
+fn input_probe(name: &str) -> (std::path::PathBuf, Scene, scene::Entity) {
+    temp_scene(name, INPUT_PROBE)
+}
+
+fn reported_input(scene: &Scene, entity: scene::Entity) -> String {
+    scene
+        .get::<scene::Name>(entity)
+        .unwrap()
+        .map(|name| name.as_str().to_string())
+        .unwrap_or_default()
+}
+
+#[test]
+fn sampled_input_reaches_a_script() {
+    let (folder, mut scene, entity) = input_probe("input-sample");
+    let mut device = input::Input::default();
+    device.set_key(input::Key::W, true, false);
+    device.set_key(input::Key::Space, true, false);
+    device.set_mouse_button(input::MouseButton::Left, true);
+    device.add_mouse_delta(4.0, -2.0);
+    device.add_scroll(0.0, 1.0);
+
+    let mut game = Game::new(&settings()).unwrap();
+    game.set_scene_root(&folder);
+    game.set_playing(true);
+    game.update(&mut scene, None, &device, Capture::default(), false, 1.0 / 64.0)
+        .unwrap();
+
+    assert_eq!(reported_input(&scene, entity), "w,space,left,move,wheel");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn captured_keyboard_is_hidden_from_scripts() {
+    let (folder, mut scene, entity) = input_probe("input-keyboard-capture");
+    let mut device = input::Input::default();
+    device.set_key(input::Key::W, true, false);
+    device.set_key(input::Key::Space, true, false);
+
+    let mut game = Game::new(&settings()).unwrap();
+    game.set_scene_root(&folder);
+    game.set_playing(true);
+    let capture = Capture {
+        keyboard: true,
+        pointer: false,
+    };
+    game.update(&mut scene, None, &device, capture, false, 1.0 / 64.0)
+        .unwrap();
+
+    assert_eq!(reported_input(&scene, entity), "");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn captured_pointer_is_hidden_from_scripts() {
+    let (folder, mut scene, entity) = input_probe("input-pointer-capture");
+    let mut device = input::Input::default();
+    device.set_mouse_button(input::MouseButton::Left, true);
+    device.add_mouse_delta(4.0, -2.0);
+    device.add_scroll(0.0, 1.0);
+
+    let mut game = Game::new(&settings()).unwrap();
+    game.set_scene_root(&folder);
+    game.set_playing(true);
+    let capture = Capture {
+        keyboard: false,
+        pointer: true,
+    };
+    game.update(&mut scene, None, &device, capture, false, 1.0 / 64.0)
+        .unwrap();
+
+    assert_eq!(reported_input(&scene, entity), "");
     let _ = std::fs::remove_dir_all(&folder);
 }

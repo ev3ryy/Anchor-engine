@@ -546,12 +546,19 @@ impl ApplicationHandler for App {
                     {
                         self.game_status.set(status);
                     }
+                    let capture = game::Capture {
+                        keyboard: keyboard_captured,
+                        pointer: self
+                            .editor
+                            .as_ref()
+                            .is_some_and(|editor| editor.egui_is_using_pointer()),
+                    };
                     if let Err(err) = self.game.update(
                         &mut self.scene,
                         self.physics.as_ref(),
                         &self.input,
+                        capture,
                         self.looking,
-                        keyboard_captured,
                         dt,
                     ) {
                         self.game_status.set(err.to_string());

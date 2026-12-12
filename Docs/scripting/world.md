@@ -391,6 +391,170 @@ end
 | `began` | `boolean` | `true` when the pair appeared in this tick, `false` when it ended. |
 | `sensor` | `boolean` | The contact involves a sensor collider, so nothing was pushed apart. |
 
+## Input
+
+Input is sampled once per frame before any script runs, so every script in a frame sees the same sample. A `pressed` or `released` edge is `true` for exactly one frame.
+
+Keys and buttons held or typed into the editor UI are not reported: a script never sees a key being bound, a value being typed into a field, or a click that is adjusting a gizmo. When the editor consumes the keyboard or pointer, the corresponding masks are empty for that frame.
+
+The cursor position is not exposed.
+
+### Key names
+
+| Group | Names |
+|---|---|
+| Letters | `"a"` … `"z"` |
+| Digits | `"0"` … `"9"` |
+| Arrows | `"arrow_left"`, `"arrow_right"`, `"arrow_up"`, `"arrow_down"` |
+| Modifiers | `"shift_left"`, `"shift_right"`, `"control_left"`, `"control_right"`, `"alt_left"`, `"alt_right"`, `"super_left"`, `"super_right"` |
+| Other | `"escape"`, `"space"` |
+
+Any other name raises a Lua error.
+
+### Mouse buttons
+
+`"left"`, `"right"`, `"middle"`, `"back"`, `"forward"`. Any other name raises a Lua error.
+
+## world.key_down
+
+**Signature**
+
+```lua
+world:key_down(name: Key): boolean
+```
+
+**Returns** whether the key is held this frame, repeat included.
+
+**Example**
+
+```lua
+if world:key_down("w") then
+    -- ...
+end
+```
+
+## world.key_pressed
+
+**Signature**
+
+```lua
+world:key_pressed(name: Key): boolean
+```
+
+**Returns** `true` only on the frame the key went down. OS key repeat does not retrigger it.
+
+**Example**
+
+```lua
+if world:key_pressed("escape") then
+    -- ...
+end
+```
+
+## world.key_released
+
+**Signature**
+
+```lua
+world:key_released(name: Key): boolean
+```
+
+**Returns** `true` only on the frame the key went up.
+
+**Example**
+
+```lua
+if world:key_released("space") then
+    -- ...
+end
+```
+
+## world.mouse_down
+
+**Signature**
+
+```lua
+world:mouse_down(button: MouseButton): boolean
+```
+
+**Returns** whether the button is held this frame.
+
+**Example**
+
+```lua
+if world:mouse_down("right") then
+    -- ...
+end
+```
+
+## world.mouse_pressed
+
+**Signature**
+
+```lua
+world:mouse_pressed(button: MouseButton): boolean
+```
+
+**Returns** `true` only on the frame the button went down.
+
+**Example**
+
+```lua
+if world:mouse_pressed("left") then
+    -- fire
+end
+```
+
+## world.mouse_released
+
+**Signature**
+
+```lua
+world:mouse_released(button: MouseButton): boolean
+```
+
+**Returns** `true` only on the frame the button went up.
+
+**Example**
+
+```lua
+if world:mouse_released("left") then
+    -- ...
+end
+```
+
+## world.mouse_delta
+
+**Signature**
+
+```lua
+world:mouse_delta(): (number, number)
+```
+
+**Returns** how far the pointer moved since the previous frame, in pixels, as `x, y`. Zero when the pointer did not move, and while the editor consumes the pointer.
+
+**Example**
+
+```lua
+local dx, dy = world:mouse_delta()
+```
+
+## world.scroll
+
+**Signature**
+
+```lua
+world:scroll(): (number, number)
+```
+
+**Returns** wheel movement accumulated this frame, in notches, as `x, y`. Positive `y` is a scroll away from the user. Zero when the wheel was not turned, and while the editor consumes the pointer.
+
+**Example**
+
+```lua
+local _, wheel = world:scroll()
+```
+
 ## world.spawn
 
 **Signature**

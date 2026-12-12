@@ -1,6 +1,7 @@
 mod api;
 mod command;
 mod host;
+mod input;
 mod query;
 
 #[cfg(test)]
@@ -11,4 +12,5 @@ pub use command::{
     MeshDescriptor, RigidBodyDescriptor, SpawnDescriptor, Target,
 };
 pub use host::{DEFAULT_ROOT, Error, Frame, GLOBAL_MODULE, Instance, SandboxConfig, ScriptHost};
+pub use input::{InputState, KEY_NAMES, MOUSE_NAMES, key_index, mouse_index};
 pub use query::Query;

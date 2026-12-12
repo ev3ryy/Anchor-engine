@@ -67,6 +67,51 @@ impl script::Query for QueryView<'_> {
     }
 }
 
+/// Local input the editor is consuming this frame, so scripts never see keys typed into a UI field
+/// or a click that is adjusting a gizmo.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Capture {
+    pub keyboard: bool,
+    pub pointer: bool,
+}
+
+/// Packs one frame's input into the mask layout `script` reads. Keys and buttons are addressed by
+/// their declaration discriminants, which `input::Key::ALL`/`MouseButton::ALL` guarantee are dense.
+fn snapshot(input: &input::Input, capture: Capture) -> script::InputState {
+    let mut state = script::InputState::default();
+    if !capture.keyboard {
+        for key in input::Key::ALL {
+            let bit = 1_u64 << key as u32;
+            if input.key(key) {
+                state.down |= bit;
+            }
+            if input.key_pressed(key) {
+                state.pressed |= bit;
+            }
+            if input.key_released(key) {
+                state.released |= bit;
+            }
+        }
+    }
+    if !capture.pointer {
+        for button in input::MouseButton::ALL {
+            let bit = 1_u8 << button as u32;
+            if input.mouse_button(button) {
+                state.mouse_down |= bit;
+            }
+            if input.mouse_button_pressed(button) {
+                state.mouse_pressed |= bit;
+            }
+            if input.mouse_button_released(button) {
+                state.mouse_released |= bit;
+            }
+        }
+        state.mouse_delta = input.mouse_delta();
+        state.scroll = input.scroll();
+    }
+    state
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GameSettings {
     pub scripts_enabled: bool,
@@ -237,6 +282,7 @@ impl Game {
             dt: 0.0,
             tick: 0,
             time: 0.0,
+            input: script::InputState::default(),
         };
         let query = QueryView { physics };
         if let Err(err) = host.start_global(scene, &query, frame) {
@@ -292,8 +338,8 @@ impl Game {
         scene: &mut Scene,
         physics: Option<&physics::Physics>,
         input: &input::Input,
+        capture: Capture,
         look: bool,
-        keyboard_captured: bool,
         dt: f32,
     ) -> Result<(), Error> {
         if !self.playing {
@@ -301,9 +347,10 @@ impl Game {
         }
         self.resolve_local_player(scene);
         self.sampler
-            .sample(input, look, keyboard_captured, LOOK_SENSITIVITY);
+            .sample(input, look, capture.keyboard, LOOK_SENSITIVITY);
+        let state = snapshot(input, capture);
         let query = QueryView { physics };
-        self.run_scripts(scene, &query, dt)?;
+        self.run_scripts(scene, &query, state, dt)?;
         Ok(())
     }
 
@@ -311,6 +358,7 @@ impl Game {
         &mut self,
         scene: &mut Scene,
         query: &QueryView<'_>,
+        input: script::InputState,
         dt: f32,
     ) -> Result<(), Error> {
         let _span = profile::span!("game scripts", profile::COLOR_GAME);
@@ -328,6 +376,7 @@ impl Game {
             dt,
             tick: self.tick,
             time: self.time,
+            input,
         };
         self.emitted.clear();
         self.debug_lines.clear();

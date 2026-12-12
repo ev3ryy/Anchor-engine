@@ -550,6 +550,65 @@ impl UserData for WorldView<'_> {
             lua.create_userdata(handle)
         });
 
+        methods.add_method("key_down", |_, world, name: String| {
+            world
+                .frame
+                .input
+                .key_down(&name)
+                .ok_or_else(|| mlua::Error::runtime(format!("world: unknown key: {name}")))
+        });
+
+        methods.add_method("key_pressed", |_, world, name: String| {
+            world
+                .frame
+                .input
+                .key_pressed(&name)
+                .ok_or_else(|| mlua::Error::runtime(format!("world: unknown key: {name}")))
+        });
+
+        methods.add_method("key_released", |_, world, name: String| {
+            world
+                .frame
+                .input
+                .key_released(&name)
+                .ok_or_else(|| mlua::Error::runtime(format!("world: unknown key: {name}")))
+        });
+
+        methods.add_method("mouse_down", |_, world, name: String| {
+            world
+                .frame
+                .input
+                .mouse_down(&name)
+                .ok_or_else(|| mlua::Error::runtime(format!("world: unknown mouse button: {name}")))
+        });
+
+        methods.add_method("mouse_pressed", |_, world, name: String| {
+            world
+                .frame
+                .input
+                .mouse_pressed(&name)
+                .ok_or_else(|| mlua::Error::runtime(format!("world: unknown mouse button: {name}")))
+        });
+
+        methods.add_method("mouse_released", |_, world, name: String| {
+            world
+                .frame
+                .input
+                .mouse_released(&name)
+                .ok_or_else(|| mlua::Error::runtime(format!("world: unknown mouse button: {name}")))
+        });
+
+        methods.add_method("mouse_delta", |_, world, ()| {
+            Ok((
+                world.frame.input.mouse_delta[0],
+                world.frame.input.mouse_delta[1],
+            ))
+        });
+
+        methods.add_method("scroll", |_, world, ()| {
+            Ok((world.frame.input.scroll[0], world.frame.input.scroll[1]))
+        });
+
         methods.add_method(
             "debug_line",
             |_, world, (a, b, color): (Vector, Vector, Option<Vector>)| {

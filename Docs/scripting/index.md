@@ -64,14 +64,15 @@ A missing file is not an error.
 
 Scripts run once per frame before the physics step. Order, for one frame:
 
-1. `scene.update()` — world matrices are current.
-2. every instance's `update`, then the global module's `update`, in ascending entity order;
-3. commands are applied to the scene (structural changes first, then positions and rotations);
-4. `physics.sync`, then the fixed-rate physics step.
+1. local input is sampled;
+2. `scene.update()` — world matrices are current;
+3. every instance's `update`, then the global module's `update`, in ascending entity order;
+4. commands are applied to the scene (structural changes first, then positions and rotations);
+5. `physics.sync`, then the fixed-rate physics step.
 
 Consequences:
 
-- All scripts in a frame read the same scene state. A write made by one script is not visible to another until the next frame.
+- All scripts in a frame read the same scene state and the same input sample. A write made by one script is not visible to another until the next frame.
 - A write is applied after all scripts have run. Two scripts writing the same field: the later one in emission order wins.
 - Scripts are authoritative, not predicted. They may spawn, despawn, teleport and configure; continuous player movement stays with the fixed-tick simulation.
 
@@ -107,4 +108,4 @@ Scripts never hold `&mut Scene`; they queue commands. A command that targets an 
 - [`modules.md`](modules.md) — module contract details, `require`, lifecycle and errors.
 - `crates/script/defs/engine.d.luau` — the same types, checked by `luau-analyze --defs` in strict mode.
 
-Not exposed to scripts: shape casts, input polling, and the Camera, Environment and Script components. These need `physics` or `app` changes first.
+Not exposed to scripts: shape casts, mouse cursor position, and the Camera, Environment and Script components. These need `physics` or `app` changes first.

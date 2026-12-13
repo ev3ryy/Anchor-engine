@@ -25,9 +25,42 @@ float3 aces_fitted(float3 value) {
     return clamp((value * (a * value + b)) / (value * (c * value + d) + e), 0.0, 1.0);
 }
 
+// Alpha of the HDR target is selection coverage, not color. Reads outside the image add no
+// coverage so a selection touching the border does not get a frame-wide edge.
+float selection(uint2 pixel, uint2 size) {
+    if (pixel.x >= size.x || pixel.y >= size.y) {
+        return 0.0;
+    }
+    return source_texture.Load(int3(pixel, 0)).a;
+}
+
+float3 apply_outline(float3 color, float2 uv) {
+    if ((post_push.flags & 16) == 0) {
+        return color;
+    }
+    int2 size = int2(post_push.outline_width_px, post_push.outline_height_px);
+    int2 pixel = int2(uv * float2(size));
+    float here = selection(uint2(pixel), uint2(size));
+    int reach = int(post_push.outline_width);
+    float ring = here;
+    [loop]
+    for (int y = -reach; y <= reach; y++) {
+        [loop]
+        for (int x = -reach; x <= reach; x++) {
+            ring = max(ring, selection(uint2(pixel + int2(x, y)), uint2(size)));
+        }
+    }
+    float3 tint = float3(post_push.outline_r, post_push.outline_g, post_push.outline_b);
+    if (here > 0.0) {
+        color = lerp(color, tint, 0.25 * post_push.outline_a);
+    }
+    return lerp(color, tint, saturate(ring - here) * post_push.outline_a);
+}
+
 [shader("fragment")]
 float4 fragmentMain(FullscreenVarying input) : SV_Target {
     float3 color = finite_color(source_texture.Sample(fullscreen_sampler, input.uv).rgb);
+    color = apply_outline(color, input.uv);
     if (post_push.bloom_intensity > 0.001) {
         color += finite_color(bloom_texture.Sample(fullscreen_sampler, input.uv).rgb) * post_push.bloom_intensity;
     }

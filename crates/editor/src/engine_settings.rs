@@ -12,6 +12,12 @@ pub const VERSION: u32 = 1;
 pub struct EngineSettings {
     version: u32,
     pub render: RenderSettings,
+    /// Defaulted so settings files written before physics existed still load.
+    #[serde(default)]
+    pub physics: physics::PhysicsSettings,
+    /// Defaulted so settings files written before the game layer existed still load.
+    #[serde(default)]
+    pub game: game::GameSettings,
 }
 
 #[derive(Debug)]
@@ -36,6 +42,8 @@ impl EngineSettings {
         Self {
             version: VERSION,
             render: RenderSettings::default(),
+            physics: physics::PhysicsSettings::default(),
+            game: game::GameSettings::default(),
         }
     }
 }
@@ -94,6 +102,14 @@ pub(crate) fn show_window(
                 ui.heading("Render");
                 ui.separator();
                 render_section(ui, &mut settings.render, msaa_supported);
+                ui.add_space(12.0);
+                ui.heading("Physics");
+                ui.separator();
+                physics_section(ui, &mut settings.physics);
+                ui.add_space(12.0);
+                ui.heading("Game");
+                ui.separator();
+                game_section(ui, &mut settings.game);
             });
         });
 }
@@ -210,6 +226,50 @@ fn render_section(
                 .speed(0.001)
                 .range(0.0..=0.5)
                 .prefix("Intensity: "),
+        );
+    });
+}
+
+fn physics_section(ui: &mut egui::Ui, settings: &mut physics::PhysicsSettings) {
+    ui.checkbox(&mut settings.enabled, "Enabled");
+    ui.add_enabled_ui(settings.enabled, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Gravity");
+            for (axis, value) in ["X", "Y", "Z"].into_iter().zip(settings.gravity.iter_mut()) {
+                ui.add(
+                    egui::DragValue::new(value)
+                        .speed(0.01)
+                        .range(-100.0..=100.0)
+                        .prefix(format!("{axis} ")),
+                );
+            }
+        });
+        ui.add(
+            egui::DragValue::new(&mut settings.max_steps_per_frame)
+                .range(1..=16)
+                .prefix("Max steps per frame: "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut settings.worker_threads)
+                .range(1..=64)
+                .prefix("Worker threads: "),
+        );
+    });
+}
+
+fn game_section(ui: &mut egui::Ui, settings: &mut game::GameSettings) {
+    ui.checkbox(&mut settings.scripts_enabled, "Scripts enabled");
+    ui.add_enabled_ui(settings.scripts_enabled, |ui| {
+        ui.add(
+            egui::DragValue::new(&mut settings.max_step_ms)
+                .speed(0.1)
+                .range(0.1..=100.0)
+                .prefix("Frame budget (ms): "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut settings.memory_limit_mb)
+                .range(1..=1024)
+                .prefix("Memory limit (MiB): "),
         );
     });
 }

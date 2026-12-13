@@ -37,6 +37,13 @@ struct BloomPush {
     float grain_time;
     uint tonemap_mode;
     uint flags;
+    float outline_r;
+    float outline_g;
+    float outline_b;
+    float outline_a;
+    uint outline_width_px;
+    uint outline_height_px;
+    uint outline_width;
 };
 
 [[vk::push_constant]]

@@ -8,6 +8,10 @@ members = [
     "crates/scene",
     "crates/asset",
     "crates/profile",
+    "crates/physics",
+    "crates/game",
+    "crates/script",
+    "crates/anchor",
 ]
 resolver = "3"
 
@@ -22,6 +26,7 @@ tracy = ["profile/tracy", "app/tracy"]
 
 [dependencies]
 app = { path = "crates/app" }
+game = { path = "crates/game" }
 profile = { path = "crates/profile" }
 
 [profile.profiling]

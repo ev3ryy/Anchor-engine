@@ -1,0 +1,156 @@
+# Components
+
+Scripts read components as tables and write them with descriptor tables. Both use the same names as the scene's `.ron` files. Every descriptor field is optional: an omitted field keeps the component's current value, or its default when the component does not exist yet.
+
+## Value names
+
+| Family | Values |
+|---|---|
+| primitive | `cube`, `sphere`, `cylinder`, `capsule`, `plane`, `cone`, `wedge` |
+| light kind | `directional`, `point`, `spot` |
+| collider shape | `box`, `sphere`, `capsule`, `cylinder`, `plane` |
+| motion | `static`, `kinematic`, `dynamic` |
+| collision layer | `world`, `prop`, `character` |
+| component | `name`, `mesh`, `light`, `collider`, `rigid_body`, `character` |
+
+An unknown value raises a Lua error naming the field and the value.
+
+## MeshDescriptor
+
+| Field | Type | Default |
+|---|---|---|
+| `primitive` | `Primitive?` | `cube` |
+| `material` | `string?` | the editor's default material |
+
+`material` is a material GUID from the scene. Omitting it uses the built-in grey material.
+
+### MeshInfo
+
+Read from `world:mesh`.
+
+| Field | Type |
+|---|---|
+| `primitive` | `Primitive?` (absent for imported meshes) |
+| `material` | `string?` (absent for the default material) |
+
+## LightDescriptor
+
+| Field | Type | Default |
+|---|---|---|
+| `kind` | `LightKind?` | `directional` |
+| `color` | `vector?` | white |
+| `intensity` | `number?` | `π` |
+| `range` | `number?` | `8` (point and spot only) |
+| `inner_cone_cos` | `number?` | `0.9397` (spot only) |
+| `outer_cone_cos` | `number?` | `0.8192` (spot only) |
+
+### LightInfo
+
+Read from `world:light`.
+
+| Field | Type |
+|---|---|
+| `kind` | `LightKind` |
+| `color` | `vector` |
+| `intensity` | `number` |
+| `range` | `number?` (point and spot) |
+| `inner_cone_cos` | `number?` (spot) |
+| `outer_cone_cos` | `number?` (spot) |
+
+## ColliderDescriptor
+
+| Field | Type | Default |
+|---|---|---|
+| `shape` | `ColliderShapeKind?` | `box` |
+| `half_extent` | `vector?` | `(0.5, 0.5, 0.5)`, box only |
+| `radius` | `number?` | `0.5`, sphere / capsule / cylinder |
+| `half_height` | `number?` | `0.5`, capsule / cylinder |
+| `normal` | `vector?` | `(0, 1, 0)`, plane only |
+| `constant` | `number?` | `0`, plane only |
+| `rotation` | `{number}?` | identity, as `{x, y, z, w}` |
+| `sensor` | `boolean?` | `false` |
+| `layer` | `CollisionLayer?` | `prop` |
+
+`rotation` is accepted as a table, not a bare four-value list:
+
+```lua
+me:set_collider({ shape = "box", rotation = { 0, 0.38, 0, 0.92 } })
+```
+
+The collider info table always carries `shape`, `sensor` and `layer`, plus the size fields that shape uses.
+
+### ColliderInfo
+
+Read from `world:collider`.
+
+| Field | Type |
+|---|---|
+| `shape` | `ColliderShapeKind` |
+| `half_extent` | `vector?` (box) |
+| `radius` | `number?` (sphere, capsule, cylinder) |
+| `half_height` | `number?` (capsule, cylinder) |
+| `normal` | `vector?` (plane) |
+| `constant` | `number?` (plane) |
+| `sensor` | `boolean` |
+| `layer` | `CollisionLayer` |
+
+## RigidBodyDescriptor
+
+| Field | Type | Default |
+|---|---|---|
+| `motion` | `MotionKind?` | `dynamic` |
+| `mass` | `number?` | derived from the collider volume |
+| `friction` | `number?` | `0.2` |
+| `restitution` | `number?` | `0` |
+
+Damping, gravity factor, sleeping and continuous collision keep the engine defaults; a script cannot change them yet.
+
+### RigidBodyInfo
+
+Read from `world:rigid_body`.
+
+| Field | Type |
+|---|---|
+| `motion` | `MotionKind` |
+| `mass` | `number?` |
+| `friction` | `number` |
+| `restitution` | `number` |
+
+## CharacterDescriptor
+
+A character is simulated by the controller, not as a rigid body: its [collider](#colliderdescriptor) is ignored while the component is present, and its shape comes from `height` and `radius`. A scene may still carry `collider` on the entity for its mesh and editor gizmo. Removing `character` gives the collider back to rigid-body simulation.
+
+| Field | Type | Default |
+|---|---|---|
+| `height` | `number?` | `1.8` |
+| `radius` | `number?` | `0.3` |
+| `eye_height` | `number?` | `1.6` |
+| `walk_speed` | `number?` | `5` |
+| `sprint_speed` | `number?` | `8` |
+| `jump_speed` | `number?` | `5.5` |
+| `gravity` | `number?` | `9.81` |
+
+Lengths are metres, speeds metres per second.
+
+### CharacterInfo
+
+Read from `world:character`.
+
+All of `height`, `radius`, `eye_height`, `walk_speed`, `sprint_speed`, `jump_speed`, `gravity`, each a `number`.
+
+## SpawnDescriptor
+
+| Field | Type | Default |
+|---|---|---|
+| `name` | `string?` | none |
+| `parent` | `Entity?` | root |
+| `position` | `vector?` | origin |
+| `rotation` | `{number}?` | identity, as `{x, y, z, w}` |
+| `scale` | `vector?` | `(1, 1, 1)` |
+| `mesh` | `MeshDescriptor?` | none |
+| `light` | `LightDescriptor?` | none |
+| `collider` | `ColliderDescriptor?` | none |
+| `rigid_body` | `RigidBodyDescriptor?` | none |
+| `character` | `CharacterDescriptor?` | none |
+
+`position`, `rotation` and `scale` are local to `parent`, matching how a scene file authors a node.

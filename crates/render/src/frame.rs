@@ -29,7 +29,7 @@ pub struct FrameData {
     pub grid_z: u32,
     pub total_lights: u32,
     pub dir_light_count: u32,
-    pub pad0: u32,
+    pub msaa_samples: u32,
     pub skybox_texture: u32,
     pub pad2: u32,
     pub matrices: [[f32; 16]; MATRIX_COUNT],
@@ -50,8 +50,9 @@ pub struct InstanceData {
     pub index_address: u64,
     pub material_index: u32,
     pub index_offset: u32,
+    /// Selection coverage for the shade pass, which writes it into the HDR alpha channel.
+    pub selected: u32,
     pub pad0: u32,
-    pub pad1: u32,
 }
 
 #[repr(C)]
@@ -73,10 +74,13 @@ pub struct BloomPush {
     pub grain_time: f32,
     pub tonemap_mode: u32,
     pub flags: u32,
+    pub outline_color: [f32; 4],
+    pub outline_extent: [u32; 2],
+    pub outline_width: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<InstanceData>() == 32);
-const _: () = assert!(std::mem::size_of::<BloomPush>() == 68);
+const _: () = assert!(std::mem::size_of::<BloomPush>() == 96);
 
 struct DepthArray {
     memory: vk::DeviceMemory,
@@ -462,7 +466,7 @@ impl FrameTargets {
             grid_z: Z_SLICES,
             total_lights: prepared.count,
             dir_light_count: prepared.dir_count,
-            pad0: msaa_samples,
+            msaa_samples,
             skybox_texture,
             pad2: 0,
             matrices,

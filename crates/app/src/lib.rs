@@ -1,30 +1,99 @@
+mod camera;
 mod map;
 mod materials;
 mod meshes;
+mod playback;
+pub mod scaffold;
+mod scene_io;
+mod session;
 mod workspace;
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use rayon::prelude::*;
+use camera::Viewer;
+use playback::Playback;
 use window::winit::application::ApplicationHandler;
 use window::winit::event::{DeviceEvent, DeviceId, WindowEvent};
 use window::winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use window::winit::keyboard::PhysicalKey;
 use window::winit::window::{Window, WindowId};
 
-const DEFAULT: scene::AssetId = scene::AssetId([
-    0xc0, 0xff, 0xee, 0x00, 0x00, 0x00, 0x40, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
-]);
+/// How long a status-bar line stays readable before it clears itself.
+const NOTICE_SECONDS: f32 = 5.0;
 
-const SCENE_GUID: &str = "c0ffee00-0000-4000-8000-000000000002";
+/// One status-bar line with a deadline.
+///
+/// Each source owns a line so a long-lived notice cannot swallow another source's message; lines
+/// expire instead of blocking the others.
+#[derive(Default)]
+struct Notice {
+    text: String,
+    shown: Option<std::time::Instant>,
+}
 
-pub struct App {
+impl Notice {
+    fn set(&mut self, text: impl Into<String>) {
+        self.text = text.into();
+        self.shown = Some(std::time::Instant::now());
+    }
+
+    fn deadline(&self) -> Option<std::time::Instant> {
+        self.shown
+            .map(|at| at + std::time::Duration::from_secs_f32(NOTICE_SECONDS))
+    }
+
+    fn text(&self) -> &str {
+        match self.shown {
+            Some(at) if at.elapsed().as_secs_f32() < NOTICE_SECONDS => &self.text,
+            _ => "",
+        }
+    }
+}
+
+use scene::DEFAULT_MATERIAL as DEFAULT;
+
+/// How the binary was started.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Launch {
+    /// Project file or folder passed on the command line.
+    pub project: Option<PathBuf>,
+    pub mode: Mode,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Editor,
+    /// Runs the project without the editor UI, for a shipped game build.
+    Game,
+}
+
+impl Launch {
+    /// `--project <path>` names a project; `--game` starts without the editor. A bare first
+    /// argument is accepted as the project, which keeps `engine path/to/project` working.
+    pub fn from_args() -> Self {
+        let mut launch = Self::default();
+        let mut args = std::env::args_os().skip(1);
+        while let Some(arg) = args.next() {
+            match arg.to_str() {
+                Some("--game") => launch.mode = Mode::Game,
+                Some("--project") => launch.project = args.next().map(PathBuf::from),
+                Some(text) if text.starts_with('-') => {}
+                _ => launch.project = Some(PathBuf::from(arg)),
+            }
+        }
+        launch
+    }
+}
+
+pub struct App<P: game::Project> {
+    project: P,
     editor: Option<editor::Editor>,
     render: Option<render::Context>,
     window: Option<Window>,
     input: input::Input,
-    camera: render::Camera,
+    view: Viewer,
     scene: scene::Scene,
     default_material: scene::MaterialRef,
     error_material: scene::MaterialRef,
@@ -34,20 +103,109 @@ pub struct App {
     skyboxes: HashMap<scene::AssetId, PathBuf>,
     skybox_gpu: Option<(scene::AssetId, render::TextureId)>,
     extract: scene::Extract,
+    physics: Option<physics::Physics>,
+    game: game::Game,
+    playback: Playback,
     last_frame: Option<std::time::Instant>,
     looking: bool,
     scene_path: Option<PathBuf>,
     scene_guid: String,
-    file_status: String,
+    /// Session and document notices: opened, saved, asset failures.
+    file_status: Notice,
+    /// Script prints, script failures, reloads and physics errors.
+    game_status: Notice,
+    /// Both notices joined, rebuilt once per frame so the editor borrows one line.
+    status_line: String,
+    /// Failed scripts as `(name, error)`, sorted; reused every frame.
+    script_failures: Vec<(String, String)>,
+    /// Script console history, oldest first; the Console tab shows it.
+    console: Vec<String>,
     workspace: Option<workspace::Session>,
     pending_workspace: Option<PathBuf>,
+    mode: Mode,
+    /// Bridge calls scripts made last frame, drained by the project's next `update`.
+    calls: Vec<script::BridgeCall>,
+    /// Debug lines the project emitted this frame, drawn with the scripts' lines.
+    project_debug_lines: Vec<game::DebugLine>,
+    /// Set once `Project::init` ran for this window.
+    project_initialized: bool,
 }
 
-impl App {
+impl<P: game::Project> App<P> {
     fn request_redraw(&self) {
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
         }
+    }
+
+    /// Runs `Project::init` once, after the window and renderer exist and before the project's
+    /// scene loads, so a project can register components or load data it owns.
+    fn init_project(&mut self) {
+        if self.project_initialized {
+            return;
+        }
+        self.project_initialized = true;
+        let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
+        let mut ctx = game::Context {
+            scene: &mut self.scene,
+            physics: self.physics.as_mut(),
+            input: &self.input,
+            scripts: &mut self.game,
+            calls: &[],
+            tick,
+            playing: false,
+        };
+        if let Err(err) = self.project.init(&mut ctx) {
+            self.file_status.set(err.to_string());
+        }
+    }
+
+    fn refresh_status_line(&mut self) {
+        let file = self.file_status.text();
+        let game = self.game_status.text();
+        self.status_line.clear();
+        self.status_line.push_str(file);
+        if !game.is_empty() {
+            if !self.status_line.is_empty() {
+                self.status_line.push_str("  |  ");
+            }
+            self.status_line.push_str(game);
+        }
+        self.script_failures.clear();
+        for (entity, error) in self.game.failed_scripts() {
+            let name = self
+                .scene
+                .get::<scene::Name>(*entity)
+                .ok()
+                .flatten()
+                .map(|name| name.as_str().to_string())
+                .unwrap_or_else(|| format!("entity {}", entity.index()));
+            self.script_failures.push((name, error.clone()));
+        }
+        self.script_failures.sort_unstable();
+    }
+
+    /// Earliest time a notice on screen expires, so `about_to_wait` can wake the loop for it.
+    fn status_deadline(&self) -> Option<std::time::Instant> {
+        let file = self
+            .file_status
+            .deadline()
+            .filter(|_| !self.file_status.text().is_empty());
+        let game = self
+            .game_status
+            .deadline()
+            .filter(|_| !self.game_status.text().is_empty());
+        match (file, game) {
+            (Some(file), Some(game)) => Some(file.min(game)),
+            (file, game) => file.or(game),
+        }
+    }
+
+    /// The line on screen outlived every notice that fed it; one more frame clears it.
+    fn status_expired(&self) -> bool {
+        !self.status_line.is_empty()
+            && self.file_status.text().is_empty()
+            && self.game_status.text().is_empty()
     }
 
     fn resize_surface(&mut self, width: u32, height: u32) -> Result<(), ()> {
@@ -77,6 +235,10 @@ impl App {
                 editor::EditorAction::ImportModel => self.import_model(),
                 editor::EditorAction::Save => self.save_scene(false),
                 editor::EditorAction::SaveAs => self.save_scene(true),
+                editor::EditorAction::Play => self.set_playback(editor::PlaybackState::Playing),
+                editor::EditorAction::Pause => self.set_playback(editor::PlaybackState::Paused),
+                editor::EditorAction::Stop => self.set_playback(editor::PlaybackState::Stopped),
+                editor::EditorAction::SetGameCamera(entity) => self.view.game = entity,
                 editor::EditorAction::AssignMaterial { path, .. } => {
                     if let Err(err) = self.materials.load(&path) {
                         self.materials.note(err);
@@ -101,179 +263,11 @@ impl App {
                         }
                     }
                 }
-                editor::EditorAction::NewWorkspace => self.new_workspace(),
-                editor::EditorAction::OpenWorkspace => self.open_workspace(),
-                editor::EditorAction::Status(message) => self.file_status = message,
+                editor::EditorAction::NewProject => self.new_project(),
+                editor::EditorAction::OpenProject => self.open_project(),
+                editor::EditorAction::ScaffoldProject => self.scaffold_project(),
+                editor::EditorAction::Status(message) => self.file_status.set(message),
             }
-        }
-    }
-
-    fn new_workspace(&mut self) {
-        let Some(path) = workspace_dialog(self.window.as_ref())
-            .save_file()
-            .map(workspace::ensure_anchor)
-        else {
-            return;
-        };
-        let name = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("workspace")
-            .to_string();
-        let anchor = workspace::Anchor {
-            name,
-            version: workspace::VERSION,
-            editor: workspace::DEFAULT_EDITOR.to_string(),
-            engine: workspace::DEFAULT_ENGINE.to_string(),
-            start_scene: String::new(),
-        };
-        self.persist_editor_settings();
-        self.persist_engine_settings();
-        if let Err(err) = workspace::save(&path, &anchor) {
-            eprintln!("failed to create workspace: {err}");
-            self.file_status = format!("Workspace failed: {err}");
-            return;
-        }
-        self.activate_workspace(path, anchor);
-    }
-
-    fn open_workspace(&mut self) {
-        let Some(path) = workspace_dialog(self.window.as_ref()).pick_file() else {
-            return;
-        };
-        self.open_workspace_at(path);
-    }
-
-    fn open_workspace_at(&mut self, path: PathBuf) {
-        self.persist_editor_settings();
-        self.persist_engine_settings();
-        match workspace::load(&path) {
-            Ok(anchor) => self.activate_workspace(path, anchor),
-            Err(err) => {
-                eprintln!("failed to open workspace: {err}");
-                self.file_status = format!("Workspace failed: {err}");
-            }
-        }
-    }
-
-    fn activate_workspace(&mut self, anchor_path: PathBuf, anchor: workspace::Anchor) {
-        let editor_path = workspace::editor_path(&anchor_path, &anchor.editor);
-        let engine_path = workspace::engine_path(&anchor_path, &anchor.engine);
-        let name = anchor.name;
-        let mut persist_editor = true;
-        let mut persist_engine = true;
-        let mut note = None;
-        match editor::load_settings(&editor_path) {
-            Ok(settings) => {
-                if let Some(editor) = self.editor.as_mut() {
-                    editor.apply_settings(settings);
-                }
-            }
-            Err(editor::SettingsError::Missing) => {
-                let Some(settings) = self.editor.as_ref().map(|editor| editor.export_settings())
-                else {
-                    self.file_status = "Workspace failed: editor is not ready".to_string();
-                    return;
-                };
-                if let Err(err) = editor::save_settings(&editor_path, &settings) {
-                    eprintln!("failed to create editor settings: {err}");
-                    note = Some(err);
-                }
-            }
-            Err(editor::SettingsError::Invalid(err)) => {
-                eprintln!("failed to read editor settings: {err}");
-                if let Some(editor) = self.editor.as_mut() {
-                    editor.apply_settings(editor::EditorSettings::fallback());
-                }
-                persist_editor = false;
-                note = Some(err);
-            }
-        }
-        match editor::load_engine_settings(&engine_path) {
-            Ok(settings) => {
-                if let Some(editor) = self.editor.as_mut() {
-                    editor.apply_engine_settings(settings);
-                }
-            }
-            Err(editor::EngineSettingsError::Missing) => {
-                let Some(settings) = self
-                    .editor
-                    .as_ref()
-                    .map(|editor| editor.export_engine_settings())
-                else {
-                    self.file_status = "Workspace failed: editor is not ready".to_string();
-                    return;
-                };
-                if let Err(err) = editor::save_engine_settings(&engine_path, &settings) {
-                    eprintln!("failed to create engine settings: {err}");
-                    note = Some(err);
-                }
-            }
-            Err(editor::EngineSettingsError::Invalid(err)) => {
-                eprintln!("failed to read engine settings: {err}");
-                if let Some(editor) = self.editor.as_mut() {
-                    editor.apply_engine_settings(editor::EngineSettings::fallback());
-                }
-                persist_engine = false;
-                note = Some(err);
-            }
-        }
-        self.sync_engine_settings();
-        let start_scene = anchor.start_scene.trim().to_string();
-        self.workspace = Some(workspace::Session {
-            anchor_path: anchor_path.clone(),
-            editor_path,
-            engine_path,
-            persist_editor,
-            persist_engine,
-        });
-        let opened = self
-            .workspace
-            .as_ref()
-            .map(|session| session.anchor_path.display().to_string())
-            .unwrap_or_default();
-        self.file_status = match note {
-            Some(err) if persist_editor && persist_engine => format!("Workspace failed: {err}"),
-            Some(err) => format!("Workspace {name} ({err})"),
-            None => format!("Workspace {name} ({opened})"),
-        };
-        if !start_scene.is_empty() {
-            let scene = workspace::start_scene_path(&anchor_path, &start_scene);
-            self.open_scene_at(scene);
-        }
-    }
-
-    fn persist_editor_settings(&mut self) {
-        let Some(session) = self.workspace.as_ref() else {
-            return;
-        };
-        if !session.persist_editor {
-            return;
-        }
-        let path = session.editor_path.clone();
-        let Some(editor) = self.editor.as_ref() else {
-            return;
-        };
-        let settings = editor.export_settings();
-        if let Err(err) = editor::save_settings(&path, &settings) {
-            eprintln!("failed to save editor settings: {err}");
-        }
-    }
-
-    fn persist_engine_settings(&mut self) {
-        let Some(session) = self.workspace.as_ref() else {
-            return;
-        };
-        if !session.persist_engine {
-            return;
-        }
-        let path = session.engine_path.clone();
-        let Some(editor) = self.editor.as_ref() else {
-            return;
-        };
-        let settings = editor.export_engine_settings();
-        if let Err(err) = editor::save_engine_settings(&path, &settings) {
-            eprintln!("failed to save engine settings: {err}");
         }
     }
 
@@ -294,212 +288,84 @@ impl App {
         {
             eprintln!("failed to apply engine settings: {err}");
         }
-    }
-
-    fn save_scene(&mut self, save_as: bool) {
-        let Some(path) = self.pick_save_path(save_as) else {
-            return;
-        };
-        match write_scene(
-            &self.scene,
-            &self.scene_guid,
-            &path,
-            &self.materials,
-            &self.meshes,
-            &self.skyboxes,
-        ) {
-            Ok(warning) => {
-                self.file_status = match warning {
-                    Some(warning) => format!("Saved {} ({warning})", path.display()),
-                    None => format!("Saved {}", path.display()),
-                };
-                self.scene_path = Some(path);
-            }
-            Err(err) => {
-                eprintln!("failed to save scene: {err}");
-                self.file_status = format!("Save failed: {err}");
-            }
+        let physics_settings = self
+            .editor
+            .as_ref()
+            .map(|editor| editor.physics_settings().clone());
+        if let (Some(physics), Some(settings)) = (self.physics.as_mut(), physics_settings)
+            && let Err(err) = physics.apply_settings(&settings)
+        {
+            eprintln!("failed to apply physics settings: {err}");
+        }
+        let game_settings = self
+            .editor
+            .as_ref()
+            .map(|editor| editor.game_settings().clone());
+        if let Some(settings) = game_settings
+            && let Err(err) = self.game.apply_settings(&settings)
+        {
+            eprintln!("failed to apply game settings: {err}");
         }
     }
 
-    fn import_model(&mut self) {
-        let Some(window) = self.window.as_ref() else {
-            return;
-        };
-        let Some(source) = model_dialog(window).pick_file() else {
-            return;
-        };
-        let Some(output) = rfd::FileDialog::new()
-            .set_parent(window)
-            .set_title("Import into folder")
-            .pick_folder()
-        else {
-            return;
-        };
-        match asset::import_model(&source, &output) {
-            Ok(report) => {
-                let warnings = report.warnings.join("; ");
-                self.open_scene_at(report.scene);
-                if !warnings.is_empty() {
-                    self.file_status = format!("{} ({warnings})", self.file_status);
-                }
-            }
-            Err(err) => {
-                eprintln!("failed to import model: {err}");
-                self.file_status = format!("Import failed: {err}");
+    /// Enters, pauses or stops the simulation.
+    ///
+    /// Play drops the undo history: Stop restores the snapshot taken at Play, so steps recorded
+    /// during the session would no longer apply.
+    fn set_playback(&mut self, next: editor::PlaybackState) {
+        let entering = self.playback.state == editor::PlaybackState::Stopped
+            && next == editor::PlaybackState::Playing;
+        if entering
+            && let Some(editor) = self.editor.as_mut()
+        {
+            editor.clear_history();
+        }
+        if entering {
+            self.console.clear();
+        }
+        if next == editor::PlaybackState::Stopped && self.playback.state != next {
+            self.game.stop(&mut self.scene);
+            let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
+            let mut ctx = game::Context {
+                scene: &mut self.scene,
+                physics: self.physics.as_mut(),
+                input: &self.input,
+                scripts: &mut self.game,
+                calls: &[],
+                tick,
+                playing: false,
+            };
+            self.project.stop(&mut ctx);
+        }
+        if self.playback.set(&mut self.scene, next) {
+            if let Some(physics) = self.physics.as_mut() {
+                physics.clear();
+                physics.sync(&self.scene);
             }
         }
-    }
-
-    fn open_scene(&mut self) {
-        let Some(path) = self.pick_open_path() else {
-            return;
-        };
-        self.open_scene_at(path);
-    }
-
-    fn open_scene_at(&mut self, path: PathBuf) {
-        let _frame = profile::frame!("open scene");
-        profile::message(&path.display().to_string());
-        let started = std::time::Instant::now();
-        match read_scene(&path) {
-            Ok(loaded) => {
-                let parsed = started.elapsed();
-                self.release_skybox();
-                let directory = path.parent().unwrap_or_else(|| Path::new("."));
-                let mut wanted_materials = HashMap::new();
-                for (guid, stored) in &loaded.materials {
-                    let Some(id) = scene::AssetId::parse(guid) else {
-                        self.materials.note(format!("asset guid: {guid}"));
-                        continue;
-                    };
-                    wanted_materials.insert(id, asset::resolve_stored(stored, directory));
-                }
-                let mut wanted_meshes = HashMap::new();
-                for (guid, stored) in &loaded.meshes {
-                    let Some(id) = scene::AssetId::parse(guid) else {
-                        self.file_status = format!("mesh guid: {guid}");
-                        continue;
-                    };
-                    wanted_meshes.insert(id, asset::resolve_stored(stored, directory));
-                }
-
-                let dropped_materials = self.materials.retain(|id, entry| {
-                    wanted_materials
-                        .get(&id)
-                        .is_some_and(|path| entry.path == *path)
-                });
-                for id in dropped_materials {
-                    materials::release_slot_for(self.render.as_mut(), self.gpu.remove(&id));
-                }
-                let dropped_meshes = self.meshes.retain(|id, entry| {
-                    wanted_meshes
-                        .get(&id)
-                        .is_some_and(|path| entry.path == *path)
-                });
-                if let Some(render) = self.render.as_mut() {
-                    for id in dropped_meshes {
-                        render.free_mesh(id);
-                    }
-                }
-
-                let material_jobs: Vec<_> = wanted_materials
-                    .into_iter()
-                    .filter(|(id, path)| !self.materials.path_matches(*id, path))
-                    .collect();
-                let material_results: Vec<_> = material_jobs
-                    .into_par_iter()
-                    .map(|(id, absolute)| {
-                        let _fiber = profile::enter_fiber();
-                        let _span = profile::span!("load_material", profile::COLOR_ASSET);
-                        match asset::load_material(&absolute) {
-                            Ok(document) => Ok((id, absolute, document)),
-                            Err(err) => Err((id, absolute, err.to_string())),
-                        }
-                    })
-                    .collect();
-                for result in material_results {
-                    match result {
-                        Ok((id, absolute, document)) => {
-                            self.materials.insert_loaded_doc(id, &absolute, document);
-                        }
-                        Err((id, absolute, err)) => {
-                            self.materials.insert_failed(id, &absolute, err);
-                        }
-                    }
-                }
-
-                let mesh_jobs: Vec<_> = wanted_meshes
-                    .into_iter()
-                    .filter(|(id, path)| !self.meshes.path_matches(*id, path))
-                    .collect();
-                let mesh_results: Vec<_> = mesh_jobs
-                    .into_par_iter()
-                    .map(|(id, absolute)| {
-                        let _fiber = profile::enter_fiber();
-                        let _span = profile::span!("read_mesh", profile::COLOR_ASSET);
-                        match asset::read_mesh(&absolute) {
-                            Ok(data) => Ok((id, absolute, data)),
-                            Err(err) => Err((id, err.to_string())),
-                        }
-                    })
-                    .collect();
-                for result in mesh_results {
-                    match result {
-                        Ok((id, absolute, data)) => self.meshes.insert_loaded(id, &absolute, data),
-                        Err((id, err)) => {
-                            self.file_status = format!("mesh {}: {err}", id.canonical());
-                        }
-                    }
-                }
-
-                let assets = started.elapsed().saturating_sub(parsed);
-                let textures = self.materials.texture_sources();
-                let texture_count = textures.len();
-                let recooked = textures
-                    .par_iter()
-                    .filter(|source| {
-                        let _fiber = profile::enter_fiber();
-                        let _span = profile::span!("cook", profile::COLOR_ASSET);
-                        asset::ensure_cooked(source)
-                            .map(|cooked| cooked.rebuilt)
-                            .unwrap_or(false)
-                    })
-                    .count();
-                self.skyboxes = loaded.skyboxes;
-                self.scene = loaded.scene;
-                self.scene_guid = loaded.guid;
-                self.scene_path = Some(path.clone());
-                if let Some(editor) = self.editor.as_mut() {
-                    editor.clear_selection();
-                    editor.clear_history();
-                }
-                self.scene.update();
-                let elapsed = started.elapsed();
-                eprintln!(
-                    "open {} in {elapsed:?} (parse {parsed:?}, assets {assets:?}, {texture_count} textures, {recooked} recooked)",
-                    path.display()
-                );
-                self.file_status = format!("Opened {} ({elapsed:.1?})", path.display());
+        if entering {
+            let api = self.project.bridge();
+            if let Err(err) =
+                self.game
+                    .start_with(&mut self.scene, self.physics.as_ref(), api)
+            {
+                self.game_status.set(err.to_string());
             }
-            Err(err) => {
-                eprintln!("failed to open scene: {err}");
-                self.file_status = format!("Open failed: {err}");
-            }
+            let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
+            let mut ctx = game::Context {
+                scene: &mut self.scene,
+                physics: self.physics.as_mut(),
+                input: &self.input,
+                scripts: &mut self.game,
+                calls: &[],
+                tick,
+                playing: true,
+            };
+            self.project.play(&mut ctx);
         }
-    }
-
-    fn pick_save_path(&self, save_as: bool) -> Option<PathBuf> {
-        if !save_as && let Some(path) = self.scene_path.clone() {
-            return Some(path);
-        }
-        file_dialog(self.window.as_ref())
-            .save_file()
-            .map(ensure_ron)
-    }
-
-    fn pick_open_path(&self) -> Option<PathBuf> {
-        file_dialog(self.window.as_ref()).pick_file()
+        self.game
+            .set_playing(next == editor::PlaybackState::Playing);
+        self.request_redraw();
     }
 
     fn sync_materials(&mut self) {
@@ -550,14 +416,14 @@ impl App {
             let cooked = match asset::ensure_cooked(&path) {
                 Ok(cooked) => cooked,
                 Err(err) => {
-                    self.file_status = err.to_string();
+                    self.file_status.set(err.to_string());
                     return u32::MAX;
                 }
             };
             match render.request_texture(id, render::TextureClass::Linear, &cooked.ktx2) {
                 Ok(texture) => self.skybox_gpu = Some((id, texture)),
                 Err(err) => {
-                    self.file_status = err.to_string();
+                    self.file_status.set(err.to_string());
                     return u32::MAX;
                 }
             }
@@ -569,7 +435,7 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
+impl<P: game::Project> ApplicationHandler for App<P> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -622,12 +488,16 @@ impl ApplicationHandler for App {
             }
         };
 
-        let editor = match editor::Editor::new(&mut render, &window) {
-            Ok(editor) => editor,
-            Err(err) => {
-                eprintln!("failed to create editor: {err}");
-                event_loop.exit();
-                return;
+        let editor = if self.mode == Mode::Game {
+            None
+        } else {
+            match editor::Editor::new(&mut render, &window) {
+                Ok(editor) => Some(editor),
+                Err(err) => {
+                    eprintln!("failed to create editor: {err}");
+                    event_loop.exit();
+                    return;
+                }
             }
         };
 
@@ -635,18 +505,24 @@ impl ApplicationHandler for App {
             index: material.index,
             generation: material.generation,
         };
-        attach_child_mesh(&mut self.scene, DEFAULT);
         self.default_material = material;
         self.error_material = scene::MaterialRef {
             index: error.index,
             generation: error.generation,
         };
         window.request_redraw();
-        self.editor = Some(editor);
+        self.editor = editor;
         self.render = Some(render);
         self.window = Some(window);
+        self.init_project();
         if let Some(path) = self.pending_workspace.take() {
-            self.open_workspace_at(path);
+            self.open_project_at(path);
+        }
+        if self.mode == Mode::Game && self.workspace.is_none() {
+            self.file_status.set("game mode needs a project");
+        }
+        if self.mode == Mode::Game {
+            self.set_playback(editor::PlaybackState::Playing);
         }
     }
 
@@ -690,45 +566,65 @@ impl ApplicationHandler for App {
                     .editor
                     .as_ref()
                     .is_some_and(|editor| editor.wants_keyboard());
-                {
+                if self.mode == Mode::Editor && !keyboard_captured {
+                    if self.input.key_pressed(input::Key::P) {
+                        let next = if self.playback.playing() {
+                            editor::PlaybackState::Paused
+                        } else {
+                            editor::PlaybackState::Playing
+                        };
+                        self.set_playback(next);
+                    } else if self.input.key_pressed(input::Key::Escape) {
+                        self.set_playback(editor::PlaybackState::Stopped);
+                    }
+                }
+                if self.playback.state == editor::PlaybackState::Stopped {
                     let _span = profile::span!("camera", profile::COLOR_FRAME);
-                    drive_camera(
-                        &mut self.camera,
-                        &self.input,
-                        dt,
-                        self.looking,
-                        keyboard_captured,
-                    );
+                    self.view
+                        .drive(&self.input, dt, self.looking, keyboard_captured);
                 }
                 let extent = self
                     .window
                     .as_ref()
                     .map(|window| window.inner_size())
                     .unwrap_or_default();
+                self.game.take_console(&mut self.console);
+                self.refresh_status_line();
                 let views = material_bindings(&self.materials);
+                let mut debug_lines: Vec<game::DebugLine> = Vec::new();
+                debug_lines.extend_from_slice(self.game.debug_lines());
+                debug_lines.extend_from_slice(&self.project_debug_lines);
                 let actions = {
                     let _span = profile::span!("editor", profile::COLOR_FRAME);
                     let App {
                         editor,
-                        camera,
+                        view,
                         scene,
                         window,
-                        file_status,
+                        status_line,
+                        script_failures,
+                        console,
                         meshes,
+                        playback,
                         ..
                     } = self;
                     if let (Some(editor), Some(window)) = (editor.as_mut(), window.as_ref()) {
                         editor.begin_frame(
                             window,
                             editor::FrameView {
-                                camera,
+                                camera: &view.free,
                                 scene,
                                 default_material: DEFAULT,
                                 materials: &views,
                                 dt,
                                 extent: [extent.width, extent.height],
-                                status: file_status,
+                                status: status_line,
                                 meshes: meshes,
+                                playback: playback.state,
+                                game_camera: view.game,
+                                debug_lines: &debug_lines,
+                                failed_scripts: &script_failures,
+                                console,
                             },
                         )
                     } else {
@@ -746,6 +642,96 @@ impl ApplicationHandler for App {
                 {
                     let _span = profile::span!("scene", profile::COLOR_FRAME);
                     self.scene.update();
+                }
+                {
+                    let _span = profile::span!("game", profile::COLOR_GAME);
+                    #[cfg(debug_assertions)]
+                    if self.playback.playing()
+                        && let Some(status) = self.game.poll_reload(&mut self.scene)
+                    {
+                        self.game_status.set(status);
+                    }
+                    self.calls = self.game.take_calls();
+                    self.project_debug_lines.clear();
+                    if self.playback.playing() {
+                        self.game
+                            .set_local_player(self.project.local_player(&self.scene));
+                        let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
+                        let mut ctx = game::Context {
+                            scene: &mut self.scene,
+                            physics: self.physics.as_mut(),
+                            input: &self.input,
+                            scripts: &mut self.game,
+                            calls: &self.calls,
+                            tick,
+                            playing: true,
+                        };
+                        self.project.update(&mut ctx, dt);
+                        self.project
+                            .debug_draw(&mut self.project_debug_lines);
+                    }
+                    let capture = game::Capture {
+                        keyboard: keyboard_captured,
+                        pointer: self
+                            .editor
+                            .as_ref()
+                            .is_some_and(|editor| editor.egui_is_using_pointer()),
+                    };
+                    let bindings = self.project.bindings();
+                    let api = self.project.bridge();
+                    if let Err(err) = self.game.update_with_bridge(
+                        &mut self.scene,
+                        self.physics.as_ref(),
+                        &self.input,
+                        capture,
+                        self.looking,
+                        dt,
+                        &bindings,
+                        api,
+                    ) {
+                        self.game_status.set(err.to_string());
+                    }
+                    if let Some(status) = self.game.take_status() {
+                        self.game_status.set(status);
+                    }
+                    self.game.write_commands(self.physics.as_ref());
+                }
+                if let Some(physics) = self.physics.as_mut() {
+                    let _span = profile::span!("physics", profile::COLOR_PHYSICS);
+                    physics.sync(&self.scene);
+                    if self.playback.playing() {
+                        physics.queue_body_commands(self.game.body_commands());
+                        let mut hook = game::ProjectHook {
+                            project: &mut self.project,
+                        };
+                        match physics.advance_with(
+                            dt,
+                            self.game.commands(),
+                            Some(&self.scene),
+                            Some(&mut hook),
+                        ) {
+                            Ok(steps) if steps > 0 => {
+                                physics.write_back(&mut self.scene);
+                                self.scene.update();
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                // One report per frame at the boundary, never inside the tick loop.
+                                self.game_status.set(format!("Physics: {err}"));
+                            }
+                        }
+                    }
+                }
+                let playing = self.playback.state != editor::PlaybackState::Stopped;
+                self.view.apply_game(&self.scene, playing);
+                if playing
+                    && let Some(entity) = self.game.local_player()
+                    && let Some(pose) = self
+                        .physics
+                        .as_ref()
+                        .and_then(|physics| physics.character_pose(entity))
+                {
+                    self.view.apply_character(pose.eye, self.game.view());
                 }
                 {
                     let _span = profile::span!("materials", profile::COLOR_FRAME);
@@ -783,13 +769,23 @@ impl ApplicationHandler for App {
                 profile::plot_entities(self.scene.len() as f64);
                 profile::plot_draws(self.extract.draws.len() as f64);
                 profile::plot_lights(self.extract.lights.len() as f64);
+                profile::plot_physics_bodies(
+                    self.physics
+                        .as_ref()
+                        .map_or(0, |physics| physics.body_count()) as f64,
+                );
                 let skybox_texture = self.skybox_texture_index();
-                let target = self
-                    .editor
-                    .as_ref()
-                    .and_then(|editor| editor.viewport_pixels())
-                    .map(render::RenderTarget::Viewport)
-                    .unwrap_or(render::RenderTarget::Viewport([1, 1]));
+                // Without the editor the scene fills the window: game mode has no dock, so there is
+                // no viewport rectangle to render into.
+                let target = match self.mode {
+                    Mode::Game => render::RenderTarget::Swapchain,
+                    Mode::Editor => self
+                        .editor
+                        .as_ref()
+                        .and_then(|editor| editor.viewport_pixels())
+                        .map(render::RenderTarget::Viewport)
+                        .unwrap_or(render::RenderTarget::Viewport([1, 1])),
+                };
                 let editor = std::cell::RefCell::new(self.editor.take());
                 let draw = {
                     let _span = profile::span!("draw", profile::COLOR_FRAME);
@@ -798,9 +794,15 @@ impl ApplicationHandler for App {
                         profile::frame_mark();
                         return;
                     };
+                    let selection = editor
+                        .borrow()
+                        .as_ref()
+                        .map(|editor| editor.selected_entities())
+                        .unwrap_or_default();
                     render.draw(
-                        &self.camera,
+                        &self.view.free,
                         &self.extract.draws,
+                        &selection,
                         &self.extract.lights,
                         self.extract.environment,
                         skybox_texture,
@@ -868,7 +870,17 @@ impl ApplicationHandler for App {
                     .render
                     .as_ref()
                     .is_some_and(|render| render.streaming());
-                if repaint || self.input.any_down() || self.looking || streaming {
+                if repaint
+                    || self.input.any_down()
+                    || self.looking
+                    || streaming
+                    || (self.playback.playing()
+                        && self
+                            .physics
+                            .as_ref()
+                            .is_some_and(|physics| physics.is_active()))
+                    || (self.playback.playing() && self.game.active())
+                {
                     let size = self
                         .window
                         .as_ref()
@@ -905,9 +917,14 @@ impl ApplicationHandler for App {
                 if button == input::MouseButton::Right {
                     if pressed {
                         let cursor = self.input.cursor();
-                        self.looking = self.editor.as_ref().is_some_and(|editor| {
-                            editor.pointer_in_viewport(cursor) && !editor.egui_is_using_pointer()
-                        });
+                        // Game mode has no viewport rectangle: the whole window looks.
+                        self.looking = match (self.mode, self.editor.as_ref()) {
+                            (Mode::Game, _) => true,
+                            (Mode::Editor, Some(editor)) => {
+                                editor.pointer_in_viewport(cursor) && !editor.egui_is_using_pointer()
+                            }
+                            (Mode::Editor, None) => false,
+                        };
                     } else {
                         self.looking = false;
                     }
@@ -962,13 +979,27 @@ impl ApplicationHandler for App {
         }
     }
 
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // The loop sleeps in `Wait`; a notice that expires while idle still needs the frame that
+        // clears it, so wake on its deadline rather than keeping a redraw queued every frame.
+        if self.status_expired() {
+            self.request_redraw();
+        }
+        let flow = match self.status_deadline() {
+            Some(deadline) => ControlFlow::WaitUntil(deadline),
+            None => ControlFlow::Wait,
+        };
+        event_loop.set_control_flow(flow);
+    }
+
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.persist_editor_settings();
         self.persist_engine_settings();
+        self.persist_project_game_settings();
     }
 }
 
-pub fn run() -> Result<(), window::winit::error::EventLoopError> {
+pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), window::winit::error::EventLoopError> {
     let _ = rayon::ThreadPoolBuilder::new()
         .thread_name(|index| format!("rayon-{index}"))
         .start_handler(|_| {
@@ -979,16 +1010,27 @@ pub fn run() -> Result<(), window::winit::error::EventLoopError> {
             profile::set_thread_name(&name);
         })
         .build_global();
-    let pending_workspace = std::env::args_os().nth(1).map(PathBuf::from);
+    let pending_workspace = launch.project.clone();
+    let mode = launch.mode;
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Wait);
+    let physics = match physics::Physics::new(&physics::PhysicsSettings::default()) {
+        Ok(physics) => Some(physics),
+        Err(err) => {
+            eprintln!("failed to initialize physics: {err}");
+            None
+        }
+    };
+    let scene = scene::Scene::new();
+    let settings = project.settings();
     event_loop.run_app(&mut App {
+        project,
         editor: None,
         render: None,
         window: None,
         input: input::Input::default(),
-        camera: render::Camera::new(),
-        scene: demo_scene(),
+        view: Viewer::new(),
+        scene,
         default_material: scene::MaterialRef {
             index: 0,
             generation: 0,
@@ -1003,163 +1045,25 @@ pub fn run() -> Result<(), window::winit::error::EventLoopError> {
         skyboxes: HashMap::new(),
         skybox_gpu: None,
         extract: scene::Extract::default(),
+        physics,
+        game: game::Game::new(&settings).expect("game host init"),
+        playback: Playback::new(),
         last_frame: None,
         looking: false,
         scene_path: None,
-        scene_guid: SCENE_GUID.to_string(),
-        file_status: String::new(),
+        scene_guid: asset::new_guid(),
+        file_status: Notice::default(),
+        game_status: Notice::default(),
+        status_line: String::new(),
+        script_failures: Vec::new(),
+        console: Vec::new(),
         workspace: None,
         pending_workspace,
+        mode,
+        calls: Vec::new(),
+        project_debug_lines: Vec::new(),
+        project_initialized: false,
     })
-}
-
-fn file_dialog(window: Option<&Window>) -> rfd::FileDialog {
-    let dialog = rfd::FileDialog::new().add_filter("Scene", &["ron"]);
-    match window {
-        Some(window) => dialog.set_parent(window),
-        None => dialog,
-    }
-}
-
-fn model_dialog(window: &Window) -> rfd::FileDialog {
-    rfd::FileDialog::new()
-        .set_parent(window)
-        .add_filter("glTF", &["gltf", "glb"])
-}
-
-fn workspace_dialog(window: Option<&Window>) -> rfd::FileDialog {
-    let dialog = rfd::FileDialog::new().add_filter("Workspace", &["anchor"]);
-    match window {
-        Some(window) => dialog.set_parent(window),
-        None => dialog,
-    }
-}
-
-fn ensure_ron(path: PathBuf) -> PathBuf {
-    if path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("ron"))
-    {
-        path
-    } else {
-        path.with_extension("ron")
-    }
-}
-
-fn write_scene(
-    scene: &scene::Scene,
-    guid: &str,
-    path: &Path,
-    materials: &materials::MaterialTable,
-    meshes: &meshes::MeshTable,
-    skyboxes: &HashMap<scene::AssetId, PathBuf>,
-) -> Result<Option<String>, String> {
-    let mut document = asset::scene_to_document(scene, guid, &asset::Assets::default())
-        .map_err(|err| err.to_string())?;
-    let mut outside = false;
-    for (id, material_path) in materials.files() {
-        if id == DEFAULT {
-            continue;
-        }
-        let referenced = scene
-            .iter::<scene::MeshRenderer>()
-            .any(|(_, mesh)| mesh.material == id);
-        if !referenced {
-            continue;
-        }
-        let (stored, is_outside) = asset::scene_material_path(&material_path, path);
-        outside |= is_outside;
-        document.materials.insert(id.canonical(), stored);
-    }
-    for (id, mesh_path) in meshes.files() {
-        let referenced = scene
-            .iter::<scene::MeshRenderer>()
-            .any(|(_, mesh)| matches!(mesh.model, scene::Model::Mesh(source) if source == id));
-        if !referenced {
-            continue;
-        }
-        let (stored, is_outside) = asset::scene_material_path(&mesh_path, path);
-        outside |= is_outside;
-        document.meshes.insert(id.canonical(), stored);
-    }
-    for node in &mut document.nodes {
-        let Some(environment) = node.environment.as_mut() else {
-            continue;
-        };
-        let Some(reference) = environment.skybox.as_deref() else {
-            continue;
-        };
-        let Some(id) = scene::AssetId::parse(reference) else {
-            continue;
-        };
-        let Some(source) = skyboxes.get(&id) else {
-            continue;
-        };
-        let (stored, is_outside) = asset::scene_material_path(source, path);
-        outside |= is_outside;
-        environment.skybox = Some(stored);
-    }
-    let text = asset::format_document(&document).map_err(|err| err.to_string())?;
-    std::fs::write(path, text).map_err(|err| err.to_string())?;
-    Ok(outside.then(|| {
-        "an asset is outside the scene folder and was saved with an absolute path".to_string()
-    }))
-}
-
-struct LoadedScene {
-    scene: scene::Scene,
-    guid: String,
-    materials: std::collections::BTreeMap<String, String>,
-    meshes: std::collections::BTreeMap<String, String>,
-    skyboxes: HashMap<scene::AssetId, PathBuf>,
-}
-
-fn read_scene(path: &Path) -> Result<LoadedScene, String> {
-    let text = std::fs::read_to_string(path).map_err(|err| err.to_string())?;
-    let document = asset::parse_document(&text).map_err(|err| err.to_string())?;
-    if scene::AssetId::parse(&document.guid).is_none() {
-        return Err(format!("asset guid: {}", document.guid));
-    }
-    let guid = document.guid.clone();
-    let materials = document.materials.clone();
-    let meshes = document.meshes.clone();
-    let directory = path.parent().unwrap_or_else(|| Path::new("."));
-    let (assets, skyboxes) = skybox_assets(&document, directory)?;
-    let scene = asset::document_to_scene(&document, &assets).map_err(|err| err.to_string())?;
-    Ok(LoadedScene {
-        scene,
-        guid,
-        materials,
-        meshes,
-        skyboxes,
-    })
-}
-
-fn skybox_assets(
-    document: &asset::Document,
-    directory: &Path,
-) -> Result<(asset::Assets, HashMap<scene::AssetId, PathBuf>), String> {
-    let mut assets = asset::Assets::default();
-    let mut skyboxes = HashMap::new();
-    for node in &document.nodes {
-        let Some(reference) = node
-            .environment
-            .as_ref()
-            .and_then(|environment| environment.skybox.clone())
-        else {
-            continue;
-        };
-        if scene::AssetId::parse(&reference).is_some() {
-            continue;
-        }
-        let absolute = asset::resolve_stored(&reference, directory);
-        let cooked = asset::ensure_cooked(&absolute).map_err(|err| err.to_string())?;
-        assets
-            .insert_material(&reference, &cooked.id.canonical())
-            .map_err(|err| err.to_string())?;
-        skyboxes.insert(cooked.id, absolute);
-    }
-    Ok((assets, skyboxes))
 }
 
 fn material_bindings(table: &materials::MaterialTable) -> Vec<editor::MaterialBinding> {
@@ -1175,7 +1079,7 @@ fn material_bindings(table: &materials::MaterialTable) -> Vec<editor::MaterialBi
         .collect()
 }
 
-fn sync_materials_of(app: &mut App) {
+fn sync_materials_of<P: game::Project>(app: &mut App<P>) {
     if let Some(render) = app.render.as_mut() {
         app.materials.sync(render, &mut app.gpu);
     }
@@ -1190,93 +1094,6 @@ fn sync_materials_of(app: &mut App) {
         }
     }
     if let Some(status) = app.materials.take_status() {
-        app.file_status = status;
+        app.file_status.set(status);
     }
-}
-
-fn demo_scene() -> scene::Scene {
-    let mut scene = scene::Scene::new();
-    let root = scene.spawn();
-    scene.insert(root, scene::Name::new("Root")).expect("root");
-    let child = scene.spawn_child(root).expect("root");
-    scene
-        .insert(child, scene::Name::new("Child"))
-        .expect("child");
-    scene
-        .set_local_position(child, scene::Vec3::X)
-        .expect("child");
-    scene.update();
-    scene
-}
-
-fn attach_child_mesh(scene: &mut scene::Scene, material: scene::AssetId) {
-    let roots: Vec<_> = scene.roots().collect();
-    let mut children = Vec::new();
-    for root in roots {
-        if let Ok(kids) = scene.children(root) {
-            children.extend(kids);
-        }
-    }
-    for child in children {
-        if scene
-            .get::<scene::Name>(child)
-            .ok()
-            .flatten()
-            .is_some_and(|name| name == "Child")
-        {
-            scene
-                .insert(
-                    child,
-                    scene::MeshRenderer {
-                        model: scene::Model::Primitive(scene::Primitive::Cube),
-                        material,
-                    },
-                )
-                .expect("child mesh");
-        }
-    }
-}
-
-fn drive_camera(
-    camera: &mut render::Camera,
-    input: &input::Input,
-    dt: f32,
-    looking: bool,
-    keyboard_captured: bool,
-) {
-    let mut wish = [0.0; 3];
-    if !keyboard_captured {
-        let ctrl = input.key(input::Key::ControlLeft) || input.key(input::Key::ControlRight);
-        if input.key(input::Key::D) && !ctrl {
-            wish[0] += 1.0;
-        }
-        if input.key(input::Key::A) {
-            wish[0] -= 1.0;
-        }
-        if input.key(input::Key::E) {
-            wish[1] += 1.0;
-        }
-        if input.key(input::Key::Q) {
-            wish[1] -= 1.0;
-        }
-        if input.key(input::Key::W) {
-            wish[2] += 1.0;
-        }
-        if input.key(input::Key::S) && !ctrl {
-            wish[2] -= 1.0;
-        }
-    }
-
-    let look = if looking {
-        input.mouse_delta()
-    } else {
-        [0.0, 0.0]
-    };
-    let boost = if input.key(input::Key::ShiftLeft) || input.key(input::Key::ShiftRight) {
-        4.0
-    } else {
-        1.0
-    };
-    camera.scroll_speed(input.scroll()[1]);
-    camera.fly(wish, look, dt, boost);
 }

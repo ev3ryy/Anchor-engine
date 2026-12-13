@@ -1,0 +1,16 @@
+[package]
+name = "game"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+tracy = ["profile/tracy"]
+
+[dependencies]
+input = { path = "../input" }
+notify = "8"
+physics = { path = "../physics" }
+profile = { path = "../profile" }
+scene = { path = "../scene" }
+script = { path = "../script" }
+serde = { version = "1", features = ["derive"] }

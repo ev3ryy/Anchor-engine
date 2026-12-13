@@ -1,12 +1,28 @@
-use scene::{AssetId, Camera, Environment, Light, MeshRenderer, Model, Name, Scene};
+use scene::{
+    AssetId, Camera, Character, Collider, ColliderShape, CollisionLayer, Environment, Light,
+    MeshRenderer, Model, MotionType, Name, RigidBody, Scene, Script,
+};
 
 use crate::document::{
-    CameraValue, Document, EnvironmentValue, LightKind, LightValue, MeshValue, Node, PrimitiveValue,
+    CameraValue, CharacterValue, ColliderShapeValue, ColliderValue, CollisionLayerValue, Document,
+    EnvironmentValue, LightKind, LightValue, MeshValue, MotionTypeValue, Node, PrimitiveValue,
+    RigidBodyValue, ScriptValue,
 };
 use crate::resolve::{self, from_transform};
 use crate::{Assets, Error};
 
 pub fn document_to_scene(document: &Document, assets: &Assets) -> Result<Scene, Error> {
+    document_to_scene_with_camera(document, assets).map(|(scene, _)| scene)
+}
+
+/// Loads a scene and resolves [`Document::game_camera`] to the entity it names.
+///
+/// A camera on a prefab instance root cannot be selected: expansion keeps the prefab's node id,
+/// not the instance's.
+pub fn document_to_scene_with_camera(
+    document: &Document,
+    assets: &Assets,
+) -> Result<(Scene, Option<scene::Entity>), Error> {
     let resolved = resolve::resolve(document, assets, None)?;
     let mut scene = Scene::new();
     let mut spawned = Vec::with_capacity(resolved.len());
@@ -51,13 +67,40 @@ pub fn document_to_scene(document: &Document, assets: &Assets) -> Result<Scene, 
         if let Some(environment) = node.environment {
             scene.insert(entity, environment).expect("fresh entity");
         }
+        if let Some(collider) = node.collider {
+            scene.insert(entity, collider).expect("fresh entity");
+        }
+        if let Some(body) = node.rigid_body {
+            scene.insert(entity, body).expect("fresh entity");
+        }
+        if let Some(character) = node.character {
+            scene.insert(entity, character).expect("fresh entity");
+        }
+        if let Some(module) = &node.script {
+            scene
+                .insert(entity, Script { module: module.clone() })
+                .expect("fresh entity");
+        }
         spawned.push(entity);
     }
     scene.update();
-    Ok(scene)
+    let game_camera = document
+        .game_camera
+        .and_then(|id| resolved.iter().position(|node| node.id == id))
+        .and_then(|index| spawned.get(index).copied());
+    Ok((scene, game_camera))
 }
 
 pub fn scene_to_document(scene: &Scene, guid: &str, assets: &Assets) -> Result<Document, Error> {
+    scene_to_document_with_camera(scene, guid, assets, None)
+}
+
+pub fn scene_to_document_with_camera(
+    scene: &Scene,
+    guid: &str,
+    assets: &Assets,
+    game_camera: Option<scene::Entity>,
+) -> Result<Document, Error> {
     let guid = AssetId::parse(guid).ok_or_else(|| Error::Guid(guid.to_string()))?;
     let mut order = Vec::new();
     fn walk(scene: &Scene, entity: scene::Entity, order: &mut Vec<scene::Entity>) {
@@ -170,6 +213,27 @@ pub fn scene_to_document(scene: &Scene, guid: &str, assets: &Assets) -> Result<D
                 skybox_intensity: environment.skybox_intensity,
                 skybox_rotation: environment.skybox_rotation,
             });
+        let collider = scene
+            .get::<Collider>(entity)
+            .expect("live entity")
+            .copied()
+            .map(from_collider);
+        let rigid_body = scene
+            .get::<RigidBody>(entity)
+            .expect("live entity")
+            .copied()
+            .map(from_rigid_body);
+        let character = scene
+            .get::<Character>(entity)
+            .expect("live entity")
+            .copied()
+            .map(from_character);
+        let script = scene
+            .get::<Script>(entity)
+            .expect("live entity")
+            .map(|script| ScriptValue {
+                module: script.module.clone(),
+            });
         nodes.push(Node {
             id: ids[&entity],
             parent,
@@ -182,6 +246,10 @@ pub fn scene_to_document(scene: &Scene, guid: &str, assets: &Assets) -> Result<D
             camera,
             light,
             environment,
+            collider,
+            rigid_body,
+            character,
+            script,
             prefab: None,
         });
     }
@@ -190,7 +258,75 @@ pub fn scene_to_document(scene: &Scene, guid: &str, assets: &Assets) -> Result<D
         nodes,
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
+        game_camera: game_camera.and_then(|entity| ids.get(&entity).copied()),
     })
+}
+
+fn from_collider(collider: Collider) -> ColliderValue {
+    ColliderValue {
+        shape: match collider.shape {
+            ColliderShape::Box { half_extent } => ColliderShapeValue::Box {
+                half_extent: half_extent.to_array(),
+            },
+            ColliderShape::Sphere { radius } => ColliderShapeValue::Sphere { radius },
+            ColliderShape::Capsule {
+                half_height,
+                radius,
+            } => ColliderShapeValue::Capsule {
+                half_height,
+                radius,
+            },
+            ColliderShape::Cylinder {
+                half_height,
+                radius,
+            } => ColliderShapeValue::Cylinder {
+                half_height,
+                radius,
+            },
+            ColliderShape::Plane { normal, constant } => ColliderShapeValue::Plane {
+                normal: normal.to_array(),
+                constant,
+            },
+        },
+        offset: collider.offset.to_array(),
+        rotation: collider.rotation.to_array(),
+        sensor: collider.sensor,
+        layer: match collider.layer {
+            CollisionLayer::World => CollisionLayerValue::World,
+            CollisionLayer::Prop => CollisionLayerValue::Prop,
+            CollisionLayer::Character => CollisionLayerValue::Character,
+        },
+    }
+}
+
+fn from_rigid_body(body: RigidBody) -> RigidBodyValue {
+    RigidBodyValue {
+        motion: match body.motion {
+            MotionType::Static => MotionTypeValue::Static,
+            MotionType::Kinematic => MotionTypeValue::Kinematic,
+            MotionType::Dynamic => MotionTypeValue::Dynamic,
+        },
+        mass: body.mass,
+        friction: body.friction,
+        restitution: body.restitution,
+        linear_damping: body.linear_damping,
+        angular_damping: body.angular_damping,
+        gravity_factor: body.gravity_factor,
+        allow_sleeping: body.allow_sleeping,
+        continuous: body.continuous,
+    }
+}
+
+fn from_character(character: Character) -> CharacterValue {
+    CharacterValue {
+        height: character.height,
+        radius: character.radius,
+        eye_height: character.eye_height,
+        walk_speed: character.walk_speed,
+        sprint_speed: character.sprint_speed,
+        jump_speed: character.jump_speed,
+        gravity: character.gravity,
+    }
 }
 
 fn default_range() -> f32 {

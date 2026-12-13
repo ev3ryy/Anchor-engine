@@ -170,6 +170,11 @@ impl RenderSettings {
         flags
     }
 
+    /// `post` draws the selection outline only when `width` is non-zero.
+    pub(crate) fn outline_flags(&self, width: u32) -> u32 {
+        if width == 0 { 0 } else { 16 }
+    }
+
     /// `post` skips grain when FXAA will apply it on the encoded result.
     pub fn post_flags(&self) -> u32 {
         let mut flags = self.flags();

@@ -13,6 +13,29 @@ pub enum MouseButton {
     Forward,
 }
 
+impl MouseButton {
+    /// Declaration order is part of the API: `game` addresses a button by `button as usize` when it
+    /// packs a frame's input for scripts, and `script::MOUSE_NAMES` mirrors this order.
+    pub const ALL: [Self; 5] = [
+        Self::Left,
+        Self::Right,
+        Self::Middle,
+        Self::Back,
+        Self::Forward,
+    ];
+
+    /// The name a script and the editor share.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Middle => "middle",
+            Self::Back => "back",
+            Self::Forward => "forward",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Input {
     down: HashSet<Key>,
@@ -271,6 +294,18 @@ mod tests {
 
         input.end_frame();
         assert_eq!(input.scroll(), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn mouse_buttons_are_in_declaration_order_with_unique_names() {
+        for (index, button) in MouseButton::ALL.into_iter().enumerate() {
+            assert_eq!(button as usize, index, "{} is out of order", button.name());
+        }
+        let names: HashSet<_> = MouseButton::ALL
+            .into_iter()
+            .map(MouseButton::name)
+            .collect();
+        assert_eq!(names.len(), MouseButton::ALL.len());
     }
 
     #[test]

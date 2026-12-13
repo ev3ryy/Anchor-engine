@@ -988,3 +988,35 @@ fn live_entities_lists_slots_in_ascending_index_skipping_freed_slots() {
 fn default_material_is_a_fixed_id() {
     assert_eq!(crate::DEFAULT_MATERIAL.canonical(), "c0ffee00-0000-4000-8000-000000000001");
 }
+
+/// A world pose under a non-uniformly scaled parent cannot be represented by translation-rotation-
+/// scale: the inverse parent carries shear. The documented contract is an approximation with the
+/// rotation kept to within a few degrees; this test pins that bound so a future storage change that
+/// silently changes it is caught.
+#[test]
+fn world_pose_under_non_uniform_parent_is_an_approximation() {
+    let mut scene = Scene::new();
+    let parent = scene.spawn();
+    scene
+        .set_local_scale(parent, Vec3::new(2.0, 1.0, 1.0))
+        .unwrap();
+    let child = scene.spawn_child(parent).unwrap();
+    scene.update();
+
+    let rotation = Quat::from_rotation_y(std::f32::consts::FRAC_PI_4);
+    let translation = Vec3::new(1.0, 2.0, 3.0);
+    scene.set_world_pose(child, translation, rotation).unwrap();
+    scene.update();
+
+    let world = scene.world(child).unwrap();
+    let (_, got_rotation, got_translation) = world.to_scale_rotation_translation();
+    assert!(
+        (got_translation - translation).length() < 1.0e-4,
+        "translation must be kept: {got_translation:?}"
+    );
+    assert!(
+        got_rotation.dot(rotation).abs() > 0.98,
+        "rotation must stay within a few degrees, got dot {}",
+        got_rotation.dot(rotation).abs()
+    );
+}

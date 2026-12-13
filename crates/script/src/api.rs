@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
@@ -25,6 +26,9 @@ const MIN_SCALE: f32 = 1.0e-6;
 pub struct EntityRef {
     target: Target,
     queue: Rc<RefCell<Vec<crate::Command>>>,
+    /// Shared spawn-token table: `game` fills a token in when the spawn applies, so a handle a
+    /// script kept from `start` stays usable.
+    tokens: Rc<RefCell<HashMap<u64, Entity>>>,
 }
 
 impl EntityRef {
@@ -36,7 +40,24 @@ impl EntityRef {
     pub(crate) fn entity(&self) -> mlua::Result<Entity> {
         match self.target {
             Target::Entity(entity) => Ok(entity),
-            Target::Token(_) => Err(mlua::Error::runtime("world: entity not created yet")),
+            Target::Token(token) => self
+                .tokens
+                .borrow()
+                .get(&token)
+                .copied()
+                .ok_or_else(|| mlua::Error::runtime("world: entity not created yet")),
+        }
+    }
+
+    /// The handle's identity: the resolved entity once a token applied, else its target.
+    fn resolve(&self) -> Target {
+        match self.target {
+            Target::Entity(_) => self.target,
+            Target::Token(token) => self
+                .tokens
+                .borrow()
+                .get(&token)
+                .map_or(self.target, |entity| Target::Entity(*entity)),
         }
     }
 }
@@ -49,7 +70,7 @@ impl UserData for EntityRef {
             let Ok(other) = other.borrow::<EntityRef>() else {
                 return Ok(false);
             };
-            Ok(this.target == other.target)
+            Ok(this.resolve() == other.resolve())
         });
         methods.add_method("set_position", |_, this, value: Vector| {
             let position = to_vec3(value);
@@ -223,6 +244,7 @@ struct WorldView<'a> {
     queries: &'a dyn crate::Query,
     queue: Rc<RefCell<Vec<crate::Command>>>,
     tokens: Rc<Cell<u64>>,
+    resolved: Rc<RefCell<HashMap<u64, Entity>>>,
     frame: Frame,
 }
 
@@ -231,14 +253,13 @@ impl WorldView<'_> {
         EntityRef {
             target: Target::Entity(entity),
             queue: Rc::clone(&self.queue),
+            tokens: Rc::clone(&self.resolved),
         }
     }
 
     fn entity(&self, handle: AnyUserData) -> mlua::Result<Entity> {
         let handle = handle.borrow::<EntityRef>()?;
-        let Target::Entity(entity) = handle.target else {
-            return Err(mlua::Error::runtime("world: entity not created yet"));
-        };
+        let entity = handle.entity()?;
         if self.scene.components(entity).is_err() {
             return Err(mlua::Error::runtime("world: stale entity handle"));
         }
@@ -251,6 +272,7 @@ impl WorldView<'_> {
         EntityRef {
             target: Target::Token(token),
             queue: Rc::clone(&self.queue),
+            tokens: Rc::clone(&self.resolved),
         }
     }
 
@@ -640,10 +662,12 @@ pub(crate) fn entity_ref(
     lua: &Lua,
     entity: Entity,
     queue: &Rc<RefCell<Vec<crate::Command>>>,
+    tokens: &Rc<RefCell<HashMap<u64, Entity>>>,
 ) -> mlua::Result<AnyUserData> {
     lua.create_userdata(EntityRef {
         target: Target::Entity(entity),
         queue: Rc::clone(queue),
+        tokens: Rc::clone(tokens),
     })
 }
 
@@ -654,6 +678,7 @@ pub(crate) fn install<'s, 'e: 's>(
     queries: &'e dyn crate::Query,
     queue: &Rc<RefCell<Vec<crate::Command>>>,
     tokens: &Rc<Cell<u64>>,
+    resolved: &Rc<RefCell<HashMap<u64, Entity>>>,
     frame: Frame,
 ) -> mlua::Result<AnyUserData> {
     scope.create_userdata(WorldView {
@@ -661,6 +686,7 @@ pub(crate) fn install<'s, 'e: 's>(
         queries,
         queue: Rc::clone(queue),
         tokens: Rc::clone(tokens),
+        resolved: Rc::clone(resolved),
         frame,
     })
 }
@@ -972,4 +998,19 @@ pub(crate) fn compile(lua: &Lua, text: &str, name: &str) -> Result<mlua::Functio
         .set_name(name)
         .into_function()
         .map_err(Error::from)
+}
+
+/// An owned handle for an entity a consumer outside `world` (a bridge snapshot, an `Instance`)
+/// needs. Shares the host's command queue and token table.
+pub(crate) fn entity_ref_full(
+    lua: &Lua,
+    entity: Entity,
+    queue: &Rc<RefCell<Vec<crate::Command>>>,
+    tokens: &Rc<RefCell<std::collections::HashMap<u64, Entity>>>,
+) -> mlua::Result<AnyUserData> {
+    lua.create_userdata(EntityRef {
+        target: Target::Entity(entity),
+        queue: Rc::clone(queue),
+        tokens: Rc::clone(tokens),
+    })
 }

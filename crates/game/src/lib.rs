@@ -197,7 +197,6 @@ pub struct Game {
     calls: Vec<script::BridgeCall>,
     status: Option<String>,
     tick: u64,
-    time: f32,
 }
 
 impl Game {
@@ -221,7 +220,6 @@ impl Game {
             calls: Vec::new(),
             status: None,
             tick: 0,
-            time: 0.0,
         })
     }
 
@@ -291,7 +289,6 @@ impl Game {
         self.calls.clear();
         self.resolved.clear();
         self.tick = 0;
-        self.time = 0.0;
         self.status = None;
         self.host = None;
         if !self.settings.scripts_enabled {
@@ -333,6 +330,7 @@ impl Game {
             &mut lines,
             &mut self.body_commands,
             &mut self.status,
+            &host,
         );
         self.host = Some(host);
         self.resolve_local_player(scene);
@@ -414,7 +412,8 @@ impl Game {
         self.sampler.sample(input, bindings, look, capture.keyboard);
         let state = snapshot(input, capture);
         let query = QueryView { physics };
-        self.run_scripts(scene, &query, state, dt, api)?;
+        let sim_tick = physics.map_or(0, |physics| physics.tick().0);
+        self.run_scripts(scene, &query, state, dt, sim_tick, api)?;
         Ok(())
     }
 
@@ -424,6 +423,7 @@ impl Game {
         query: &QueryView<'_>,
         input: script::InputState,
         dt: f32,
+        sim_tick: u64,
         api: Option<&dyn script::GameApi>,
     ) -> Result<(), Error> {
         let _span = profile::span!("game scripts", profile::COLOR_GAME);
@@ -443,7 +443,9 @@ impl Game {
         let frame = Frame {
             dt,
             tick: self.tick,
-            time: self.time,
+            // Script time is simulated time: the fixed rate times the physics tick, so a frame
+            // that runs no tick (or drops a backlog) does not drift a gameplay timer.
+            time: sim_tick as f32 * physics::TICK_INTERVAL,
             input,
         };
         self.emitted.clear();
@@ -451,14 +453,6 @@ impl Game {
         self.body_commands.clear();
 
         let wanted = bound_scripts(scene);
-        {
-            let Some(host) = self.host.as_mut() else {
-                return Ok(());
-            };
-            if let Err(err) = host.update_global(scene, query, frame) {
-                self.status = Some(err.to_string());
-            }
-        }
         let stale: Vec<Entity> = self
             .instances
             .keys()
@@ -508,20 +502,30 @@ impl Game {
             }
         }
 
+        // Instance scripts run first, then the global module, as `Docs/scripting/index.md` fixes:
+        // the later write wins when both touch the same field.
+        if let Some(host) = self.host.as_mut()
+            && let Err(err) = host.update_global(scene, query, frame)
+        {
+            self.status = Some(err.to_string());
+        }
+
         if let Some(host) = self.host.as_ref() {
             host.drain_commands(&mut self.emitted);
             host.drain_calls(&mut self.calls);
         }
-        apply(
-            &mut self.emitted,
-            &mut self.resolved,
-            scene,
-            &mut self.debug_lines,
-            &mut self.body_commands,
-            &mut self.status,
-        );
+        if let Some(host) = self.host.as_ref() {
+            apply(
+                &mut self.emitted,
+                &mut self.resolved,
+                scene,
+                &mut self.debug_lines,
+                &mut self.body_commands,
+                &mut self.status,
+                host,
+            );
+        }
         self.tick += 1;
-        self.time += dt;
         Ok(())
     }
 
@@ -702,6 +706,7 @@ fn apply(
     lines: &mut Vec<(scene::Vec3, scene::Vec3, [f32; 4])>,
     body_commands: &mut Vec<physics::BodyCommand>,
     status: &mut Option<String>,
+    host: &script::ScriptHost,
 ) {
     let mut structural = false;
     let mut poses = Vec::new();
@@ -719,7 +724,7 @@ fn apply(
                 }
             }
             other => {
-                if apply_structural(other, resolved, scene, status) {
+                if apply_structural(other, resolved, scene, status, host) {
                     structural = true;
                 }
             }
@@ -773,19 +778,36 @@ fn apply_structural(
     resolved: &mut Vec<(u64, Entity)>,
     scene: &mut Scene,
     status: &mut Option<String>,
+    host: &script::ScriptHost,
 ) -> bool {
     match command {
         Command::Spawn { token, descriptor } => {
+            let parent_unresolved = descriptor
+                .parent
+                .is_some_and(|parent| resolve(parent, resolved).is_none());
             let Some(entity) = spawn(descriptor, resolved, scene) else {
                 note(status, "script: spawn failed (stale parent)");
                 return false;
             };
+            if parent_unresolved {
+                note(
+                    status,
+                    "script: spawn parent did not resolve; the entity became a root",
+                );
+            }
             resolved.retain(|(existing, _)| *existing != token);
             resolved.push((token, entity));
+            host.resolve_token(token, entity);
             true
         }
         Command::Despawn { target } => match resolve(target, resolved) {
-            Some(entity) => scene.despawn(entity).is_ok(),
+            Some(entity) => {
+                if let Target::Token(token) = target {
+                    host.forget_token(token);
+                    resolved.retain(|(existing, _)| *existing != token);
+                }
+                scene.despawn(entity).is_ok()
+            }
             None => {
                 note(status, "script: despawn of an unresolved entity");
                 false

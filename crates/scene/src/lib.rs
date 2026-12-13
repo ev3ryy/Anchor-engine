@@ -239,14 +239,35 @@ impl Scene {
             rotation,
             scale: self.local[dense].scale,
         };
+        let was_dirty = self.transforms_dirty;
         self.local[dense] = transform;
         self.world[dense] = if parent == NONE {
             local_matrix(&transform)
         } else {
             self.world[parent as usize] * local_matrix(&transform)
         };
-        self.transforms_dirty = true;
+        // Dense order is topological, so once every earlier matrix is valid, recomputing the tail
+        // makes every later write in the same pass see a consistent world instead of tripping the
+        // `world` precondition. If the scene was already dirty, earlier subtrees may be stale and
+        // the flag stays set for `update` to fix.
+        self.recompute_world_tail(dense);
+        if !was_dirty {
+            self.transforms_dirty = false;
+        }
         Ok(())
+    }
+
+    /// Recomputes world matrices from `dense` to the end of the topological order.
+    fn recompute_world_tail(&mut self, dense: usize) {
+        for index in dense + 1..self.local.len() {
+            let local = local_matrix(&self.local[index]);
+            let parent = self.parent_dense[index];
+            self.world[index] = if parent == NONE {
+                local
+            } else {
+                self.world[parent as usize] * local
+            };
+        }
     }
 
     /// Writes a world-space pose, keeping the entity's local scale.
@@ -254,6 +275,11 @@ impl Scene {
     /// World matrices must be valid on entry (call after [`Self::update`]). The entity's cached
     /// world matrix is refreshed immediately, so writing a parent before its children in dense
     /// order gives children the new parent pose.
+    ///
+    /// The local transform is translation-rotation-scale, so it cannot carry the shear that an
+    /// inverse of a non-uniformly scaled parent produces. Under such a parent the written pose is
+    /// approximated: the parent scale is divided out and the nearest rotation is kept. Keep
+    /// simulated children under uniformly scaled or unscaled parents.
     pub fn set_world_pose(
         &mut self,
         entity: Entity,

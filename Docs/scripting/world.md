@@ -10,8 +10,8 @@ Physics queries (`raycast`, `overlaps_sphere`, `linear_velocity`, `contacts`) re
 
 | Field | Type | Meaning |
 |---|---|---|
-| `world.time` | `number` | Seconds since Play started. Simulation time, not wall clock. |
-| `world.tick` | `number` | Frames since Play started. |
+| `world.time` | `number` | Simulated seconds: the physics tick times `1/64`, not the variable frame delta. A frame that runs no fixed step does not advance it. |
+| `world.tick` | `number` | Frames since Play started, incremented once per script pass. |
 | `world.dt` | `number` | Seconds in the current frame. |
 
 ## world.entity
@@ -563,7 +563,7 @@ local _, wheel = world:scroll()
 world:spawn(descriptor: SpawnDescriptor?): Entity
 ```
 
-Creates an entity with the components named in `descriptor` and returns a handle. The handle is written to normally; reading it in the same frame raises an error because the entity does not exist until commands apply.
+Creates an entity with the components named in `descriptor` and returns a handle. Writing through it works in the same frame. Reading it raises an error until the command applies, which happens after every script has run; from the next frame on the same handle reads, compares with `==` against `world:find`, and passes to `game:call`.
 
 A spawn without `position` starts at the origin. A spawn without `mesh` is invisible. Missing `parent` makes it a root.
 

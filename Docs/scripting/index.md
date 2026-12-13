@@ -70,7 +70,7 @@ Scripts run once per frame before the physics step. Order, for one frame:
 
 1. local input is sampled;
 2. `scene.update()` — world matrices are current;
-3. every instance's `update`, then the global module's `update`, in ascending entity order;
+3. every instance's `update` in ascending entity order, then the global module's `update`;
 4. commands are applied to the scene (structural changes first, then positions and rotations);
 5. `physics.sync`, then the fixed-rate physics step.
 

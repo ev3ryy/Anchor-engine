@@ -1260,3 +1260,92 @@ return M
         .unwrap_err();
     assert!(err.to_string().contains("nil"), "{err}");
 }
+
+/// `Docs/scripting/modules.md` promises `M.stop(self)`. A stop callback that reads `self` must
+/// see the instance table: dropping an instance used to call it with no arguments.
+#[test]
+fn stop_callback_receives_the_instance_state() {
+    let root = temp_root("stop-self");
+    write(
+        &root,
+        "s.luau",
+        r#"
+local M = {}
+function M.start(world, self)
+    self.marker = "kept"
+end
+function M.stop(self)
+    print("stop", self.marker)
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "s.luau", frame(0.0))
+        .unwrap();
+    host.drop_instance(instance);
+    let mut lines = Vec::new();
+    host.take_prints(&mut lines);
+    assert_eq!(lines, vec!["stop\tkept".to_string()]);
+}
+
+/// An entity published by the project must reach Lua as an entity handle and come back through
+/// `game:call` as the same entity, not a reusable slot number.
+#[test]
+fn bridge_entity_round_trips_as_a_handle() {
+    struct EntityBridge {
+        entity: scene::Entity,
+    }
+
+    impl crate::GameApi for EntityBridge {
+        fn calls(&self) -> &'static [&'static str] {
+            &["target"]
+        }
+
+        fn snapshot(&self, out: &mut Vec<(scene::Entity, &'static str, crate::BridgeValue)>) {
+            out.push((
+                self.entity,
+                "target",
+                crate::BridgeValue::Entity(self.entity),
+            ));
+        }
+    }
+
+    let root = temp_root("bridge-entity");
+    let (scene, entity) = named_scene("Player");
+    let api = EntityBridge { entity };
+    let mut host = ScriptHost::with_bridge(&root, &SandboxConfig::default(), Some(&api)).unwrap();
+    write(
+        &root,
+        "m.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    local me = world:find("Player")
+    local state = game:state(me)
+    if state.target ~= me then
+        error("published entity is not the same handle")
+    end
+    game:call("target", state.target)
+end
+return M
+"#,
+    );
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "m.luau", frame(0.0))
+        .unwrap();
+    host.refresh_bridge(&api);
+    host.update_instance(&instance, &scene, &no_query(), frame(0.1))
+        .unwrap();
+    let mut calls = Vec::new();
+    host.drain_calls(&mut calls);
+    assert_eq!(
+        calls,
+        vec![crate::BridgeCall {
+            call: 0,
+            args: vec![crate::BridgeValue::Entity(entity)],
+        }]
+    );
+}

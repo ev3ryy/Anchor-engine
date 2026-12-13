@@ -19,7 +19,8 @@ pub struct Context<'a> {
     pub scripts: &'a mut Game,
     /// Bridge calls scripts made last frame, in call order. Empty without a bridge.
     pub calls: &'a [script::BridgeCall],
-    /// Ticks simulated since Play started.
+    /// The physics tick the next step will simulate, from [`physics::Physics::tick`]. `0` when the
+    /// app has no physics backend. Frame count lives on [`Game::tick`], not here.
     pub tick: u64,
     pub playing: bool,
 }
@@ -35,7 +36,8 @@ pub trait Project: Sized + 'static {
         GameSettings::default()
     }
 
-    /// Called once, after the window and renderer exist and before the first frame.
+    /// Called once, after the window and renderer exist and before the project's scene loads.
+    /// Register project components and load project-owned data here.
     fn init(&mut self, ctx: &mut Context<'_>) -> Result<(), Error> {
         let _ = ctx;
         Ok(())
@@ -71,6 +73,7 @@ pub trait Project: Sized + 'static {
         None
     }
 
+    /// Debug lines drawn with the scripts' lines this frame. Runs while playing.
     fn debug_draw(&self, out: &mut Vec<DebugLine>) {
         let _ = out;
     }

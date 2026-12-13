@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -94,6 +95,9 @@ pub struct ScriptHost {
     queue: Rc<RefCell<Vec<Command>>>,
     bridge: Option<Bridge>,
     tokens: Rc<Cell<u64>>,
+    /// Spawn tokens resolved by `game` when a `Spawn` command applies. Handles carry the same
+    /// table, so a handle kept across frames reads the entity instead of raising forever.
+    resolved: Rc<RefCell<HashMap<u64, Entity>>>,
     printed: Rc<RefCell<Vec<String>>>,
     status: Option<String>,
 }
@@ -144,7 +148,9 @@ impl ScriptHost {
         .map_err(Error::from)?;
         let printed = Rc::new(RefCell::new(Vec::new()));
         install_print(&lua, &printed)?;
-        let bridge = api.map(crate::bridge::Bridge::new);
+        let queue_seed = Rc::new(RefCell::new(Vec::new()));
+        let resolved_seed = Rc::new(RefCell::new(HashMap::new()));
+        let bridge = api.map(|api| crate::bridge::Bridge::new(api, &queue_seed, &resolved_seed));
         if let Some(bridge) = bridge.as_ref() {
             let table = bridge.install(&lua).map_err(Error::from)?;
             lua.globals().set("game", table).map_err(Error::from)?;
@@ -181,18 +187,30 @@ impl ScriptHost {
             modules: Vec::new(),
             global: None,
             budget,
-            queue: Rc::new(RefCell::new(Vec::new())),
+            queue: queue_seed,
             bridge,
             tokens: Rc::new(Cell::new(0)),
+            resolved: resolved_seed,
             printed,
             status: None,
         })
     }
 
-    /// Resets the spawn-token counter. Tokens are only valid within one drain, so a new play
-    /// session must not hand out numbers that old handles still carry.
+    /// Resets the spawn-token counter and drops every resolved token. A new play session must
+    /// not hand out numbers that old handles still carry.
     pub fn reset_tokens(&self) {
         self.tokens.set(0);
+        self.resolved.borrow_mut().clear();
+    }
+
+    /// Records that spawn `token` became `entity`. `game` calls this when a `Spawn` applies.
+    pub fn resolve_token(&self, token: u64, entity: Entity) {
+        self.resolved.borrow_mut().insert(token, entity);
+    }
+
+    /// Drops a token that named an entity since despawned.
+    pub fn forget_token(&self, token: u64) {
+        self.resolved.borrow_mut().remove(&token);
     }
 
     /// Compiles `text` as a module once, so a reload can replace it without touching the scene.
@@ -261,7 +279,7 @@ impl ScriptHost {
         let stop = table.get::<Option<mlua::Function>>("stop").ok().flatten();
         // `instance` is handed to the callbacks so a script can address its own entity without a
         // name lookup; it is the same `EntityRef` userdata scripts get from `world:find`.
-        let instance_ref = crate::api::entity_ref(&self.lua, entity, &self.queue)?;
+        let instance_ref = crate::api::entity_ref(&self.lua, entity, &self.queue, &self.resolved)?;
         let outcome = match start {
             Some(start) => self.scoped(scene, queries, frame, |host, world| {
                 let state: Table = host.lua.registry_value(&state)?;
@@ -326,17 +344,23 @@ impl ScriptHost {
         })
     }
 
-    /// Calls `stop` and releases the instance's registry keys.
+    /// Calls `stop(self, me)` and releases the instance's registry keys.
+    ///
+    /// `stop` must not run commands: the world is not borrowed for this call, and the instance is
+    /// being dropped. It receives the instance table and the bound entity handle, matching the
+    /// `M.stop(self)` contract in `Docs/scripting/modules.md`.
     pub fn drop_instance(&mut self, instance: Instance) {
         let Instance {
             state,
             update,
             stop,
-            ..
+            handle,
         } = instance;
         if let Some(stop) = stop {
             if let Ok(stop) = self.lua.registry_value::<mlua::Function>(&stop) {
-                let _ = stop.call::<()>(());
+                if let Ok(state) = self.lua.registry_value::<Table>(&state) {
+                    let _ = stop.call::<()>((state, handle));
+                }
             }
             let _ = self.lua.remove_registry_value(stop);
         }
@@ -419,9 +443,10 @@ impl ScriptHost {
         let lua = self.lua.clone();
         let queue = Rc::clone(&self.queue);
         let tokens = Rc::clone(&self.tokens);
+        let resolved = Rc::clone(&self.resolved);
         let host = &*self;
         lua.scope(|scope| {
-            let world = api::install(scope, scene, queries, &queue, &tokens, frame)?;
+            let world = api::install(scope, scene, queries, &queue, &tokens, &resolved, frame)?;
             run(host, &world)
         })
         .map_err(Error::from)

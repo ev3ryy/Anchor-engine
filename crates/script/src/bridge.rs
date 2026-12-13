@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use mlua::{Lua, Table, Value};
@@ -18,16 +19,26 @@ pub enum BridgeValue {
 }
 
 impl BridgeValue {
-    pub(crate) fn to_lua(&self, lua: &Lua) -> mlua::Result<Value> {
+    /// Converts to Lua. Entity handles need the host's command queue and token table, so they can
+    /// be read and compared exactly like handles from `world:find`.
+    pub(crate) fn to_lua(
+        &self,
+        lua: &Lua,
+        queue: &Rc<RefCell<Vec<crate::Command>>>,
+        tokens: &Rc<RefCell<HashMap<u64, Entity>>>,
+    ) -> mlua::Result<Value> {
         Ok(match self {
             Self::Nil => Value::Nil,
             Self::Bool(value) => Value::Boolean(*value),
             Self::Number(value) => Value::Number(*value),
             Self::Text(value) => Value::String(lua.create_string(value)?),
             Self::Vector(value) => Value::Vector(mlua::Vector::new(value[0], value[1], value[2])),
-            // A handle the project published is readable as `world:entity`-style number; scripts
-            // that need to write look it up by name.
-            Self::Entity(entity) => Value::Number(f64::from(entity.index())),
+            // A published entity is a real handle: scripts compare it with `==`, pass it to
+            // `world` and send it back through `game:call`. A bare index would alias a reused
+            // slot after despawn.
+            Self::Entity(entity) => Value::UserData(crate::api::entity_ref_full(
+                lua, *entity, queue, tokens,
+            )?),
         })
     }
 
@@ -81,16 +92,24 @@ pub(crate) struct Bridge {
     names: &'static [&'static str],
     calls: Rc<RefCell<Vec<BridgeCall>>>,
     snapshot: Rc<RefCell<Vec<(Entity, &'static str, BridgeValue)>>>,
+    queue: Rc<RefCell<Vec<crate::Command>>>,
+    tokens: Rc<RefCell<HashMap<u64, Entity>>>,
 }
 
 impl Bridge {
-    pub(crate) fn new(api: &dyn GameApi) -> Self {
+    pub(crate) fn new(
+        api: &dyn GameApi,
+        queue: &Rc<RefCell<Vec<crate::Command>>>,
+        tokens: &Rc<RefCell<HashMap<u64, Entity>>>,
+    ) -> Self {
         let mut snapshot = Vec::new();
         api.snapshot(&mut snapshot);
         Self {
             names: api.calls(),
             calls: Rc::new(RefCell::new(Vec::new())),
             snapshot: Rc::new(RefCell::new(snapshot)),
+            queue: Rc::clone(queue),
+            tokens: Rc::clone(tokens),
         }
     }
 
@@ -131,6 +150,8 @@ impl Bridge {
             )?,
         )?;
         let snapshot = Rc::clone(&self.snapshot);
+        let queue = Rc::clone(&self.queue);
+        let tokens = Rc::clone(&self.tokens);
         // `game:state(entity)`: a table of the fields the project published for that entity.
         table.set(
             "state",
@@ -140,7 +161,7 @@ impl Bridge {
                     let table = lua.create_table()?;
                     for (owner, field, value) in snapshot.borrow().iter() {
                         if *owner == entity {
-                            table.set(*field, value.to_lua(lua)?)?;
+                            table.set(*field, value.to_lua(lua, &queue, &tokens)?)?;
                         }
                     }
                     Ok(table)

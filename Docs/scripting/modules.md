@@ -21,7 +21,7 @@ local M = {}
 
 function M.start(world: World, self: any, me: Entity): ()
 function M.update(world: World, self: any, dt: number, me: Entity): ()
-function M.stop(self: any): ()
+function M.stop(self: any, me: Entity?): ()
 
 return M
 ```

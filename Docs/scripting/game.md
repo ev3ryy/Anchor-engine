@@ -44,7 +44,7 @@ game:state(handle: Entity): { [string]: any }
 
 **Returns** a table of the fields the project published for that entity this frame. An entity the project published nothing for yields an empty table.
 
-**Fields** are project-defined; the engine fixes no names. Values are `boolean`, `number`, `string`, `vector` or the entity index as a `number`.
+**Fields** are project-defined; the engine fixes no names. Values are `boolean`, `number`, `string`, `vector` or an `Entity` handle. A published entity is the same handle a script gets from `world:find`: compare it with `==`, read it through `world`, or pass it back to `game:call`.
 
 **Example**
 

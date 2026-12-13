@@ -726,3 +726,285 @@ return M
     game.take_console(&mut lines);
     assert_eq!(lines, vec!["from lua".to_string(), "from rust".to_string()]);
 }
+
+/// Two scripts moving two different entities in one frame must not leave the scene's world
+/// matrices dirty between the two writes: in a debug build the second positional write used to
+/// hit `debug_assert!(!transforms_dirty)` inside `Scene::world`.
+#[test]
+fn two_scripts_move_two_entities_in_one_frame() {
+    let folder = std::env::temp_dir().join(format!(
+        "engine-game-{}-two-movers",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&folder);
+    let scripts = folder.join("scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::write(
+        scripts.join("a.luau"),
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    world:find("A"):set_position(vector.create(1, 2, 3))
+end
+return M
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        scripts.join("b.luau"),
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    world:find("B"):set_position(vector.create(4, 5, 6))
+end
+return M
+"#,
+    )
+    .unwrap();
+
+    let mut scene = Scene::new();
+    let a = scene.spawn();
+    scene.insert(a, scene::Name::new("A")).unwrap();
+    scene
+        .insert(
+            a,
+            scene::Script {
+                module: "a.luau".to_string(),
+            },
+        )
+        .unwrap();
+    let b = scene.spawn();
+    scene.insert(b, scene::Name::new("B")).unwrap();
+    scene
+        .insert(
+            b,
+            scene::Script {
+                module: "b.luau".to_string(),
+            },
+        )
+        .unwrap();
+    scene.update();
+
+    let mut game = Game::new(&settings()).unwrap();
+    game.set_script_root(&folder.join(script::DEFAULT_ROOT));
+    game.set_playing(true);
+    game.update(
+        &mut scene,
+        None,
+        &input::Input::default(),
+        Capture::default(),
+        false,
+        1.0 / 64.0,
+    )
+    .unwrap();
+
+    assert_eq!(
+        scene.world(a).unwrap().w_axis.truncate(),
+        Vec3::new(1.0, 2.0, 3.0)
+    );
+    assert_eq!(
+        scene.world(b).unwrap().w_axis.truncate(),
+        Vec3::new(4.0, 5.0, 6.0)
+    );
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// A handle returned by `world:spawn` is a token until the command applies. From the next frame
+/// on, scripts must be able to read it and compare it with handles from `world:find`.
+#[test]
+fn a_spawn_handle_resolves_on_the_next_frame() {
+    let (folder, mut scene, _) = temp_scene(
+        "spawn-handle",
+        r#"
+local M = { part = nil, frame = 0 }
+function M.start(world, self)
+    self.part = world:spawn({ name = "Part" })
+end
+function M.update(world, self, dt)
+    self.frame += 1
+    if self.frame == 1 then
+        return
+    end
+    local found = world:find("Part")
+    if self.part ~= found then
+        error("spawn handle is not equal to the found handle")
+    end
+    local p = world:position(self.part)
+    if math.abs(p.x) > 0.001 then
+        error("spawn handle has the wrong position")
+    end
+end
+return M
+"#,
+    );
+    let mut game = play(&folder, &mut scene, 2);
+    let status = game.take_status();
+    assert!(status.is_none(), "{status:?}");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// `Docs/scripting/index.md` fixes the frame order: instance scripts run before the global
+/// module. Both write the same field; the global module's write must win.
+#[test]
+fn instance_scripts_run_before_the_global_module() {
+    let folder = std::env::temp_dir().join(format!(
+        "engine-game-{}-global-order",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&folder);
+    let scripts = folder.join("scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::write(
+        scripts.join("a.luau"),
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    world:find("Target"):set_name("instance")
+end
+return M
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        scripts.join("game.luau"),
+        r#"
+local G = {}
+function G.update(world, dt)
+    world:find("Target"):set_name("global")
+end
+return G
+"#,
+    )
+    .unwrap();
+
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene.insert(entity, scene::Name::new("Target")).unwrap();
+    scene
+        .insert(
+            entity,
+            scene::Script {
+                module: "a.luau".to_string(),
+            },
+        )
+        .unwrap();
+    scene.update();
+
+    play(&folder, &mut scene, 1);
+
+    let name = scene
+        .get::<scene::Name>(entity)
+        .unwrap()
+        .map(|name| name.as_str().to_string());
+    assert_eq!(name.as_deref(), Some("global"));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// A spawn whose parent token never resolved must not silently become a root: the status line has
+/// to say so.
+#[test]
+fn spawn_with_an_unresolved_parent_is_reported() {
+    let (folder, mut scene, _) = temp_scene(
+        "bad-parent",
+        r#"
+local M = { once = false }
+function M.update(world, self, dt)
+    if self.once then return end
+    self.once = true
+    local ghost = world:spawn({ name = "Ghost" })
+    ghost:despawn()
+    world:spawn({ parent = ghost, name = "Orphan" })
+end
+return M
+"#,
+    );
+    let mut game = play(&folder, &mut scene, 1);
+    let status = game.take_status();
+    assert!(
+        status.as_deref().is_some_and(|text| text.contains("parent")),
+        "{status:?}"
+    );
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// A parent token that never resolved (spawned then despawned on an earlier frame) must be
+/// reported, not silently dropped so the child becomes a root.
+#[test]
+fn spawn_with_a_forgotten_parent_token_is_reported() {
+    let (folder, mut scene, _) = temp_scene(
+        "forgotten-parent",
+        r#"
+local M = { gone = nil, frame = 0 }
+function M.update(world, self, dt)
+    self.frame += 1
+    if self.frame == 1 then
+        self.gone = world:spawn({ name = "Gone" })
+        self.gone:despawn()
+        return
+    end
+    if self.frame == 2 then
+        world:spawn({ parent = self.gone, name = "Orphan" })
+    end
+end
+return M
+"#,
+    );
+    let mut game = play(&folder, &mut scene, 3);
+    let status = game.take_status();
+    assert!(
+        status.as_deref().is_some_and(|text| text.contains("parent")),
+        "{status:?}"
+    );
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// `world.time` is simulated time: it advances by whole fixed ticks, not by the variable frame
+/// `dt`, so a frame that runs no tick does not move a gameplay timer.
+#[test]
+fn world_time_follows_the_fixed_tick() {
+    let (folder, mut scene, _) = temp_scene(
+        "world-time",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    print("time", world.time)
+end
+return M
+"#,
+    );
+    let mut physics = physics::Physics::new(&physics::PhysicsSettings::default()).unwrap();
+    physics.sync(&scene);
+    let mut game = Game::new(&settings()).unwrap();
+    game.set_script_root(&folder.join(script::DEFAULT_ROOT));
+    game.set_playing(true);
+
+    // Two fixed ticks in one frame: the first script pass still sees t = 0, because scripts run
+    // before the step.
+    let step = 2.0 * physics::TICK_INTERVAL;
+    game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), false, step)
+        .unwrap();
+    physics.advance(step, &[]).unwrap();
+    game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), false, step)
+        .unwrap();
+    physics.advance(step, &[]).unwrap();
+    game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), false, step)
+        .unwrap();
+
+    // A frame with a dt too small for a tick must not move the clock.
+    game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), false, 0.001)
+        .unwrap();
+
+    let mut lines = Vec::new();
+    game.take_console(&mut lines);
+    let times: Vec<f32> = lines
+        .iter()
+        .filter_map(|line| line.strip_prefix("time\t"))
+        .filter_map(|value| value.parse::<f32>().ok())
+        .collect();
+    assert_eq!(times.len(), 4, "{lines:?}");
+    assert!(times[0].abs() < 1.0e-6, "{times:?}");
+    assert!((times[1] - 2.0 * physics::TICK_INTERVAL).abs() < 1.0e-6, "{times:?}");
+    assert!((times[2] - 4.0 * physics::TICK_INTERVAL).abs() < 1.0e-6, "{times:?}");
+    assert!((times[3] - 4.0 * physics::TICK_INTERVAL).abs() < 1.0e-6, "{times:?}");
+    let _ = std::fs::remove_dir_all(&folder);
+}

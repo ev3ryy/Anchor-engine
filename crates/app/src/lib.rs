@@ -125,12 +125,38 @@ pub struct App<P: game::Project> {
     mode: Mode,
     /// Bridge calls scripts made last frame, drained by the project's next `update`.
     calls: Vec<script::BridgeCall>,
+    /// Debug lines the project emitted this frame, drawn with the scripts' lines.
+    project_debug_lines: Vec<game::DebugLine>,
+    /// Set once `Project::init` ran for this window.
+    project_initialized: bool,
 }
 
 impl<P: game::Project> App<P> {
     fn request_redraw(&self) {
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
+        }
+    }
+
+    /// Runs `Project::init` once, after the window and renderer exist and before the project's
+    /// scene loads, so a project can register components or load data it owns.
+    fn init_project(&mut self) {
+        if self.project_initialized {
+            return;
+        }
+        self.project_initialized = true;
+        let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
+        let mut ctx = game::Context {
+            scene: &mut self.scene,
+            physics: self.physics.as_mut(),
+            input: &self.input,
+            scripts: &mut self.game,
+            calls: &[],
+            tick,
+            playing: false,
+        };
+        if let Err(err) = self.project.init(&mut ctx) {
+            self.file_status.set(err.to_string());
         }
     }
 
@@ -299,13 +325,14 @@ impl<P: game::Project> App<P> {
         }
         if next == editor::PlaybackState::Stopped && self.playback.state != next {
             self.game.stop(&mut self.scene);
+            let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
             let mut ctx = game::Context {
                 scene: &mut self.scene,
                 physics: self.physics.as_mut(),
                 input: &self.input,
                 scripts: &mut self.game,
                 calls: &[],
-                tick: 0,
+                tick,
                 playing: false,
             };
             self.project.stop(&mut ctx);
@@ -324,13 +351,14 @@ impl<P: game::Project> App<P> {
             {
                 self.game_status.set(err.to_string());
             }
+            let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
             let mut ctx = game::Context {
                 scene: &mut self.scene,
                 physics: self.physics.as_mut(),
                 input: &self.input,
                 scripts: &mut self.game,
                 calls: &[],
-                tick: 0,
+                tick,
                 playing: true,
             };
             self.project.play(&mut ctx);
@@ -486,6 +514,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
         self.editor = editor;
         self.render = Some(render);
         self.window = Some(window);
+        self.init_project();
         if let Some(path) = self.pending_workspace.take() {
             self.open_project_at(path);
         }
@@ -562,6 +591,9 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 self.game.take_console(&mut self.console);
                 self.refresh_status_line();
                 let views = material_bindings(&self.materials);
+                let mut debug_lines: Vec<game::DebugLine> = Vec::new();
+                debug_lines.extend_from_slice(self.game.debug_lines());
+                debug_lines.extend_from_slice(&self.project_debug_lines);
                 let actions = {
                     let _span = profile::span!("editor", profile::COLOR_FRAME);
                     let App {
@@ -574,7 +606,6 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         console,
                         meshes,
                         playback,
-                        game,
                         ..
                     } = self;
                     if let (Some(editor), Some(window)) = (editor.as_mut(), window.as_ref()) {
@@ -591,7 +622,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                                 meshes: meshes,
                                 playback: playback.state,
                                 game_camera: view.game,
-                                debug_lines: game.debug_lines(),
+                                debug_lines: &debug_lines,
                                 failed_scripts: &script_failures,
                                 console,
                             },
@@ -621,10 +652,11 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         self.game_status.set(status);
                     }
                     self.calls = self.game.take_calls();
+                    self.project_debug_lines.clear();
                     if self.playback.playing() {
                         self.game
                             .set_local_player(self.project.local_player(&self.scene));
-                        let tick = self.game.tick();
+                        let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
                         let mut ctx = game::Context {
                             scene: &mut self.scene,
                             physics: self.physics.as_mut(),
@@ -635,6 +667,8 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                             playing: true,
                         };
                         self.project.update(&mut ctx, dt);
+                        self.project
+                            .debug_draw(&mut self.project_debug_lines);
                     }
                     let capture = game::Capture {
                         keyboard: keyboard_captured,
@@ -1027,6 +1061,8 @@ pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), window::w
         pending_workspace,
         mode,
         calls: Vec::new(),
+        project_debug_lines: Vec::new(),
+        project_initialized: false,
     })
 }
 

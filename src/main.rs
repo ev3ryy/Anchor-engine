@@ -5,5 +5,5 @@ static GLOBAL: profile::ProfiledAllocator<std::alloc::System> =
 
 fn main() {
     profile::start();
-    app::run().expect("event loop error");
+    app::run(game::Empty, app::Launch::from_args()).expect("event loop error");
 }

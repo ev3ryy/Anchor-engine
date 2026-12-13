@@ -9,8 +9,8 @@ use crate::cook;
 use crate::document::{MeshValue, Node, Override, PrefabInstance, PrimitiveValue, TransformValue};
 use crate::pak::Pak;
 use crate::{
-    Assets, Document, Entry, Error, Kind, document_to_scene, format_document, parse_document,
-    scene_to_document, write_pak,
+    Assets, Document, Entry, Error, Kind, document_to_scene, document_to_scene_with_camera,
+    format_document, parse_document, scene_to_document, scene_to_document_with_camera, write_pak,
 };
 
 const SCENE_GUID: &str = "11111111-1111-4111-8111-111111111111";
@@ -38,6 +38,10 @@ fn plain(id: u32, parent: Option<u32>, name: &str, translation: [f32; 3]) -> Nod
         camera: None,
         light: None,
         environment: None,
+        collider: None,
+        rigid_body: None,
+        character: None,
+        script: None,
         prefab: None,
     }
 }
@@ -313,6 +317,7 @@ fn prefab_override_replaces_nested_translation() {
                 ],
                 materials: std::collections::BTreeMap::new(),
                 meshes: std::collections::BTreeMap::new(),
+                game_camera: None,
             },
         )
         .unwrap();
@@ -329,6 +334,10 @@ fn prefab_override_replaces_nested_translation() {
                 camera: None,
                 light: None,
                 environment: None,
+                collider: None,
+                rigid_body: None,
+                character: None,
+                script: None,
                 prefab: Some(PrefabInstance {
                     source: "crate.prefab".to_string(),
                     overrides: vec![Override {
@@ -339,12 +348,17 @@ fn prefab_override_replaces_nested_translation() {
                         camera: None,
                         light: None,
                         environment: None,
+                        collider: None,
+                        rigid_body: None,
+                        character: None,
+                        script: None,
                     }],
                 }),
             },
         ],
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
+        game_camera: None,
     };
     let scene = document_to_scene(&document, &assets).unwrap();
     let root = scene.roots().next().unwrap();
@@ -383,6 +397,7 @@ fn prefab_cycle_and_unknown_material_fail() {
         }],
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
+        game_camera: None,
     };
     assets.insert_scene("loop.prefab", looping.clone()).unwrap();
     assert!(matches!(
@@ -403,6 +418,7 @@ fn prefab_cycle_and_unknown_material_fail() {
         }],
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
+        game_camera: None,
     };
     assert!(matches!(
         document_to_scene(&document, &assets),
@@ -428,6 +444,7 @@ fn cook_is_stable_and_matches_scene_worlds() {
         ],
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
+        game_camera: None,
     };
     let first = cook::cook(&document, &assets, Some("demo.scene")).unwrap();
     let second = cook::cook(&document, &assets, Some("demo.scene")).unwrap();
@@ -462,6 +479,7 @@ fn pak_roundtrip_rejects_a_bad_checksum_and_offset() {
         nodes: vec![plain(1, None, "Root", [0.0, 0.0, 0.0])],
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
+        game_camera: None,
     };
     let blob = cook::cook(&document, &assets, None).unwrap();
     let id = AssetId::parse(SCENE_GUID).unwrap();
@@ -513,6 +531,7 @@ fn parent_cycles_are_rejected() {
         ],
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
+        game_camera: None,
     };
     assert!(matches!(
         document_to_scene(&mutual, &Assets::default()),
@@ -523,6 +542,7 @@ fn parent_cycles_are_rejected() {
         nodes: vec![plain(7, Some(7), "Self", [0.0, 0.0, 0.0])],
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
+        game_camera: None,
     };
     assert!(matches!(
         document_to_scene(&itself, &Assets::default()),
@@ -544,6 +564,7 @@ fn unnormalized_rotation_is_rejected_before_cooking() {
             }],
             materials: std::collections::BTreeMap::new(),
             meshes: std::collections::BTreeMap::new(),
+            game_camera: None,
         };
         let assets = Assets::default();
         assert!(matches!(
@@ -560,6 +581,7 @@ fn unnormalized_rotation_is_rejected_before_cooking() {
         nodes: vec![plain(1, None, "Root", [0.0, 0.0, 0.0])],
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
+        game_camera: None,
     };
     assert!(cook::cook(&identity, &Assets::default(), None).is_ok());
 }
@@ -573,6 +595,7 @@ fn pak_rejects_a_duplicate_guid_and_finds_either_entry() {
             nodes: vec![plain(1, None, "Root", [0.0, 0.0, 0.0])],
             materials: std::collections::BTreeMap::new(),
             meshes: std::collections::BTreeMap::new(),
+            game_camera: None,
         },
         &assets,
         None,
@@ -642,6 +665,7 @@ fn named(left: &str, right: &str) -> Document {
         ],
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
+        game_camera: None,
     }
 }
 
@@ -668,6 +692,18 @@ fn assert_same(left: &Scene, right: &Scene) {
             left.get::<Environment>(a).unwrap().copied(),
             right.get::<Environment>(b).unwrap().copied()
         );
+        assert_eq!(
+            left.get::<scene::Collider>(a).unwrap().copied(),
+            right.get::<scene::Collider>(b).unwrap().copied()
+        );
+        assert_eq!(
+            left.get::<scene::RigidBody>(a).unwrap().copied(),
+            right.get::<scene::RigidBody>(b).unwrap().copied()
+        );
+        assert_eq!(
+            left.get::<scene::Character>(a).unwrap().copied(),
+            right.get::<scene::Character>(b).unwrap().copied()
+        );
         let left_children: Vec<_> = left.children(a).unwrap().collect();
         let right_children: Vec<_> = right.children(b).unwrap().collect();
         assert_eq!(left_children.len(), right_children.len());
@@ -680,5 +716,244 @@ fn assert_same(left: &Scene, right: &Scene) {
     assert_eq!(left_roots.len(), right_roots.len());
     for (left_root, right_root) in left_roots.into_iter().zip(right_roots) {
         walk(left, right, left_root, right_root);
+    }
+}
+
+#[test]
+fn physics_components_roundtrip_through_document() {
+    use scene::{Collider, ColliderShape, CollisionLayer, MotionType, RigidBody};
+
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene
+        .insert(
+            entity,
+            Collider {
+                shape: ColliderShape::Capsule {
+                    half_height: 0.7,
+                    radius: 0.4,
+                },
+                offset: scene::Vec3::new(0.0, 0.9, 0.0),
+                rotation: scene::Quat::from_rotation_y(0.5),
+                sensor: true,
+                layer: CollisionLayer::Character,
+            },
+        )
+        .unwrap();
+    scene
+        .insert(
+            entity,
+            RigidBody {
+                motion: MotionType::Kinematic,
+                mass: Some(12.5),
+                friction: 0.6,
+                restitution: 0.3,
+                continuous: true,
+                ..RigidBody::default()
+            },
+        )
+        .unwrap();
+    scene
+        .insert(entity, scene::Character::default())
+        .unwrap();
+    scene.update();
+
+    let assets = Assets::default();
+    let document = scene_to_document(&scene, SCENE_GUID, &assets).unwrap();
+    let text = format_document(&document).unwrap();
+    let parsed = parse_document(&text).unwrap();
+    let restored = document_to_scene(&parsed, &assets).unwrap();
+    assert_same(&scene, &restored);
+
+    let node = &parsed.nodes[0];
+    assert!(node.collider.is_some());
+    assert!(node.rigid_body.is_some());
+    assert!(node.character.is_some());
+}
+
+#[test]
+fn physics_components_survive_cooking() {
+    use scene::{Collider, ColliderShape, CollisionLayer, MotionType, RigidBody};
+
+    let mut scene = Scene::new();
+    let floor = scene.spawn();
+    scene
+        .insert(
+            floor,
+            Collider {
+                shape: ColliderShape::Plane {
+                    normal: scene::Vec3::Y,
+                    constant: 0.0,
+                },
+                layer: CollisionLayer::World,
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+    let crate_entity = scene.spawn_child(floor).unwrap();
+    scene
+        .insert(
+            crate_entity,
+            Collider {
+                shape: ColliderShape::Box {
+                    half_extent: scene::Vec3::splat(0.5),
+                },
+                offset: scene::Vec3::new(0.0, 0.5, 0.0),
+                rotation: scene::Quat::from_rotation_z(0.25),
+                sensor: false,
+                layer: CollisionLayer::Prop,
+            },
+        )
+        .unwrap();
+    scene
+        .insert(
+            crate_entity,
+            RigidBody {
+                motion: MotionType::Dynamic,
+                mass: Some(4.0),
+                restitution: 0.25,
+                continuous: true,
+                ..RigidBody::default()
+            },
+        )
+        .unwrap();
+    let player = scene.spawn_child(floor).unwrap();
+    scene
+        .insert(
+            player,
+            scene::Character {
+                height: 1.7,
+                radius: 0.35,
+                eye_height: 1.5,
+                walk_speed: 4.5,
+                sprint_speed: 7.0,
+                jump_speed: 5.0,
+                gravity: 12.0,
+            },
+        )
+        .unwrap();
+    scene.update();
+
+    let assets = Assets::default();
+    let document = scene_to_document(&scene, SCENE_GUID, &assets).unwrap();
+    let first = cook::cook(&document, &assets, Some("physics.scene")).unwrap();
+    let second = cook::cook(&document, &assets, Some("physics.scene")).unwrap();
+    assert_eq!(first.as_slice(), second.as_slice());
+    let cooked = CookedScene::validate(first.as_slice()).unwrap();
+    assert_eq!(cooked.colliders().len(), 2);
+    assert_eq!(cooked.rigid_bodies().len(), 1);
+    assert_eq!(cooked.characters().len(), 1);
+    assert_same(&scene, &cooked.instantiate());
+}
+
+#[test]
+fn document_without_physics_keys_still_loads() {
+    let text = r#"(
+        guid: "c0ffee00-0000-4000-8000-000000000002",
+        nodes: [
+            (
+                id: 1,
+                transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+            ),
+        ],
+    )"#;
+    let document = parse_document(text).unwrap();
+    assert!(document.nodes[0].collider.is_none());
+    assert!(document.nodes[0].rigid_body.is_none());
+    assert!(document.nodes[0].character.is_none());
+    let scene = document_to_scene(&document, &Assets::default()).unwrap();
+    let entity = scene.roots().next().unwrap();
+    assert!(scene.get::<scene::Collider>(entity).unwrap().is_none());
+}
+
+#[test]
+fn game_camera_roundtrips_and_defaults_to_none() {
+    let mut scene = Scene::new();
+    let root = scene.spawn();
+    let camera = scene.spawn_child(root).unwrap();
+    scene
+        .insert(
+            camera,
+            scene::Camera {
+                fov_y: 75.0_f32.to_radians(),
+                near: 0.05,
+                far: 500.0,
+            },
+        )
+        .unwrap();
+    scene.update();
+
+    let assets = Assets::default();
+    let document = scene_to_document_with_camera(&scene, SCENE_GUID, &assets, Some(camera)).unwrap();
+    assert_eq!(document.game_camera, Some(2));
+    let text = format_document(&document).unwrap();
+    assert!(text.contains("game_camera"));
+    let parsed = parse_document(&text).unwrap();
+    let (loaded, selected) = document_to_scene_with_camera(&parsed, &assets).unwrap();
+    let selected = selected.expect("game camera survives the round trip");
+    assert!(loaded.get::<scene::Camera>(selected).unwrap().is_some());
+    assert_eq!(loaded.local(selected).unwrap(), scene.local(camera).unwrap());
+
+    let plain = scene_to_document(&scene, SCENE_GUID, &assets).unwrap();
+    assert_eq!(plain.game_camera, None);
+    let text = format_document(&plain).unwrap();
+    assert!(!text.contains("game_camera"));
+    let (_, selected) = document_to_scene_with_camera(&parse_document(&text).unwrap(), &assets)
+        .unwrap();
+    assert!(selected.is_none());
+}
+
+#[test]
+fn script_roundtrips_through_document_and_cooked() {
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene
+        .insert(
+            entity,
+            scene::Script {
+                module: "scripts/door.luau".to_string(),
+            },
+        )
+        .unwrap();
+    scene.update();
+
+    let assets = Assets::default();
+    let document = scene_to_document(&scene, SCENE_GUID, &assets).unwrap();
+    let text = format_document(&document).unwrap();
+    let (loaded, _) = document_to_scene_with_camera(&parse_document(&text).unwrap(), &assets)
+        .unwrap();
+    let root = loaded.roots().next().unwrap();
+    assert_eq!(
+        loaded.get::<scene::Script>(root).unwrap().map(|s| s.module.as_str()),
+        Some("scripts/door.luau")
+    );
+
+    let bytes = cook(&document, &assets, None).unwrap();
+    let cooked = CookedScene::validate(bytes.as_slice()).unwrap();
+    assert_eq!(cooked.scripts().len(), 1);
+    let instantiated = cooked.instantiate();
+    let root = instantiated.roots().next().unwrap();
+    assert!(instantiated.get::<scene::Script>(root).unwrap().is_some());
+}
+
+#[test]
+fn script_module_outside_the_scene_folder_is_rejected() {
+    let assets = Assets::default();
+    for module in ["../outside.luau", "/abs/path.luau", "scripts/plain.txt"] {
+        let mut node = plain(1, None, "Root", [0.0, 0.0, 0.0]);
+        node.script = Some(crate::document::ScriptValue {
+            module: module.to_string(),
+        });
+        let document = Document {
+            guid: SCENE_GUID.to_string(),
+            nodes: vec![node],
+            materials: std::collections::BTreeMap::new(),
+            meshes: std::collections::BTreeMap::new(),
+            game_camera: None,
+        };
+        assert!(
+            document_to_scene(&document, &assets).is_err(),
+            "module {module:?} must be rejected"
+        );
     }
 }

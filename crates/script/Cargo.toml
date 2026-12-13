@@ -1,0 +1,8 @@
+[package]
+name = "script"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+mlua = { version = "0.12", features = ["luau", "luau-jit"] }
+scene = { path = "../scene" }

@@ -12,7 +12,7 @@ struct FrameData {
     uint grid_z;
     uint total_lights;
     uint dir_light_count;
-    uint pad0;
+    uint msaa_samples;
     uint skybox_texture;
     uint pad2;
     column_major float4x4 matrices[36];
@@ -36,8 +36,8 @@ struct InstanceData {
     uint64_t index_address;
     uint material_index;
     uint index_offset;
+    uint selected;
     uint pad0;
-    uint pad1;
 };
 
 [[vk::binding(0, 1)]]

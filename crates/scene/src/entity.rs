@@ -11,12 +11,30 @@ impl Entity {
         Self { index, generation }
     }
 
-    pub(crate) fn index(self) -> u32 {
+    /// Slot index. Reused after despawn, so it is stable only while the entity is alive.
+    pub fn index(self) -> u32 {
         self.index
     }
 
     pub(crate) fn generation(self) -> u32 {
         self.generation
+    }
+
+    /// Index and generation in one `u64`, for storing next to a foreign handle such as a physics
+    /// body's user data. [`Self::unpacked`] is the inverse.
+    pub fn packed(self) -> u64 {
+        (u64::from(self.generation) << 32) | u64::from(self.index)
+    }
+
+    /// The entity `packed` describes, or `None` when the bits name no live generation: a zero
+    /// generation is never handed out, and a slot is never `u32::MAX`.
+    pub fn unpacked(packed: u64) -> Option<Self> {
+        let generation = (packed >> 32) as u32;
+        let index = packed as u32;
+        if generation == 0 || index == NONE {
+            return None;
+        }
+        Some(Self { index, generation })
     }
 }
 
@@ -24,6 +42,8 @@ impl Entity {
 pub enum Error {
     StaleEntity,
     Cycle,
+    Singular,
+    NonFinite,
 }
 
 impl std::fmt::Display for Error {
@@ -31,6 +51,8 @@ impl std::fmt::Display for Error {
         match self {
             Self::StaleEntity => write!(f, "stale entity"),
             Self::Cycle => write!(f, "parent cycle"),
+            Self::Singular => write!(f, "singular parent transform"),
+            Self::NonFinite => write!(f, "non-finite transform"),
         }
     }
 }

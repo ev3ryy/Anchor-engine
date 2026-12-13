@@ -1,5 +1,7 @@
 mod player;
 mod project;
+mod resources;
+mod schedule;
 
 #[cfg(test)]
 mod tests;
@@ -16,6 +18,8 @@ use script::{
 
 use player::InputSampler;
 pub use project::{Bindings, Context, DebugLine, Empty, Project, ProjectHook};
+pub use resources::{Resources, Rng};
+pub use schedule::{Schedule, SystemContext, TickContext};
 
 /// Radians the view turns per mouse pixel, matching `render::Camera`'s fly speed. A project may
 /// override it in its [`Bindings`].
@@ -42,7 +46,7 @@ impl script::Query for QueryView<'_> {
             return Ok(None);
         };
         physics
-            .raycast(origin, direction, max_distance, layer)
+            .raycast_including_characters(origin, direction, max_distance, layer)
             .map_err(|err| script::Error::Runtime(err.to_string()))
     }
 
@@ -57,7 +61,7 @@ impl script::Query for QueryView<'_> {
             return Ok(());
         };
         physics
-            .overlaps_sphere(center, radius, layer, out)
+            .overlaps_sphere_including_characters(center, radius, layer, out)
             .map_err(|err| script::Error::Runtime(err.to_string()))
     }
 
@@ -67,6 +71,23 @@ impl script::Query for QueryView<'_> {
 
     fn linear_velocity(&self, entity: Entity) -> Option<scene::Vec3> {
         self.physics?.linear_velocity(entity)
+    }
+
+    fn shape_cast(
+        &self,
+        shape: &scene::ColliderShape,
+        origin: scene::Vec3,
+        rotation: scene::Quat,
+        direction: scene::Vec3,
+        max_distance: f32,
+        layer: Option<scene::CollisionLayer>,
+    ) -> Result<Option<scene::RayHit>, script::Error> {
+        let Some(physics) = self.physics else {
+            return Ok(None);
+        };
+        physics
+            .shape_cast(shape, origin, rotation, direction, max_distance, layer)
+            .map_err(|err| script::Error::Runtime(err.to_string()))
     }
 }
 
@@ -427,6 +448,7 @@ impl Game {
         api: Option<&dyn script::GameApi>,
     ) -> Result<(), Error> {
         let _span = profile::span!("game scripts", profile::COLOR_GAME);
+        scene.begin_epoch();
         if self.host.is_none() {
             if !self.settings.scripts_enabled {
                 return Ok(());
@@ -438,7 +460,7 @@ impl Game {
             }
         }
         if let (Some(host), Some(api)) = (self.host.as_ref(), api) {
-            host.refresh_bridge(api);
+            host.refresh_bridge(api, scene);
         }
         let frame = Frame {
             dt,
@@ -852,9 +874,13 @@ fn apply_structural(
             let current = scene.get::<Character>(entity).ok().flatten().copied();
             scene.insert(entity, merge_character(current, value)).is_ok()
         }),
-        Command::Remove { target, component } => resolve(target, resolved).is_some_and(|entity| {
-            remove_component(scene, entity, component)
-        }),
+        Command::Remove { target, id } => resolve(target, resolved)
+            .is_some_and(|entity| scene.remove_id(entity, id).is_ok()),
+        Command::SetComponent { target, id, fields } => {
+            resolve(target, resolved).is_some_and(|entity| {
+                set_component(scene, entity, id, fields)
+            })
+        }
         Command::SetPosition { .. }
         | Command::SetRotation { .. }
         | Command::SetScale { .. }
@@ -1049,16 +1075,27 @@ fn merge_character(current: Option<Character>, value: CharacterDescriptor) -> Ch
     }
 }
 
-fn remove_component(scene: &mut Scene, entity: Entity, component: script::ComponentName) -> bool {
-    use script::ComponentName as Name;
-    match component {
-        Name::Name => scene.remove::<scene::Name>(entity).is_ok(),
-        Name::Mesh => scene.remove::<scene::MeshRenderer>(entity).is_ok(),
-        Name::Light => scene.remove::<Light>(entity).is_ok(),
-        Name::Collider => scene.remove::<Collider>(entity).is_ok(),
-        Name::RigidBody => scene.remove::<scene::RigidBody>(entity).is_ok(),
-        Name::Character => scene.remove::<Character>(entity).is_ok(),
+/// Creates the component when the entity lacks it and it has a default, then writes each field.
+/// A field the schema rejects is left unwritten.
+fn set_component(
+    scene: &mut Scene,
+    entity: Entity,
+    id: scene::ComponentId,
+    fields: Vec<(&'static scene::FieldSchema, scene::FieldValue)>,
+) -> bool {
+    let held = scene.contains(entity, id).unwrap_or(false);
+
+    if !held {
+        match scene.insert_default(entity, id) {
+            Ok(true) => {}
+            // A type without a default appears only through its typed `set_*`, not here.
+            _ => return false,
+        }
     }
+    for (field, value) in fields {
+        let _ = scene.set_field(entity, id, field, &value);
+    }
+    true
 }
 
 #[cfg(debug_assertions)]

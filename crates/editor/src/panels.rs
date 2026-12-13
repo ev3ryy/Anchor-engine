@@ -646,6 +646,11 @@ fn copy_components(world: &mut scene::Scene, from: scene::Entity, to: scene::Ent
                 };
                 let _ = world.insert(to, script.clone());
             }
+            other => {
+                // A project component this editor build does not know how to copy: skip it
+                // rather than silently duplicating the source's value by id.
+                let _ = other;
+            }
         }
     }
 }
@@ -870,6 +875,15 @@ fn edit_component(
         }
         scene::ComponentId::Script => {
             edit_script(ui, history, world, selection, materials, entity)
+        }
+        other => {
+            ui.label(format!(
+                "{} (no editor)",
+                scene::with_registry(|registry| registry
+                    .key_of(other)
+                    .map(|key| key.as_str())
+                    .unwrap_or("unknown component"))
+            ));
         }
     }
 }
@@ -2014,6 +2028,7 @@ fn add_component(
                 },
             );
         }
+        _ => {}
     }
 }
 
@@ -2046,6 +2061,9 @@ fn remove_component(world: &mut scene::Scene, entity: scene::Entity, id: scene::
         scene::ComponentId::Script => {
             let _ = world.remove::<scene::Script>(entity);
         }
+        _ => {
+            let _ = world.remove_id(entity, id);
+        }
     }
 }
 
@@ -2060,6 +2078,10 @@ fn component_label(id: scene::ComponentId) -> &'static str {
         scene::ComponentId::RigidBody => "Rigid Body",
         scene::ComponentId::Character => "Character",
         scene::ComponentId::Script => "Script",
+        other => scene::with_registry(|registry| registry
+            .key_of(other)
+            .map(|key| key.as_str())
+            .unwrap_or("unknown")),
     }
 }
 

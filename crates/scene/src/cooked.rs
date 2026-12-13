@@ -36,15 +36,19 @@ pub const LAYER_WORLD: u32 = 0;
 pub const LAYER_PROP: u32 = 1;
 pub const LAYER_CHARACTER: u32 = 2;
 
-const KNOWN_MASK: u32 = ComponentId::Name as u32
-    | ComponentId::Mesh as u32
-    | ComponentId::Camera as u32
-    | ComponentId::Light as u32
-    | ComponentId::Environment as u32
-    | ComponentId::Collider as u32
-    | ComponentId::RigidBody as u32
-    | ComponentId::Character as u32
-    | ComponentId::Script as u32;
+/// Every flag bit the current cooked format can carry; a mask with any other bit is corrupt.
+///
+/// Bit `n` is component id `n`. The engine's own ids are frozen, so the mask is folded from
+/// [`ComponentId::engine_ids`] rather than hand-listed; a project component is never cooked.
+const KNOWN_MASK: u32 = {
+    let mut mask = 0;
+    let mut index = 0;
+    while index < ComponentId::ENGINE.len() {
+        mask |= 1u32 << ComponentId::ENGINE[index].raw();
+        index += 1;
+    }
+    mask
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
@@ -731,54 +735,54 @@ impl<'a> CookedScene<'a> {
             if entity.name >= header.string_count {
                 return Err(Error::Range);
             }
-            masks[index] |= ComponentId::Name as u32;
+            masks[index] |= 1 << ComponentId::Name.raw();
         }
         column(
             meshes,
             header.entity_count,
-            ComponentId::Mesh as u32,
+            1 << ComponentId::Mesh.raw(),
             &mut masks,
         )?;
         column(
             cameras,
             header.entity_count,
-            ComponentId::Camera as u32,
+            1 << ComponentId::Camera.raw(),
             &mut masks,
         )?;
         column(
             lights,
             header.entity_count,
-            ComponentId::Light as u32,
+            1 << ComponentId::Light.raw(),
             &mut masks,
         )?;
         column(
             environments,
             header.entity_count,
-            ComponentId::Environment as u32,
+            1 << ComponentId::Environment.raw(),
             &mut masks,
         )?;
         column(
             colliders,
             header.entity_count,
-            ComponentId::Collider as u32,
+            1 << ComponentId::Collider.raw(),
             &mut masks,
         )?;
         column(
             rigid_bodies,
             header.entity_count,
-            ComponentId::RigidBody as u32,
+            1 << ComponentId::RigidBody.raw(),
             &mut masks,
         )?;
         column(
             characters,
             header.entity_count,
-            ComponentId::Character as u32,
+            1 << ComponentId::Character.raw(),
             &mut masks,
         )?;
         column(
             scripts,
             header.entity_count,
-            ComponentId::Script as u32,
+            1 << ComponentId::Script.raw(),
             &mut masks,
         )?;
         for mesh in meshes {
@@ -1310,10 +1314,10 @@ mod tests {
             });
             let mut mask = 0;
             if name.is_some() {
-                mask |= ComponentId::Name as u32;
+                mask |= 1 << ComponentId::Name.raw();
             }
             if scene.get::<MeshRenderer>(*entity).unwrap().is_some() {
-                mask |= ComponentId::Mesh as u32;
+                mask |= 1 << ComponentId::Mesh.raw();
             }
             let first_child = child_lists[index].first().copied().unwrap_or(NONE);
             entities.push(CookedEntity {
@@ -1575,8 +1579,8 @@ mod tests {
     #[test]
     fn unsorted_column_unknown_kind_and_bad_utf8_are_rejected() {
         let (mut entities, locals, worlds) = pair();
-        entities[0].mask |= ComponentId::Mesh as u32;
-        entities[1].mask |= ComponentId::Mesh as u32;
+        entities[0].mask |= 1 << ComponentId::Mesh.raw();
+        entities[1].mask |= 1 << ComponentId::Mesh.raw();
         let meshes = [
             CookedMesh {
                 entity: 1,
@@ -1640,7 +1644,7 @@ mod tests {
             CookedScene::validate(bytes.as_slice()),
             Err(Error::Kind)
         ));
-        entities[0].mask = ComponentId::Name as u32;
+        entities[0].mask = 1 << ComponentId::Name.raw();
         entities[0].name = 0;
         entities[1].mask = 0;
         let strings = [CookedStr { offset: 0, len: 1 }];
@@ -1709,7 +1713,7 @@ mod tests {
             first_child: NONE,
             next_sibling: NONE,
             name: NONE,
-            mask: ComponentId::Script as u32,
+            mask: 1 << ComponentId::Script.raw(),
             _pad0: 0,
             _pad1: 0,
             _pad2: 0,

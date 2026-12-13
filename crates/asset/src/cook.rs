@@ -56,34 +56,34 @@ fn emit(nodes: &[ResolvedNode]) -> Result<cooked::AlignedBytes, Error> {
         };
         let mut mask = 0;
         let name = if let Some(name) = &node.name {
-            mask |= ComponentId::Name as u32;
+            mask |= 1 << ComponentId::Name.raw();
             strings.intern(name)
         } else {
             NONE
         };
         if node.mesh.is_some() {
-            mask |= ComponentId::Mesh as u32;
+            mask |= 1 << ComponentId::Mesh.raw();
         }
         if node.camera.is_some() {
-            mask |= ComponentId::Camera as u32;
+            mask |= 1 << ComponentId::Camera.raw();
         }
         if node.light.is_some() {
-            mask |= ComponentId::Light as u32;
+            mask |= 1 << ComponentId::Light.raw();
         }
         if node.environment.is_some() {
-            mask |= ComponentId::Environment as u32;
+            mask |= 1 << ComponentId::Environment.raw();
         }
         if node.collider.is_some() {
-            mask |= ComponentId::Collider as u32;
+            mask |= 1 << ComponentId::Collider.raw();
         }
         if node.rigid_body.is_some() {
-            mask |= ComponentId::RigidBody as u32;
+            mask |= 1 << ComponentId::RigidBody.raw();
         }
         if node.character.is_some() {
-            mask |= ComponentId::Character as u32;
+            mask |= 1 << ComponentId::Character.raw();
         }
         if node.script.is_some() {
-            mask |= ComponentId::Script as u32;
+            mask |= 1 << ComponentId::Script.raw();
         }
         entities.push(CookedEntity {
             parent: node.parent.unwrap_or(NONE),

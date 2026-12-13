@@ -400,7 +400,8 @@ mod tests {
             Some(Gesture::Drag(id)),
         );
         history.record(&scene, &selection, &after_bindings, Some(Gesture::Drag(id)));
-        assert!(history.undo(&mut scene.clone(), &mut selection, &after_bindings));
+        let mut scratch = positioned(0.0);
+        assert!(history.undo(&mut scratch, &mut selection, &after_bindings));
         let restored = history.take_materials().unwrap();
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].1.color, before.color);

@@ -1,8 +1,12 @@
 use std::fmt;
+use std::sync::OnceLock;
 
 use glam::{Mat4, Quat, Vec3};
 
-use crate::{Entity, Error, Scene};
+use crate::{
+    Component, ComponentKey, ComponentSchema, Entity, Field, FieldKind, FieldSchema, FieldValue,
+    FieldValueError,
+};
 
 const AXIS_EPSILON: f32 = 1.0e-8;
 
@@ -123,14 +127,16 @@ pub struct MeshRenderer {
     pub material: AssetId,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, crate::Component)]
+#[component(name = "camera", crate = crate)]
 pub struct Camera {
     pub fov_y: f32,
     pub near: f32,
     pub far: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, crate::Component)]
+#[component(name = "environment", crate = crate)]
 pub struct Environment {
     pub sky: Vec3,
     pub ground: Vec3,
@@ -293,6 +299,31 @@ impl CollisionLayer {
     pub const ALL: [Self; 3] = [Self::World, Self::Prop, Self::Character];
 }
 
+impl Field for CollisionLayer {
+    const KIND: FieldKind = FieldKind::Enum;
+    const VARIANTS: &'static [&'static str] = &["world", "prop", "character"];
+
+    fn to_value(&self) -> FieldValue {
+        FieldValue::Enum(match self {
+            Self::World => 0,
+            Self::Prop => 1,
+            Self::Character => 2,
+        })
+    }
+
+    fn from_value(value: &FieldValue) -> Option<Self> {
+        let FieldValue::Enum(kind) = value else {
+            return None;
+        };
+        Some(match kind {
+            0 => Self::World,
+            1 => Self::Prop,
+            2 => Self::Character,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MotionType {
     Static,
@@ -302,9 +333,44 @@ pub enum MotionType {
 
 impl MotionType {
     pub const ALL: [Self; 3] = [Self::Static, Self::Kinematic, Self::Dynamic];
+
+    /// Discriminant used by the schema's [`crate::FieldKind::Enum`] representation.
+    pub const fn kind(self) -> u32 {
+        match self {
+            Self::Static => 0,
+            Self::Kinematic => 1,
+            Self::Dynamic => 2,
+        }
+    }
+
+    pub const fn from_kind(kind: u32) -> Option<Self> {
+        match kind {
+            0 => Some(Self::Static),
+            1 => Some(Self::Kinematic),
+            2 => Some(Self::Dynamic),
+            _ => None,
+        }
+    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+impl Field for MotionType {
+    const KIND: FieldKind = FieldKind::Enum;
+    const VARIANTS: &'static [&'static str] = &["static", "kinematic", "dynamic"];
+
+    fn to_value(&self) -> FieldValue {
+        FieldValue::Enum(self.kind())
+    }
+
+    fn from_value(value: &FieldValue) -> Option<Self> {
+        let FieldValue::Enum(kind) = value else {
+            return None;
+        };
+        Self::from_kind(*kind)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, crate::Component)]
+#[component(name = "rigid_body", crate = crate, default = true)]
 pub struct RigidBody {
     pub motion: MotionType,
     /// `None` lets the physics backend derive mass from the collider volume.
@@ -348,7 +414,8 @@ impl RigidBody {
 ///
 /// Lengths are metres, speeds metres per second. The entity's world position is the character's
 /// feet; the controller never tips over, so only yaw is simulated.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, crate::Component)]
+#[component(name = "character", crate = crate, default = true)]
 pub struct Character {
     pub height: f32,
     pub radius: f32,
@@ -375,7 +442,8 @@ impl Default for Character {
 }
 
 /// A script instance bound to an entity. `module` is a `.luau` path relative to the scene file.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, crate::Component)]
+#[component(name = "script", crate = crate)]
 pub struct Script {
     pub module: String,
 }
@@ -427,490 +495,325 @@ impl PartialEq<str> for Name {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(u32)]
-pub enum ComponentId {
-    Name = 1 << 0,
-    Mesh = 1 << 1,
-    Camera = 1 << 2,
-    Light = 1 << 3,
-    Environment = 1 << 4,
-    Collider = 1 << 5,
-    RigidBody = 1 << 6,
-    Character = 1 << 7,
-    Script = 1 << 8,
-}
-
-const COMPONENT_IDS: [ComponentId; 9] = [
-    ComponentId::Name,
-    ComponentId::Mesh,
-    ComponentId::Camera,
-    ComponentId::Light,
-    ComponentId::Environment,
-    ComponentId::Collider,
-    ComponentId::RigidBody,
-    ComponentId::Character,
-    ComponentId::Script,
-];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ComponentMask(pub(crate) u32);
-
-impl ComponentMask {
-    pub const EMPTY: Self = Self(0);
-
-    pub const fn contains(self, id: ComponentId) -> bool {
-        self.0 & (id as u32) != 0
-    }
-
-    pub const fn iter(self) -> ComponentMaskIter {
-        ComponentMaskIter {
-            mask: self.0,
-            bit: 0,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct ComponentMaskIter {
-    mask: u32,
-    bit: usize,
-}
-
-impl Iterator for ComponentMaskIter {
-    type Item = ComponentId;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        while self.bit < COMPONENT_IDS.len() {
-            let id = COMPONENT_IDS[self.bit];
-            self.bit += 1;
-            if self.mask & (id as u32) != 0 {
-                return Some(id);
-            }
-        }
-        None
-    }
-}
-
-mod sealed {
-    use super::{Entity, Scene};
-
-    pub trait Sealed {}
-
-    pub trait Ops: Sealed + Sized {
-        fn insert(scene: &mut Scene, entity: Entity, value: Self) -> Option<Self>;
-        fn get<'a>(scene: &'a Scene, entity: Entity) -> Option<&'a Self>;
-        fn get_mut<'a>(scene: &'a mut Scene, entity: Entity) -> Option<&'a mut Self>;
-        fn remove(scene: &mut Scene, entity: Entity) -> Option<Self>;
-        fn iter<'a>(scene: &'a Scene) -> impl Iterator<Item = (Entity, &'a Self)>
-        where
-            Self: 'a;
-        fn iter_mut<'a>(scene: &'a mut Scene) -> impl Iterator<Item = (Entity, &'a mut Self)>
-        where
-            Self: 'a;
-    }
-}
-
-pub trait Component: sealed::Ops {
-    const ID: ComponentId;
-    const MASK: ComponentMask;
-}
-
-impl sealed::Sealed for Name {}
-
-impl sealed::Ops for Name {
-    fn insert(scene: &mut Scene, entity: Entity, value: Self) -> Option<Self> {
-        scene.names.insert(entity, value)
-    }
-
-    fn get<'a>(scene: &'a Scene, entity: Entity) -> Option<&'a Self> {
-        scene.names.get(entity)
-    }
-
-    fn get_mut<'a>(scene: &'a mut Scene, entity: Entity) -> Option<&'a mut Self> {
-        scene.names.get_mut(entity)
-    }
-
-    fn remove(scene: &mut Scene, entity: Entity) -> Option<Self> {
-        scene.names.remove(entity)
-    }
-
-    fn iter<'a>(scene: &'a Scene) -> impl Iterator<Item = (Entity, &'a Self)>
-    where
-        Self: 'a,
-    {
-        scene.names.iter()
-    }
-
-    fn iter_mut<'a>(scene: &'a mut Scene) -> impl Iterator<Item = (Entity, &'a mut Self)>
-    where
-        Self: 'a,
-    {
-        scene.names.iter_mut()
-    }
-}
-
-impl Component for Name {
-    const ID: ComponentId = ComponentId::Name;
-    const MASK: ComponentMask = ComponentMask(ComponentId::Name as u32);
-}
-
-impl sealed::Sealed for MeshRenderer {}
-
-impl sealed::Ops for MeshRenderer {
-    fn insert(scene: &mut Scene, entity: Entity, value: Self) -> Option<Self> {
-        scene.meshes.insert(entity, value)
-    }
-
-    fn get<'a>(scene: &'a Scene, entity: Entity) -> Option<&'a Self> {
-        scene.meshes.get(entity)
-    }
-
-    fn get_mut<'a>(scene: &'a mut Scene, entity: Entity) -> Option<&'a mut Self> {
-        scene.meshes.get_mut(entity)
-    }
-
-    fn remove(scene: &mut Scene, entity: Entity) -> Option<Self> {
-        scene.meshes.remove(entity)
-    }
-
-    fn iter<'a>(scene: &'a Scene) -> impl Iterator<Item = (Entity, &'a Self)>
-    where
-        Self: 'a,
-    {
-        scene.meshes.iter()
-    }
-
-    fn iter_mut<'a>(scene: &'a mut Scene) -> impl Iterator<Item = (Entity, &'a mut Self)>
-    where
-        Self: 'a,
-    {
-        scene.meshes.iter_mut()
-    }
-}
-
+/// `Name`'s schema is the derived one; the impls below only exist because the string field is
+/// private and the derive cannot see it.
 impl Component for MeshRenderer {
-    const ID: ComponentId = ComponentId::Mesh;
-    const MASK: ComponentMask = ComponentMask(ComponentId::Mesh as u32);
-}
+    const KEY: ComponentKey = ComponentKey::new("mesh");
+    const FIELDS: &'static [FieldSchema] = &[
+        FieldSchema::new("model", FieldKind::Enum).variants(&[
+            "cube", "sphere", "cylinder", "capsule", "plane", "cone", "wedge",
+        ]),
+        FieldSchema::new("material", FieldKind::AssetId),
+    ];
 
-impl sealed::Sealed for Camera {}
-
-impl sealed::Ops for Camera {
-    fn insert(scene: &mut Scene, entity: Entity, value: Self) -> Option<Self> {
-        scene.cameras.insert(entity, value)
+    fn schema() -> &'static ComponentSchema {
+        static SCHEMA: OnceLock<ComponentSchema> = OnceLock::new();
+        SCHEMA.get_or_init(|| ComponentSchema::new("mesh", Self::VERSION, Self::FIELDS))
     }
 
-    fn get<'a>(scene: &'a Scene, entity: Entity) -> Option<&'a Self> {
-        scene.cameras.get(entity)
+    fn get_field(&self, field: &'static FieldSchema) -> Option<FieldValue> {
+        match field.name {
+            "model" => Some(FieldValue::Enum(model_kind(self.model))),
+            "material" => Some(FieldValue::AssetId(self.material)),
+            _ => None,
+        }
     }
 
-    fn get_mut<'a>(scene: &'a mut Scene, entity: Entity) -> Option<&'a mut Self> {
-        scene.cameras.get_mut(entity)
-    }
-
-    fn remove(scene: &mut Scene, entity: Entity) -> Option<Self> {
-        scene.cameras.remove(entity)
-    }
-
-    fn iter<'a>(scene: &'a Scene) -> impl Iterator<Item = (Entity, &'a Self)>
-    where
-        Self: 'a,
-    {
-        scene.cameras.iter()
-    }
-
-    fn iter_mut<'a>(scene: &'a mut Scene) -> impl Iterator<Item = (Entity, &'a mut Self)>
-    where
-        Self: 'a,
-    {
-        scene.cameras.iter_mut()
+    fn set_field(
+        &mut self,
+        field: &'static FieldSchema,
+        value: &FieldValue,
+    ) -> Result<(), FieldValueError> {
+        match field.name {
+            "model" => self.model = model_of_value(value).ok_or(FieldValueError::Kind)?,
+            "material" => self.material = asset_id_of_value(value).ok_or(FieldValueError::Kind)?,
+            _ => return Err(FieldValueError::UnknownField),
+        }
+        Ok(())
     }
 }
 
-impl Component for Camera {
-    const ID: ComponentId = ComponentId::Camera;
-    const MASK: ComponentMask = ComponentMask(ComponentId::Camera as u32);
-}
-
-impl sealed::Sealed for Light {}
-
-impl sealed::Ops for Light {
-    fn insert(scene: &mut Scene, entity: Entity, value: Self) -> Option<Self> {
-        scene.lights.insert(entity, value)
-    }
-
-    fn get<'a>(scene: &'a Scene, entity: Entity) -> Option<&'a Self> {
-        scene.lights.get(entity)
-    }
-
-    fn get_mut<'a>(scene: &'a mut Scene, entity: Entity) -> Option<&'a mut Self> {
-        scene.lights.get_mut(entity)
-    }
-
-    fn remove(scene: &mut Scene, entity: Entity) -> Option<Self> {
-        scene.lights.remove(entity)
-    }
-
-    fn iter<'a>(scene: &'a Scene) -> impl Iterator<Item = (Entity, &'a Self)>
-    where
-        Self: 'a,
-    {
-        scene.lights.iter()
-    }
-
-    fn iter_mut<'a>(scene: &'a mut Scene) -> impl Iterator<Item = (Entity, &'a mut Self)>
-    where
-        Self: 'a,
-    {
-        scene.lights.iter_mut()
+fn model_kind(model: Model) -> u32 {
+    match model {
+        Model::Primitive(primitive) => primitive.kind(),
+        Model::Mesh(_) => u32::MAX,
     }
 }
+
+fn model_of_value(value: &FieldValue) -> Option<Model> {
+    let FieldValue::Enum(kind) = value else {
+        return None;
+    };
+    Some(Model::Primitive(Primitive::from_kind(*kind)?))
+}
+
+fn asset_id_of_value(value: &FieldValue) -> Option<AssetId> {
+    match value {
+        FieldValue::AssetId(id) => Some(*id),
+        _ => None,
+    }
+}
+
+
+
+
 
 impl Component for Light {
-    const ID: ComponentId = ComponentId::Light;
-    const MASK: ComponentMask = ComponentMask(ComponentId::Light as u32);
-}
+    const KEY: ComponentKey = ComponentKey::new("light");
+    const FIELDS: &'static [FieldSchema] = &[
+        FieldSchema::new("kind", FieldKind::Enum)
+            .variants(&["directional", "point", "spot"]),
+        FieldSchema::new("color", FieldKind::Vec3),
+        FieldSchema::new("intensity", FieldKind::F32),
+        FieldSchema::new("range", FieldKind::F32).optional(),
+        FieldSchema::new("inner_cone_cos", FieldKind::F32).optional(),
+        FieldSchema::new("outer_cone_cos", FieldKind::F32).optional(),
+    ];
 
-impl sealed::Sealed for Environment {}
-
-impl sealed::Ops for Environment {
-    fn insert(scene: &mut Scene, entity: Entity, value: Self) -> Option<Self> {
-        scene.environments.insert(entity, value)
+    fn schema() -> &'static ComponentSchema {
+        static SCHEMA: OnceLock<ComponentSchema> = OnceLock::new();
+        SCHEMA.get_or_init(|| ComponentSchema::new("light", Self::VERSION, Self::FIELDS))
     }
 
-    fn get<'a>(scene: &'a Scene, entity: Entity) -> Option<&'a Self> {
-        scene.environments.get(entity)
+    fn get_field(&self, field: &'static FieldSchema) -> Option<FieldValue> {
+        Some(match (field.name, self) {
+            ("kind", Light::Directional { .. }) => FieldValue::Enum(0),
+            ("kind", Light::Point { .. }) => FieldValue::Enum(1),
+            ("kind", Light::Spot { .. }) => FieldValue::Enum(2),
+            ("color", Light::Directional { color, .. }) => FieldValue::Vec3(*color),
+            ("intensity", Light::Directional { intensity, .. }) => FieldValue::F32(*intensity),
+            ("color", Light::Point { color, .. }) => FieldValue::Vec3(*color),
+            ("intensity", Light::Point { intensity, .. }) => FieldValue::F32(*intensity),
+            ("range", Light::Point { range, .. }) => FieldValue::F32(*range),
+            ("color", Light::Spot { color, .. }) => FieldValue::Vec3(*color),
+            ("intensity", Light::Spot { intensity, .. }) => FieldValue::F32(*intensity),
+            ("range", Light::Spot { range, .. }) => FieldValue::F32(*range),
+            ("inner_cone_cos", Light::Spot { inner_cone_cos, .. }) => {
+                FieldValue::F32(*inner_cone_cos)
+            }
+            ("outer_cone_cos", Light::Spot { outer_cone_cos, .. }) => {
+                FieldValue::F32(*outer_cone_cos)
+            }
+            _ => return None,
+        })
     }
 
-    fn get_mut<'a>(scene: &'a mut Scene, entity: Entity) -> Option<&'a mut Self> {
-        scene.environments.get_mut(entity)
-    }
-
-    fn remove(scene: &mut Scene, entity: Entity) -> Option<Self> {
-        scene.environments.remove(entity)
-    }
-
-    fn iter<'a>(scene: &'a Scene) -> impl Iterator<Item = (Entity, &'a Self)>
-    where
-        Self: 'a,
-    {
-        scene.environments.iter()
-    }
-
-    fn iter_mut<'a>(scene: &'a mut Scene) -> impl Iterator<Item = (Entity, &'a mut Self)>
-    where
-        Self: 'a,
-    {
-        scene.environments.iter_mut()
-    }
-}
-
-impl Component for Environment {
-    const ID: ComponentId = ComponentId::Environment;
-    const MASK: ComponentMask = ComponentMask(ComponentId::Environment as u32);
-}
-
-impl sealed::Sealed for Collider {}
-
-impl sealed::Ops for Collider {
-    fn insert(scene: &mut Scene, entity: Entity, value: Self) -> Option<Self> {
-        scene.colliders.insert(entity, value)
-    }
-
-    fn get<'a>(scene: &'a Scene, entity: Entity) -> Option<&'a Self> {
-        scene.colliders.get(entity)
-    }
-
-    fn get_mut<'a>(scene: &'a mut Scene, entity: Entity) -> Option<&'a mut Self> {
-        scene.colliders.get_mut(entity)
-    }
-
-    fn remove(scene: &mut Scene, entity: Entity) -> Option<Self> {
-        scene.colliders.remove(entity)
-    }
-
-    fn iter<'a>(scene: &'a Scene) -> impl Iterator<Item = (Entity, &'a Self)>
-    where
-        Self: 'a,
-    {
-        scene.colliders.iter()
-    }
-
-    fn iter_mut<'a>(scene: &'a mut Scene) -> impl Iterator<Item = (Entity, &'a mut Self)>
-    where
-        Self: 'a,
-    {
-        scene.colliders.iter_mut()
+    fn set_field(
+        &mut self,
+        field: &'static FieldSchema,
+        value: &FieldValue,
+    ) -> Result<(), FieldValueError> {
+        let current = *self;
+        let FieldValue::Enum(current_kind) = self.get_field(field).unwrap_or(FieldValue::Enum(0))
+        else {
+            return Err(FieldValueError::Kind);
+        };
+        let mut kind = current_kind;
+        let (mut color, mut intensity, mut range, mut inner, mut outer) = match current {
+            Light::Directional { color, intensity } => (color, intensity, 8.0, 0.0, 0.0),
+            Light::Point {
+                color,
+                intensity,
+                range,
+            } => (color, intensity, range, 0.0, 0.0),
+            Light::Spot {
+                color,
+                intensity,
+                range,
+                inner_cone_cos,
+                outer_cone_cos,
+            } => (color, intensity, range, inner_cone_cos, outer_cone_cos),
+        };
+        match field.name {
+            "kind" => kind = match value {
+                FieldValue::Enum(kind) => *kind,
+                _ => return Err(FieldValueError::Kind),
+            },
+            "color" => color = vec3_of_value(value).ok_or(FieldValueError::Kind)?,
+            "intensity" => intensity = f32_of_value(value)?,
+            "range" => range = f32_of_value(value)?,
+            "inner_cone_cos" => inner = f32_of_value(value)?,
+            "outer_cone_cos" => outer = f32_of_value(value)?,
+            _ => return Err(FieldValueError::UnknownField),
+        }
+        *self = match kind {
+            0 => Light::Directional { color, intensity },
+            1 => Light::Point {
+                color,
+                intensity,
+                range,
+            },
+            2 => Light::Spot {
+                color,
+                intensity,
+                range,
+                inner_cone_cos: inner,
+                outer_cone_cos: outer,
+            },
+            _ => return Err(FieldValueError::Kind),
+        };
+        Ok(())
     }
 }
 
 impl Component for Collider {
-    const ID: ComponentId = ComponentId::Collider;
-    const MASK: ComponentMask = ComponentMask(ComponentId::Collider as u32);
-}
+    const KEY: ComponentKey = ComponentKey::new("collider");
+    const FIELDS: &'static [FieldSchema] = &[
+        FieldSchema::new("shape", FieldKind::Enum)
+            .variants(&["box", "sphere", "capsule", "cylinder", "plane"]),
+        FieldSchema::new("offset", FieldKind::Vec3),
+        FieldSchema::new("rotation", FieldKind::Quat),
+        FieldSchema::new("sensor", FieldKind::Bool),
+        FieldSchema::new("layer", FieldKind::Enum).variants(&["world", "prop", "character"]),
+    ];
 
-impl sealed::Sealed for RigidBody {}
-
-impl sealed::Ops for RigidBody {
-    fn insert(scene: &mut Scene, entity: Entity, value: Self) -> Option<Self> {
-        scene.bodies.insert(entity, value)
+    fn schema() -> &'static ComponentSchema {
+        static SCHEMA: OnceLock<ComponentSchema> = OnceLock::new();
+        SCHEMA.get_or_init(|| ComponentSchema::new("collider", Self::VERSION, Self::FIELDS))
     }
 
-    fn get<'a>(scene: &'a Scene, entity: Entity) -> Option<&'a Self> {
-        scene.bodies.get(entity)
+    fn get_field(&self, field: &'static FieldSchema) -> Option<FieldValue> {
+        Some(match field.name {
+            "shape" => FieldValue::Enum(collider_shape_kind(self.shape)),
+            "offset" => FieldValue::Vec3(self.offset),
+            "rotation" => FieldValue::Quat(self.rotation),
+            "sensor" => FieldValue::Bool(self.sensor),
+            "layer" => FieldValue::Enum(collider_layer_kind(self.layer)),
+            _ => return None,
+        })
     }
 
-    fn get_mut<'a>(scene: &'a mut Scene, entity: Entity) -> Option<&'a mut Self> {
-        scene.bodies.get_mut(entity)
-    }
-
-    fn remove(scene: &mut Scene, entity: Entity) -> Option<Self> {
-        scene.bodies.remove(entity)
-    }
-
-    fn iter<'a>(scene: &'a Scene) -> impl Iterator<Item = (Entity, &'a Self)>
-    where
-        Self: 'a,
-    {
-        scene.bodies.iter()
-    }
-
-    fn iter_mut<'a>(scene: &'a mut Scene) -> impl Iterator<Item = (Entity, &'a mut Self)>
-    where
-        Self: 'a,
-    {
-        scene.bodies.iter_mut()
-    }
-}
-
-impl Component for RigidBody {
-    const ID: ComponentId = ComponentId::RigidBody;
-    const MASK: ComponentMask = ComponentMask(ComponentId::RigidBody as u32);
-}
-
-impl sealed::Sealed for Character {}
-
-impl sealed::Ops for Character {
-    fn insert(scene: &mut Scene, entity: Entity, value: Self) -> Option<Self> {
-        scene.characters.insert(entity, value)
-    }
-
-    fn get<'a>(scene: &'a Scene, entity: Entity) -> Option<&'a Self> {
-        scene.characters.get(entity)
-    }
-
-    fn get_mut<'a>(scene: &'a mut Scene, entity: Entity) -> Option<&'a mut Self> {
-        scene.characters.get_mut(entity)
-    }
-
-    fn remove(scene: &mut Scene, entity: Entity) -> Option<Self> {
-        scene.characters.remove(entity)
-    }
-
-    fn iter<'a>(scene: &'a Scene) -> impl Iterator<Item = (Entity, &'a Self)>
-    where
-        Self: 'a,
-    {
-        scene.characters.iter()
-    }
-
-    fn iter_mut<'a>(scene: &'a mut Scene) -> impl Iterator<Item = (Entity, &'a mut Self)>
-    where
-        Self: 'a,
-    {
-        scene.characters.iter_mut()
-    }
-}
-
-impl Component for Character {    const ID: ComponentId = ComponentId::Character;
-    const MASK: ComponentMask = ComponentMask(ComponentId::Character as u32);
-}
-
-impl sealed::Sealed for Script {}
-
-impl sealed::Ops for Script {
-    fn insert(scene: &mut Scene, entity: Entity, value: Self) -> Option<Self> {
-        scene.scripts.insert(entity, value)
-    }
-
-    fn get<'a>(scene: &'a Scene, entity: Entity) -> Option<&'a Self> {
-        scene.scripts.get(entity)
-    }
-
-    fn get_mut<'a>(scene: &'a mut Scene, entity: Entity) -> Option<&'a mut Self> {
-        scene.scripts.get_mut(entity)
-    }
-
-    fn remove(scene: &mut Scene, entity: Entity) -> Option<Self> {
-        scene.scripts.remove(entity)
-    }
-
-    fn iter<'a>(scene: &'a Scene) -> impl Iterator<Item = (Entity, &'a Self)>
-    where
-        Self: 'a,
-    {
-        scene.scripts.iter()
-    }
-
-    fn iter_mut<'a>(scene: &'a mut Scene) -> impl Iterator<Item = (Entity, &'a mut Self)>
-    where
-        Self: 'a,
-    {
-        scene.scripts.iter_mut()
-    }
-}
-
-impl Component for Script {
-    const ID: ComponentId = ComponentId::Script;
-    const MASK: ComponentMask = ComponentMask(ComponentId::Script as u32);
-}
-
-impl Scene {
-    pub fn insert<T: Component>(&mut self, entity: Entity, value: T) -> Result<Option<T>, Error> {
-        let slot = self.slot(entity)?;
-        let previous = <T as sealed::Ops>::insert(self, entity, value);
-        self.masks[slot] |= T::MASK.0;
-        Ok(previous)
-    }
-
-    pub fn get<T: Component>(&self, entity: Entity) -> Result<Option<&T>, Error> {
-        self.slot(entity)?;
-        Ok(<T as sealed::Ops>::get(self, entity))
-    }
-
-    pub fn get_mut<T: Component>(&mut self, entity: Entity) -> Result<Option<&mut T>, Error> {
-        self.slot(entity)?;
-        Ok(<T as sealed::Ops>::get_mut(self, entity))
-    }
-
-    pub fn remove<T: Component>(&mut self, entity: Entity) -> Result<Option<T>, Error> {
-        let slot = self.slot(entity)?;
-        let value = <T as sealed::Ops>::remove(self, entity);
-        if value.is_some() {
-            self.masks[slot] &= !T::MASK.0;
+    fn set_field(
+        &mut self,
+        field: &'static FieldSchema,
+        value: &FieldValue,
+    ) -> Result<(), FieldValueError> {
+        match field.name {
+            "shape" => self.shape = collider_shape_of_value(value).ok_or(FieldValueError::Kind)?,
+            "offset" => self.offset = vec3_of_value(value).ok_or(FieldValueError::Kind)?,
+            "rotation" => {
+                let FieldValue::Quat(rotation) = value else {
+                    return Err(FieldValueError::Kind);
+                };
+                self.rotation = *rotation;
+            }
+            "sensor" => {
+                let FieldValue::Bool(sensor) = value else {
+                    return Err(FieldValueError::Kind);
+                };
+                self.sensor = *sensor;
+            }
+            "layer" => self.layer = collider_layer_of_value(value).ok_or(FieldValueError::Kind)?,
+            _ => return Err(FieldValueError::UnknownField),
         }
-        Ok(value)
+        Ok(())
+    }
+}
+
+fn collider_shape_kind(shape: ColliderShape) -> u32 {
+    match shape {
+        ColliderShape::Box { .. } => 0,
+        ColliderShape::Sphere { .. } => 1,
+        ColliderShape::Capsule { .. } => 2,
+        ColliderShape::Cylinder { .. } => 3,
+        ColliderShape::Plane { .. } => 4,
+    }
+}
+
+fn collider_shape_of_value(value: &FieldValue) -> Option<ColliderShape> {
+    let FieldValue::Enum(kind) = value else {
+        return None;
+    };
+    Some(match kind {
+        0 => ColliderShape::Box {
+            half_extent: Vec3::splat(0.5),
+        },
+        1 => ColliderShape::Sphere { radius: 0.5 },
+        2 => ColliderShape::Capsule {
+            half_height: 0.5,
+            radius: 0.5,
+        },
+        3 => ColliderShape::Cylinder {
+            half_height: 0.5,
+            radius: 0.5,
+        },
+        4 => ColliderShape::Plane {
+            normal: Vec3::Y,
+            constant: 0.0,
+        },
+        _ => return None,
+    })
+}
+
+fn collider_layer_kind(layer: CollisionLayer) -> u32 {
+    match layer {
+        CollisionLayer::World => 0,
+        CollisionLayer::Prop => 1,
+        CollisionLayer::Character => 2,
+    }
+}
+
+fn collider_layer_of_value(value: &FieldValue) -> Option<CollisionLayer> {
+    let FieldValue::Enum(kind) = value else {
+        return None;
+    };
+    Some(match kind {
+        0 => CollisionLayer::World,
+        1 => CollisionLayer::Prop,
+        2 => CollisionLayer::Character,
+        _ => return None,
+    })
+}
+
+
+
+
+
+
+
+fn f32_of_value(value: &FieldValue) -> Result<f32, FieldValueError> {
+    match value {
+        FieldValue::F32(number) => Ok(*number),
+        _ => Err(FieldValueError::Kind),
+    }
+}
+
+fn vec3_of_value(value: &FieldValue) -> Option<Vec3> {
+    match value {
+        FieldValue::Vec3(vector) => Some(*vector),
+        _ => None,
+    }
+}
+
+impl Component for Name {
+    const KEY: ComponentKey = ComponentKey::new("name");
+    const FIELDS: &'static [FieldSchema] = &[FieldSchema::new("value", FieldKind::String)];
+
+    fn schema() -> &'static ComponentSchema {
+        static SCHEMA: OnceLock<ComponentSchema> = OnceLock::new();
+        SCHEMA.get_or_init(|| ComponentSchema::new("name", Self::VERSION, Self::FIELDS))
     }
 
-    pub fn iter<'a, T: Component + 'a>(&'a self) -> impl Iterator<Item = (Entity, &'a T)> + 'a {
-        <T as sealed::Ops>::iter(self)
+    fn get_field(&self, field: &'static FieldSchema) -> Option<FieldValue> {
+        match field.name {
+            "value" => Some(FieldValue::String(self.value.clone())),
+            _ => None,
+        }
     }
 
-    pub fn iter_mut<'a, T: Component + 'a>(
-        &'a mut self,
-    ) -> impl Iterator<Item = (Entity, &'a mut T)> + 'a {
-        <T as sealed::Ops>::iter_mut(self)
-    }
-
-    pub fn has<T: Component>(&self, entity: Entity) -> Result<bool, Error> {
-        let slot = self.slot(entity)?;
-        Ok(self.masks[slot] & T::MASK.0 != 0)
-    }
-
-    pub fn components(&self, entity: Entity) -> Result<ComponentMask, Error> {
-        let slot = self.slot(entity)?;
-        Ok(ComponentMask(self.masks[slot]))
+    fn set_field(
+        &mut self,
+        field: &'static FieldSchema,
+        value: &FieldValue,
+    ) -> Result<(), FieldValueError> {
+        let FieldValue::String(text) = value else {
+            return Err(FieldValueError::Kind);
+        };
+        match field.name {
+            "value" => self.value = text.clone(),
+            _ => return Err(FieldValueError::UnknownField),
+        }
+        Ok(())
     }
 }
 

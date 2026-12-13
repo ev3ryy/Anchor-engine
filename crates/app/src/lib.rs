@@ -129,6 +129,8 @@ pub struct App<P: game::Project> {
     project_debug_lines: Vec<game::DebugLine>,
     /// Set once `Project::init` ran for this window.
     project_initialized: bool,
+    /// Deterministic project state read and written by the tick phase.
+    resources: game::Resources,
 }
 
 impl<P: game::Project> App<P> {
@@ -151,6 +153,7 @@ impl<P: game::Project> App<P> {
             physics: self.physics.as_mut(),
             input: &self.input,
             scripts: &mut self.game,
+            resources: &mut self.resources,
             calls: &[],
             tick,
             playing: false,
@@ -331,6 +334,7 @@ impl<P: game::Project> App<P> {
                 physics: self.physics.as_mut(),
                 input: &self.input,
                 scripts: &mut self.game,
+                resources: &mut self.resources,
                 calls: &[],
                 tick,
                 playing: false,
@@ -357,6 +361,7 @@ impl<P: game::Project> App<P> {
                 physics: self.physics.as_mut(),
                 input: &self.input,
                 scripts: &mut self.game,
+                resources: &mut self.resources,
                 calls: &[],
                 tick,
                 playing: true,
@@ -653,6 +658,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     }
                     self.calls = self.game.take_calls();
                     self.project_debug_lines.clear();
+                    self.scene.begin_epoch();
                     if self.playback.playing() {
                         self.game
                             .set_local_player(self.project.local_player(&self.scene));
@@ -662,6 +668,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                             physics: self.physics.as_mut(),
                             input: &self.input,
                             scripts: &mut self.game,
+                            resources: &mut self.resources,
                             calls: &self.calls,
                             tick,
                             playing: true,
@@ -703,11 +710,12 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         physics.queue_body_commands(self.game.body_commands());
                         let mut hook = game::ProjectHook {
                             project: &mut self.project,
+                            resources: &mut self.resources,
                         };
                         match physics.advance_with(
                             dt,
                             self.game.commands(),
-                            Some(&self.scene),
+                            Some(&mut self.scene),
                             Some(&mut hook),
                         ) {
                             Ok(steps) if steps > 0 => {
@@ -1021,6 +1029,7 @@ pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), window::w
             None
         }
     };
+    scene::with_registry_mut(|registry| project.register_components(registry));
     let scene = scene::Scene::new();
     let settings = project.settings();
     event_loop.run_app(&mut App {
@@ -1063,6 +1072,7 @@ pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), window::w
         calls: Vec::new(),
         project_debug_lines: Vec::new(),
         project_initialized: false,
+        resources: game::Resources::new(),
     })
 }
 

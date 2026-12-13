@@ -23,7 +23,7 @@ pub use shape::ShapeKey;
 pub use tick::Tick;
 
 use character::CharacterEntry;
-use scene::{Collider, Entity, RigidBody, Scene};
+use scene::{Collider, CommandBuffer, Entity, RigidBody, Scene};
 
 /// Smallest world scale a collider may have. A zero or inverted-degenerate scale cannot be
 /// represented as a Jolt shape, and `to_scale_rotation_translation` would divide by it.
@@ -147,11 +147,15 @@ pub struct Physics {
     shapes: HashMap<ShapeKey, oxijolt::Shape>,
     bodies: Vec<BodyEntry>,
     lookup: HashMap<Entity, u32>,
+    /// Shapes built for [`Physics::shape_cast`], which takes `&self`; see its note.
+    cast_shapes: std::cell::RefCell<HashMap<ShapeKey, oxijolt::Shape>>,
     /// Characters in ascending [`Entity::index`] order; `commands[i]` drives `characters[i]`.
     characters: Vec<CharacterEntry>,
     character_lookup: HashMap<Entity, u32>,
     /// Entities seen last sync, ascending by index, reused to avoid per-frame allocation.
     scratch: Vec<Entity>,
+    /// Characters seen last sync_characters, reused like `scratch`.
+    character_scratch: Vec<Entity>,
     /// Contacts of the last step, cleared and refilled by [`Physics::step`].
     contacts: Vec<scene::Contact>,
     /// Bodies destroyed since the last contact drain, with the entity they belonged to and how
@@ -167,6 +171,8 @@ pub struct Physics {
     /// Body writes the project's tick hook produced last tick, reused to keep the hook
     /// allocation-free.
     hook_commands: Vec<BodyCommand>,
+    /// Structural changes the tick hook recorded last tick, reused like `hook_commands`.
+    structural: CommandBuffer,
     driver: driver::Driver,
     tick: Tick,
     settings: PhysicsSettings,
@@ -202,16 +208,19 @@ impl Physics {
         Ok(Self {
             world,
             shapes: HashMap::new(),
+            cast_shapes: std::cell::RefCell::new(HashMap::new()),
             bodies: Vec::new(),
             lookup: HashMap::new(),
             characters: Vec::new(),
             character_lookup: HashMap::new(),
             scratch: Vec::new(),
+            character_scratch: Vec::new(),
             contacts: Vec::new(),
             retired: Vec::new(),
             body_commands: Vec::new(),
             retargeted: Vec::new(),
             hook_commands: Vec::new(),
+            structural: CommandBuffer::new(),
             driver: driver::Driver::new(settings.max_steps_per_frame.max(1)),
             tick: Tick::ZERO,
             settings: settings.clone(),
@@ -232,13 +241,16 @@ impl Physics {
         self.retired.clear();
         self.body_commands.clear();
         self.retargeted.clear();
+        self.structural.clear();
         for entry in self.characters.drain(..) {
             let _ = self.world.remove_character(entry.id);
         }
         self.lookup.clear();
         self.character_lookup.clear();
         self.shapes.clear();
+        self.cast_shapes.borrow_mut().clear();
         self.scratch.clear();
+        self.character_scratch.clear();
         self.contacts.clear();
         self.driver.reset();
         self.tick = Tick::ZERO;
@@ -267,7 +279,10 @@ impl Physics {
             }
             self.scratch.push(entity);
         }
-        self.scratch.sort_unstable_by_key(|entity| entity.index());
+        // Creation order, not slot order: a despawned slot is handed to a later entity, and the
+        // solver's body order must not depend on that history.
+        self.scratch
+            .sort_unstable_by_key(|entity| (scene.spawn_seq(*entity).unwrap_or(u64::MAX), entity.index()));
     }
 
     fn destroy_stale(&mut self, scene: &Scene) {
@@ -441,12 +456,11 @@ impl Physics {
             self.character_lookup.insert(entry.entity, slot as u32);
         }
 
-        let mut entities: Vec<Entity> = scene
-            .iter::<scene::Character>()
-            .map(|(entity, _)| entity)
-            .collect();
-        entities.sort_unstable_by_key(|entity| entity.index());
-        for entity in entities {
+        let mut entities = std::mem::take(&mut self.character_scratch);
+        entities.clear();
+        entities.extend(scene.iter::<scene::Character>().map(|(entity, _)| entity));
+        entities.sort_unstable_by_key(|entity| (scene.spawn_seq(*entity).unwrap_or(u64::MAX), entity.index()));
+        for entity in entities.iter().copied() {
             if self.character_lookup.contains_key(&entity) {
                 continue;
             }
@@ -474,6 +488,7 @@ impl Physics {
                 },
             });
         }
+        self.character_scratch = entities;
 
         // Teleport characters whose scene pose was edited elsewhere (gizmo, undo).
         for entry in &mut self.characters {
@@ -567,13 +582,16 @@ impl Physics {
 
     /// [`Self::advance`] with a project hook, run inside every fixed tick before the world moves.
     ///
-    /// `scene` is the frame's snapshot: physics writes body poses back only after the last tick,
-    /// so a hook that needs mid-tick state reads `physics` in [`SimView`], not the scene.
+    /// `scene` is handed to the hook as a [`scene::TickAccess`]; physics writes body poses back
+    /// only after the last tick, so a hook that needs mid-tick state reads `physics` in
+    /// [`SimView`], not the scene's transforms. Structural changes a hook records in its command
+    /// buffer are applied at the end of its tick, and the world is synced before the step, so a
+    /// body spawned or despawned that tick collides accordingly.
     pub fn advance_with(
         &mut self,
         dt: f32,
         commands: &[UserCmd],
-        scene: Option<&Scene>,
+        scene: Option<&mut Scene>,
         hook: Option<&mut dyn TickHook>,
     ) -> Result<u32, Error> {
         if !self.settings.enabled {
@@ -583,11 +601,12 @@ impl Physics {
         let mut steps = 0;
         let mut retargeted = std::mem::take(&mut self.retargeted);
         let mut hook = hook;
+        let mut scene = scene;
         while steps < self.driver.max_steps() && self.driver.consume() {
             let tick = self.tick;
             retargeted.clear();
             retargeted.extend(commands.iter().map(|cmd| cmd.at(tick)));
-            let result = match (hook.as_mut(), scene) {
+            let result = match (hook.as_mut(), scene.as_mut()) {
                 (Some(hook), Some(scene)) => self.step_with(&retargeted, scene, *hook),
                 _ => self.step(&retargeted),
             };
@@ -618,23 +637,42 @@ impl Physics {
     }
 
     /// [`Self::step`] with a project hook, run before kinematic bodies and characters move.
+    ///
+    /// The hook records structural changes in its command buffer, which is applied right after it
+    /// and before the world steps: the scene is updated, and synced when the structure changed, so
+    /// a body a hook spawned collides in this tick and one it despawned stops colliding. The
+    /// buffer is owned by `self` and reused across ticks, so a tick that records nothing allocates
+    /// nothing.
     pub fn step_with(
         &mut self,
         commands: &[UserCmd],
-        scene: &Scene,
+        scene: &mut Scene,
         hook: &mut dyn TickHook,
     ) -> Result<(), Error> {
         let _span = profile::span!("physics step", profile::COLOR_PHYSICS);
+        // Opens the epoch for this tick, so a frame-phase consumer that recorded the previous
+        // epoch sees everything a tick system writes from here on.
+        scene.begin_epoch();
+        let mut structural = std::mem::take(&mut self.structural);
+        structural.clear();
         let mut out = std::mem::take(&mut self.hook_commands);
         out.clear();
         {
             let sim = SimView {
                 tick: self.tick,
                 physics: &*self,
-                scene,
             };
-            hook.tick(&sim, &mut out);
+            hook.tick(&sim, scene.tick_access(), &mut structural, &mut out);
         }
+        let affects_physics = structural.changes_physics();
+        let structure_changed = structural.apply(scene);
+        if structure_changed {
+            scene.update();
+        }
+        if affects_physics {
+            self.sync(scene);
+        }
+        self.structural = structural;
         self.body_commands.append(&mut out);
         self.hook_commands = out;
         self.drive_kinematic();
@@ -747,6 +785,13 @@ impl Physics {
     #[cfg(test)]
     pub(crate) fn created_order(&self) -> Vec<u32> {
         self.bodies.iter().map(|entry| entry.entity.index()).collect()
+    }
+
+    /// Chooses which events the world records; contacts only, by default. Exposed so a caller can
+    /// turn contacts off when nothing reads them, which also removes the backend's per-step event
+    /// batch allocations.
+    pub fn set_event_settings(&mut self, settings: oxijolt::EventSettings) {
+        self.world.set_event_settings(settings);
     }
 
     pub fn set_gravity(&mut self, gravity: scene::Vec3) -> Result<(), Error> {

@@ -92,10 +92,11 @@ The engine never invokes Cargo. `rust.package` and `rust.bin` in `project.ron` a
 | Method | When | Use for |
 |---|---|---|
 | `settings` | once, at startup | Starting `GameSettings`; `project.ron` overrides it. |
+| `register_components` | once, before the first scene | The project's component types; ids stay stable for every scene this run. |
 | `init` | once, after the window exists | Loading data the project owns. |
 | `update` | once per frame, before scripts | Input-driven state, HUD data, draining bridge calls. Not deterministic gameplay. |
-| `play` / `stop` | Play pressed / stopped | Resetting project state; the scene snapshot is taken and restored around these. |
-| `tick` | once per 64 Hz tick, before the world advances | Deterministic gameplay: weapons, damage, timers. |
+| `play` / `stop` | Play pressed / stopped | Resetting project state; the scene is snapshotted and restored around these. |
+| `tick` | once per 64 Hz tick, before the world advances | Deterministic gameplay: weapons, damage, timers. Receives a `TickContext`. |
 | `local_player` | every frame | Which entity local input drives. Default: first `Character` by entity index. |
 | `bindings` | every frame | Movement keys and look sensitivity. Default: WASD, Space, Shift, `0.002` rad/px. |
 | `bridge` | every frame | The `GameApi` exposed to Luau as `game`. |
@@ -109,6 +110,10 @@ The engine never invokes Cargo. `rust.package` and `rust.bin` in `project.ron` a
 4. commands are applied to the scene;
 5. `physics.advance` runs 0..n fixed ticks, calling `Project::tick` inside each one before the world moves;
 6. dynamic body poses are written back to the scene.
+
+### Change epochs
+
+The scene's change epoch advances at three boundaries: before `Project::update`, before scripts, and before each fixed tick. A `Mut` write stamps the epoch current when it was taken, so a consumer that records `scene.change_tick()` at its start sees `changed_since` for everything written later, however many ticks pass. Writes made inside one epoch are indistinguishable; a consumer that needs per-write ordering must call `scene.begin_epoch()` between writes.
 
 ### Logging
 
@@ -124,9 +129,96 @@ fn update(&mut self, ctx: &mut Context<'_>, dt: f32) {
 
 ### Tick versus frame
 
-`tick` is the only place deterministic logic belongs. It receives a `physics::SimView` (tick number, physics queries, the frame's scene snapshot) and writes `physics::BodyCommand`s that land in the same tick. It must not allocate.
+`tick` is the only place deterministic logic belongs. It receives a `game::TickContext`:
+
+| Field | Access | Use for |
+|---|---|---|
+| `tick` | `physics::Tick` | The tick being simulated; events are stamped with it. |
+| `physics` | `&Physics` | Reading mid-tick poses, velocities and contacts of moving bodies. |
+| `scene` | `scene::TickAccess` | Data components: reads, `get_mut`, `iter`, `iter_mut`, `query`, `for_each_mut`; transforms and names are read-only. |
+| `resources` | `&mut game::Resources` | Type-keyed deterministic state shared with `update` and the schedule. |
+| `commands` | `&mut scene::CommandBuffer` | Spawn, despawn, insert, remove, reparent and local poses, applied at the end of this tick. |
+| `out` | `&mut Vec<BodyCommand>` | Impulses and velocities, applied in this tick before the solver. |
+
+A tick must not allocate: the command buffer, the body-command vector and the resources are created once and reused. `TickAccess` deliberately has no spawn, despawn or transform write — a body's pose belongs to `Physics::write_back` after the last tick, and structural changes go through `commands`, which `step_with` applies, updates and syncs before the world steps. A body spawned that tick collides in it; a despawned one stops colliding in it.
 
 `update` runs once per frame with a variable `dt` and may allocate freely. Logic that affects the simulation belongs in `tick`; anything else belongs in `update`.
+
+### Events across ticks
+
+A frame can cover several ticks, so gameplay input that arrives per frame (a `fire` call) is stamped with a tick and applied by a tick system once its tick is reached, not at the frame boundary. Store such events in a resource, and remove each from the queue in the same pass that applies it, so it applies exactly once. An event for a tick not yet simulated stays queued.
+
+### Systems
+
+A project may structure per-frame and per-tick logic as systems in a `game::Schedule`:
+
+```rust
+let schedule = game::Schedule::new()
+    .add_update(my_update)          // per frame, before commands apply
+    .add_post_update(my_cleanup)    // per frame, after the update phase's commands apply
+    .add_tick(my_tick_system);      // inside every fixed tick
+```
+
+`run_frame` applies the command buffer between `Update` and `PostUpdate` (one `scene.update()` when anything structural was queued); a `Project` calls it from `update`. `run_tick` runs the tick systems in registration order; `Project::tick` calls it with the `TickContext`. Order is registration order, never a `HashMap`'s.
+
+## Components
+
+A component is a cloneable struct stored per entity in the scene. The engine's own components (`name`, `mesh`, `camera`, `light`, `environment`, `collider`, `rigid_body`, `character`, `script`) are always registered; a project adds its own through `Project::register_components`, which `app::run` calls before the first scene exists:
+
+```rust
+use anchor::scene::{Component, Registry};
+
+#[derive(Clone, anchor::scene::Component)]
+#[component(name = "health", version = 1)]
+struct Health {
+    current: f32,
+    max: f32,
+}
+
+impl Project for Game {
+    fn register_components(&self, registry: &mut Registry) {
+        registry.register::<Health>().unwrap();
+    }
+}
+```
+
+Read and write with the typed API; a write through `get_mut` stamps the scene's change epoch:
+
+```rust
+let entity = ctx.scene.spawn();
+ctx.scene.insert(entity, Health { current: 100.0, max: 100.0 }).unwrap();
+if let Some(mut health) = ctx.scene.get_mut::<Health>(entity).unwrap() {
+    health.current -= 10.0;
+}
+```
+
+Multi-component queries take two to six `&T` / `&mut T` accessors:
+
+```rust
+for (entity, (health, ammo)) in ctx.scene.query::<(&Health, &Ammo)>() {
+    // read-only; iteration follows the `Health` column
+}
+ctx.scene.for_each_mut::<(&Health, &mut Timer)>(|entity, (health, mut timer)| {
+    if health.current <= 0.0 {
+        timer.remaining = 0.0;
+    }
+});
+```
+
+`Component` derives `schema()`, so a tool can inspect a component without naming its type. The name is what `.ron` and cooked files write; the numeric id is runtime-only and never saved. Field metadata (`FieldKind`) is not serialized, so adding a field does not change the file format. A field set that changes incompatibly bumps `version` by hand, and a scene written with another version is an explicit error.
+
+A project component is visible to Rust systems and queries and to Luau: scripts read it by name with `world:get_component`, write it with `Entity:set_component`, and query it with `world:query`, exactly like an engine component. Derive with `default = true` when a script may add the component to an entity that does not have it yet:
+
+```rust
+#[derive(Clone, anchor::scene::Component, Default)]
+#[component(name = "health", version = 1, default = true)]
+struct Health {
+    current: f32,
+    max: f32,
+}
+```
+
+Until the editor and cooked format grow project-component support (phase 4), a project component is not yet shown by the inspector or written to a saved scene.
 
 ## Rust → Luau
 
@@ -138,6 +230,6 @@ A project that implements `script::GameApi` gives scripts a `game` table: `game:
 
 ## Not in a project
 
-- Custom editor panels and custom scene components; the scene stays engine-owned.
+- Custom editor panels; the editor UI stays engine-owned.
 - Hot reload of Rust code.
 - Packaging the project into a single archive.

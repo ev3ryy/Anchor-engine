@@ -2,7 +2,7 @@ use std::fmt;
 
 use scene::{Entity, Scene};
 
-use crate::{Game, GameSettings};
+use crate::{Game, GameSettings, TickContext};
 
 /// One debug line a project draws for the current frame, in world space.
 pub type DebugLine = (scene::Vec3, scene::Vec3, [f32; 4]);
@@ -17,6 +17,8 @@ pub struct Context<'a> {
     pub physics: Option<&'a mut physics::Physics>,
     pub input: &'a input::Input,
     pub scripts: &'a mut Game,
+    /// Deterministic project state, shared with the tick phase.
+    pub resources: &'a mut crate::Resources,
     /// Bridge calls scripts made last frame, in call order. Empty without a bridge.
     pub calls: &'a [script::BridgeCall],
     /// The physics tick the next step will simulate, from [`physics::Physics::tick`]. `0` when the
@@ -28,16 +30,25 @@ pub struct Context<'a> {
 /// A game built on the engine. The binary the project ships implements this and hands itself to
 /// `app::run`; the engine never names a concrete project.
 ///
-/// Every method has a default, so an empty project is a valid engine build. Gameplay state lives
-/// in the project, not in the scene: the scene holds what the editor and the renderer need.
+/// Every method has a default, so an empty project is a valid engine build. Data components live
+/// in the scene (the engine's own plus the project's registered ones); resources, systems and
+/// per-process state live in the project.
 pub trait Project: Sized + 'static {
     /// Gameplay settings this project starts with. A `project.ron` overrides them.
     fn settings(&self) -> GameSettings {
         GameSettings::default()
     }
 
+    /// Registers the project's component types before the first scene exists. `app::run` calls
+    /// this once, process-wide, so the registry's ids are stable for every scene, editor undo
+    /// snapshot and cooked load. A project that forgets is still safe: a component registers
+    /// itself on first insert, but the id then depends on which type is used first.
+    fn register_components(&self, registry: &mut scene::Registry) {
+        let _ = registry;
+    }
+
     /// Called once, after the window and renderer exist and before the project's scene loads.
-    /// Register project components and load project-owned data here.
+    /// Load project-owned data here; component types come from [`Self::register_components`].
     fn init(&mut self, ctx: &mut Context<'_>) -> Result<(), Error> {
         let _ = ctx;
         Ok(())
@@ -81,9 +92,12 @@ pub trait Project: Sized + 'static {
     /// Fixed-tick gameplay: runs at 64 Hz, before the world advances, with its body writes applied
     /// in the same tick. This is the only place deterministic logic belongs; `update` is per frame.
     ///
-    /// `sim.scene` is the frame's snapshot, so read moving bodies through `sim.physics`.
-    fn tick(&mut self, sim: &physics::SimView<'_>, out: &mut Vec<physics::BodyCommand>) {
-        let _ = (sim, out);
+    /// Data components are readable and writable through `ctx.scene`; transforms are read-only
+    /// (a moving body's pose comes from `ctx.physics`), a body moves through `ctx.out`, and a
+    /// spawn, despawn or reparent goes through `ctx.commands`, which is applied at the end of the
+    /// same tick. The hook must not allocate.
+    fn tick(&mut self, ctx: &mut TickContext<'_>) {
+        let _ = ctx;
     }
 }
 
@@ -144,10 +158,26 @@ impl Project for Empty {}
 /// without `physics` knowing about projects.
 pub struct ProjectHook<'a, P: Project> {
     pub project: &'a mut P,
+    /// Deterministic project state the tick phase reads and writes; persists across ticks.
+    pub resources: &'a mut crate::Resources,
 }
 
 impl<P: Project> physics::TickHook for ProjectHook<'_, P> {
-    fn tick(&mut self, sim: &physics::SimView<'_>, out: &mut Vec<physics::BodyCommand>) {
-        self.project.tick(sim, out);
+    fn tick(
+        &mut self,
+        sim: &physics::SimView<'_>,
+        scene: scene::TickAccess<'_>,
+        commands: &mut scene::CommandBuffer,
+        out: &mut Vec<physics::BodyCommand>,
+    ) {
+        let mut ctx = TickContext {
+            tick: sim.tick,
+            physics: sim.physics,
+            scene,
+            resources: &mut self.resources,
+            commands,
+            out,
+        };
+        self.project.tick(&mut ctx);
     }
 }

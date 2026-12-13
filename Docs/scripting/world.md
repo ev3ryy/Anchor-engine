@@ -201,10 +201,93 @@ end
 **Signature**
 
 ```lua
-world:has(handle: Entity, component: ComponentName): boolean
+world:has(handle: Entity, component: string): boolean
 ```
 
-`ComponentName` is one of `"name"`, `"mesh"`, `"light"`, `"collider"`, `"rigid_body"`, `"character"`. Any other string raises an error.
+`component` is a registered component name: the engine's (`"name"`, `"mesh"`, `"light"`, `"collider"`, `"rigid_body"`, `"character"`) or one the project registered. Any other string raises an error.
+
+**Example**
+
+```lua
+if world:has(me, "rigid_body") then
+    -- ...
+end
+```
+
+## world.component_names
+
+**Signature**
+
+```lua
+world:component_names(): { string }
+```
+
+**Returns** every registered component name a script may touch, engine components first. A project component registered in `Project::register_components` is listed, whether or not any entity holds it. `camera`, `environment` and `script` are editor-owned and not listed.
+
+**Example**
+
+```lua
+for _, name in world:component_names() do
+    print(name)
+end
+```
+
+## world.get_component
+
+**Signature**
+
+```lua
+world:get_component(handle: Entity, component: string): { [string]: any }?
+```
+
+**Returns** the component's fields as a table, or `nil` when the entity does not have it. Field values follow the schema kinds: `boolean`, number, `string`, `vector`, `{ x, y, z, w }` for rotations, the variant name for an enum, an `Entity` handle for an entity reference, and `nil` for an absent optional field.
+
+A project component is readable the same way as an engine one.
+
+**Example**
+
+```lua
+local health = world:get_component(me, "health")
+if health and health.current <= 0 then
+    me:despawn()
+end
+```
+
+## world.query
+
+**Signature**
+
+```lua
+world:query(components: { string }): { Entity }
+```
+
+**Returns** the entities holding every named component, in ascending slot index. An empty list and an unknown name raise an error. **Cost** linear over the live entities; content-time use, not a per-entity hot loop.
+
+**Example**
+
+```lua
+for _, enemy in world:query({ "health", "script" }) do
+    print(world:name(enemy))
+end
+```
+
+## world.for_each
+
+**Signature**
+
+```lua
+world:for_each(components: { string }, callback: (Entity) -> ()): ()
+```
+
+Calls `callback` once per entity holding every named component, in the order [`world.query`](#worldquery) returns them. An error inside the callback stops the pass and is raised to the caller.
+
+**Example**
+
+```lua
+world:for_each({ "health" }, function(entity)
+    print(world:get_component(entity, "health").current)
+end)
+```
 
 **Example**
 
@@ -305,7 +388,7 @@ local character = world:character(me)
 world:raycast(origin: vector, direction: vector, max_distance: number, layer: CollisionLayer?): RayHit?
 ```
 
-**Returns** the closest hit, or `nil` when nothing is within `max_distance`. `direction` is normalised: only its sign matters, and `max_distance` is the ray's length in metres. Without `layer` the ray tests every collider. Character controllers are not colliders and are never hit. **Throws** if `direction` is zero, `max_distance` is not positive, or `layer` is not a `CollisionLayer`.
+**Returns** the closest hit, or `nil` when nothing is within `max_distance`. `direction` is normalised: only its sign matters, and `max_distance` is the ray's length in metres. Without `layer` the ray tests every collider; character controllers are capsules and are hit when `layer` is `"character"` or absent. **Throws** if `direction` is zero, `max_distance` is not positive, or `layer` is not a `CollisionLayer`.
 
 **Example**
 
@@ -325,6 +408,29 @@ end
 | `normal` | `vector` | Outward surface normal, unit length. |
 | `distance` | `number` | Metres from the origin along the ray. |
 
+## world.shape_cast
+
+**Signature**
+
+```lua
+world:shape_cast(shape: ColliderInfo, origin: vector, rotation: { number }?, direction: vector, max_distance: number, layer: CollisionLayer?): RayHit?
+```
+
+Sweeps `shape` from `origin` along `direction` for `max_distance` metres and returns the first body it meets, or `nil`. `shape` uses the [collider shape fields](components.md#colliderdescriptor): `shape` plus the size fields that shape takes; `offset`, `sensor`, `layer` and `rotation` inside the table are ignored. `rotation` positions the swept shape and defaults to identity, as `{x, y, z, w}`. `direction` is normalised; `max_distance` is in metres. Character controllers are not swept. **Throws** if the shape is unknown or a plane, `direction` is zero, or `max_distance` is not positive.
+
+**Example**
+
+```lua
+local hit = world:shape_cast(
+    { shape = "sphere", radius = 0.25 },
+    world:position(me) + vector.create(0, 0.5, 0),
+    nil,
+    vector.create(0, -1, 0),
+    2,
+    "world"
+)
+```
+
 ## world.overlaps_sphere
 
 **Signature**
@@ -333,7 +439,7 @@ end
 world:overlaps_sphere(center: vector, radius: number, layer: CollisionLayer?): { Entity }
 ```
 
-**Returns** the entities whose collider overlaps the sphere, in ascending entity index. A body with several colliders appears once. **Throws** if `radius` is not positive or `layer` is not a `CollisionLayer`.
+**Returns** the entities whose collider overlaps the sphere, in ascending entity index. Character controllers are included under `"character"` or no layer. A body with several colliders appears once. **Throws** if `radius` is not positive or `layer` is not a `CollisionLayer`.
 
 **Example**
 

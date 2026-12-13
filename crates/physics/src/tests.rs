@@ -99,7 +99,7 @@ fn replaying_the_same_scene_gives_the_same_state_hash() {
 }
 
 #[test]
-fn sync_creates_bodies_in_ascending_entity_index_order() {
+fn sync_creates_bodies_in_creation_order_across_slot_reuse() {
     let mut scene = Scene::new();
     floor(&mut scene);
     let mut cubes = Vec::new();
@@ -108,8 +108,8 @@ fn sync_creates_bodies_in_ascending_entity_index_order() {
     }
     scene.update();
 
-    // Destroy an early entity so its slot is reused by a later spawn: dense column order no
-    // longer matches index order, and only sorting by index keeps the call history stable.
+    // Destroy an early entity so its slot is reused by a later spawn: neither dense order nor
+    // slot order is creation order any more.
     let reused = cubes[0];
     scene.despawn(reused).unwrap();
     let late = cube(&mut scene, Vec3::new(0.0, 6.0, 0.0));
@@ -120,13 +120,18 @@ fn sync_creates_bodies_in_ascending_entity_index_order() {
     physics.sync(&scene);
     assert_eq!(physics.body_count(), 9);
     assert_eq!(physics.created_order(), {
-        let mut expected: Vec<u32> = scene
+        let mut expected: Vec<(u64, u32)> = scene
             .iter::<Collider>()
-            .map(|(entity, _)| entity.index())
+            .map(|(entity, _)| (scene.spawn_seq(entity).unwrap(), entity.index()))
             .collect();
         expected.sort_unstable();
-        expected
+        expected.iter().map(|(_, index)| *index).collect::<Vec<_>>()
     });
+    assert_eq!(
+        physics.created_order().last().copied(),
+        Some(late.index()),
+        "the reused slot was created last, so its body is created last"
+    );
 }
 
 #[test]
@@ -1261,7 +1266,13 @@ struct Kick {
 }
 
 impl crate::TickHook for Kick {
-    fn tick(&mut self, sim: &crate::SimView<'_>, out: &mut Vec<crate::BodyCommand>) {
+    fn tick(
+        &mut self,
+        sim: &crate::SimView<'_>,
+        _scene: scene::TickAccess<'_>,
+        _commands: &mut scene::CommandBuffer,
+        out: &mut Vec<crate::BodyCommand>,
+    ) {
         self.seen_ticks += 1;
         assert_eq!(sim.tick, sim.physics.tick());
         if self.fired {
@@ -1285,7 +1296,7 @@ fn a_tick_hook_runs_once_per_tick_and_its_writes_land_in_that_tick() {
         seen_ticks: 0,
     };
     let steps = physics
-        .advance_with(3.0 * crate::TICK_INTERVAL, &[], Some(&scene), Some(&mut hook))
+        .advance_with(3.0 * crate::TICK_INTERVAL, &[], Some(&mut scene), Some(&mut hook))
         .unwrap();
     assert_eq!(steps, 3);
     assert_eq!(hook.seen_ticks, 3);
@@ -1296,7 +1307,7 @@ fn a_tick_hook_runs_once_per_tick_and_its_writes_land_in_that_tick() {
 
 #[test]
 fn a_tick_hook_does_not_change_the_state_hash_of_an_empty_replay() {
-    let (scene, _physics, _entity) = free_body();
+    let (mut scene, _physics, _entity) = free_body();
     let mut first = Physics::new(&settings()).unwrap();
     first.sync(&scene);
     let mut second = Physics::new(&settings()).unwrap();
@@ -1304,13 +1315,376 @@ fn a_tick_hook_does_not_change_the_state_hash_of_an_empty_replay() {
     for _ in 0..30 {
         first.step(&[]).unwrap();
     }
+    let any = scene.live_entities().next().unwrap();
     for _ in 0..30 {
-        second.step_with(&[], &scene, &mut Kick {
-            entity: scene.live_entities().next().unwrap(),
+        second.step_with(&[], &mut scene, &mut Kick {
+            entity: any,
             impulse: Vec3::ZERO,
             fired: true,
             seen_ticks: 0,
         }).unwrap();
     }
     assert_eq!(state_hash(&first, &scene), state_hash(&second, &scene));
+}
+
+/// On tick `spawn_at`, spawns a falling body through the hook's command buffer.
+struct SpawnCube {
+    at: u64,
+    spawned: bool,
+}
+
+impl crate::TickHook for SpawnCube {
+    fn tick(
+        &mut self,
+        sim: &crate::SimView<'_>,
+        _scene: scene::TickAccess<'_>,
+        commands: &mut scene::CommandBuffer,
+        _out: &mut Vec<crate::BodyCommand>,
+    ) {
+        if sim.tick.0 != self.at || self.spawned {
+            return;
+        }
+        self.spawned = true;
+        commands.spawn(
+            scene::Spawn::new()
+                .pose(Vec3::new(0.0, 3.0, 0.0), scene::Quat::IDENTITY)
+                .with(Collider::default())
+                .with(RigidBody::default()),
+        );
+    }
+}
+
+#[test]
+fn a_body_spawned_in_a_tick_collides_in_that_same_tick() {
+    let mut scene = Scene::new();
+    floor(&mut scene);
+    scene.update();
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    assert_eq!(physics.body_count(), 1);
+
+    let mut hook = SpawnCube {
+        at: 0,
+        spawned: false,
+    };
+    let before: Vec<_> = scene.live_entities().collect();
+    physics.step_with(&[], &mut scene, &mut hook).unwrap();
+    let spawned = scene
+        .live_entities()
+        .find(|entity| !before.contains(entity))
+        .expect("the hook spawned an entity");
+    assert_eq!(
+        physics.body_count(),
+        2,
+        "the spawned body is synced in the tick that created it, not the next frame"
+    );
+    assert!(physics.linear_velocity(spawned).is_some(), "the spawned collider is a body");
+}
+
+/// Despawns the floor on tick `at`, once the cube has settled on it.
+struct RemoveFloor {
+    at: u64,
+    target: Option<scene::Entity>,
+}
+
+impl crate::TickHook for RemoveFloor {
+    fn tick(
+        &mut self,
+        sim: &crate::SimView<'_>,
+        _scene: scene::TickAccess<'_>,
+        commands: &mut scene::CommandBuffer,
+        _out: &mut Vec<crate::BodyCommand>,
+    ) {
+        if sim.tick.0 == self.at
+            && let Some(target) = self.target.take()
+        {
+            commands.despawn(target);
+        }
+    }
+}
+
+#[test]
+fn a_despawned_body_stops_colliding_in_that_same_tick() {
+    let mut scene = Scene::new();
+    let ground = floor(&mut scene);
+    let falling = cube(&mut scene, Vec3::new(0.0, 0.5, 0.0));
+    scene.update();
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    assert_eq!(physics.body_count(), 2);
+
+    // Let the cube settle on the floor, then remove the floor inside a tick.
+    for _ in 0..16 {
+        physics.step(&[]).unwrap();
+    }
+    physics.write_back(&mut scene);
+    scene.update();
+    assert!((0.4..0.6).contains(&scene.local(falling).unwrap().translation.y));
+
+    let mut hook = RemoveFloor {
+        at: physics.tick().0,
+        target: Some(ground),
+    };
+    physics.step_with(&[], &mut scene, &mut hook).unwrap();
+    assert_eq!(physics.body_count(), 1, "the floor's body is gone this tick");
+
+    // Without support the cube falls during the same tick's solve and every tick after it.
+    for _ in 0..32 {
+        physics.step(&[]).unwrap();
+    }
+    physics.write_back(&mut scene);
+    scene.update();
+    let fallen = scene.local(falling).unwrap().translation.y;
+    assert!(
+        fallen < 0.0,
+        "the cube stayed on a floor removed inside the tick: {fallen}"
+    );
+}
+
+/// The same spawn/despawn schedule must give the same world hash whether ticks are run one per
+/// frame or four per frame: the structure applies inside each tick, not at the frame boundary.
+#[test]
+fn tick_structure_is_independent_of_how_ticks_are_batched_into_frames() {
+    struct Schedule {
+        spawns: Vec<(u64, Vec3)>,
+        seen: Vec<usize>,
+        next: usize,
+    }
+
+    impl crate::TickHook for Schedule {
+        fn tick(
+            &mut self,
+            sim: &crate::SimView<'_>,
+            _scene: scene::TickAccess<'_>,
+            commands: &mut scene::CommandBuffer,
+            _out: &mut Vec<crate::BodyCommand>,
+        ) {
+            while let Some((at, position)) = self.spawns.get(self.next)
+                && *at <= sim.tick.0
+            {
+                commands.spawn(
+                    scene::Spawn::new()
+                        .pose(*position, scene::Quat::IDENTITY)
+                        .with(Collider::default())
+                        .with(RigidBody::default()),
+                );
+                self.next += 1;
+            }
+            self.seen.push(commands.len());
+        }
+    }
+
+    let run = |step: f32| {
+        let mut scene = Scene::new();
+        floor(&mut scene);
+        scene.update();
+        let mut physics = Physics::new(&settings()).unwrap();
+        physics.sync(&scene);
+        let mut hook = Schedule {
+            spawns: vec![
+                (0, Vec3::new(0.0, 2.0, 0.0)),
+                (3, Vec3::new(1.0, 4.0, 0.0)),
+                (7, Vec3::new(-1.0, 6.0, 0.0)),
+            ],
+            seen: Vec::new(),
+            next: 0,
+        };
+        // 12 ticks' worth of time, delivered in frames of `step` ticks.
+        for frame in 0..(12.0 / step) as u32 {
+            let hook_ref: &mut dyn crate::TickHook = &mut hook;
+            // A frame that delivers fewer than a whole tick runs none, as `advance_with` does.
+            let ticks = (step as u32 * (frame + 1)) as f32 - (step as u32 * frame) as f32;
+            let dt = ticks.max(1.0) * crate::TICK_INTERVAL;
+            physics
+                .advance_with(dt, &[], Some(&mut scene), Some(hook_ref))
+                .unwrap();
+            physics.write_back(&mut scene);
+            scene.update();
+        }
+        state_hash(&physics, &scene)
+    };
+
+    // 12 single-tick frames against 3 four-tick frames.
+    assert_eq!(run(1.0), run(4.0));
+}
+
+fn character_at(position: Vec3) -> (Scene, scene::Entity) {
+    let mut scene = Scene::new();
+    floor(&mut scene);
+    let entity = scene.spawn();
+    scene.insert(entity, scene::Character::default()).unwrap();
+    scene.set_local_position(entity, position).unwrap();
+    scene.update();
+    (scene, entity)
+}
+
+#[test]
+fn a_raycast_through_characters_hits_the_controller_capsule() {
+    let (scene, entity) = character_at(Vec3::new(0.0, 0.0, 0.0));
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+
+    // Straight at the character from eye height, pointing down its body.
+    let origin = Vec3::new(2.0, 1.0, 0.0);
+    let plain = physics
+        .raycast(origin, Vec3::NEG_X, 10.0, Some(scene::CollisionLayer::Character))
+        .unwrap();
+    assert!(plain.is_none(), "a character controller is not a body");
+
+    let hit = physics
+        .raycast_including_characters(origin, Vec3::NEG_X, 10.0, Some(scene::CollisionLayer::Character))
+        .unwrap()
+        .expect("the ray must hit the capsule");
+    assert_eq!(hit.entity, entity);
+    assert!((hit.distance - (2.0 - scene::Character::default().radius)).abs() < 0.05, "{hit:?}");
+    assert!(hit.normal.x > 0.9, "{hit:?}");
+    assert!(hit.distance < 2.0);
+}
+
+#[test]
+fn a_raycast_through_characters_still_prefers_a_nearer_body() {
+    let (mut scene, entity) = character_at(Vec3::new(0.0, 0.0, 0.0));
+    let wall = scene.spawn();
+    scene
+        .insert(
+            wall,
+            Collider {
+                shape: ColliderShape::Box {
+                    half_extent: Vec3::new(0.1, 1.0, 1.0),
+                },
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+    scene.insert(wall, RigidBody::new(MotionType::Static)).unwrap();
+    scene.set_local_position(wall, Vec3::new(1.0, 1.0, 0.0)).unwrap();
+    scene.update();
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+
+    let hit = physics
+        .raycast_including_characters(Vec3::new(3.0, 1.0, 0.0), Vec3::NEG_X, 10.0, None)
+        .unwrap()
+        .expect("the ray hits the wall before the character");
+    assert_eq!(hit.entity, wall);
+    let _ = entity;
+}
+
+#[test]
+fn a_character_ray_is_bounded_by_its_length() {
+    let (scene, _) = character_at(Vec3::new(0.0, 0.0, 0.0));
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+
+    let origin = Vec3::new(5.0, 1.0, 0.0);
+    let short = physics
+        .raycast_including_characters(origin, Vec3::NEG_X, 3.0, Some(scene::CollisionLayer::Character))
+        .unwrap();
+    assert!(short.is_none(), "the capsule is beyond the ray's length");
+    let long = physics
+        .raycast_including_characters(origin, Vec3::NEG_X, 6.0, Some(scene::CollisionLayer::Character))
+        .unwrap();
+    assert!(long.is_some());
+}
+
+#[test]
+fn overlapping_characters_are_reported_and_deduplicated() {
+    let (scene, entity) = character_at(Vec3::new(0.0, 0.0, 0.0));
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+
+    let mut hits = Vec::new();
+    physics
+        .overlaps_sphere_including_characters(Vec3::new(0.0, 0.9, 0.0), 1.0, Some(scene::CollisionLayer::Character), &mut hits)
+        .unwrap();
+    assert_eq!(hits, vec![entity]);
+
+    let mut far = Vec::new();
+    physics
+        .overlaps_sphere_including_characters(Vec3::new(50.0, 0.9, 0.0), 1.0, None, &mut far)
+        .unwrap();
+    assert!(far.is_empty());
+}
+
+#[test]
+fn a_shape_cast_reports_the_entity_and_normal() {
+    let mut scene = Scene::new();
+    let ground = floor(&mut scene);
+    scene.update();
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+
+    let hit = physics
+        .shape_cast(
+            &ColliderShape::Sphere { radius: 0.25 },
+            Vec3::new(0.0, 5.0, 0.0),
+            scene::Quat::IDENTITY,
+            Vec3::NEG_Y,
+            10.0,
+            Some(scene::CollisionLayer::World),
+        )
+        .unwrap()
+        .expect("a sphere cast downward hits the floor");
+    assert_eq!(hit.entity, ground);
+    // Floor top at y = 0 and sphere radius 0.25: 4.75 m of travel.
+    assert!((hit.distance - 4.75).abs() < 0.02, "{hit:?}");
+    assert!(hit.normal.y > 0.99, "{hit:?}");
+    // The cast is deterministic.
+    let again = physics
+        .shape_cast(
+            &ColliderShape::Sphere { radius: 0.25 },
+            Vec3::new(0.0, 5.0, 0.0),
+            scene::Quat::IDENTITY,
+            Vec3::NEG_Y,
+            10.0,
+            Some(scene::CollisionLayer::World),
+        )
+        .unwrap();
+    assert_eq!(again, Some(hit));
+}
+
+#[test]
+fn a_shape_cast_rejects_a_zero_direction() {
+    let mut scene = Scene::new();
+    floor(&mut scene);
+    scene.update();
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    assert!(physics
+        .shape_cast(
+            &ColliderShape::Sphere { radius: 0.25 },
+            Vec3::new(0.0, 5.0, 0.0),
+            scene::Quat::IDENTITY,
+            Vec3::ZERO,
+            10.0,
+            None,
+        )
+        .is_err());
+}
+
+
+/// A shape cast is part of the tick and script surface, so it must be callable on a shared
+/// `&Physics` and reuse its built shape across calls.
+#[test]
+fn shape_cast_works_through_a_shared_physics_borrow() {
+    fn cast(physics: &Physics) -> Option<scene::RayHit> {
+        physics
+            .shape_cast(
+                &ColliderShape::Sphere { radius: 0.25 },
+                Vec3::new(0.0, 5.0, 0.0),
+                scene::Quat::IDENTITY,
+                Vec3::NEG_Y,
+                10.0,
+                None,
+            )
+            .unwrap()
+    }
+    let mut scene = Scene::new();
+    floor(&mut scene);
+    scene.update();
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    let shared: &Physics = &physics;
+    assert_eq!(cast(shared), cast(shared));
+    assert!(cast(shared).is_some());
 }

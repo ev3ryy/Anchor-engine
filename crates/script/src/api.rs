@@ -5,13 +5,13 @@ use std::rc::Rc;
 
 use mlua::{AnyUserData, Lua, Scope, Table, UserData, UserDataFields, UserDataMethods, Value, Vector};
 use scene::{
-    Character, Collider, ColliderShape, CollisionLayer, Entity, Light, MotionType, Primitive, Quat,
-    Scene, Vec3,
+    Character, Collider, ColliderShape, CollisionLayer, ComponentId, ComponentSchema, Entity,
+    FieldKind, FieldSchema, FieldValue, Light, MotionType, Primitive, Quat, Scene, Vec3,
 };
 
 use crate::command::{
-    CharacterDescriptor, ColliderDescriptor, ComponentName, LightDescriptor, LightKind,
-    MeshDescriptor, RigidBodyDescriptor, SpawnDescriptor, Target,
+    CharacterDescriptor, ColliderDescriptor, LightDescriptor, LightKind, MeshDescriptor,
+    RigidBodyDescriptor, SpawnDescriptor, Target,
 };
 use crate::host::{Error, Frame};
 
@@ -179,12 +179,31 @@ impl UserData for EntityRef {
             Ok(())
         });
 
-        methods.add_method("remove", |_, this, name: String| {
-            let component = ComponentName::parse(&name)
+        methods.add_method("set_component", |_, this, (name, table): (String, Table)| {
+            let id = component_id_lua(&name)?;
+            require_scriptable(id, &name)?;
+            let schema = Scene::schema(id)
                 .ok_or_else(|| mlua::Error::runtime(format!("entity: unknown component: {name}")))?;
+            let fields = read_fields(&table, schema)?;
+            if fields.is_empty() {
+                return Err(mlua::Error::runtime(format!(
+                    "entity: set_component({name}) names no field"
+                )));
+            }
+            this.push(crate::Command::SetComponent {
+                target: this.target,
+                id,
+                fields,
+            });
+            Ok(())
+        });
+
+        methods.add_method("remove", |_, this, name: String| {
+            let id = component_id_lua(&name)?;
+            require_scriptable(id, &name)?;
             this.push(crate::Command::Remove {
                 target: this.target,
-                component,
+                id,
             });
             Ok(())
         });
@@ -284,6 +303,14 @@ impl WorldView<'_> {
         let (_, rotation, translation) = self.scene.world_dense(dense).to_scale_rotation_translation();
         Ok((translation, rotation))
     }
+
+    /// Entities holding every component in `ids`, in slot order. A drift-free linear scan: Lua
+    /// queries are content, not tick systems.
+    fn query_matching(&self, ids: &[ComponentId]) -> Vec<Entity> {
+        let mut entities: Vec<Entity> = self.scene.query_ids(ids).collect();
+        entities.sort_unstable_by_key(|entity| entity.index());
+        entities
+    }
 }
 
 impl UserData for WorldView<'_> {
@@ -381,10 +408,59 @@ impl UserData for WorldView<'_> {
 
         methods.add_method("has", |_, world, (handle, name): (AnyUserData, String)| {
             let entity = world.entity(handle)?;
-            let component = ComponentName::parse(&name)
-                .ok_or_else(|| mlua::Error::runtime(format!("world: unknown component: {name}")))?;
-            Ok(has_component(world.scene, entity, component))
+            let id = component_id_lua(&name)?;
+            require_scriptable(id, &name)?;
+            Ok(world.scene.contains(entity, id).unwrap_or(false))
         });
+
+        methods.add_method("component_names", |_, _world, ()| {
+            let names: Vec<&'static str> = Scene::component_kinds()
+                .filter(|(id, _)| scriptable(*id))
+                .map(|(_, schema)| schema.name)
+                .collect();
+            Ok(names)
+        });
+
+        methods.add_method("get_component", |lua, world, (handle, name): (AnyUserData, String)| {
+            let entity = world.entity(handle)?;
+            let id = component_id_lua(&name)?;
+            require_scriptable(id, &name)?;
+            let Some(schema) = world.scene.schema_of(entity, id) else {
+                return Ok(Value::Nil);
+            };
+            let table = lua.create_table()?;
+            for field in schema.fields {
+                let Some(value) = world.scene.get_field(entity, id, field) else {
+                    continue;
+                };
+                let lua_value = field_value_to_lua(lua, world, field, &value)?;
+                table.set(field.name, lua_value)?;
+            }
+            Ok(Value::Table(table))
+        });
+
+        methods.add_method("query", |lua, world, names: Table| {
+            let ids = component_ids(&names)?;
+            let entities = world.query_matching(&ids);
+            let handles = lua.create_table_with_capacity(entities.len(), 0)?;
+            for (index, entity) in entities.into_iter().enumerate() {
+                handles.raw_set(index + 1, lua.create_userdata(world.handle(entity))?)?;
+            }
+            Ok(handles)
+        });
+
+        methods.add_method(
+            "for_each",
+            |lua, world, (names, callback): (Table, mlua::Function)| {
+                let ids = component_ids(&names)?;
+                let entities = world.query_matching(&ids);
+                for entity in entities {
+                    let handle = lua.create_userdata(world.handle(entity))?;
+                    callback.call::<()>(handle)?;
+                }
+                Ok(())
+            },
+        );
 
         methods.add_method("mesh", |lua, world, handle: AnyUserData| {
             let entity = world.entity(handle)?;
@@ -545,6 +621,45 @@ impl UserData for WorldView<'_> {
                     .map(|hit| world.handle(hit))
                     .collect();
                 Ok(handles)
+            },
+        );
+
+        methods.add_method(
+            "shape_cast",
+            |lua,
+             world,
+             (shape, origin, rotation, direction, max_distance, layer): (
+                Table,
+                Vector,
+                Option<Table>,
+                Vector,
+                f32,
+                Option<String>,
+            )| {
+                let shape = read_shape(&shape, &shape_kind(&shape)?)?;
+                let origin = to_vec3(origin);
+                let direction = to_vec3(direction);
+                if !(origin.is_finite() && direction.is_finite()) {
+                    return Err(mlua::Error::runtime("world: invalid shape cast"));
+                }
+                let rotation = match rotation {
+                    Some(table) => read_rotation(&table)?.unwrap_or(Quat::IDENTITY),
+                    None => Quat::IDENTITY,
+                };
+                let layer = layer.map(|text| read_layer(&text)).transpose()?;
+                let hit = world
+                    .queries
+                    .shape_cast(&shape, origin, rotation, direction, max_distance, layer)
+                    .map_err(|err| mlua::Error::runtime(format!("world: {err}")))?;
+                let Some(hit) = hit else {
+                    return Ok(Value::Nil);
+                };
+                let table = lua.create_table()?;
+                table.set("entity", world.handle(hit.entity))?;
+                table.set("point", vector(hit.point))?;
+                table.set("normal", vector(hit.normal))?;
+                table.set("distance", hit.distance)?;
+                Ok(Value::Table(table))
             },
         );
 
@@ -750,15 +865,247 @@ fn read_layer(text: &str) -> mlua::Result<CollisionLayer> {
         .ok_or_else(|| mlua::Error::runtime(format!("world: unknown collision layer: {text}")))
 }
 
-fn has_component(scene: &Scene, entity: Entity, component: ComponentName) -> bool {
-    match component {
-        ComponentName::Name => scene.has::<scene::Name>(entity).unwrap_or(false),
-        ComponentName::Mesh => scene.has::<scene::MeshRenderer>(entity).unwrap_or(false),
-        ComponentName::Light => scene.has::<Light>(entity).unwrap_or(false),
-        ComponentName::Collider => scene.has::<Collider>(entity).unwrap_or(false),
-        ComponentName::RigidBody => scene.has::<scene::RigidBody>(entity).unwrap_or(false),
-        ComponentName::Character => scene.has::<Character>(entity).unwrap_or(false),
+fn component_id_lua(name: &str) -> mlua::Result<ComponentId> {
+    crate::command::component_id(name).map_err(|err| mlua::Error::runtime(err.to_string()))
+}
+
+/// Camera, environment and script have no script-side writes: they are the editor's, and a
+/// script that renamed a module or moved the view would fight the frame loop.
+fn scriptable(id: ComponentId) -> bool {
+    !matches!(
+        id,
+        ComponentId::Camera | ComponentId::Environment | ComponentId::Script
+    )
+}
+
+fn require_scriptable(id: ComponentId, name: &str) -> mlua::Result<()> {
+    if !scriptable(id) {
+        return Err(mlua::Error::runtime(format!(
+            "component is editor-owned: {name}"
+        )));
     }
+    Ok(())
+}
+
+fn component_ids(names: &Table) -> mlua::Result<Vec<ComponentId>> {
+    let mut ids = Vec::with_capacity(names.raw_len());
+    for name in names.sequence_values::<String>() {
+        let name = name?;
+        let id = component_id_lua(&name)?;
+        require_scriptable(id, &name)?;
+        ids.push(id);
+    }
+    if ids.is_empty() {
+        return Err(mlua::Error::runtime("world: query names no component"));
+    }
+    Ok(ids)
+}
+
+fn field_value_to_lua(
+    lua: &Lua,
+    world: &WorldView<'_>,
+    field: &FieldSchema,
+    value: &FieldValue,
+) -> mlua::Result<Value> {
+    Ok(match value {
+        FieldValue::Bool(inner) => Value::Boolean(*inner),
+        FieldValue::I32(inner) => Value::Integer(i64::from(*inner)),
+        FieldValue::U32(inner) => Value::Integer(i64::from(*inner)),
+        FieldValue::F32(inner) => Value::Number(f64::from(*inner)),
+        FieldValue::Vec2(inner) => {
+            let table = lua.create_table()?;
+            table.set("x", inner.x)?;
+            table.set("y", inner.y)?;
+            Value::Table(table)
+        }
+        FieldValue::Vec3(inner) => Value::Vector(vector(*inner)),
+        FieldValue::Vec4(inner) => {
+            let table = lua.create_table()?;
+            table.set("x", inner.x)?;
+            table.set("y", inner.y)?;
+            table.set("z", inner.z)?;
+            table.set("w", inner.w)?;
+            Value::Table(table)
+        }
+        FieldValue::Quat(inner) => {
+            let table = lua.create_table()?;
+            table.set("x", inner.x)?;
+            table.set("y", inner.y)?;
+            table.set("z", inner.z)?;
+            table.set("w", inner.w)?;
+            Value::Table(table)
+        }
+        FieldValue::String(inner) => Value::String(lua.create_string(inner)?),
+        FieldValue::AssetId(inner) => Value::String(lua.create_string(inner.canonical())?),
+        FieldValue::Entity(inner) => Value::UserData(lua.create_userdata(world.handle(*inner))?),
+        FieldValue::Enum(inner) => match field.variant_name(*inner) {
+            Some(name) => Value::String(lua.create_string(name)?),
+            None => Value::Integer(i64::from(*inner)),
+        },
+        FieldValue::Option(None) => Value::Nil,
+        FieldValue::Option(Some(inner)) => {
+            // The inner value's kind decides its Lua form; the field's `variants` still name an
+            // enum behind the option.
+            return field_value_to_lua(lua, world, field, inner);
+        }
+    })
+}
+
+/// Reads a table of named fields into schema-validated values. A name the schema does not have,
+/// or a value of the wrong kind, is the script's error.
+fn read_fields(
+    table: &Table,
+    schema: &'static ComponentSchema,
+) -> mlua::Result<Vec<(&'static FieldSchema, FieldValue)>> {
+    let mut fields = Vec::new();
+    for pair in table.pairs::<String, Value>() {
+        let (name, value) = pair?;
+        let field = schema.field(&name).ok_or_else(|| {
+            mlua::Error::runtime(format!(
+                "component {}: no field named {name}",
+                schema.name
+            ))
+        })?;
+        let value = field_value_from_lua(field, &value)?;
+        fields.push((field, value));
+    }
+    Ok(fields)
+}
+
+fn field_value_from_lua(field: &FieldSchema, value: &Value) -> mlua::Result<FieldValue> {
+    if value.is_nil() {
+        if field.optional {
+            return Ok(FieldValue::Option(None));
+        }
+        return Err(mlua::Error::runtime(format!(
+            "component field {}: nil is not a value",
+            field.name
+        )));
+    }
+    let inner = match field.kind {
+        FieldKind::Bool => FieldValue::Bool(match value {
+            Value::Boolean(inner) => *inner,
+            _ => return Err(kind_error(field)),
+        }),
+        FieldKind::I32 => FieldValue::I32(match value {
+            Value::Integer(inner) => i32::try_from(*inner).map_err(|_| kind_error(field))?,
+            _ => return Err(kind_error(field)),
+        }),
+        FieldKind::U32 => FieldValue::U32(match value {
+            Value::Integer(inner) => u32::try_from(*inner).map_err(|_| kind_error(field))?,
+            _ => return Err(kind_error(field)),
+        }),
+        FieldKind::F32 => FieldValue::F32(match value {
+            Value::Number(inner) => *inner as f32,
+            Value::Integer(inner) => *inner as f32,
+            _ => return Err(kind_error(field)),
+        }),
+        FieldKind::Vec3 => FieldValue::Vec3(match value {
+            Value::Vector(inner) => Vec3::new(inner.x(), inner.y(), inner.z()),
+            _ => return Err(kind_error(field)),
+        }),
+        FieldKind::Vec2 => {
+            let table = as_table(value, field)?;
+            FieldValue::Vec2(scene::Vec2::new(
+                table.get::<f32>("x")?,
+                table.get::<f32>("y")?,
+            ))
+        }
+        FieldKind::Vec4 => {
+            let table = as_table(value, field)?;
+            FieldValue::Vec4(scene::Vec4::new(
+                table.get::<f32>("x")?,
+                table.get::<f32>("y")?,
+                table.get::<f32>("z")?,
+                table.get::<f32>("w")?,
+            ))
+        }
+        FieldKind::Quat => {
+            let table = as_table(value, field)?;
+            let rotation = Quat::from_xyzw(
+                table.get::<f32>("x")?,
+                table.get::<f32>("y")?,
+                table.get::<f32>("z")?,
+                table.get::<f32>("w")?,
+            );
+            if !rotation.is_finite() || rotation.length_squared() <= MIN_SCALE {
+                return Err(mlua::Error::runtime(format!(
+                    "component field {}: invalid rotation",
+                    field.name
+                )));
+            }
+            FieldValue::Quat(rotation.normalize())
+        }
+        FieldKind::String => FieldValue::String(match value {
+            Value::String(inner) => inner.to_string_lossy(),
+            _ => return Err(kind_error(field)),
+        }),
+        FieldKind::AssetId => FieldValue::AssetId(match value {
+            Value::String(inner) => {
+                let text = inner.to_string_lossy();
+                scene::AssetId::parse(&text).ok_or_else(|| {
+                    mlua::Error::runtime(format!(
+                        "component field {}: invalid asset id: {text}",
+                        field.name
+                    ))
+                })?
+            }
+            _ => return Err(kind_error(field)),
+        }),
+        FieldKind::Entity => match value {
+            Value::UserData(handle) => {
+                FieldValue::Entity(handle.borrow::<EntityRef>()?.entity()?)
+            }
+            _ => return Err(kind_error(field)),
+        },
+        FieldKind::Enum => {
+            let kind = match value {
+                Value::String(inner) => {
+                    let text = inner.to_string_lossy();
+                    field.variant_kind(&text).ok_or_else(|| {
+                        mlua::Error::runtime(format!(
+                            "component field {}: unknown value: {text}",
+                            field.name
+                        ))
+                    })?
+                }
+                Value::Integer(inner) => u32::try_from(*inner).map_err(|_| kind_error(field))?,
+                _ => return Err(kind_error(field)),
+            };
+            FieldValue::Enum(kind)
+        }
+        FieldKind::Nested => {
+            return Err(mlua::Error::runtime(format!(
+                "component field {}: nested values are not writable from Lua",
+                field.name
+            )));
+        }
+    };
+    Ok(if field.optional {
+        FieldValue::Option(Some(Box::new(inner)))
+    } else {
+        inner
+    })
+}
+
+fn as_table<'lua>(value: &'lua Value, field: &FieldSchema) -> mlua::Result<&'lua Table> {
+    match value {
+        Value::Table(table) => Ok(table),
+        _ => Err(kind_error(field)),
+    }
+}
+
+fn kind_error(field: &FieldSchema) -> mlua::Error {
+    mlua::Error::runtime(format!(
+        "component field {}: expected {:?}",
+        field.name, field.kind
+    ))
+}
+
+fn shape_kind(table: &Table) -> mlua::Result<String> {
+    table
+        .get::<Option<String>>("shape")?
+        .ok_or_else(|| mlua::Error::runtime("shape cast: missing shape"))
 }
 
 fn write_shape(table: &Table, shape: ColliderShape) -> mlua::Result<()> {

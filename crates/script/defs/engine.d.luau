@@ -13,14 +13,13 @@ export type Entity = {
     set_collider: (self: Entity, collider: ColliderDescriptor) -> (),
     set_rigid_body: (self: Entity, rigid_body: RigidBodyDescriptor) -> (),
     set_character: (self: Entity, character: CharacterDescriptor) -> (),
-    remove: (self: Entity, component: ComponentName) -> (),
+    set_component: (self: Entity, component: string, fields: { [string]: any }) -> (),
+    remove: (self: Entity, component: string) -> (),
     despawn: (self: Entity) -> (),
     apply_impulse: (self: Entity, impulse: vector) -> (),
     apply_impulse_at: (self: Entity, point: vector, impulse: vector) -> (),
     set_linear_velocity: (self: Entity, velocity: vector) -> (),
 }
-
-export type ComponentName = "name" | "mesh" | "light" | "collider" | "rigid_body" | "character"
 
 export type MeshDescriptor = {
     primitive: Primitive?,
@@ -170,13 +169,18 @@ export type World = {
     parent: (self: World, handle: Entity) -> Entity?,
     children: (self: World, handle: Entity) -> { Entity },
     entities: (self: World) -> { Entity },
-    has: (self: World, handle: Entity, component: ComponentName) -> boolean,
+    has: (self: World, handle: Entity, component: string) -> boolean,
+    component_names: (self: World) -> { string },
+    get_component: (self: World, handle: Entity, component: string) -> { [string]: any }?,
+    query: (self: World, components: { string }) -> { Entity },
+    for_each: (self: World, components: { string }, callback: (Entity) -> ()) -> (),
     mesh: (self: World, handle: Entity) -> MeshInfo?,
     light: (self: World, handle: Entity) -> LightInfo?,
     collider: (self: World, handle: Entity) -> ColliderInfo?,
     rigid_body: (self: World, handle: Entity) -> RigidBodyInfo?,
     character: (self: World, handle: Entity) -> CharacterInfo?,
     raycast: (self: World, origin: vector, direction: vector, max_distance: number, layer: CollisionLayer?) -> RayHit?,
+    shape_cast: (self: World, shape: ColliderDescriptor, origin: vector, rotation: { number }?, direction: vector, max_distance: number, layer: CollisionLayer?) -> RayHit?,
     overlaps_sphere: (self: World, center: vector, radius: number, layer: CollisionLayer?) -> { Entity },
     linear_velocity: (self: World, handle: Entity) -> vector?,
     contacts: (self: World) -> { Contact },

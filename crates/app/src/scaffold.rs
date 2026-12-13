@@ -73,21 +73,47 @@ const MAIN: &str = r#"//! The game binary: the engine's editor and game loop, wi
 static GLOBAL: anchor::profile::ProfiledAllocator<std::alloc::System> =
     anchor::profile::ProfiledAllocator::new(std::alloc::System, 16);
 
-use anchor::game::{Context, Project};
+use anchor::game::{Context, Project, TickContext};
+use anchor::scene::{Component, Entity};
 use anchor::script::BridgeValue;
-use anchor::scene::Entity;
 
-/// Gameplay state the scene does not own: health, cooldowns, scores.
+/// A per-entity component stored in the scene: Rust systems read it through queries, Luau reads
+/// and writes it by name, and the inspector can show it once project components reach the editor.
+/// `default = true` lets a script add it with `set_component` on an entity that lacks it.
+#[derive(Clone, anchor::scene::Component, Default)]
+#[component(name = "health", version = 1, default = true, crate = anchor::scene)]
+struct Health {
+    current: f32,
+    max: f32,
+}
+
+/// Project-owned state the scene does not hold.
 #[derive(Default)]
 struct Game {
-    health: Vec<(Entity, f32)>,
+    damage: Vec<(Entity, f32)>,
+}
+
+/// Tick-phase state: written by the tick system, read by the frame layer.
+struct Shield {
+    points: u32,
 }
 
 impl Project for Game {
+    fn register_components(&self, registry: &mut anchor::scene::Registry) {
+        registry.register::<Health>().expect("project component registration");
+    }
+
     fn play(&mut self, ctx: &mut Context<'_>) {
-        self.health.clear();
-        for (entity, _) in ctx.scene.iter::<anchor::scene::Character>() {
-            self.health.push((entity, 100.0));
+        self.damage.clear();
+        let characters: Vec<Entity> = ctx
+            .scene
+            .iter::<anchor::scene::Character>()
+            .map(|(entity, _)| entity)
+            .collect();
+        for entity in characters {
+            let _ = ctx
+                .scene
+                .insert(entity, Health { current: 100.0, max: 100.0 });
         }
     }
 
@@ -96,28 +122,32 @@ impl Project for Game {
             if call.call != FIRE {
                 continue;
             }
-            // `game:call("fire", me, origin)` from Luau.
+            // `game:call("fire", me, origin)` from Luau: queue damage for the next tick.
             let (Some(BridgeValue::Entity(shooter)), Some(BridgeValue::Vector(_origin))) =
                 (call.args.first(), call.args.get(1))
             else {
                 continue;
             };
-            if let Some(health) = self
-                .health
-                .iter_mut()
-                .find(|(entity, _)| entity == shooter)
-            {
-                health.1 = (health.1 - 10.0).max(0.0);
-            }
+            self.damage.push((*shooter, 10.0));
         }
     }
 
-    fn tick(
-        &mut self,
-        sim: &anchor::physics::SimView<'_>,
-        out: &mut Vec<anchor::physics::BodyCommand>,
-    ) {
-        let _ = (sim, out);
+    /// Deterministic gameplay: runs at 64 Hz, before the world advances. Write data components
+    /// through `ctx.scene`, queue body changes in `ctx.out`, and spawn or despawn through
+    /// `ctx.commands`, which applies at the end of this tick.
+    /// Deterministic gameplay: runs at 64 Hz, before the world advances. Write data components
+    /// through `ctx.scene`, queue body changes in `ctx.out`, and spawn or despawn through
+    /// `ctx.commands`, which applies at the end of this tick.
+    fn tick(&mut self, ctx: &mut TickContext<'_>) {
+        // A `Health` at zero loses a point of a resource's shield, once per tick.
+        for (entity, health) in ctx.scene.iter::<Health>() {
+            if health.current > 0.0 {
+                continue;
+            }
+            let shield = ctx.resources.get_or_insert_with(|| Shield { points: 5 });
+            shield.points = shield.points.saturating_sub(1);
+            let _ = entity;
+        }
     }
 
     fn local_player(&self, scene: &anchor::scene::Scene) -> Option<Entity> {
@@ -141,12 +171,16 @@ impl anchor::script::GameApi for Game {
         &["fire"]
     }
 
-    fn snapshot(&self, out: &mut Vec<(Entity, &'static str, anchor::script::BridgeValue)>) {
-        for (entity, health) in &self.health {
+    fn snapshot(
+        &self,
+        scene: &anchor::scene::Scene,
+        out: &mut Vec<(Entity, &'static str, anchor::script::BridgeValue)>,
+    ) {
+        for (entity, health) in scene.iter::<Health>() {
             out.push((
-                *entity,
+                entity,
                 "health",
-                anchor::script::BridgeValue::Number(f64::from(*health)),
+                anchor::script::BridgeValue::Number(f64::from(health.current)),
             ));
         }
     }

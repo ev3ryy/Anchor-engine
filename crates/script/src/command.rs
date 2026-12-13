@@ -1,5 +1,6 @@
 use scene::{
-    AssetId, ColliderShape, CollisionLayer, Entity, MotionType, Primitive, Quat, Vec3,
+    AssetId, ColliderShape, CollisionLayer, ComponentId, Entity, FieldSchema, FieldValue, MotionType,
+    Primitive, Quat, Vec3,
 };
 
 /// What a command acts on.
@@ -122,7 +123,17 @@ pub enum Command {
     SetCollider { target: Target, value: ColliderDescriptor },
     SetRigidBody { target: Target, value: RigidBodyDescriptor },
     SetCharacter { target: Target, value: CharacterDescriptor },
-    Remove { target: Target, component: ComponentName },
+    /// Removes a registered component by id. The editor's own components (`camera`,
+    /// `environment`) and `script` are refused in `api.rs`, never recorded here.
+    Remove { target: Target, id: ComponentId },
+    /// Writes named fields of an existing component, addressed by registered id. The dynamic path
+    /// for components this crate has no descriptor for; an entity that lost the component by
+    /// apply time is skipped.
+    SetComponent {
+        target: Target,
+        id: ComponentId,
+        fields: Vec<(&'static FieldSchema, FieldValue)>,
+    },
     Despawn { target: Target },
     DebugLine { a: Vec3, b: Vec3, color: [f32; 4] },
     /// Impulse in N·s at the centre of mass. Applied by `game` to `physics` at the next tick.
@@ -137,47 +148,9 @@ pub enum Command {
     SetLinearVelocity { target: Target, velocity: Vec3 },
 }
 
-/// Components a script may remove or probe. Camera, environment and script stay editor-owned.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ComponentName {
-    Name,
-    Mesh,
-    Light,
-    Collider,
-    RigidBody,
-    Character,
-}
-
-impl ComponentName {
-    pub const ALL: [Self; 6] = [
-        Self::Name,
-        Self::Mesh,
-        Self::Light,
-        Self::Collider,
-        Self::RigidBody,
-        Self::Character,
-    ];
-
-    pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "name" => Some(Self::Name),
-            "mesh" => Some(Self::Mesh),
-            "light" => Some(Self::Light),
-            "collider" => Some(Self::Collider),
-            "rigid_body" => Some(Self::RigidBody),
-            "character" => Some(Self::Character),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Name => "name",
-            Self::Mesh => "mesh",
-            Self::Light => "light",
-            Self::Collider => "collider",
-            Self::RigidBody => "rigid_body",
-            Self::Character => "character",
-        }
-    }
+/// The registered component `name` addresses, or the error a script sees. Names come from the
+/// process registry, so a project component is addressable exactly like an engine one.
+pub fn component_id(name: &str) -> Result<ComponentId, crate::Error> {
+    scene::with_registry(|registry| registry.id_named(name))
+        .ok_or_else(|| crate::Error::Runtime(format!("unknown component: {name}")))
 }

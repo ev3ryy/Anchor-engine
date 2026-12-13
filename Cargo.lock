@@ -60,6 +60,7 @@ dependencies = [
  "profile",
  "render",
  "scene",
+ "scene_macros",
  "script",
  "window",
 ]
@@ -3018,6 +3019,16 @@ dependencies = [
  "bytemuck",
  "glam 0.30.10",
  "profile",
+ "scene_macros",
+]
+
+[[package]]
+name = "scene_macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

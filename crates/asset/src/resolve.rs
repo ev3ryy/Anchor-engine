@@ -1,8 +1,14 @@
 use std::collections::HashMap;
 
-use scene::{AssetId, Camera, Environment, Light, Model, Quat, Transform, Vec3};
+use scene::{
+    AssetId, Camera, Character, Collider, ColliderShape, CollisionLayer, Environment, Light, Model,
+    MotionType, Quat, RigidBody, Transform, Vec3,
+};
 
-use crate::document::{Document, Node, Override, TransformValue};
+use crate::document::{
+    CharacterValue, ColliderShapeValue, ColliderValue, CollisionLayerValue, Document, MotionTypeValue,
+    Node, Override, RigidBodyValue, TransformValue,
+};
 use crate::{Assets, Error};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,6 +19,8 @@ pub struct ResolvedMesh {
 
 #[derive(Clone, Debug)]
 pub struct ResolvedNode {
+    /// Node id from the document, kept so references like [`crate::Document::game_camera`] resolve.
+    pub id: u32,
     pub parent: Option<u32>,
     pub name: Option<String>,
     pub transform: Transform,
@@ -20,6 +28,11 @@ pub struct ResolvedNode {
     pub camera: Option<Camera>,
     pub light: Option<Light>,
     pub environment: Option<Environment>,
+    pub collider: Option<Collider>,
+    pub rigid_body: Option<RigidBody>,
+    pub character: Option<Character>,
+    /// Validated module path, or `None` when the script is absent or disabled.
+    pub script: Option<String>,
 }
 
 pub fn resolve(
@@ -36,6 +49,7 @@ pub fn resolve(
     let mut resolved = Vec::with_capacity(expanded.len());
     for node in expanded {
         resolved.push(ResolvedNode {
+            id: node.id,
             parent: node.parent,
             name: node.name,
             transform: to_transform(node.id, &node.transform)?,
@@ -69,6 +83,12 @@ pub fn resolve(
                     intensity: light.intensity,
                 },
             }),
+            collider: match &node.collider {
+                None => None,
+                Some(collider) => Some(to_collider(node.id, collider)?),
+            },
+            rigid_body: node.rigid_body.as_ref().map(to_rigid_body),
+            character: node.character.as_ref().map(to_character),
             environment: match node.environment {
                 None => None,
                 Some(environment) => Some(Environment {
@@ -82,6 +102,11 @@ pub fn resolve(
                     skybox_intensity: environment.skybox_intensity,
                     skybox_rotation: environment.skybox_rotation,
                 }),
+            },
+            script: match &node.script {
+                None => None,
+                Some(script) if script.module.trim().is_empty() => None,
+                Some(script) => Some(script_path(node.id, &script.module)?),
             },
         });
     }
@@ -97,10 +122,41 @@ struct Expanded {
     camera: Option<crate::document::CameraValue>,
     light: Option<crate::document::LightValue>,
     environment: Option<crate::document::EnvironmentValue>,
+    collider: Option<crate::document::ColliderValue>,
+    rigid_body: Option<crate::document::RigidBodyValue>,
+    character: Option<crate::document::CharacterValue>,
+    script: Option<crate::document::ScriptValue>,
 }
 
-fn mesh_model(assets: &Assets, mesh: &crate::document::MeshValue) -> Result<Model, Error> {
-    if let Some(source) = &mesh.source {
+/// Validates a script module path from an untrusted document.
+///
+/// The path must be relative, contain no parent or current-directory components, and name a
+/// `.luau` file, so a scene can never point the host outside the workspace.
+fn script_path(id: u32, module: &str) -> Result<String, Error> {
+    let path = std::path::Path::new(module);
+    if path.is_absolute() {
+        return Err(Error::Script(format!("node {id}: module path is absolute")));
+    }
+    let mut named = false;
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                named |= !part.is_empty();
+            }
+            _ => {
+                return Err(Error::Script(format!(
+                    "node {id}: module path leaves the scene folder"
+                )));
+            }
+        }
+    }
+    if !named || !path.extension().is_some_and(|ext| ext == "luau") {
+        return Err(Error::Script(format!("node {id}: module must be a .luau file")));
+    }
+    Ok(module.to_string())
+}
+
+fn mesh_model(assets: &Assets, mesh: &crate::document::MeshValue) -> Result<Model, Error> {    if let Some(source) = &mesh.source {
         return Ok(Model::Mesh(assets.material(source)?));
     }
     Ok(Model::Primitive(mesh.primitive.to_primitive()))
@@ -182,6 +238,15 @@ fn place(
         if node.environment.is_some() {
             root.environment.clone_from(&node.environment);
         }
+        if node.collider.is_some() {
+            root.collider.clone_from(&node.collider);
+        }
+        if node.rigid_body.is_some() {
+            root.rigid_body.clone_from(&node.rigid_body);
+        }
+        if node.character.is_some() {
+            root.character.clone_from(&node.character);
+        }
         for replacement in &prefab.overrides {
             apply_override(&mut inner, replacement)?;
         }
@@ -191,6 +256,7 @@ fn place(
             nodes: inner,
             materials: std::collections::BTreeMap::new(),
             meshes: std::collections::BTreeMap::new(),
+            game_camera: None,
         };
         expand(&nested, assets, parent, stack, output)?;
         stack.pop();
@@ -206,6 +272,10 @@ fn place(
         camera: node.camera.clone(),
         light: node.light.clone(),
         environment: node.environment.clone(),
+        collider: node.collider,
+        rigid_body: node.rigid_body,
+        character: node.character,
+        script: node.script.clone(),
     });
     if let Some(child_indexes) = children.get(&node.id) {
         for &child in child_indexes {
@@ -246,7 +316,96 @@ fn apply_override(nodes: &mut [Node], replacement: &Override) -> Result<(), Erro
     if let Some(environment) = &replacement.environment {
         node.environment = Some(environment.clone());
     }
+    if let Some(collider) = &replacement.collider {
+        node.collider = Some(*collider);
+    }
+    if let Some(rigid_body) = &replacement.rigid_body {
+        node.rigid_body = Some(*rigid_body);
+    }
+    if let Some(character) = &replacement.character {
+        node.character = Some(*character);
+    }
+    if let Some(script) = &replacement.script {
+        node.script = Some(script.clone());
+    }
     Ok(())
+}
+
+fn to_collider(id: u32, value: &ColliderValue) -> Result<Collider, Error> {
+    let rotation = Quat::from_xyzw(
+        value.rotation[0],
+        value.rotation[1],
+        value.rotation[2],
+        value.rotation[3],
+    );
+    if !rotation.is_normalized() {
+        return Err(Error::Rotation(id));
+    }
+    let shape = match value.shape {
+        ColliderShapeValue::Box { half_extent } => ColliderShape::Box {
+            half_extent: Vec3::from_array(half_extent),
+        },
+        ColliderShapeValue::Sphere { radius } => ColliderShape::Sphere { radius },
+        ColliderShapeValue::Capsule {
+            half_height,
+            radius,
+        } => ColliderShape::Capsule {
+            half_height,
+            radius,
+        },
+        ColliderShapeValue::Cylinder {
+            half_height,
+            radius,
+        } => ColliderShape::Cylinder {
+            half_height,
+            radius,
+        },
+        ColliderShapeValue::Plane { normal, constant } => ColliderShape::Plane {
+            normal: Vec3::from_array(normal),
+            constant,
+        },
+    };
+    Ok(Collider {
+        shape,
+        offset: Vec3::from_array(value.offset),
+        rotation,
+        sensor: value.sensor,
+        layer: match value.layer {
+            CollisionLayerValue::World => CollisionLayer::World,
+            CollisionLayerValue::Prop => CollisionLayer::Prop,
+            CollisionLayerValue::Character => CollisionLayer::Character,
+        },
+    })
+}
+
+fn to_rigid_body(value: &RigidBodyValue) -> RigidBody {
+    RigidBody {
+        motion: match value.motion {
+            MotionTypeValue::Static => MotionType::Static,
+            MotionTypeValue::Kinematic => MotionType::Kinematic,
+            MotionTypeValue::Dynamic => MotionType::Dynamic,
+        },
+        mass: value.mass,
+        friction: value.friction,
+        restitution: value.restitution,
+        linear_damping: value.linear_damping,
+        angular_damping: value.angular_damping,
+        gravity_factor: value.gravity_factor,
+        allow_sleeping: value.allow_sleeping,
+        continuous: value.continuous,
+    }
+}
+
+fn to_character(value: &CharacterValue) -> Character {
+    Character {
+        height: value.height,
+        radius: value.radius,
+        eye_height: value.eye_height,
+        walk_speed: value.walk_speed,
+        sprint_speed: value.sprint_speed,
+        jump_speed: value.jump_speed,
+        gravity: value.gravity,
+    }
 }
 
 fn check_links(nodes: &[Node]) -> Result<(), Error> {

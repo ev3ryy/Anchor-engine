@@ -161,13 +161,27 @@ pub fn scene_material_path(material: &Path, scene_file: &Path) -> (String, bool)
 }
 
 pub fn resolve_stored(stored: &str, directory: &Path) -> PathBuf {
+    resolve_stored_in(stored, &[directory])
+}
+
+/// Resolves a stored path against the first root that contains it, in order. A relative path that
+/// exists under no root resolves against the first, so the caller's error names a real location.
+pub fn resolve_stored_in(stored: &str, roots: &[&Path]) -> PathBuf {
     let path = PathBuf::from(stored);
-    let joined = if path.is_absolute() {
-        path
-    } else {
-        directory.join(path)
-    };
-    absolute_path(&joined)
+    if path.is_absolute() {
+        return absolute_path(&path);
+    }
+    let first = roots
+        .first()
+        .copied()
+        .unwrap_or_else(|| Path::new("."));
+    for root in roots {
+        let candidate = absolute_path(&root.join(&path));
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    absolute_path(&first.join(&path))
 }
 
 fn display(path: &Path) -> String {
@@ -234,6 +248,7 @@ mod tests {
             nodes: Vec::new(),
             materials: std::collections::BTreeMap::new(),
             meshes: std::collections::BTreeMap::new(),
+            game_camera: None,
         };
         document
             .materials

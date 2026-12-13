@@ -11,13 +11,16 @@ mod texture;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub use convert::{document_to_scene, scene_to_document};
+pub use convert::{
+    document_to_scene, document_to_scene_with_camera, scene_to_document,
+    scene_to_document_with_camera,
+};
 pub use cook::cook;
 pub use document::{Document, Node};
 pub use gltf::{ImportReport, import_model};
 pub use material::{
     Material, MaterialSampler, absolute_path, load_material, new_guid, parse_material, relative_to,
-    resolve_stored, save_material, scene_material_path,
+    resolve_stored, resolve_stored_in, save_material, scene_material_path,
 };
 pub use mesh::{parse as parse_mesh, read as read_mesh, write as write_mesh};
 pub use pak::{Entry, Kind, Pak, PakFile};
@@ -46,6 +49,7 @@ pub enum Error {
     Material(String),
     Mesh(String),
     Import(String),
+    Script(String),
 }
 
 impl std::fmt::Display for Error {
@@ -68,6 +72,7 @@ impl std::fmt::Display for Error {
             Self::Material(message) => write!(f, "material: {message}"),
             Self::Mesh(message) => write!(f, "mesh: {message}"),
             Self::Import(message) => write!(f, "import: {message}"),
+            Self::Script(message) => write!(f, "script: {message}"),
         }
     }
 }

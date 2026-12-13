@@ -1,3 +1,4 @@
+mod collider_wire;
 mod engine_settings;
 mod gizmo;
 mod history;
@@ -38,6 +39,23 @@ pub struct FrameView<'a> {
     pub extent: [u32; 2],
     pub status: &'a str,
     pub meshes: &'a dyn pick::MeshLookup,
+    pub playback: PlaybackState,
+    pub game_camera: Option<scene::Entity>,
+    /// Script debug lines in world space: `(a, b, rgba)`.
+    pub debug_lines: &'a [(glam::Vec3, glam::Vec3, [f32; 4])],
+    /// Scripts skipped for the rest of the session, as `(entity name, error)`.
+    pub failed_scripts: &'a [(String, String)],
+    /// Console history, oldest first; `app` appends and the Console tab shows it.
+    pub console: &'a mut Vec<String>,
+}
+
+/// Whether the simulation is running. `Paused` keeps the scene as it is and stops stepping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlaybackState {
+    #[default]
+    Stopped,
+    Playing,
+    Paused,
 }
 
 #[derive(Clone, Debug)]
@@ -46,6 +64,10 @@ pub enum EditorAction {
     ImportModel,
     Save,
     SaveAs,
+    Play,
+    Pause,
+    Stop,
+    SetGameCamera(Option<scene::Entity>),
     AssignMaterial {
         entity: scene::Entity,
         path: std::path::PathBuf,
@@ -62,8 +84,9 @@ pub enum EditorAction {
     RestoreMaterials {
         entries: Vec<(std::path::PathBuf, asset::Material)>,
     },
-    NewWorkspace,
-    OpenWorkspace,
+    NewProject,
+    OpenProject,
+    ScaffoldProject,
     Status(String),
 }
 
@@ -214,7 +237,9 @@ impl Editor {
     }
 
     pub fn apply_settings(&mut self, settings: EditorSettings) {
-        self.dock = Some(settings.layout());
+        let mut layout = settings.layout();
+        panels::ensure_console(&mut layout);
+        self.dock = Some(layout);
     }
 
     pub fn export_settings(&self) -> EditorSettings {
@@ -234,6 +259,19 @@ impl Editor {
 
     pub fn render_settings(&self) -> &render::RenderSettings {
         &self.engine.render
+    }
+
+    pub fn physics_settings(&self) -> &physics::PhysicsSettings {
+        &self.engine.physics
+    }
+
+    pub fn game_settings(&self) -> &game::GameSettings {
+        &self.engine.game
+    }
+
+    /// Replaces the gameplay settings the Game panel edits, for a project that owns them.
+    pub fn apply_game_settings(&mut self, settings: game::GameSettings) {
+        self.engine.game = settings;
     }
 
     pub fn set_msaa_supported(&mut self, supported: vk::SampleCountFlags) {
@@ -292,11 +330,14 @@ impl Editor {
                 }
                 ui.horizontal(|ui| {
                     ui.menu_button("File", |ui| {
-                        if ui.button("New Workspace...").clicked() {
-                            actions.push(EditorAction::NewWorkspace);
+                        if ui.button("New Project...").clicked() {
+                            actions.push(EditorAction::NewProject);
                         }
-                        if ui.button("Open Workspace...").clicked() {
-                            actions.push(EditorAction::OpenWorkspace);
+                        if ui.button("New Project from Template...").clicked() {
+                            actions.push(EditorAction::ScaffoldProject);
+                        }
+                        if ui.button("Open Project...").clicked() {
+                            actions.push(EditorAction::OpenProject);
                         }
                         ui.separator();
                         if ui.button("Open...").clicked() {
@@ -358,6 +399,27 @@ impl Editor {
                     if !view.status.is_empty() {
                         ui.label(view.status);
                     }
+                    ui.separator();
+                    let playing = view.playback == PlaybackState::Playing;
+                    let stopped = view.playback == PlaybackState::Stopped;
+                    if ui
+                        .add_enabled(!playing, egui::Button::new("Play").shortcut_text("P"))
+                        .clicked()
+                    {
+                        actions.push(EditorAction::Play);
+                    }
+                    if ui
+                        .add_enabled(playing, egui::Button::new("Pause").shortcut_text("P"))
+                        .clicked()
+                    {
+                        actions.push(EditorAction::Pause);
+                    }
+                    if ui
+                        .add_enabled(!stopped, egui::Button::new("Stop").shortcut_text("Esc"))
+                        .clicked()
+                    {
+                        actions.push(EditorAction::Stop);
+                    }
                 });
             });
             if engine_open {
@@ -369,6 +431,7 @@ impl Editor {
                 );
             }
             let mut panels = Panels {
+                debug_lines: view.debug_lines,
                 viewport: &mut viewport_rect,
                 viewport_px: &mut viewport_px,
                 scene,
@@ -384,6 +447,10 @@ impl Editor {
                 camera: view.camera,
                 dt: view.dt,
                 extent: view.extent,
+                playback: view.playback,
+                game_camera: view.game_camera,
+                failed_scripts: view.failed_scripts,
+                console: view.console,
             };
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
@@ -422,6 +489,11 @@ impl Editor {
 
     pub fn clear_selection(&mut self) {
         self.selection.clear();
+    }
+
+    /// Entities the last frame's viewport showed as selected, for the render outline.
+    pub fn selected_entities(&self) -> Vec<scene::Entity> {
+        self.selection.entities().to_vec()
     }
 
     pub fn clear_history(&mut self) {

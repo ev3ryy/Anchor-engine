@@ -1,0 +1,14 @@
+[package]
+name = "physics"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+tracy = ["profile/tracy"]
+
+[dependencies]
+glam = "0.30"
+oxijolt = "1.6.0"
+profile = { path = "../profile" }
+scene = { path = "../scene" }
+serde = { version = "1", features = ["derive"] }

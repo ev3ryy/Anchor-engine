@@ -43,6 +43,12 @@ pub struct Node {
     pub character: Option<CharacterValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script: Option<ScriptValue>,
+    /// Project components this node carries: component name → field name → value.
+    ///
+    /// The editor writes it from the schema; a name the loading process has not registered is
+    /// kept in the file and reported when the scene loads.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: BTreeMap<String, BTreeMap<String, ron::Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefab: Option<PrefabInstance>,
 }
@@ -441,6 +447,8 @@ pub struct Override {
     pub character: Option<CharacterValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script: Option<ScriptValue>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: BTreeMap<String, BTreeMap<String, ron::Value>>,
 }
 
 pub fn parse(text: &str) -> Result<Document, ron::error::SpannedError> {

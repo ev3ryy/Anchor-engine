@@ -6,25 +6,73 @@
 
 use std::any::Any;
 
-use crate::{Component, ComponentId, Entity, Quat, Scene, Vec3};
+use crate::prefab::Prefab;
+use crate::{Component, ComponentId, Entity, Quat, Scene, Transform, Vec3};
+
+/// A component value behind a type-erased handle that can still be cloned and moved back out.
+///
+/// [`ComponentValue`] owns only values built through [`ComponentValue::new`], so the type match
+/// in its write and apply functions always succeeds — no fallible downcast path exists.
+trait StoredValue: Any {
+    fn as_any(&self) -> &dyn Any;
+    fn into_any(self: Box<Self>) -> Box<dyn Any>;
+    fn clone_stored(&self) -> Box<dyn StoredValue>;
+}
+
+impl<T: Component> StoredValue for T {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+
+    fn clone_stored(&self) -> Box<dyn StoredValue> {
+        Box::new(self.clone())
+    }
+}
 
 /// One component value of an untyped insert, with the call that writes it into the scene.
 pub struct ComponentValue {
-    value: Box<dyn Any>,
+    value: Box<dyn StoredValue>,
+    write: fn(&mut Scene, Entity, &dyn Any),
     apply: fn(&mut Scene, Entity, Box<dyn Any>),
+}
+
+impl Clone for ComponentValue {
+    fn clone(&self) -> Self {
+        Self {
+            value: self.value.clone_stored(),
+            write: self.write,
+            apply: self.apply,
+        }
+    }
 }
 
 impl ComponentValue {
     pub fn new<T: Component>(value: T) -> Self {
-        fn insert<T: Component>(scene: &mut Scene, entity: Entity, value: Box<dyn Any>) {
+        fn write<T: Component>(scene: &mut Scene, entity: Entity, value: &dyn Any) {
+            if let Some(value) = value.downcast_ref::<T>() {
+                let _ = scene.insert(entity, value.clone());
+            }
+        }
+        fn apply<T: Component>(scene: &mut Scene, entity: Entity, value: Box<dyn Any>) {
             if let Ok(value) = value.downcast::<T>() {
                 let _ = scene.insert(entity, *value);
             }
         }
         Self {
             value: Box::new(value),
-            apply: insert::<T>,
+            write: write::<T>,
+            apply: apply::<T>,
         }
+    }
+
+    /// Writes a copy, leaving the template value intact — a prefab node instantiated more than
+    /// once.
+    pub fn write(&self, scene: &mut Scene, entity: Entity) {
+        (self.write)(scene, entity, self.value.as_any());
     }
 }
 
@@ -82,6 +130,11 @@ impl Spawn {
 
 enum Op {
     Spawn(Spawn),
+    SpawnPrefab {
+        prefab: Prefab,
+        anchor: Option<Entity>,
+        pose: Transform,
+    },
     Despawn(Entity),
     Insert {
         entity: Entity,
@@ -151,6 +204,19 @@ impl CommandBuffer {
         self.physics = true;
     }
 
+    /// Queues a whole prefab subtree. Returns nothing: the spawned entities are only known after
+    /// [`Self::apply`], where a caller that needs them reads them back by walking the anchor's
+    /// children.
+    pub fn spawn_prefab(&mut self, prefab: Prefab, anchor: Option<Entity>, pose: Transform) {
+        self.ops.push(Op::SpawnPrefab {
+            prefab,
+            anchor,
+            pose,
+        });
+        self.structure = true;
+        self.physics = true;
+    }
+
     pub fn despawn(&mut self, entity: Entity) {
         self.ops.push(Op::Despawn(entity));
         self.structure = true;
@@ -196,6 +262,13 @@ impl CommandBuffer {
         for op in self.ops.drain(..) {
             match op {
                 Op::Spawn(spawn) => apply_spawn(spawn, scene),
+                Op::SpawnPrefab {
+                    prefab,
+                    anchor,
+                    pose,
+                } => {
+                    prefab.instantiate(scene, anchor, pose);
+                }
                 Op::Despawn(entity) => {
                     let _ = scene.despawn(entity);
                 }
@@ -254,6 +327,6 @@ fn apply_spawn(spawn: Spawn, scene: &mut Scene) {
 
 impl ComponentValue {
     fn apply(self, scene: &mut Scene, entity: Entity) {
-        (self.apply)(scene, entity, self.value);
+        (self.apply)(scene, entity, self.value.into_any());
     }
 }

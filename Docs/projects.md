@@ -161,6 +161,32 @@ let schedule = game::Schedule::new()
 
 `run_frame` applies the command buffer between `Update` and `PostUpdate` (one `scene.update()` when anything structural was queued); a `Project` calls it from `update`. `run_tick` runs the tick systems in registration order; `Project::tick` calls it with the `TickContext`. Order is registration order, never a `HashMap`'s.
 
+### Prefabs
+
+A system that spawns the same subtree repeatedly builds a `scene::Prefab` once and instantiates it. A prefab node is a local pose plus components; a node's `parent` is an index in the prefab's own list, not a live entity, so one template instantiates any number of times:
+
+```rust
+let mut prefab = scene::Prefab::new();
+let body = prefab.add(
+    scene::PrefabNode::new()
+        .pose(Vec3::new(0.0, 1.0, 0.0), Quat::IDENTITY)
+        .with(Collider::default())
+        .with(RigidBody::default()),
+);
+prefab.add_child(body, scene::PrefabNode::new().with(Health { current: 100.0, max: 100.0 }));
+
+// From a frame system, with the scene in hand:
+let entities = prefab.instantiate(scene, None, scene::Transform::default());
+// From a tick system: spawn_prefab an immutable clone; the buffer applies it at the tick's end.
+ctx.commands.spawn_prefab(prefab.clone(), None, scene::Transform::default());
+```
+
+Nodes spawn in list order and `instantiate` returns the entities in that order. A node whose parent is missing or would close a cycle stays a root. The `pose` argument places the prefab's roots and is composed with their local transforms; under a non-uniform scale a rotated root is sheared, the approximation `set_world_pose` documents. An `Some(anchor)` parents every root under that entity.
+
+Instantiating allocates the returned entity list, and `spawn_prefab` clones the template into the buffer; a tick that spawns is a structural tick and allocates, like any `Spawn` it queues.
+
+Prefabs are Rust-only: Lua spawns through `world:spawn` and `Entity:set_component`.
+
 ## Components
 
 A component is a cloneable struct stored per entity in the scene. The engine's own components (`name`, `mesh`, `camera`, `light`, `environment`, `collider`, `rigid_body`, `character`, `script`) are always registered; a project adds its own through `Project::register_components`, which `app::run` calls before the first scene exists:
@@ -218,7 +244,34 @@ struct Health {
 }
 ```
 
-Until the editor and cooked format grow project-component support (phase 4), a project component is not yet shown by the inspector or written to a saved scene.
+### Saving and cooking
+
+A project component round-trips through a scene file and its cooked blob; the inspector shows it once its type is registered in the running build.
+
+A `.ron` scene stores one under `Node.extensions`, as component name → field name → value. The values use the field's `FieldKind` shape: numbers for `f32`/`i32`/`u32`, `[x, y, z]` sequences for vectors and quaternions, a string for an enum's variant name, a canonical guid string for `AssetId`, and a node id for `Entity`.
+
+```ron
+(
+    id: 2,
+    name: Some("Player"),
+    transform: (translation: (1.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+    extensions: {
+        "health": { "current": 42.5, "max": 100.0 },
+    },
+),
+```
+
+A component name the running build has not registered is a warning, not a load failure: the scene keeps every other component, and saving from that build writes the unknown text back unchanged. The status line reports how many components were skipped.
+
+A cooked scene (`cooked/<guid>.scene` next to the document) stores a project component by its stable name, schema version and a hash of its field shape:
+
+| Schema state | What the loader does |
+|---|---|
+| same version and hash | uses the blob |
+| same version, different hash (a field added or retyped) | rebuilds the scene from the `.ron` and replaces the blob, one `eprintln!` line |
+| different version | explicit error naming the component and both versions |
+
+Absent fields read as the type's `Default`, so a save written before a field existed still loads. The `.ron` document is the source of truth; a blob is used only while it is no older than the document.
 
 ## Rust → Luau
 

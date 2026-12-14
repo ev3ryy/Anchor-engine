@@ -3,7 +3,10 @@ use std::path::PathBuf;
 
 use crate::selection::Selection;
 
+/// Most steps kept, regardless of size.
 const LIMIT: usize = 128;
+/// Most heap bytes the two stacks may hold; the oldest step is dropped first.
+const BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Gesture {
@@ -21,6 +24,33 @@ struct Step {
     scene: scene::Scene,
     selection: Selection,
     materials: Vec<(PathBuf, asset::Material)>,
+    bytes: usize,
+}
+
+impl Step {
+    fn new(
+        scene: &scene::Scene,
+        selection: &Selection,
+        materials: Vec<(PathBuf, asset::Material)>,
+    ) -> Self {
+        let bytes = scene.heap_bytes()
+            + materials
+                .iter()
+                .map(|(path, material)| {
+                    path.as_os_str().len()
+                        + material.guid.len()
+                        + material.albedo.as_deref().map_or(0, str::len)
+                        + material.normal.as_deref().map_or(0, str::len)
+                        + material.orm.as_deref().map_or(0, str::len)
+                })
+                .sum::<usize>();
+        Self {
+            scene: scene.snapshot(),
+            selection: selection.clone(),
+            materials,
+            bytes,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -61,14 +91,33 @@ impl History {
             self.kept = true;
         }
         self.redo.clear();
-        self.undo.push_back(Step {
-            scene: scene.snapshot(),
-            selection: selection.clone(),
-            materials: snapshot_materials(materials),
-        });
+        self.undo.push_back(Step::new(
+            scene,
+            selection,
+            snapshot_materials(materials),
+        ));
+        self.trim();
+    }
+
+    /// Drops the oldest step until both stacks fit `LIMIT` and `BYTES`.
+    fn trim(&mut self) {
         while self.undo.len() > LIMIT {
             self.undo.pop_front();
         }
+        while self.redo.len() > LIMIT {
+            self.redo.pop_front();
+        }
+        while self.undo.len() > 1 && self.total_bytes() > BYTES {
+            self.undo.pop_front();
+        }
+        while self.redo.len() > 1 && self.total_bytes() > BYTES {
+            self.redo.pop_front();
+        }
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.undo.iter().map(|step| step.bytes).sum::<usize>()
+            + self.redo.iter().map(|step| step.bytes).sum::<usize>()
     }
 
     pub(crate) fn keep(&mut self, id: egui::Id) {
@@ -114,6 +163,7 @@ impl History {
         scene.restore(step.scene);
         *selection = step.selection;
         self.restored = Some(step.materials);
+        self.trim();
         true
     }
 
@@ -133,6 +183,7 @@ impl History {
         scene.restore(step.scene);
         *selection = step.selection;
         self.restored = Some(step.materials);
+        self.trim();
         true
     }
 }
@@ -151,11 +202,7 @@ fn push(
     scene: &scene::Scene,
     selection: &Selection,
 ) {
-    stack.push_back(Step {
-        scene: scene.snapshot(),
-        selection: selection.clone(),
-        materials: library.to_vec(),
-    });
+    stack.push_back(Step::new(scene, selection, library.to_vec()));
     while stack.len() > LIMIT {
         stack.pop_front();
     }
@@ -316,6 +363,23 @@ mod tests {
         assert!(history.undo(&mut scene, &mut selection, &[]));
         assert_eq!(x_of(&scene), 0.0);
         assert!(!history.can_undo());
+    }
+
+    #[test]
+    fn a_scene_with_ten_thousand_entities_keeps_at_least_one_step() {
+        let mut history = History::default();
+        let mut scene = scene::Scene::new();
+        for _ in 0..10_000 {
+            scene.spawn();
+        }
+        scene.update();
+        let selection = Selection::default();
+        // Enough steps to exceed the byte budget: the newest stays, the oldest go.
+        for _ in 0..8 {
+            history.record(&scene, &selection, &[], None);
+        }
+        let mut selection = Selection::default();
+        assert!(history.undo(&mut scene, &mut selection, &[]));
     }
 
     #[test]

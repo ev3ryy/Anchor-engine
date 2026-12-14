@@ -1550,3 +1550,190 @@ fn the_dynamic_path_creates_a_default_valued_component_before_its_first_typed_in
         .unwrap();
     assert_eq!(scene.get::<Stamina>(entity).unwrap().unwrap().regen, None);
 }
+
+#[test]
+fn a_project_component_copies_between_entities_by_id() {
+    register_test_components();
+    let mut scene = Scene::new();
+    let from = scene.spawn();
+    let to = scene.spawn();
+    scene
+        .insert(from, Health { current: 33.0, max: 44.0 })
+        .unwrap();
+    assert!(scene.copy_component(from, to, Health::id()));
+    assert_eq!(
+        scene.get::<Health>(to).unwrap(),
+        Some(&Health {
+            current: 33.0,
+            max: 44.0
+        })
+    );
+    // A component the target already holds is left as it is.
+    scene
+        .insert(to, Health { current: 1.0, max: 2.0 })
+        .unwrap();
+    scene.copy_component(from, to, Health::id());
+    assert_eq!(scene.get::<Health>(to).unwrap().map(|health| health.current), Some(1.0));
+}
+
+#[derive(Clone, Debug, Default, PartialEq, scene_macros::Component)]
+#[component(name = "test_vitals", crate = crate, default = true)]
+struct Vitals {
+    current: f32,
+    max: f32,
+}
+
+#[test]
+fn insert_value_builds_a_component_from_named_fields() {
+    with_registry_mut(|registry| {
+        registry.register::<Vitals>().unwrap();
+    });
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    let schema = Vitals::schema();
+    let created = scene
+        .insert_value(
+            entity,
+            Vitals::id(),
+            &[
+                (schema.field("current").unwrap(), FieldValue::F32(7.0)),
+                (schema.field("max").unwrap(), FieldValue::F32(9.0)),
+            ],
+        )
+        .unwrap();
+    assert!(created);
+    assert_eq!(
+        scene.get::<Vitals>(entity).unwrap(),
+        Some(&Vitals { current: 7.0, max: 9.0 })
+    );
+    // A value of the wrong kind refuses the whole construction rather than half-writing it.
+    let other = scene.spawn();
+    assert!(!scene
+        .insert_value(
+            other,
+            Vitals::id(),
+            &[(schema.field("current").unwrap(), FieldValue::Bool(true))],
+        )
+        .unwrap());
+    assert!(scene.get::<Vitals>(other).unwrap().is_none());
+    // A type without a field constructor reports that nothing was written.
+    let unknown = ComponentId::from_raw(200).unwrap();
+    assert!(scene
+        .insert_value(entity, unknown, &[])
+        .is_err());
+}
+
+fn crate_prefab() -> super::Prefab {
+    let mut prefab = super::Prefab::new();
+    let root = prefab.add(
+        super::PrefabNode::new()
+            .pose(Vec3::new(1.0, 0.0, 0.0), Quat::IDENTITY)
+            .with(Health {
+                current: 40.0,
+                max: 80.0,
+            }),
+    );
+    prefab.add_child(
+        root,
+        super::PrefabNode::new().pose(Vec3::new(0.0, 2.0, 0.0), Quat::IDENTITY),
+    );
+    prefab
+}
+
+#[test]
+fn a_prefab_spawns_its_nodes_as_a_subtree() {
+    register_test_components();
+    let mut scene = Scene::new();
+    let prefab = crate_prefab();
+    let entities = prefab.instantiate(&mut scene, None, super::Transform::default());
+    assert_eq!(entities.len(), 2);
+    scene.update();
+
+    assert_eq!(scene.parent(entities[0]).unwrap(), None);
+    assert_eq!(scene.parent(entities[1]).unwrap(), Some(entities[0]));
+    close(translation(&scene, entities[0]), Vec3::new(1.0, 0.0, 0.0));
+    close(translation(&scene, entities[1]), Vec3::new(1.0, 2.0, 0.0));
+    assert_eq!(
+        scene.get::<Health>(entities[0]).unwrap(),
+        Some(&Health {
+            current: 40.0,
+            max: 80.0
+        })
+    );
+    assert!(scene.get::<Health>(entities[1]).unwrap().is_none());
+}
+
+#[test]
+fn one_prefab_instantiates_more_than_once() {
+    register_test_components();
+    let mut scene = Scene::new();
+    let prefab = crate_prefab();
+    let pose = super::Transform {
+        translation: Vec3::new(0.0, 0.0, 5.0),
+        ..super::Transform::default()
+    };
+    let first = prefab.instantiate(&mut scene, None, pose);
+    let second = prefab.instantiate(&mut scene, None, pose);
+    assert_ne!(first, second);
+    scene.update();
+    for entities in [&first, &second] {
+        close(translation(&scene, entities[0]), Vec3::new(1.0, 0.0, 5.0));
+        assert_eq!(
+            scene.get::<Health>(entities[0]).unwrap(),
+            Some(&Health {
+                current: 40.0,
+                max: 80.0
+            })
+        );
+    }
+}
+
+#[test]
+fn an_anchored_prefab_hangs_under_the_anchor() {
+    register_test_components();
+    let mut scene = Scene::new();
+    let anchor = scene.spawn();
+    scene
+        .set_local_position(anchor, Vec3::new(10.0, 0.0, 0.0))
+        .unwrap();
+    let entities = crate_prefab().instantiate(
+        &mut scene,
+        Some(anchor),
+        super::Transform {
+            translation: Vec3::new(0.0, 1.0, 0.0),
+            ..super::Transform::default()
+        },
+    );
+    scene.update();
+    assert_eq!(scene.parent(entities[0]).unwrap(), Some(anchor));
+    assert_eq!(scene.parent(entities[1]).unwrap(), Some(entities[0]));
+    close(translation(&scene, entities[0]), Vec3::new(11.0, 1.0, 0.0));
+    close(translation(&scene, entities[1]), Vec3::new(11.0, 3.0, 0.0));
+}
+
+#[test]
+fn a_node_with_a_cyclic_parent_stays_a_root() {
+    let mut prefab = super::Prefab::new();
+    prefab.add(super::PrefabNode::new().parent(1));
+    prefab.add(super::PrefabNode::new().parent(0));
+    let mut scene = Scene::new();
+    let entities = prefab.instantiate(&mut scene, None, super::Transform::default());
+    assert_eq!(scene.parent(entities[0]).unwrap(), Some(entities[1]));
+    // The second link would close the cycle and is refused, leaving that node a root.
+    assert_eq!(scene.parent(entities[1]).unwrap(), None);
+}
+
+#[test]
+fn a_command_buffer_spawns_a_prefab_subtree() {
+    register_test_components();
+    let mut scene = Scene::new();
+    let mut buffer = super::CommandBuffer::new();
+    buffer.spawn_prefab(crate_prefab(), None, super::Transform::default());
+    assert!(buffer.changes_structure());
+    assert!(buffer.apply(&mut scene));
+    scene.update();
+    let roots: Vec<Entity> = scene.roots().collect();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(scene.children(roots[0]).unwrap().count(), 1);
+    close(translation(&scene, roots[0]), Vec3::new(1.0, 0.0, 0.0));
+}

@@ -1,19 +1,39 @@
+//! The cooked scene container.
+//!
+//! A cooked scene is a fixed 128-byte header, the entity hierarchy and per-entity transforms, one
+//! typed section per engine component, then — from version 5 — a component table and one
+//! string-interning blob per project component. A project component is stored by stable name,
+//! schema version and a hash of its schema shape; a field the reader's schema lacks is skipped
+//! and a field the blob omits reads as the field type's `Default`.
+//!
+//! Version 4 files (engine sections only) still load. An entity's `mask` covers the engine's ids
+//! only: a project component's presence is defined by its blob, because project ids start at 32
+//! and the mask is a `u32`.
+//!
+//! A reader whose registry disagrees with a blob's schema hash gets [`Error::SchemaHash`] and the
+//! caller rebuilds the scene from the `.ron` document; a disagreeing schema version is
+//! [`Error::SchemaVersion`].
+
 use std::mem::{align_of, size_of};
 
 use bytemuck::{Pod, Zeroable, bytes_of, try_cast_slice, try_from_bytes};
 use glam::Mat4;
 
+use crate::component::{ComponentId, FieldSchema, FieldValue, Registry};
 use crate::{
-    AssetId, Camera, Character, Collider, ColliderShape, CollisionLayer, ComponentId, Environment,
-    Light, MeshRenderer, Model, MotionType, Name, Primitive, Quat, RigidBody, Scene, Script,
-    Transform, Vec3,
+    AssetId, Camera, Character, Collider, ColliderShape, CollisionLayer, Entity, Environment, Light,
+    MeshRenderer, Model, MotionType, Name, Primitive, Quat, RigidBody, Scene, Script, Transform,
+    Vec2, Vec3, Vec4, with_registry,
 };
 
 pub const ALIGN: usize = 64;
 pub const HEADER_SIZE: usize = 128;
 pub const NONE: u32 = u32::MAX;
 pub const MAGIC: u32 = u32::from_le_bytes(*b"SCN1");
-pub const VERSION: u32 = 4;
+/// The format this writer emits.
+pub const VERSION: u32 = 5;
+/// The last format without a component table; still readable.
+pub const VERSION_V4: u32 = 4;
 pub const MESH_CUBE: u32 = 0;
 pub const MESH_SPHERE: u32 = 1;
 pub const MESH_CYLINDER: u32 = 2;
@@ -36,10 +56,7 @@ pub const LAYER_WORLD: u32 = 0;
 pub const LAYER_PROP: u32 = 1;
 pub const LAYER_CHARACTER: u32 = 2;
 
-/// Every flag bit the current cooked format can carry; a mask with any other bit is corrupt.
-///
-/// Bit `n` is component id `n`. The engine's own ids are frozen, so the mask is folded from
-/// [`ComponentId::engine_ids`] rather than hand-listed; a project component is never cooked.
+/// Every flag bit the entity mask can carry; bit `n` is engine component id `n`.
 const KNOWN_MASK: u32 = {
     let mut mask = 0;
     let mut index = 0;
@@ -80,10 +97,15 @@ pub struct Header {
     pub characters: u32,
     pub script_count: u32,
     pub scripts: u32,
-    /// Zero in files written before scripts existed; the old pads were always written as zero.
-    pub _pad1: [u8; 12],
-    pub _pad2: [u8; 4],
-    pub _pad3: [u8; 4],
+    /// Version 5: rows in the component table.
+    pub component_count: u32,
+    /// Version 5: byte offset of the [`ComponentEntry`] table.
+    pub components: u32,
+    /// Version 5: byte offset of the blob section.
+    pub blob_start: u32,
+    /// Version 5: byte length of the blob section.
+    pub blob_bytes: u32,
+    pub _pad: u32,
 }
 
 #[repr(C, align(16))]
@@ -415,6 +437,24 @@ pub struct CookedStr {
     pub len: u32,
 }
 
+/// One row of the version 5 component table.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct ComponentEntry {
+    /// String table index of the component's stable name.
+    pub name: u32,
+    pub version: u16,
+    pub _pad0: u16,
+    pub schema_hash: u64,
+    /// Offset of this component's blob, relative to [`Header::blob_start`].
+    pub blob: u32,
+    /// Bytes of this component's blob.
+    pub blob_len: u32,
+    /// Entity records in the blob.
+    pub count: u32,
+    pub _pad1: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Misaligned,
@@ -429,6 +469,18 @@ pub enum Error {
     Column,
     Kind,
     Utf8,
+    /// The component table, a blob or a value is malformed.
+    Component,
+    /// The blob was written against another schema; rebuild from `.ron`.
+    SchemaHash,
+    /// The blob was written against another schema version: an explicit error naming both.
+    SchemaVersion {
+        component: &'static str,
+        live: u16,
+        file: u16,
+    },
+    /// The scene holds a component the format cannot store.
+    NotCookable,
 }
 
 impl std::fmt::Display for Error {
@@ -446,6 +498,17 @@ impl std::fmt::Display for Error {
             Self::Column => write!(f, "cooked scene column"),
             Self::Kind => write!(f, "cooked scene component kind"),
             Self::Utf8 => write!(f, "cooked scene string is not utf-8"),
+            Self::Component => write!(f, "cooked scene component data"),
+            Self::SchemaHash => write!(f, "cooked scene schema hash"),
+            Self::SchemaVersion {
+                component,
+                live,
+                file,
+            } => write!(
+                f,
+                "cooked scene schema version: {component} is version {live}, the file has {file}"
+            ),
+            Self::NotCookable => write!(f, "cooked scene cannot store this component"),
         }
     }
 }
@@ -474,6 +537,7 @@ const _: () = assert!(size_of::<CookedRigidBody>() == 48 && align_of::<CookedRig
 const _: () = assert!(size_of::<CookedCharacter>() == 48 && align_of::<CookedCharacter>() == 16);
 const _: () = assert!(size_of::<CookedScript>() == 16 && align_of::<CookedScript>() == 16);
 const _: () = assert!(size_of::<CookedStr>() == 8 && align_of::<CookedStr>() == 4);
+const _: () = assert!(size_of::<ComponentEntry>() == 32 && align_of::<ComponentEntry>() == 8);
 const _: () = assert!(size_of::<Mat4>() == 64 && align_of::<Mat4>() == 16);
 
 #[repr(C, align(64))]
@@ -526,6 +590,7 @@ impl AlignedBytes {
     }
 }
 
+/// Engine sections of a version 4 file, for writing the older format in a compatibility test.
 #[derive(Clone, Copy)]
 pub struct Flat<'a> {
     pub first_root: u32,
@@ -544,7 +609,9 @@ pub struct Flat<'a> {
     pub string_bytes: &'a [u8],
 }
 
-pub fn write(flat: &Flat<'_>) -> Result<AlignedBytes, Error> {
+/// Writes a version 4 file. Only the version 4 compatibility test uses it.
+#[allow(dead_code)]
+pub fn write_v4(flat: &Flat<'_>) -> Result<AlignedBytes, Error> {
     if flat.locals.len() != flat.entities.len() || flat.worlds.len() != flat.entities.len() {
         return Err(Error::Range);
     }
@@ -564,13 +631,13 @@ pub fn write(flat: &Flat<'_>) -> Result<AlignedBytes, Error> {
     let string_data = write_raw(&mut buf, flat.string_bytes)?;
     let header = Header {
         magic: MAGIC,
-        version: VERSION,
-        entity_count: count(flat.entities)?,
-        mesh_count: count(flat.meshes)?,
-        camera_count: count(flat.cameras)?,
-        light_count: count(flat.lights)?,
-        string_count: count(flat.strings)?,
-        string_bytes: count(flat.string_bytes)?,
+        version: VERSION_V4,
+        entity_count: count(flat.entities),
+        mesh_count: count(flat.meshes),
+        camera_count: count(flat.cameras),
+        light_count: count(flat.lights),
+        string_count: count(flat.strings),
+        string_bytes: count(flat.string_bytes),
         first_root: flat.first_root,
         entities,
         locals,
@@ -580,57 +647,573 @@ pub fn write(flat: &Flat<'_>) -> Result<AlignedBytes, Error> {
         lights,
         strings,
         string_data,
-        environment_count: count(flat.environments)?,
+        environment_count: count(flat.environments),
         environments,
-        collider_count: count(flat.colliders)?,
+        collider_count: count(flat.colliders),
         colliders,
-        rigid_body_count: count(flat.rigid_bodies)?,
+        rigid_body_count: count(flat.rigid_bodies),
         rigid_bodies,
-        character_count: count(flat.characters)?,
+        character_count: count(flat.characters),
         characters,
-        script_count: count(flat.scripts)?,
+        script_count: count(flat.scripts),
         scripts,
-        _pad1: [0; 12],
-        _pad2: [0; 4],
-        _pad3: [0; 4],
+        component_count: 0,
+        components: 0,
+        blob_start: 0,
+        blob_bytes: 0,
+        _pad: 0,
     };
     buf[..HEADER_SIZE].copy_from_slice(bytes_of(&header));
     Ok(AlignedBytes::from_slice(&buf))
 }
 
-fn write_section<T: Pod>(buf: &mut Vec<u8>, align: usize, items: &[T]) -> Result<u32, Error> {
-    if items.is_empty() {
-        return Ok(0);
+/// Serializes `scene` as version 5.
+///
+/// Deterministic: entities are written in depth-first root order, engine sections in that order,
+/// project components in registry id order with records sorted by entity.
+pub fn write_scene(scene: &Scene) -> Result<AlignedBytes, Error> {
+    // Snapshot the registry first: building the blob calls back into the scene, which takes the
+    // same lock for `T::id()`.
+    let entries: Vec<Registered> = with_registry(|registry| {
+        registry
+            .iter()
+            .map(|(id, schema)| (id, schema, registry.make_column(id)))
+            .collect()
+    });
+    write_scene_registered(scene, &entries)
+}
+
+pub fn write_scene_with(scene: &Scene, registry: &Registry) -> Result<AlignedBytes, Error> {
+    let entries: Vec<Registered> = registry
+        .iter()
+        .map(|(id, schema)| (id, schema, registry.make_column(id)))
+        .collect();
+    write_scene_registered(scene, &entries)
+}
+
+fn write_scene_registered(
+    scene: &Scene,
+    registry: &[Registered],
+) -> Result<AlignedBytes, Error> {
+    let order = scene_order(scene);
+    let index_of = index_map(&order);
+    let mut strings = Strings::default();
+    let mut entities = Vec::with_capacity(order.len());
+    let mut locals = Vec::with_capacity(order.len());
+    let mut worlds = Vec::with_capacity(order.len());
+    let mut child_lists = vec![Vec::new(); order.len()];
+    let mut roots = Vec::new();
+    for (index, entity) in order.iter().enumerate() {
+        match scene.parent(*entity).map_err(|_| Error::Range)? {
+            Some(parent) => match index_of.get(&parent) {
+                Some(parent) => child_lists[*parent as usize].push(index as u32),
+                None => return Err(Error::Hierarchy),
+            },
+            None => roots.push(index as u32),
+        }
     }
-    pad(buf, align);
-    let offset = count_usize(buf.len())?;
-    buf.extend_from_slice(try_cast_slice(items).map_err(|_| Error::Misaligned)?);
-    Ok(offset)
-}
-
-fn write_raw(buf: &mut Vec<u8>, bytes: &[u8]) -> Result<u32, Error> {
-    if bytes.is_empty() {
-        return Ok(0);
+    for (index, entity) in order.iter().enumerate() {
+        let name = scene
+            .entity_name(*entity)
+            .map_err(|_| Error::Range)?
+            .map(|name| strings.intern(&name))
+            .unwrap_or(NONE);
+        entities.push(CookedEntity {
+            parent: scene
+                .parent(*entity)
+                .map_err(|_| Error::Range)?
+                .and_then(|parent| index_of.get(&parent).copied())
+                .unwrap_or(NONE),
+            first_child: child_lists[index].first().copied().unwrap_or(NONE),
+            next_sibling: NONE,
+            name,
+            mask: engine_mask(scene, *entity),
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        });
+        locals.push(CookedTransform::from_transform(
+            scene.local(*entity).map_err(|_| Error::Range)?,
+        ));
+        worlds.push(scene.world(*entity).map_err(|_| Error::Range)?);
     }
-    let offset = count_usize(buf.len())?;
-    buf.extend_from_slice(bytes);
-    Ok(offset)
+    link(&mut entities, &roots);
+    for children in &child_lists {
+        link(&mut entities, children);
+    }
+
+    let mut meshes = Vec::new();
+    let mut cameras = Vec::new();
+    let mut lights = Vec::new();
+    let mut environments = Vec::new();
+    let mut colliders = Vec::new();
+    let mut rigid_bodies = Vec::new();
+    let mut characters = Vec::new();
+    let mut scripts = Vec::new();
+    for (index, entity) in order.iter().enumerate() {
+        let index = index as u32;
+        if let Some(mesh) = scene.get::<MeshRenderer>(*entity).map_err(|_| Error::Range)? {
+            let Model::Primitive(primitive) = mesh.model else {
+                return Err(Error::NotCookable);
+            };
+            meshes.push(CookedMesh {
+                entity: index,
+                kind: primitive.kind(),
+                _pad: [0; 8],
+                material: mesh.material.0,
+            });
+        }
+        if let Some(camera) = scene.get::<Camera>(*entity).map_err(|_| Error::Range)? {
+            cameras.push(CookedCamera {
+                entity: index,
+                _pad0: 0,
+                fov_y: camera.fov_y,
+                near: camera.near,
+                far: camera.far,
+                _pad1: [0.0; 3],
+            });
+        }
+        if let Some(light) = scene.get::<Light>(*entity).map_err(|_| Error::Range)? {
+            let (kind, color, intensity, range, inner_cone_cos, outer_cone_cos) =
+                match *light {
+                    Light::Directional { color, intensity } => {
+                        (LIGHT_DIRECTIONAL, color, intensity, 0.0, 0.0, 0.0)
+                    }
+                    Light::Point {
+                        color,
+                        intensity,
+                        range,
+                    } => (LIGHT_POINT, color, intensity, range, 0.0, 0.0),
+                    Light::Spot {
+                        color,
+                        intensity,
+                        range,
+                        inner_cone_cos,
+                        outer_cone_cos,
+                    } => (
+                        LIGHT_SPOT,
+                        color,
+                        intensity,
+                        range,
+                        inner_cone_cos,
+                        outer_cone_cos,
+                    ),
+                };
+            lights.push(CookedLight {
+                entity: index,
+                kind,
+                color: color.to_array(),
+                intensity,
+                range,
+                inner_cone_cos,
+                outer_cone_cos,
+                _pad: [0.0; 3],
+            });
+        }
+        if let Some(environment) = scene.get::<Environment>(*entity).map_err(|_| Error::Range)? {
+            environments.push(CookedEnvironment {
+                entity: index,
+                _pad0: 0,
+                sky: environment.sky.to_array(),
+                ambient_intensity: environment.ambient_intensity,
+                ground: environment.ground.to_array(),
+                skybox_intensity: environment.skybox_intensity,
+                skybox: environment.skybox.map(|id| id.0).unwrap_or([0; 16]),
+                skybox_rotation: environment.skybox_rotation,
+                _pad1: 0.0,
+            });
+        }
+        if let Some(collider) = scene.get::<Collider>(*entity).map_err(|_| Error::Range)? {
+            colliders.push(CookedCollider::from_collider(index, collider));
+        }
+        if let Some(body) = scene.get::<RigidBody>(*entity).map_err(|_| Error::Range)? {
+            rigid_bodies.push(CookedRigidBody::from_rigid_body(index, body));
+        }
+        if let Some(character) = scene.get::<Character>(*entity).map_err(|_| Error::Range)? {
+            characters.push(CookedCharacter::from_character(index, character));
+        }
+        if let Some(script) = scene.get::<Script>(*entity).map_err(|_| Error::Range)? {
+            scripts.push(CookedScript {
+                entity: index,
+                module: strings.intern(&script.module),
+                _pad: [0; 8],
+            });
+        }
+    }
+
+    let (mut entries, blob_bytes) = project_entries(scene, &index_of, registry, &mut strings)?;
+    let mut blob_offset = 0u32;
+    for entry in &mut entries {
+        entry.blob = blob_offset;
+        blob_offset = blob_offset
+            .checked_add(entry.blob_len)
+            .ok_or(Error::Overflow)?;
+    }
+
+    let counts = Header {
+        magic: MAGIC,
+        version: VERSION,
+        entity_count: count_usize(order.len())?,
+        mesh_count: count_usize(meshes.len())?,
+        camera_count: count_usize(cameras.len())?,
+        light_count: count_usize(lights.len())?,
+        string_count: count_usize(strings.entries.len())?,
+        string_bytes: count_usize(strings.bytes.len())?,
+        first_root: roots.first().copied().unwrap_or(NONE),
+        entities: 0,
+        locals: 0,
+        worlds: 0,
+        meshes: 0,
+        cameras: 0,
+        lights: 0,
+        strings: 0,
+        string_data: 0,
+        environment_count: count_usize(environments.len())?,
+        environments: 0,
+        collider_count: count_usize(colliders.len())?,
+        colliders: 0,
+        rigid_body_count: count_usize(rigid_bodies.len())?,
+        rigid_bodies: 0,
+        character_count: count_usize(characters.len())?,
+        characters: 0,
+        script_count: count_usize(scripts.len())?,
+        scripts: 0,
+        component_count: count_usize(entries.len())?,
+        components: 0,
+        blob_start: 0,
+        blob_bytes: count_usize(blob_bytes.len())?,
+        _pad: 0,
+    };
+    let mut header = counts;
+    let mut buf = vec![0u8; HEADER_SIZE];
+    header.entities = write_section(&mut buf, align_of::<CookedEntity>(), &entities)?;
+    header.locals = write_section(&mut buf, align_of::<CookedTransform>(), &locals)?;
+    header.worlds = write_section(&mut buf, align_of::<Mat4>(), &worlds)?;
+    header.meshes = write_section(&mut buf, align_of::<CookedMesh>(), &meshes)?;
+    header.cameras = write_section(&mut buf, align_of::<CookedCamera>(), &cameras)?;
+    header.lights = write_section(&mut buf, align_of::<CookedLight>(), &lights)?;
+    header.environments =
+        write_section(&mut buf, align_of::<CookedEnvironment>(), &environments)?;
+    header.colliders = write_section(&mut buf, align_of::<CookedCollider>(), &colliders)?;
+    header.rigid_bodies = write_section(&mut buf, align_of::<CookedRigidBody>(), &rigid_bodies)?;
+    header.characters = write_section(&mut buf, align_of::<CookedCharacter>(), &characters)?;
+    header.scripts = write_section(&mut buf, align_of::<CookedScript>(), &scripts)?;
+    header.components = write_section(&mut buf, align_of::<ComponentEntry>(), &entries)?;
+    if !blob_bytes.is_empty() {
+        header.blob_start = count_usize(buf.len())?;
+        buf.extend_from_slice(&blob_bytes);
+    }
+    header.strings = write_section(&mut buf, align_of::<CookedStr>(), &strings.entries)?;
+    header.string_data = write_raw(&mut buf, &strings.bytes)?;
+    buf[..HEADER_SIZE].copy_from_slice(bytes_of(&header));
+    Ok(AlignedBytes::from_slice(&buf))
 }
 
-fn pad(buf: &mut Vec<u8>, align: usize) {
-    let extra = (align - (buf.len() % align)) % align;
-    buf.extend(std::iter::repeat_n(0, extra));
+fn scene_order(scene: &Scene) -> Vec<Entity> {
+    let mut order = Vec::with_capacity(scene.len());
+    fn walk(scene: &Scene, entity: Entity, order: &mut Vec<Entity>) {
+        order.push(entity);
+        if let Ok(children) = scene.children(entity) {
+            for child in children {
+                walk(scene, child, order);
+            }
+        }
+    }
+    for root in scene.roots() {
+        walk(scene, root, &mut order);
+    }
+    order
 }
 
-fn count<T>(items: &[T]) -> Result<u32, Error> {
-    count_usize(items.len())
+fn index_map(order: &[Entity]) -> std::collections::HashMap<Entity, u32> {
+    order
+        .iter()
+        .enumerate()
+        .map(|(index, entity)| (*entity, index as u32))
+        .collect()
+}
+
+fn engine_mask(scene: &Scene, entity: Entity) -> u32 {
+    let Ok(components) = scene.components(entity) else {
+        return 0;
+    };
+    let mut mask = 0;
+    for id in components.iter() {
+        if id.is_engine() {
+            mask |= 1u32 << id.raw();
+        }
+    }
+    mask
+}
+
+/// One blob per project component present in the scene, and the concatenated blobs.
+type Registered = (ComponentId, &'static crate::ComponentSchema, Option<fn() -> Box<dyn crate::ErasedColumn>>);
+
+fn project_entries(
+    scene: &Scene,
+    index_of: &std::collections::HashMap<Entity, u32>,
+    registry: &[Registered],
+    strings: &mut Strings,
+) -> Result<(Vec<ComponentEntry>, Vec<u8>), Error> {
+    let mut entries = Vec::new();
+    let mut blobs = Vec::new();
+    for (id, schema, _) in registry {
+        if id.is_engine() {
+            continue;
+        }
+        let Some(column) = scene.erased_column(*id) else {
+            continue;
+        };
+        if column.len() == 0 {
+            continue;
+        }
+        let mut records: Vec<(u32, Vec<u8>)> = Vec::with_capacity(column.len());
+        for dense in 0..column.len() {
+            let Some(entity) = column.entity_at(dense) else {
+                continue;
+            };
+            let Some(cooked) = index_of.get(&entity).copied() else {
+                continue;
+            };
+            let mut fields: Vec<(u32, Vec<u8>)> = Vec::new();
+            for field in schema.fields {
+                let Some(value) = column.get_field(entity, field) else {
+                    continue;
+                };
+                let name = strings.intern(field.name);
+                let mut bytes = Vec::new();
+                encode_value(&value, strings, index_of, &mut bytes);
+                fields.push((name, bytes));
+            }
+            let mut record = Vec::new();
+            record.extend_from_slice(&cooked.to_le_bytes());
+            record.extend_from_slice(&count_usize(fields.len())?.to_le_bytes());
+            for (name, bytes) in fields {
+                record.extend_from_slice(&name.to_le_bytes());
+                record.extend_from_slice(&bytes);
+            }
+            records.push((cooked, record));
+        }
+        records.sort_by_key(|(cooked, _)| *cooked);
+        let mut blob = Vec::new();
+        let count = count_usize(records.len())?;
+        blob.extend_from_slice(&count.to_le_bytes());
+        for (_, record) in records {
+            blob.extend_from_slice(&record);
+        }
+        entries.push(ComponentEntry {
+            name: strings.intern(schema.name),
+            version: schema.version,
+            _pad0: 0,
+            _pad1: 0,
+            schema_hash: schema.hash(),
+            blob: 0,
+            blob_len: count_usize(blob.len())?,
+            count,
+        });
+        blobs.extend_from_slice(&blob);
+    }
+    Ok((entries, blobs))
 }
 
 fn count_usize(len: usize) -> Result<u32, Error> {
     u32::try_from(len).map_err(|_| Error::Overflow)
 }
 
+fn count<T>(items: &[T]) -> u32 {
+    u32::try_from(items.len()).unwrap_or(u32::MAX)
+}
+
+fn encode_value(
+    value: &FieldValue,
+    strings: &mut Strings,
+    index_of: &std::collections::HashMap<Entity, u32>,
+    out: &mut Vec<u8>,
+) {
+    match value {
+        FieldValue::Bool(inner) => {
+            out.push(0);
+            out.push(u8::from(*inner));
+        }
+        FieldValue::I32(inner) => {
+            out.push(1);
+            out.extend_from_slice(&inner.to_le_bytes());
+        }
+        FieldValue::U32(inner) => {
+            out.push(2);
+            out.extend_from_slice(&inner.to_le_bytes());
+        }
+        FieldValue::F32(inner) => {
+            out.push(3);
+            out.extend_from_slice(&inner.to_bits().to_le_bytes());
+        }
+        FieldValue::Vec2(inner) => {
+            out.push(4);
+            out.extend_from_slice(&inner.x.to_bits().to_le_bytes());
+            out.extend_from_slice(&inner.y.to_bits().to_le_bytes());
+        }
+        FieldValue::Vec3(inner) => {
+            out.push(5);
+            for part in [inner.x, inner.y, inner.z] {
+                out.extend_from_slice(&part.to_bits().to_le_bytes());
+            }
+        }
+        FieldValue::Vec4(inner) => {
+            out.push(6);
+            for part in [inner.x, inner.y, inner.z, inner.w] {
+                out.extend_from_slice(&part.to_bits().to_le_bytes());
+            }
+        }
+        FieldValue::Quat(inner) => {
+            out.push(7);
+            for part in [inner.x, inner.y, inner.z, inner.w] {
+                out.extend_from_slice(&part.to_bits().to_le_bytes());
+            }
+        }
+        FieldValue::String(inner) => {
+            out.push(8);
+            out.extend_from_slice(&strings.intern(inner).to_le_bytes());
+        }
+        FieldValue::AssetId(inner) => {
+            out.push(9);
+            out.extend_from_slice(&inner.0);
+        }
+        FieldValue::Entity(inner) => {
+            out.push(10);
+            out.extend_from_slice(&index_of.get(inner).copied().unwrap_or(NONE).to_le_bytes());
+        }
+        FieldValue::Enum(inner) => {
+            out.push(11);
+            out.extend_from_slice(&inner.to_le_bytes());
+        }
+        FieldValue::Option(inner) => {
+            out.push(12);
+            match inner {
+                Some(inner) => {
+                    out.push(1);
+                    encode_value(inner, strings, index_of, out);
+                }
+                None => out.push(0),
+            }
+        }
+    }
+}
+
+fn decode_value(
+    blob: &[u8],
+    cursor: &mut usize,
+    strings: &[CookedStr],
+    string_bytes: &[u8],
+) -> Result<FieldValue, Error> {
+    let tag = *blob.get(*cursor).ok_or(Error::Truncated)?;
+    *cursor += 1;
+    match tag {
+        0 => {
+            let inner = take_u8(blob, cursor)? != 0;
+            Ok(FieldValue::Bool(inner))
+        }
+        1 => Ok(FieldValue::I32(read_u32(blob, cursor)? as i32)),
+        2 => Ok(FieldValue::U32(read_u32(blob, cursor)?)),
+        3 => Ok(FieldValue::F32(f32::from_bits(read_u32(blob, cursor)?))),
+        4 => Ok(FieldValue::Vec2(Vec2::new(
+            read_f32(blob, cursor)?,
+            read_f32(blob, cursor)?,
+        ))),
+        5 => Ok(FieldValue::Vec3(Vec3::new(
+            read_f32(blob, cursor)?,
+            read_f32(blob, cursor)?,
+            read_f32(blob, cursor)?,
+        ))),
+        6 => Ok(FieldValue::Vec4(Vec4::new(
+            read_f32(blob, cursor)?,
+            read_f32(blob, cursor)?,
+            read_f32(blob, cursor)?,
+            read_f32(blob, cursor)?,
+        ))),
+        7 => Ok(FieldValue::Quat(Quat::from_xyzw(
+            read_f32(blob, cursor)?,
+            read_f32(blob, cursor)?,
+            read_f32(blob, cursor)?,
+            read_f32(blob, cursor)?,
+        ))),
+        8 => {
+            let index = read_u32(blob, cursor)?;
+            let text = string_at(index, strings, string_bytes).ok_or(Error::Range)?;
+            Ok(FieldValue::String(text.to_string()))
+        }
+        9 => {
+            let end = cursor.checked_add(16).ok_or(Error::Overflow)?;
+            let raw = blob.get(*cursor..end).ok_or(Error::Truncated)?;
+            *cursor = end;
+            let mut id = [0u8; 16];
+            id.copy_from_slice(raw);
+            Ok(FieldValue::AssetId(AssetId(id)))
+        }
+        10 => {
+            let index = read_u32(blob, cursor)?;
+            // A generation of zero is never live, so this placeholder cannot be mistaken for a
+            // real entity before the caller maps it.
+            Ok(FieldValue::Entity(Entity::new(index, 0)))
+        }
+        11 => Ok(FieldValue::Enum(read_u32(blob, cursor)?)),
+        12 => {
+            let present = take_u8(blob, cursor)? != 0;
+            if present {
+                let inner = decode_value(blob, cursor, strings, string_bytes)?;
+                Ok(FieldValue::Option(Some(Box::new(inner))))
+            } else {
+                Ok(FieldValue::Option(None))
+            }
+        }
+        _ => Err(Error::Component),
+    }
+}
+
+fn take_u8(blob: &[u8], cursor: &mut usize) -> Result<u8, Error> {
+    let byte = *blob.get(*cursor).ok_or(Error::Truncated)?;
+    *cursor += 1;
+    Ok(byte)
+}
+
+fn read_u32(blob: &[u8], cursor: &mut usize) -> Result<u32, Error> {
+    let end = cursor.checked_add(4).ok_or(Error::Overflow)?;
+    let raw = blob.get(*cursor..end).ok_or(Error::Truncated)?;
+    *cursor = end;
+    Ok(u32::from_le_bytes(raw.try_into().map_err(|_| Error::Truncated)?))
+}
+
+fn read_f32(blob: &[u8], cursor: &mut usize) -> Result<f32, Error> {
+    read_u32(blob, cursor).map(f32::from_bits)
+}
+
+/// Decodes entity-valued fields once the scene has spawned every cooked entity.
+fn remap_entities(value: &mut FieldValue, spawned: &[Entity]) {
+    match value {
+        FieldValue::Entity(entity) => {
+            if entity.index() == NONE {
+                return;
+            }
+            if let Some(mapped) = spawned.get(entity.index() as usize) {
+                *entity = *mapped;
+            }
+        }
+        // A stale or out-of-range saved target stays a placeholder handle, which scene calls
+        // reject: it is never silently retargeted.
+        FieldValue::Option(Some(inner)) => remap_entities(inner, spawned),
+        _ => {}
+    }
+}
+
+struct ResolvedEntry {
+    id: ComponentId,
+    version: u16,
+    hash: u64,
+    make: fn() -> Box<dyn crate::ErasedColumn>,
+    schema: &'static crate::ComponentSchema,
+}
+
 pub struct CookedScene<'a> {
+    version: u32,
     entities: &'a [CookedEntity],
     locals: &'a [CookedTransform],
     worlds: &'a [Mat4],
@@ -642,8 +1225,11 @@ pub struct CookedScene<'a> {
     rigid_bodies: &'a [CookedRigidBody],
     characters: &'a [CookedCharacter],
     scripts: &'a [CookedScript],
+    components: &'a [ComponentEntry],
+    blobs: &'a [u8],
     strings: &'a [CookedStr],
     string_bytes: &'a [u8],
+    names: Vec<Option<&'a str>>,
 }
 
 impl<'a> CookedScene<'a> {
@@ -659,8 +1245,13 @@ impl<'a> CookedScene<'a> {
         if header.magic != MAGIC {
             return Err(Error::Magic);
         }
-        if header.version != VERSION {
+        if header.version != VERSION && header.version != VERSION_V4 {
             return Err(Error::Version);
+        }
+        if header.version == VERSION_V4
+            && (header.component_count != 0 || header.components != 0 || header.blob_bytes != 0)
+        {
+            return Err(Error::Component);
         }
         let len = bytes.len() as u64;
         let mut spans = vec![(0u64, HEADER_SIZE as u64)];
@@ -712,6 +1303,13 @@ impl<'a> CookedScene<'a> {
             &mut spans,
             len,
         )?;
+        let components = section::<ComponentEntry>(
+            bytes,
+            header.components,
+            header.component_count,
+            &mut spans,
+            len,
+        )?;
         let string_bytes = raw_section(
             bytes,
             header.string_data,
@@ -719,6 +1317,7 @@ impl<'a> CookedScene<'a> {
             &mut spans,
             len,
         )?;
+        let blobs = blob_section(bytes, header.blob_start, header.blob_bytes, &mut spans, len)?;
         disjoint(&mut spans)?;
         link_index(header.first_root, header.entity_count)?;
         let mut masks = vec![0u32; entities.len()];
@@ -737,49 +1336,34 @@ impl<'a> CookedScene<'a> {
             }
             masks[index] |= 1 << ComponentId::Name.raw();
         }
-        column(
-            meshes,
-            header.entity_count,
-            1 << ComponentId::Mesh.raw(),
-            &mut masks,
-        )?;
-        column(
-            cameras,
-            header.entity_count,
-            1 << ComponentId::Camera.raw(),
-            &mut masks,
-        )?;
-        column(
-            lights,
-            header.entity_count,
-            1 << ComponentId::Light.raw(),
-            &mut masks,
-        )?;
-        column(
+        column_of(meshes, header.entity_count, 1 << ComponentId::Mesh.raw(), &mut masks)?;
+        column_of(cameras, header.entity_count, 1 << ComponentId::Camera.raw(), &mut masks)?;
+        column_of(lights, header.entity_count, 1 << ComponentId::Light.raw(), &mut masks)?;
+        column_of(
             environments,
             header.entity_count,
             1 << ComponentId::Environment.raw(),
             &mut masks,
         )?;
-        column(
+        column_of(
             colliders,
             header.entity_count,
             1 << ComponentId::Collider.raw(),
             &mut masks,
         )?;
-        column(
+        column_of(
             rigid_bodies,
             header.entity_count,
             1 << ComponentId::RigidBody.raw(),
             &mut masks,
         )?;
-        column(
+        column_of(
             characters,
             header.entity_count,
             1 << ComponentId::Character.raw(),
             &mut masks,
         )?;
-        column(
+        column_of(
             scripts,
             header.entity_count,
             1 << ComponentId::Script.raw(),
@@ -826,14 +1410,36 @@ impl<'a> CookedScene<'a> {
             if end > string_bytes.len() as u64 {
                 return Err(Error::Range);
             }
-            let start = string.offset as usize;
-            let end = end as usize;
-            if std::str::from_utf8(&string_bytes[start..end]).is_err() {
+            if std::str::from_utf8(&string_bytes[start as usize..end as usize]).is_err() {
                 return Err(Error::Utf8);
             }
         }
         hierarchy(entities, header.first_root)?;
+        for entry in components {
+            if entry.name >= header.string_count {
+                return Err(Error::Range);
+            }
+            let end = entry
+                .blob
+                .checked_add(entry.blob_len)
+                .ok_or(Error::Overflow)?;
+            if end > header.blob_bytes {
+                return Err(Error::Range);
+            }
+            validate_blob(
+                &blobs[entry.blob as usize..end as usize],
+                header.entity_count,
+                entry.count,
+                strings,
+                string_bytes,
+            )?;
+        }
+        let mut names = vec![None; entities.len()];
+        for (index, entity) in entities.iter().enumerate() {
+            names[index] = string_at(entity.name, strings, string_bytes);
+        }
         Ok(Self {
+            version: header.version,
             entities,
             locals,
             worlds,
@@ -845,9 +1451,16 @@ impl<'a> CookedScene<'a> {
             rigid_bodies,
             characters,
             scripts,
+            components,
+            blobs,
             strings,
             string_bytes,
+            names,
         })
+    }
+
+    pub fn version(&self) -> u32 {
+        self.version
     }
 
     pub fn entities(&self) -> &'a [CookedEntity] {
@@ -890,12 +1503,102 @@ impl<'a> CookedScene<'a> {
         self.scripts
     }
 
-    pub fn name(&self, entity: u32) -> Option<&'a str> {
-        let index = self.entities.get(entity as usize)?.name;
-        self.string(index)
+    /// The project components this file carries; empty for version 4.
+    pub fn component_entries(&self) -> &'a [ComponentEntry] {
+        self.components
     }
 
-    pub fn instantiate(&self) -> Scene {
+    /// The name of a component table row.
+    pub fn component_name(&self, entry: &ComponentEntry) -> Option<&'a str> {
+        self.string_at_index(entry.name)
+    }
+
+    pub fn name(&self, entity: u32) -> Option<&'a str> {
+        self.names.get(entity as usize).copied().flatten()
+    }
+
+    /// Checks every table row against `registry`: a name the registry lacks is
+    /// [`Error::Component`], another schema version is [`Error::SchemaVersion`] naming both, and
+    /// another schema hash is [`Error::SchemaHash`].
+    pub fn schema_status(&self, registry: &Registry) -> Result<(), Error> {
+        for entry in self.components {
+            let Some(name) = self.component_name(entry) else {
+                return Err(Error::Range);
+            };
+            let Some(id) = registry.id_named(name) else {
+                return Err(Error::Component);
+            };
+            let Some(schema) = registry.schema(id) else {
+                return Err(Error::Component);
+            };
+            if schema.version != entry.version {
+                return Err(Error::SchemaVersion {
+                    component: schema.name,
+                    live: schema.version,
+                    file: entry.version,
+                });
+            }
+            if schema.hash() != entry.schema_hash {
+                return Err(Error::SchemaHash);
+            }
+        }
+        Ok(())
+    }
+
+    /// The scene this file describes, against the process registry.
+    pub fn instantiate(&self) -> Result<Scene, Error> {
+        // Snapshot the registry: building the scene calls typed `insert`, which takes the same
+        // lock for `T::id()`, so the borrow must not live across the build.
+        let entries: Vec<Option<ResolvedEntry>> = with_registry(|registry| {
+            self.components
+                .iter()
+                .map(|entry| {
+                    let name = self.component_name(entry)?;
+                    let id = registry.id_named(name)?;
+                    let schema = registry.schema(id)?;
+                    let make = registry.make_column(id)?;
+                    Some(ResolvedEntry {
+                        id,
+                        version: schema.version,
+                        hash: schema.hash(),
+                        make,
+                        schema,
+                    })
+                })
+                .collect()
+        });
+        self.instantiate_entries(&entries)
+    }
+
+    /// The scene this file describes, against an explicit registry.
+    ///
+    /// A table row whose type the registry cannot construct is [`Error::Component`]; the caller
+    /// that produced the file is expected to rebuild it from `.ron` instead.
+    pub fn instantiate_with(&self, registry: &Registry) -> Result<Scene, Error> {
+        let entries: Vec<Option<ResolvedEntry>> = self
+            .components
+            .iter()
+            .map(|entry| {
+                let name = self.component_name(entry)?;
+                let id = registry.id_named(name)?;
+                let schema = registry.schema(id)?;
+                let make = registry.make_column(id)?;
+                Some(ResolvedEntry {
+                    id,
+                    version: schema.version,
+                    hash: schema.hash(),
+                    make,
+                    schema,
+                })
+            })
+            .collect();
+        self.instantiate_entries(&entries)
+    }
+
+    fn instantiate_entries(
+        &self,
+        entries: &[Option<ResolvedEntry>],
+    ) -> Result<Scene, Error> {
         let mut scene = Scene::new();
         let mut spawned = Vec::with_capacity(self.entities.len());
         for (index, entity) in self.entities.iter().enumerate() {
@@ -904,22 +1607,22 @@ impl<'a> CookedScene<'a> {
             } else {
                 scene
                     .spawn_child(spawned[entity.parent as usize])
-                    .expect("parent is live")
+                    .map_err(|_| Error::Range)?
             };
             let local = self.locals[index].to_transform();
             scene
                 .set_local_position(spawned_entity, local.translation)
-                .expect("fresh entity");
+                .map_err(|_| Error::Range)?;
             scene
                 .set_local_rotation(spawned_entity, local.rotation)
-                .expect("fresh entity");
+                .map_err(|_| Error::Range)?;
             scene
                 .set_local_scale(spawned_entity, local.scale)
-                .expect("fresh entity");
-            if let Some(name) = self.string(entity.name) {
+                .map_err(|_| Error::Range)?;
+            if let Some(name) = self.name(index as u32) {
                 scene
                     .insert(spawned_entity, Name::new(name))
-                    .expect("fresh entity");
+                    .map_err(|_| Error::Range)?;
             }
             spawned.push(spawned_entity);
         }
@@ -929,12 +1632,12 @@ impl<'a> CookedScene<'a> {
                     spawned[mesh.entity as usize],
                     MeshRenderer {
                         model: Model::Primitive(
-                            Primitive::from_kind(mesh.kind).expect("validated primitive"),
+                            Primitive::from_kind(mesh.kind).ok_or(Error::Kind)?,
                         ),
                         material: AssetId(mesh.material),
                     },
                 )
-                .expect("fresh entity");
+                .map_err(|_| Error::Range)?;
         }
         for camera in self.cameras {
             scene
@@ -946,7 +1649,7 @@ impl<'a> CookedScene<'a> {
                         far: camera.far,
                     },
                 )
-                .expect("fresh entity");
+                .map_err(|_| Error::Range)?;
         }
         for light in self.lights {
             scene
@@ -971,7 +1674,7 @@ impl<'a> CookedScene<'a> {
                         },
                     },
                 )
-                .expect("fresh entity");
+                .map_err(|_| Error::Range)?;
         }
         for environment in self.environments {
             scene
@@ -990,28 +1693,28 @@ impl<'a> CookedScene<'a> {
                         skybox_rotation: environment.skybox_rotation,
                     },
                 )
-                .expect("fresh entity");
+                .map_err(|_| Error::Range)?;
         }
         for collider in self.colliders {
             scene
                 .insert(
                     spawned[collider.entity as usize],
-                    collider.to_collider().expect("validated collider"),
+                    collider.to_collider().ok_or(Error::Kind)?,
                 )
-                .expect("fresh entity");
+                .map_err(|_| Error::Range)?;
         }
         for body in self.rigid_bodies {
             scene
                 .insert(
                     spawned[body.entity as usize],
-                    body.to_rigid_body().expect("validated rigid body"),
+                    body.to_rigid_body().ok_or(Error::Kind)?,
                 )
-                .expect("fresh entity");
+                .map_err(|_| Error::Range)?;
         }
         for character in self.characters {
             scene
                 .insert(spawned[character.entity as usize], character.to_character())
-                .expect("fresh entity");
+                .map_err(|_| Error::Range)?;
         }
         for script in self.scripts {
             scene
@@ -1019,26 +1722,166 @@ impl<'a> CookedScene<'a> {
                     spawned[script.entity as usize],
                     Script {
                         module: self
-                            .string(script.module)
-                            .expect("validated script module")
+                            .string_at_index(script.module)
+                            .ok_or(Error::Range)?
                             .to_string(),
                     },
                 )
-                .expect("fresh entity");
+                .map_err(|_| Error::Range)?;
+        }
+        for (entry, registered) in self.components.iter().zip(entries) {
+            let registered = registered.as_ref().ok_or(Error::Component)?;
+            if registered.version != entry.version {
+                return Err(Error::SchemaVersion {
+                    component: registered.schema.name,
+                    live: registered.version,
+                    file: entry.version,
+                });
+            }
+            if registered.hash != entry.schema_hash {
+                return Err(Error::SchemaHash);
+            }
+            let start = entry.blob as usize;
+            let end = start + entry.blob_len as usize;
+            let blob = &self.blobs[start..end];
+            let mut cursor = 4;
+            for _ in 0..entry.count {
+                let cooked = read_u32(blob, &mut cursor)? as usize;
+                let entity = *spawned.get(cooked).ok_or(Error::Range)?;
+                let field_count = read_u32(blob, &mut cursor)? as usize;
+                let mut fields: Vec<(&'static FieldSchema, FieldValue)> = Vec::new();
+                for _ in 0..field_count {
+                    let field_name = read_u32(blob, &mut cursor)?;
+                    let field_name = self.string_at_index(field_name).ok_or(Error::Range)?;
+                    let mut value =
+                        decode_value(blob, &mut cursor, self.strings, self.string_bytes)?;
+                    if let Some(field) = registered.schema.field(field_name) {
+                        remap_entities(&mut value, &spawned);
+                        fields.push((field, value));
+                    }
+                }
+                scene
+                    .insert_value_with(entity, registered.id, registered.make, &fields)
+                    .map_err(|_| Error::Range)?;
+            }
         }
         scene.update();
-        scene
+        Ok(scene)
     }
 
-    fn string(&self, index: u32) -> Option<&'a str> {
-        if index == NONE {
-            return None;
-        }
-        let string = self.strings.get(index as usize)?;
-        let start = string.offset as usize;
-        let end = start + string.len as usize;
-        std::str::from_utf8(&self.string_bytes[start..end]).ok()
+    fn string_at_index(&self, index: u32) -> Option<&'a str> {
+        string_at(index, self.strings, self.string_bytes)
     }
+}
+
+fn validate_blob(
+    blob: &[u8],
+    entity_count: u32,
+    count: u32,
+    strings: &[CookedStr],
+    string_bytes: &[u8],
+) -> Result<(), Error> {
+    let mut cursor = 0;
+    if read_u32(blob, &mut cursor)? != count {
+        return Err(Error::Component);
+    }
+    let mut previous = None;
+    for _ in 0..count {
+        let entity = read_u32(blob, &mut cursor)?;
+        if entity >= entity_count {
+            return Err(Error::Range);
+        }
+        if previous.is_some_and(|index| entity <= index) {
+            return Err(Error::Column);
+        }
+        previous = Some(entity);
+        let field_count = read_u32(blob, &mut cursor)?;
+        for _ in 0..field_count {
+            let field = read_u32(blob, &mut cursor)?;
+            if string_at(field, strings, string_bytes).is_none() {
+                return Err(Error::Range);
+            }
+            skip_value(blob, &mut cursor, strings, string_bytes)?;
+        }
+    }
+    if cursor != blob.len() {
+        return Err(Error::Component);
+    }
+    Ok(())
+}
+
+fn skip_value(
+    blob: &[u8],
+    cursor: &mut usize,
+    strings: &[CookedStr],
+    string_bytes: &[u8],
+) -> Result<(), Error> {
+    let tag = take_u8(blob, cursor)?;
+    let width = match tag {
+        0 => 1,
+        1..=3 | 10 | 11 => 4,
+        4 => 8,
+        5 => 12,
+        6 | 7 | 9 => 16,
+        8 => {
+            let index = read_u32(blob, cursor)?;
+            if string_at(index, strings, string_bytes).is_none() {
+                return Err(Error::Range);
+            }
+            return Ok(());
+        }
+        12 => {
+            if take_u8(blob, cursor)? != 0 {
+                return skip_value(blob, cursor, strings, string_bytes);
+            }
+            return Ok(());
+        }
+        _ => return Err(Error::Component),
+    };
+    let end = cursor.checked_add(width).ok_or(Error::Overflow)?;
+    if end > blob.len() {
+        return Err(Error::Truncated);
+    }
+    *cursor = end;
+    Ok(())
+}
+
+fn blob_section<'a>(
+    bytes: &'a [u8],
+    offset: u32,
+    count: u32,
+    spans: &mut Vec<(u64, u64)>,
+    len: u64,
+) -> Result<&'a [u8], Error> {
+    let Some((start, end)) = span(offset, count, 1, 1, len)? else {
+        return Ok(&[]);
+    };
+    spans.push((start, end));
+    Ok(&bytes[start as usize..end as usize])
+}
+
+fn write_section<T: Pod>(buf: &mut Vec<u8>, align: usize, items: &[T]) -> Result<u32, Error> {
+    if items.is_empty() {
+        return Ok(0);
+    }
+    pad(buf, align);
+    let offset = count_usize(buf.len())?;
+    buf.extend_from_slice(try_cast_slice(items).map_err(|_| Error::Misaligned)?);
+    Ok(offset)
+}
+
+fn write_raw(buf: &mut Vec<u8>, bytes: &[u8]) -> Result<u32, Error> {
+    if bytes.is_empty() {
+        return Ok(0);
+    }
+    let offset = count_usize(buf.len())?;
+    buf.extend_from_slice(bytes);
+    Ok(offset)
+}
+
+fn pad(buf: &mut Vec<u8>, align: usize) {
+    let extra = (align - (buf.len() % align)) % align;
+    buf.extend(std::iter::repeat_n(0, extra));
 }
 
 fn section<'a, T: Pod>(
@@ -1121,7 +1964,7 @@ fn link_index(value: u32, count: u32) -> Result<(), Error> {
     }
 }
 
-fn column<T: ColumnRecord>(
+fn column_of<T: ColumnRecord>(
     records: &[T],
     entities: u32,
     bit: u32,
@@ -1146,53 +1989,26 @@ trait ColumnRecord {
     fn entity(&self) -> u32;
 }
 
-impl ColumnRecord for CookedMesh {
-    fn entity(&self) -> u32 {
-        self.entity
-    }
+macro_rules! column_record {
+    ($($type:ty),+) => {
+        $(impl ColumnRecord for $type {
+            fn entity(&self) -> u32 {
+                self.entity
+            }
+        })+
+    };
 }
 
-impl ColumnRecord for CookedCamera {
-    fn entity(&self) -> u32 {
-        self.entity
-    }
-}
-
-impl ColumnRecord for CookedLight {
-    fn entity(&self) -> u32 {
-        self.entity
-    }
-}
-
-impl ColumnRecord for CookedEnvironment {
-    fn entity(&self) -> u32 {
-        self.entity
-    }
-}
-
-impl ColumnRecord for CookedCollider {
-    fn entity(&self) -> u32 {
-        self.entity
-    }
-}
-
-impl ColumnRecord for CookedRigidBody {
-    fn entity(&self) -> u32 {
-        self.entity
-    }
-}
-
-impl ColumnRecord for CookedCharacter {
-    fn entity(&self) -> u32 {
-        self.entity
-    }
-}
-
-impl ColumnRecord for CookedScript {
-    fn entity(&self) -> u32 {
-        self.entity
-    }
-}
+column_record!(
+    CookedMesh,
+    CookedCamera,
+    CookedLight,
+    CookedEnvironment,
+    CookedCollider,
+    CookedRigidBody,
+    CookedCharacter,
+    CookedScript
+);
 
 pub(crate) fn skybox_id(bytes: [u8; 16]) -> Option<AssetId> {
     if bytes == [0; 16] {
@@ -1200,6 +2016,16 @@ pub(crate) fn skybox_id(bytes: [u8; 16]) -> Option<AssetId> {
     } else {
         Some(AssetId(bytes))
     }
+}
+
+fn string_at<'a>(index: u32, strings: &[CookedStr], string_bytes: &'a [u8]) -> Option<&'a str> {
+    if index == NONE {
+        return None;
+    }
+    let string = strings.get(index as usize)?;
+    let start = string.offset as usize;
+    let end = start + string.len as usize;
+    std::str::from_utf8(string_bytes.get(start..end)?).ok()
 }
 
 fn hierarchy(entities: &[CookedEntity], first_root: u32) -> Result<(), Error> {
@@ -1234,542 +2060,35 @@ fn hierarchy(entities: &[CookedEntity], first_root: u32) -> Result<(), Error> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use glam::Mat4;
-
-    use super::*;
-    use crate::{MeshRenderer, Model, Name, Primitive, Scene, Vec3};
-
-    fn sample() -> (Scene, AssetId) {
-        let mut scene = Scene::new();
-        let root = scene.spawn();
-        scene.insert(root, Name::new("Root")).unwrap();
-        let child = scene.spawn_child(root).unwrap();
-        scene.set_local_position(child, Vec3::X).unwrap();
-        let material = AssetId([9; 16]);
-        scene
-            .insert(
-                child,
-                MeshRenderer {
-                    model: Model::Primitive(Primitive::Cube),
-                    material,
-                },
-            )
-            .unwrap();
-        scene.update();
-        (scene, material)
-    }
-
-    fn flat_from(
-        scene: &Scene,
-    ) -> (
-        Vec<CookedEntity>,
-        Vec<CookedTransform>,
-        Vec<Mat4>,
-        Vec<CookedMesh>,
-        Vec<CookedStr>,
-        Vec<u8>,
-        u32,
-    ) {
-        let mut order = Vec::new();
-        fn walk(scene: &Scene, entity: crate::Entity, order: &mut Vec<crate::Entity>) {
-            order.push(entity);
-            for child in scene.children(entity).unwrap() {
-                walk(scene, child, order);
-            }
-        }
-        for root in scene.roots() {
-            walk(scene, root, &mut order);
-        }
-        let mut index_of = std::collections::HashMap::new();
-        for (index, entity) in order.iter().enumerate() {
-            index_of.insert(*entity, index as u32);
-        }
-        let mut strings = Vec::new();
-        let mut string_bytes = Vec::new();
-        let mut entities = Vec::new();
-        let mut locals = Vec::new();
-        let mut worlds = Vec::new();
-        let mut meshes = Vec::new();
-        let mut child_lists = vec![Vec::new(); order.len()];
-        let mut roots = Vec::new();
-        for (index, entity) in order.iter().enumerate() {
-            match scene.parent(*entity).unwrap() {
-                Some(parent) => child_lists[index_of[&parent] as usize].push(index as u32),
-                None => roots.push(index as u32),
-            }
-        }
-        for (index, entity) in order.iter().enumerate() {
-            let name = scene.get::<Name>(*entity).unwrap().map(|name| {
-                let offset = string_bytes.len() as u32;
-                let bytes = name.as_str().as_bytes();
-                string_bytes.extend_from_slice(bytes);
-                let string = strings.len() as u32;
-                strings.push(CookedStr {
-                    offset,
-                    len: bytes.len() as u32,
-                });
-                string
-            });
-            let mut mask = 0;
-            if name.is_some() {
-                mask |= 1 << ComponentId::Name.raw();
-            }
-            if scene.get::<MeshRenderer>(*entity).unwrap().is_some() {
-                mask |= 1 << ComponentId::Mesh.raw();
-            }
-            let first_child = child_lists[index].first().copied().unwrap_or(NONE);
-            entities.push(CookedEntity {
-                parent: scene
-                    .parent(*entity)
-                    .unwrap()
-                    .map(|parent| index_of[&parent])
-                    .unwrap_or(NONE),
-                first_child,
-                next_sibling: NONE,
-                name: name.unwrap_or(NONE),
-                mask,
-                _pad0: 0,
-                _pad1: 0,
-                _pad2: 0,
-            });
-            locals.push(CookedTransform::from_transform(
-                scene.local(*entity).unwrap(),
-            ));
-            worlds.push(scene.world(*entity).unwrap());
-            if let Some(mesh) = scene.get::<MeshRenderer>(*entity).unwrap() {
-                let Model::Primitive(primitive) = mesh.model else {
-                    panic!("cooked scenes do not store imported meshes");
-                };
-                meshes.push(CookedMesh {
-                    entity: index as u32,
-                    kind: primitive.kind(),
-                    _pad: [0; 8],
-                    material: mesh.material.0,
-                });
-            }
-        }
-        let first_root = roots.first().copied().unwrap_or(NONE);
-        link_siblings(&mut entities, &roots);
-        for children in &child_lists {
-            link_siblings(&mut entities, children);
-        }
-        (
-            entities,
-            locals,
-            worlds,
-            meshes,
-            strings,
-            string_bytes,
-            first_root,
-        )
-    }
-
-    #[test]
-    fn pod_layout_matches_the_blob() {
-        assert_eq!(size_of::<Header>(), 128);
-        assert_eq!(size_of::<CookedTransform>(), 48);
-        assert_eq!(size_of::<CookedCollider>(), 80);
-        assert_eq!(size_of::<CookedRigidBody>(), 48);
-        assert_eq!(size_of::<CookedCharacter>(), 48);
-        assert_eq!(std::mem::offset_of!(CookedMesh, material), 16);
-    }
-
-    #[test]
-    fn validate_reads_worlds_and_instantiate_keeps_material() {
-        let (scene, material) = sample();
-        let (entities, locals, worlds, meshes, strings, string_bytes, first_root) =
-            flat_from(&scene);
-        let bytes = write(&Flat {
-            first_root,
-            entities: &entities,
-            locals: &locals,
-            worlds: &worlds,
-            meshes: &meshes,
-            cameras: &[],
-            lights: &[],
-            environments: &[],
-            colliders: &[],
-            rigid_bodies: &[],
-            characters: &[],
-            scripts: &[],
-            strings: &strings,
-            string_bytes: &string_bytes,
-        })
-        .unwrap();
-        assert_eq!(bytes.as_slice().as_ptr() as usize % ALIGN, 0);
-        let cooked = CookedScene::validate(bytes.as_slice()).unwrap();
-        assert_eq!(cooked.worlds(), worlds.as_slice());
-        assert_eq!(cooked.name(0), Some("Root"));
-        let loaded = cooked.instantiate();
-        let child = loaded
-            .children(loaded.roots().next().unwrap())
-            .unwrap()
-            .next()
-            .unwrap();
-        assert_eq!(
-            loaded.get::<MeshRenderer>(child).unwrap().unwrap().material,
-            material
-        );
-        assert_eq!(
-            loaded.get::<MeshRenderer>(child).unwrap().unwrap().model,
-            Model::Primitive(Primitive::Cube)
-        );
-        assert_eq!(
-            loaded.world(child).unwrap(),
-            scene
-                .world(
-                    scene
-                        .children(scene.roots().next().unwrap())
-                        .unwrap()
-                        .next()
-                        .unwrap()
-                )
-                .unwrap()
-        );
-    }
-
-    #[test]
-    fn sphere_and_wedge_roundtrip() {
-        let mut scene = Scene::new();
-        let sphere = scene.spawn();
-        let wedge = scene.spawn_child(sphere).unwrap();
-        let sphere_material = AssetId([3; 16]);
-        let wedge_material = AssetId([4; 16]);
-        scene
-            .insert(
-                sphere,
-                MeshRenderer {
-                    model: Model::Primitive(Primitive::Sphere),
-                    material: sphere_material,
-                },
-            )
-            .unwrap();
-        scene
-            .insert(
-                wedge,
-                MeshRenderer {
-                    model: Model::Primitive(Primitive::Wedge),
-                    material: wedge_material,
-                },
-            )
-            .unwrap();
-        scene.update();
-        let (entities, locals, worlds, meshes, strings, string_bytes, first_root) =
-            flat_from(&scene);
-        assert_eq!(meshes[0].kind, MESH_SPHERE);
-        assert_eq!(meshes[1].kind, MESH_WEDGE);
-        let bytes = write(&Flat {
-            first_root,
-            entities: &entities,
-            locals: &locals,
-            worlds: &worlds,
-            meshes: &meshes,
-            cameras: &[],
-            lights: &[],
-            environments: &[],
-            colliders: &[],
-            rigid_bodies: &[],
-            characters: &[],
-            scripts: &[],
-            strings: &strings,
-            string_bytes: &string_bytes,
-        })
-        .unwrap();
-        let loaded = CookedScene::validate(bytes.as_slice())
-            .unwrap()
-            .instantiate();
-        let root = loaded.roots().next().unwrap();
-        assert_eq!(
-            loaded.get::<MeshRenderer>(root).unwrap().unwrap().model,
-            Model::Primitive(Primitive::Sphere)
-        );
-        let child = loaded.children(root).unwrap().next().unwrap();
-        assert_eq!(
-            loaded.get::<MeshRenderer>(child).unwrap().unwrap().model,
-            Model::Primitive(Primitive::Wedge)
-        );
-    }
-
-    #[test]
-    fn shifted_slice_is_misaligned() {
-        let (scene, _) = sample();
-        let (entities, locals, worlds, meshes, strings, string_bytes, first_root) =
-            flat_from(&scene);
-        let bytes = write(&Flat {
-            first_root,
-            entities: &entities,
-            locals: &locals,
-            worlds: &worlds,
-            meshes: &meshes,
-            cameras: &[],
-            lights: &[],
-            environments: &[],
-            colliders: &[],
-            rigid_bodies: &[],
-            characters: &[],
-            scripts: &[],
-            strings: &strings,
-            string_bytes: &string_bytes,
-        })
-        .unwrap();
-        let mut prefixed = vec![0u8];
-        prefixed.extend_from_slice(bytes.as_slice());
-        let aligned = AlignedBytes::from_slice(&prefixed);
-        let shifted = &aligned.as_slice()[1..];
-        assert_eq!(shifted.as_ptr() as usize % ALIGN, 1);
-        assert!(matches!(
-            CookedScene::validate(shifted),
-            Err(Error::Misaligned)
-        ));
-    }
-
-    #[test]
-    fn overlapping_sections_are_rejected() {
-        let (scene, _) = sample();
-        let (entities, locals, worlds, meshes, strings, string_bytes, first_root) =
-            flat_from(&scene);
-        let mut bytes = write(&Flat {
-            first_root,
-            entities: &entities,
-            locals: &locals,
-            worlds: &worlds,
-            meshes: &meshes,
-            cameras: &[],
-            lights: &[],
-            environments: &[],
-            colliders: &[],
-            rigid_bodies: &[],
-            characters: &[],
-            scripts: &[],
-            strings: &strings,
-            string_bytes: &string_bytes,
-        })
-        .unwrap();
-        let entities_off = u32::from_le_bytes(bytes.as_slice()[36..40].try_into().unwrap());
-        bytes.as_mut_slice()[48..52].copy_from_slice(&entities_off.to_le_bytes());
-        bytes.as_mut_slice()[12..16].copy_from_slice(&1u32.to_le_bytes());
-        assert!(matches!(
-            CookedScene::validate(bytes.as_slice()),
-            Err(Error::Overlap)
-        ));
-    }
-
-    #[test]
-    fn sibling_cycle_and_unreachable_entity_are_rejected() {
-        let (entities, locals, worlds) = pair();
-        let mut cycled = entities.clone();
-        cycled[1].next_sibling = 1;
-        let bytes = write(&empty_flat(&cycled, &locals, &worlds, 0)).unwrap();
-        assert!(matches!(
-            CookedScene::validate(bytes.as_slice()),
-            Err(Error::Hierarchy)
-        ));
-        let mut orphan = entities.clone();
-        orphan[0].first_child = NONE;
-        orphan[1].parent = NONE;
-        let bytes = write(&empty_flat(&orphan, &locals, &worlds, 0)).unwrap();
-        assert!(matches!(
-            CookedScene::validate(bytes.as_slice()),
-            Err(Error::Hierarchy)
-        ));
-    }
-
-    #[test]
-    fn unsorted_column_unknown_kind_and_bad_utf8_are_rejected() {
-        let (mut entities, locals, worlds) = pair();
-        entities[0].mask |= 1 << ComponentId::Mesh.raw();
-        entities[1].mask |= 1 << ComponentId::Mesh.raw();
-        let meshes = [
-            CookedMesh {
-                entity: 1,
-                kind: MESH_CUBE,
-                _pad: [0; 8],
-                material: [1; 16],
-            },
-            CookedMesh {
-                entity: 0,
-                kind: MESH_CUBE,
-                _pad: [0; 8],
-                material: [2; 16],
-            },
-        ];
-        let bytes = write(&Flat {
-            first_root: 0,
-            entities: &entities,
-            locals: &locals,
-            worlds: &worlds,
-            meshes: &meshes,
-            cameras: &[],
-            lights: &[],
-            environments: &[],
-            colliders: &[],
-            rigid_bodies: &[],
-            characters: &[],
-            scripts: &[],
-            strings: &[],
-            string_bytes: &[],
-        })
-        .unwrap();
-        assert!(matches!(
-            CookedScene::validate(bytes.as_slice()),
-            Err(Error::Column)
-        ));
-        let meshes = [CookedMesh {
-            entity: 1,
-            kind: 7,
-            _pad: [0; 8],
-            material: [1; 16],
-        }];
-        entities[0].mask = 0;
-        let bytes = write(&Flat {
-            first_root: 0,
-            entities: &entities,
-            locals: &locals,
-            worlds: &worlds,
-            meshes: &meshes,
-            cameras: &[],
-            lights: &[],
-            environments: &[],
-            colliders: &[],
-            rigid_bodies: &[],
-            characters: &[],
-            scripts: &[],
-            strings: &[],
-            string_bytes: &[],
-        })
-        .unwrap();
-        assert!(matches!(
-            CookedScene::validate(bytes.as_slice()),
-            Err(Error::Kind)
-        ));
-        entities[0].mask = 1 << ComponentId::Name.raw();
-        entities[0].name = 0;
-        entities[1].mask = 0;
-        let strings = [CookedStr { offset: 0, len: 1 }];
-        let bytes = write(&Flat {
-            first_root: 0,
-            entities: &entities,
-            locals: &locals,
-            worlds: &worlds,
-            meshes: &[],
-            cameras: &[],
-            lights: &[],
-            environments: &[],
-            colliders: &[],
-            rigid_bodies: &[],
-            characters: &[],
-            scripts: &[],
-            strings: &strings,
-            string_bytes: &[0xff],
-        })
-        .unwrap();
-        assert!(matches!(
-            CookedScene::validate(bytes.as_slice()),
-            Err(Error::Utf8)
-        ));
-    }
-
-    fn link_siblings(entities: &mut [CookedEntity], chain: &[u32]) {
-        for (index, entity) in chain.iter().enumerate() {
-            entities[*entity as usize].next_sibling = chain.get(index + 1).copied().unwrap_or(NONE);
-        }
-    }
-
-    fn pair() -> (Vec<CookedEntity>, Vec<CookedTransform>, Vec<Mat4>) {
-        let entities = vec![
-            CookedEntity {
-                parent: NONE,
-                first_child: 1,
-                next_sibling: NONE,
-                name: NONE,
-                mask: 0,
-                _pad0: 0,
-                _pad1: 0,
-                _pad2: 0,
-            },
-            CookedEntity {
-                parent: 0,
-                first_child: NONE,
-                next_sibling: NONE,
-                name: NONE,
-                mask: 0,
-                _pad0: 0,
-                _pad1: 0,
-                _pad2: 0,
-            },
-        ];
-        let local = CookedTransform::from_transform(Transform::default());
-        let locals = vec![local, local];
-        let worlds = vec![Mat4::IDENTITY, Mat4::IDENTITY];
-        (entities, locals, worlds)
-    }
-
-    #[test]
-    fn script_column_roundtrips_with_its_module_string() {
-        let entities = [CookedEntity {
-            parent: NONE,
-            first_child: NONE,
-            next_sibling: NONE,
-            name: NONE,
-            mask: 1 << ComponentId::Script.raw(),
-            _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
-        }];
-        let module = "door.luau";
-        let strings = [CookedStr {
-            offset: 0,
-            len: module.len() as u32,
-        }];
-        let bytes = write(&Flat {
-            scripts: &[CookedScript {
-                entity: 0,
-                module: 0,
-                _pad: [0; 8],
-            }],
-            strings: &strings,
-            string_bytes: module.as_bytes(),
-            ..empty_flat(
-                &entities,
-                &[CookedTransform::from_transform(Transform::default())],
-                &[Mat4::IDENTITY],
-                0,
-            )
-        })
-        .unwrap();
-        let cooked = CookedScene::validate(bytes.as_slice()).unwrap();
-        assert_eq!(cooked.scripts().len(), 1);
-        let scene = cooked.instantiate();
-        let entity = scene.roots().next().unwrap();
-        assert_eq!(
-            scene.get::<Script>(entity).unwrap().map(|s| s.module.as_str()),
-            Some(module)
-        );
-    }
-
-    fn empty_flat<'a>(
-        entities: &'a [CookedEntity],
-        locals: &'a [CookedTransform],
-        worlds: &'a [Mat4],
-        first_root: u32,
-    ) -> Flat<'a> {
-        Flat {
-            first_root,
-            entities,
-            locals,
-            worlds,
-            meshes: &[],
-            cameras: &[],
-            lights: &[],
-            environments: &[],
-            colliders: &[],
-            rigid_bodies: &[],
-            characters: &[],
-            scripts: &[],
-            strings: &[],
-            string_bytes: &[],
-        }
+fn link(entities: &mut [CookedEntity], chain: &[u32]) {
+    for (index, entity) in chain.iter().enumerate() {
+        entities[*entity as usize].next_sibling = chain.get(index + 1).copied().unwrap_or(NONE);
     }
 }
+
+#[derive(Default)]
+struct Strings {
+    entries: Vec<CookedStr>,
+    bytes: Vec<u8>,
+    index: std::collections::HashMap<String, u32>,
+}
+
+impl Strings {
+    fn intern(&mut self, value: &str) -> u32 {
+        if let Some(index) = self.index.get(value) {
+            return *index;
+        }
+        let offset = self.bytes.len() as u32;
+        self.bytes.extend_from_slice(value.as_bytes());
+        let index = self.entries.len() as u32;
+        self.entries.push(CookedStr {
+            offset,
+            len: value.len() as u32,
+        });
+        self.index.insert(value.to_string(), index);
+        index
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -87,6 +87,25 @@ impl ComponentId {
     pub fn engine_ids() -> impl Iterator<Item = Self> {
         Self::ENGINE.into_iter()
     }
+
+    /// File-form names of the engine's components, indexed like [`Self::ENGINE`].
+    pub const ENGINE_NAMES: [&'static str; 9] = [
+        "name",
+        "mesh",
+        "camera",
+        "light",
+        "environment",
+        "collider",
+        "rigid_body",
+        "character",
+        "script",
+    ];
+
+    /// The engine id a stored component name names, or `None` for a project component.
+    pub fn for_engine_name(name: &str) -> Option<Self> {
+        let index = Self::ENGINE_NAMES.iter().position(|known| *known == name)?;
+        ComponentId::from_raw(u16::try_from(index).ok()?)
+    }
 }
 
 /// A component's stable, snake_case name. Files store this; the registry maps it to a live id.

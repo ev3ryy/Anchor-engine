@@ -33,6 +33,8 @@ pub struct ResolvedNode {
     pub character: Option<Character>,
     /// Validated module path, or `None` when the script is absent or disabled.
     pub script: Option<String>,
+    /// The node's project components, by name and field. Untrusted until a registry validates it.
+    pub extensions: scene::values::Extensions,
 }
 
 pub fn resolve(
@@ -108,6 +110,7 @@ pub fn resolve(
                 Some(script) if script.module.trim().is_empty() => None,
                 Some(script) => Some(script_path(node.id, &script.module)?),
             },
+            extensions: node.extensions,
         });
     }
     Ok(resolved)
@@ -126,6 +129,7 @@ struct Expanded {
     rigid_body: Option<crate::document::RigidBodyValue>,
     character: Option<crate::document::CharacterValue>,
     script: Option<crate::document::ScriptValue>,
+    extensions: scene::values::Extensions,
 }
 
 /// Validates a script module path from an untrusted document.
@@ -227,6 +231,9 @@ fn place(
         if node.character.is_some() {
             root.character.clone_from(&node.character);
         }
+        for (name, fields) in &node.extensions {
+            root.extensions.insert(name.clone(), fields.clone());
+        }
         for replacement in &prefab.overrides {
             apply_override(&mut inner, replacement)?;
         }
@@ -256,6 +263,7 @@ fn place(
         rigid_body: node.rigid_body,
         character: node.character,
         script: node.script.clone(),
+        extensions: node.extensions.clone(),
     });
     for child in nodes
         .iter()

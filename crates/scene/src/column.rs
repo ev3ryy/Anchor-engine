@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::mem::size_of;
 
 use crate::component::{ComponentSchema, FieldSchema, FieldValue, FieldValueError, Mut};
 use crate::entity::{Entity, NONE};
@@ -190,6 +191,25 @@ pub trait ErasedColumn: Any {
     /// Inserts the type's default value when the entity lacks the component; returns whether a
     /// value was written.
     fn insert_default(&mut self, entity: Entity, epoch: u64) -> bool;
+    /// Inserts a value the dynamic path built from field names (`Component::from_field`); returns
+    /// whether the type could be created. Used by the dynamic consumers: inspector, `.ron`,
+    /// cooked blobs.
+    fn insert_value(
+        &mut self,
+        entity: Entity,
+        value: &[(&'static FieldSchema, FieldValue)],
+        epoch: u64,
+    ) -> bool;
+    /// An owned value of `id`'s type, for the dynamic copy path (duplicate, prefab).
+    fn clone_value(&self, entity: Entity) -> Option<Box<dyn Any>>;
+    /// Writes an owned value back, for the dynamic copy path.
+    fn insert_any(&mut self, entity: Entity, value: Box<dyn Any>, epoch: u64) -> bool;
+
+    /// Number of live values, for a size estimate of the column's typed storage.
+    fn value_count(&self) -> usize;
+
+    /// Heap bytes this column reserves, for the editor's history budget.
+    fn heap_bytes(&self) -> usize;
 }
 
 impl<T: crate::Component> ErasedColumn for Column<T> {
@@ -258,5 +278,41 @@ impl<T: crate::Component> ErasedColumn for Column<T> {
         // A stale slot is the caller's bug, the same rule `insert` documents; refusing it leaves
         // the value unwritten rather than writing under a dead generation.
         self.insert(entity, value, epoch).is_ok()
+    }
+
+    fn insert_value(
+        &mut self,
+        entity: Entity,
+        value: &[(&'static FieldSchema, FieldValue)],
+        epoch: u64,
+    ) -> bool {
+        let Some(value) = T::from_field(value) else {
+            return false;
+        };
+        self.insert(entity, value, epoch).is_ok()
+    }
+
+    fn clone_value(&self, entity: Entity) -> Option<Box<dyn Any>> {
+        let value = self.get(entity)?.clone();
+        Some(Box::new(value))
+    }
+
+    fn insert_any(&mut self, entity: Entity, value: Box<dyn Any>, epoch: u64) -> bool {
+        let Ok(value) = value.downcast::<T>() else {
+            return false;
+        };
+        self.insert(entity, *value, epoch).is_ok()
+    }
+
+    fn value_count(&self) -> usize {
+        self.values.len()
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.sparse.capacity() * size_of::<u32>()
+            + self.slots.capacity() * size_of::<u32>()
+            + self.generations.capacity() * size_of::<u32>()
+            + self.values.capacity() * size_of::<T>()
+            + self.changed.capacity() * size_of::<u64>()
     }
 }

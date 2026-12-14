@@ -18,6 +18,7 @@ impl<P: game::Project> App<P> {
             &self.meshes.files(),
             &self.skyboxes,
             self.view.game,
+            self.loaded_document.as_ref(),
         ) {
             Ok(warning) => {
                 self.file_status.set(match warning {
@@ -77,6 +78,7 @@ impl<P: game::Project> App<P> {
         match scene_io::read(&path) {
             Ok(loaded) => {
                 let parsed = started.elapsed();
+                let skipped = loaded.warnings.len();
                 self.release_skybox();
                 let directory = path.parent().unwrap_or_else(|| Path::new("."));
                 let wanted_materials = self.wanted_materials(&loaded, directory);
@@ -90,6 +92,7 @@ impl<P: game::Project> App<P> {
                 self.scene = loaded.scene;
                 self.scene_guid = loaded.guid;
                 self.scene_path = Some(path.clone());
+                self.loaded_document = Some(loaded.document);
                 self.playback.reset();
                 self.game.set_script_root(&self.script_root(directory));
                 self.game.stop(&mut self.scene);
@@ -107,8 +110,14 @@ impl<P: game::Project> App<P> {
                     "open {} in {elapsed:?} (parse {parsed:?}, assets {assets:?}, {texture_count} textures)",
                     path.display()
                 );
-                self.file_status
-                    .set(format!("Opened {} ({elapsed:.1?})", path.display()));
+                let opened = match skipped {
+                    0 => format!("Opened {} ({elapsed:.1?})", path.display()),
+                    skipped => format!(
+                        "Opened {} ({elapsed:.1?}, {skipped} component(s) skipped)",
+                        path.display()
+                    ),
+                };
+                self.file_status.set(opened);
             }
             Err(err) => {
                 eprintln!("failed to open scene: {err}");

@@ -97,6 +97,47 @@ impl ComponentSchema {
     pub fn field(&self, name: &str) -> Option<&'static FieldSchema> {
         self.fields.iter().find(|field| field.name == name)
     }
+
+    /// FNV-1a hash of the field names, kinds and flags, stored in a cooked scene.
+    ///
+    /// It covers what the format serializes, so a field added or retyped within one schema
+    /// version invalidates a cooked blob. Enum variant names are editor/Lua metadata and are
+    /// deliberately excluded: renaming one must not force a rebuild.
+    pub fn hash(&self) -> u64 {
+        fn absorb(hash: &mut u64, bytes: &[u8]) {
+            for byte in bytes {
+                *hash ^= u64::from(*byte);
+                *hash = hash.wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        absorb(&mut hash, self.name.as_bytes());
+        absorb(&mut hash, &self.version.to_le_bytes());
+        for field in self.fields {
+            absorb(&mut hash, field.name.as_bytes());
+            absorb(&mut hash, kind_tag(field.kind));
+            absorb(&mut hash, &[field.optional as u8]);
+        }
+        hash
+    }
+}
+
+fn kind_tag(kind: FieldKind) -> &'static [u8] {
+    match kind {
+        FieldKind::Bool => b"bool\0",
+        FieldKind::I32 => b"i32\0",
+        FieldKind::U32 => b"u32\0",
+        FieldKind::F32 => b"f32\0",
+        FieldKind::Vec2 => b"vec2\0",
+        FieldKind::Vec3 => b"vec3\0",
+        FieldKind::Vec4 => b"vec4\0",
+        FieldKind::Quat => b"quat\0",
+        FieldKind::String => b"string\0",
+        FieldKind::AssetId => b"asset_id\0",
+        FieldKind::Entity => b"entity\0",
+        FieldKind::Enum => b"enum\0",
+        FieldKind::Nested => b"nested\0",
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

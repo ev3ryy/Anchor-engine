@@ -42,6 +42,7 @@ fn plain(id: u32, parent: Option<u32>, name: &str, translation: [f32; 3]) -> Nod
         rigid_body: None,
         character: None,
         script: None,
+        extensions: Default::default(),
         prefab: None,
     }
 }
@@ -176,7 +177,7 @@ fn omitted_primitive_is_a_cube_and_named_primitives_roundtrip() {
     let cooked = cook::cook(&document, &assets, Some("shapes.scene")).unwrap();
     let instantiated = CookedScene::validate(cooked.as_slice())
         .unwrap()
-        .instantiate();
+        .instantiate().unwrap();
     assert_same(&scene, &instantiated);
 }
 
@@ -239,7 +240,7 @@ fn environment_skybox_roundtrips_and_old_documents_default() {
     let cooked = cook::cook(&document, &assets, Some("sky.scene")).unwrap();
     let instantiated = CookedScene::validate(cooked.as_slice())
         .unwrap()
-        .instantiate();
+        .instantiate().unwrap();
     assert_same(&scene, &instantiated);
 
     let mut bare = Scene::new();
@@ -338,9 +339,11 @@ fn prefab_override_replaces_nested_translation() {
                 rigid_body: None,
                 character: None,
                 script: None,
+                extensions: Default::default(),
                 prefab: Some(PrefabInstance {
                     source: "crate.prefab".to_string(),
                     overrides: vec![Override {
+                        extensions: Default::default(),
                         id: 2,
                         transform: Some(transform([5.0, 0.0, 0.0])),
                         name: None,
@@ -455,7 +458,7 @@ fn cook_is_stable_and_matches_scene_worlds() {
     let child = scene.children(root).unwrap().next().unwrap();
     assert_eq!(cooked.worlds()[0], scene.world(root).unwrap());
     assert_eq!(cooked.worlds()[1], scene.world(child).unwrap());
-    let loaded = cooked.instantiate();
+    let loaded = cooked.instantiate().unwrap();
     let loaded_child = loaded
         .children(loaded.roots().next().unwrap())
         .unwrap()
@@ -843,7 +846,7 @@ fn physics_components_survive_cooking() {
     assert_eq!(cooked.colliders().len(), 2);
     assert_eq!(cooked.rigid_bodies().len(), 1);
     assert_eq!(cooked.characters().len(), 1);
-    assert_same(&scene, &cooked.instantiate());
+    assert_same(&scene, &cooked.instantiate().unwrap());
 }
 
 #[test]
@@ -931,7 +934,7 @@ fn script_roundtrips_through_document_and_cooked() {
     let bytes = cook(&document, &assets, None).unwrap();
     let cooked = CookedScene::validate(bytes.as_slice()).unwrap();
     assert_eq!(cooked.scripts().len(), 1);
-    let instantiated = cooked.instantiate();
+    let instantiated = cooked.instantiate().unwrap();
     let root = instantiated.roots().next().unwrap();
     assert!(instantiated.get::<scene::Script>(root).unwrap().is_some());
 }
@@ -956,4 +959,207 @@ fn script_module_outside_the_scene_folder_is_rejected() {
             "module {module:?} must be rejected"
         );
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, scene::Component)]
+#[component(name = "test_phase4_health", version = 1, crate = scene, default = true)]
+struct Phase4Health {
+    current: f32,
+    max: f32,
+}
+
+fn read_f32(value: &ron::Value) -> Option<f32> {
+    let ron::Value::Number(number) = value else {
+        return None;
+    };
+    match number {
+        ron::Number::F32(inner) => Some(inner.get()),
+        ron::Number::F64(inner) => Some(inner.get() as f32),
+        ron::Number::U32(inner) => Some(*inner as f32),
+        ron::Number::U8(inner) => Some(f32::from(*inner)),
+        _ => None,
+    }
+}
+
+fn register_phase4() {
+    scene::with_registry_mut(|registry| {
+        registry.register::<Phase4Health>().unwrap();
+    });
+}
+
+fn phase4_document(extensions: scene::values::Extensions) -> Document {
+    Document {
+        guid: SCENE_GUID.to_string(),
+        nodes: vec![
+            plain(1, None, "Root", [0.0, 0.0, 0.0]),
+            Node {
+                extensions,
+                ..plain(2, Some(1), "Player", [1.0, 0.0, 0.0])
+            },
+        ],
+        materials: std::collections::BTreeMap::new(),
+        meshes: std::collections::BTreeMap::new(),
+        game_camera: None,
+    }
+}
+
+#[test]
+fn a_project_component_survives_the_document_roundtrip() {
+    register_phase4();
+    let mut fields = std::collections::BTreeMap::new();
+    fields.insert("current".to_string(), ron::Value::Number(42.5f64.into()));
+    fields.insert("max".to_string(), ron::Value::Number(100u32.into()));
+    let mut extensions = scene::values::Extensions::new();
+    extensions.insert("test_phase4_health".to_string(), fields);
+    let document = phase4_document(extensions);
+
+    let text = format_document(&document).unwrap();
+    let parsed = parse_document(&text).unwrap();
+    assert_eq!(
+        parsed.nodes[1].extensions.keys().collect::<Vec<_>>(),
+        document.nodes[1].extensions.keys().collect::<Vec<_>>()
+    );
+
+    let assets = Assets::default();
+    let loaded = crate::document_to_scene_with_report(&parsed, &assets).unwrap();
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    let player = loaded
+        .scene
+        .find_named("Player")
+        .expect("the named node spawned");
+    assert_eq!(
+        loaded.scene.get::<Phase4Health>(player).unwrap(),
+        Some(&Phase4Health {
+            current: 42.5,
+            max: 100.0
+        })
+    );
+
+    let written =
+        scene_to_document_with_camera(&loaded.scene, SCENE_GUID, &assets, None).unwrap();
+    let player_node = written.nodes.iter().find(|node| node.id == 2).unwrap();
+    let roundtrip = player_node.extensions.get("test_phase4_health").unwrap();
+    assert_eq!(
+        roundtrip.get("current").and_then(read_f32),
+        Some(42.5),
+        "{roundtrip:?}"
+    );
+    assert_eq!(roundtrip.get("max").and_then(read_f32), Some(100.0));
+}
+
+#[test]
+fn a_cooked_scene_matches_the_document_scene() {
+    register_phase4();
+    let mut fields = std::collections::BTreeMap::new();
+    fields.insert("current".to_string(), ron::Value::Number(5f64.into()));
+    fields.insert("max".to_string(), ron::Value::Number(6f64.into()));
+    let mut extensions = scene::values::Extensions::new();
+    extensions.insert("test_phase4_health".to_string(), fields);
+    let document = phase4_document(extensions);
+    let assets = Assets::default();
+
+    let direct = document_to_scene(&document, &assets).unwrap();
+    let blob = cook::cook(&document, &assets, Some("phase4.scene")).unwrap();
+    let cooked = CookedScene::validate(blob.as_slice())
+        .unwrap()
+        .instantiate()
+        .unwrap();
+    assert_same(&direct, &cooked);
+    let direct_player = direct.find_named("Player").unwrap();
+    let cooked_player = cooked.find_named("Player").unwrap();
+    assert_eq!(
+        direct.get::<Phase4Health>(direct_player).unwrap(),
+        cooked.get::<Phase4Health>(cooked_player).unwrap()
+    );
+}
+
+#[test]
+fn a_cooked_blob_missing_a_field_reads_the_default() {
+    register_phase4();
+    let mut fields = std::collections::BTreeMap::new();
+    // Only `max`: a save written before `current` existed.
+    fields.insert("max".to_string(), ron::Value::Number(30u32.into()));
+    let mut extensions = scene::values::Extensions::new();
+    extensions.insert("test_phase4_health".to_string(), fields);
+    let document = phase4_document(extensions);
+    let assets = Assets::default();
+
+    let blob = cook::cook(&document, &assets, Some("phase4.scene")).unwrap();
+    let scene = CookedScene::validate(blob.as_slice())
+        .unwrap()
+        .instantiate()
+        .unwrap();
+    let player = scene.find_named("Player").expect("the node spawned");
+    assert_eq!(
+        scene.get::<Phase4Health>(player).unwrap(),
+        Some(&Phase4Health {
+            current: 0.0,
+            max: 30.0
+        })
+    );
+}
+
+#[test]
+fn an_unknown_component_keeps_its_text_and_reports_a_warning() {
+    let mut fields = std::collections::BTreeMap::new();
+    fields.insert("value".to_string(), ron::Value::Number(7u32.into()));
+    let mut extensions = scene::values::Extensions::new();
+    extensions.insert("from_another_build".to_string(), fields);
+    let document = phase4_document(extensions);
+    let assets = Assets::default();
+    let loaded = crate::document_to_scene_with_report(&document, &assets).unwrap();
+    assert_eq!(loaded.warnings.len(), 1);
+    assert_eq!(loaded.warnings[0].component, "from_another_build");
+    assert!(loaded
+        .scene
+        .get::<Phase4Health>(loaded.scene.find_named("Player").unwrap())
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn a_cooked_project_component_recooks_when_its_schema_hash_moves() {
+    register_phase4();
+    let mut fields = std::collections::BTreeMap::new();
+    fields.insert("current".to_string(), ron::Value::Number(9f64.into()));
+    fields.insert("max".to_string(), ron::Value::Number(10f64.into()));
+    let mut extensions = scene::values::Extensions::new();
+    extensions.insert("test_phase4_health".to_string(), fields);
+    let document = phase4_document(extensions);
+    let assets = Assets::default();
+
+    let blob = cook::cook(&document, &assets, Some("phase4.scene")).unwrap();
+    let cooked = CookedScene::validate(blob.as_slice()).unwrap();
+    assert_eq!(cooked.component_entries().len(), 1);
+    assert_eq!(
+        cooked.component_name(&cooked.component_entries()[0]),
+        Some("test_phase4_health")
+    );
+
+    // A blob written by a build whose schema hash differs: the reader must not trust it.
+    let mut stale = blob.as_slice().to_vec();
+    let components = u32::from_le_bytes(stale[112..116].try_into().unwrap()) as usize;
+    // `ComponentEntry.schema_hash` sits at byte 8 of the row.
+    stale[components + 8] ^= 0xff;
+    let aligned = scene::cooked::AlignedBytes::from_slice(&stale);
+    let (scene, rebuilt) = scene::with_registry(|registry| {
+        crate::instantiate_or_recook(
+            aligned.as_slice(),
+            &document,
+            &assets,
+            Some("phase4.scene"),
+            registry,
+        )
+    })
+    .unwrap();
+    // The stale blob is replaced by a fresh cook whose record round-trips the values.
+    assert!(rebuilt.is_some());
+    let player = scene.find_named("Player").expect("the node spawned");
+    assert_eq!(
+        scene.get::<Phase4Health>(player).unwrap(),
+        Some(&Phase4Health {
+            current: 9.0,
+            max: 10.0
+        })
+    );
 }

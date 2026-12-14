@@ -109,6 +109,9 @@ pub struct App<P: game::Project> {
     last_frame: Option<std::time::Instant>,
     looking: bool,
     scene_path: Option<PathBuf>,
+    /// The document the scene was last loaded from, for carrying unknown component text through
+    /// a save.
+    loaded_document: Option<asset::Document>,
     scene_guid: String,
     /// Session and document notices: opened, saved, asset failures.
     file_status: Notice,
@@ -1060,6 +1063,7 @@ pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), window::w
         last_frame: None,
         looking: false,
         scene_path: None,
+        loaded_document: None,
         scene_guid: asset::new_guid(),
         file_status: Notice::default(),
         game_status: Notice::default(),

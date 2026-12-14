@@ -23,6 +23,24 @@ pub fn document_to_scene_with_camera(
     document: &Document,
     assets: &Assets,
 ) -> Result<(Scene, Option<scene::Entity>), Error> {
+    let loaded = document_to_scene_with_report(document, assets)?;
+    Ok((loaded.scene, loaded.game_camera))
+}
+
+/// A loaded scene plus the project-component problems the registry could not place.
+///
+/// A component name no registry entry has keeps its value in the `.ron`; the loader reports it
+/// rather than failing, so a scene written by another build still opens.
+pub struct Loaded {
+    pub scene: Scene,
+    pub game_camera: Option<scene::Entity>,
+    pub warnings: Vec<scene::values::ExtensionWarning>,
+}
+
+pub fn document_to_scene_with_report(
+    document: &Document,
+    assets: &Assets,
+) -> Result<Loaded, Error> {
     let resolved = resolve::resolve(document, assets, None)?;
     let mut scene = Scene::new();
     let mut spawned = Vec::with_capacity(resolved.len());
@@ -83,22 +101,68 @@ pub fn document_to_scene_with_camera(
         }
         spawned.push(entity);
     }
+    // Project components after every node exists: an entity-valued field names another node.
+    let mut warnings = Vec::new();
+    let mut node_entities = std::collections::HashMap::with_capacity(resolved.len());
+    for (index, node) in resolved.iter().enumerate() {
+        node_entities.insert(node.id, spawned[index]);
+    }
+    scene::with_registry(|registry| {
+        for (index, node) in resolved.iter().enumerate() {
+            if node.extensions.is_empty() {
+                continue;
+            }
+            warnings.extend(scene::values::apply_extensions(
+                &mut scene,
+                spawned[index],
+                &node.extensions,
+                registry,
+                |saved| node_entities.get(&saved).copied(),
+            ));
+        }
+    });
     scene.update();
     let game_camera = document
         .game_camera
         .and_then(|id| resolved.iter().position(|node| node.id == id))
         .and_then(|index| spawned.get(index).copied());
-    Ok((scene, game_camera))
+    Ok(Loaded {
+        scene,
+        game_camera,
+        warnings,
+    })
 }
 
 pub fn scene_to_document(scene: &Scene, guid: &str, assets: &Assets) -> Result<Document, Error> {
     scene_to_document_with_camera(scene, guid, assets, None)
 }
 
+/// Writes a scene, resolving an external asset id to the path a file should store.
+///
+/// `asset_path` covers material and imported-mesh ids, engine components and project components
+/// alike; `None` stores the id's canonical form, which reloads only when the asset is built in.
+pub fn scene_to_document_with_lookup(
+    scene: &Scene,
+    guid: &str,
+    asset_path: impl Fn(scene::AssetId) -> Option<String>,
+    game_camera: Option<scene::Entity>,
+) -> Result<Document, Error> {
+    scene_to_document_inner(scene, guid, asset_path, game_camera)
+}
+
 pub fn scene_to_document_with_camera(
     scene: &Scene,
     guid: &str,
     assets: &Assets,
+    game_camera: Option<scene::Entity>,
+) -> Result<Document, Error> {
+    scene_to_document_inner(scene, guid, |id| assets.path(id), game_camera)
+}
+
+fn scene_to_document_inner(
+    scene: &Scene,
+    guid: &str,
+    asset_path: impl Fn(scene::AssetId) -> Option<String>,
     game_camera: Option<scene::Entity>,
 ) -> Result<Document, Error> {
     let guid = AssetId::parse(guid).ok_or_else(|| Error::Guid(guid.to_string()))?;
@@ -134,8 +198,7 @@ pub fn scene_to_document_with_camera(
                 };
                 MeshValue {
                     primitive,
-                    material: assets
-                        .path(mesh.material)
+                    material: asset_path(mesh.material)
                         .unwrap_or_else(|| mesh.material.canonical()),
                     source,
                 }
@@ -209,7 +272,7 @@ pub fn scene_to_document_with_camera(
                 ambient_intensity: environment.ambient_intensity,
                 skybox: environment
                     .skybox
-                    .map(|id| assets.path(id).unwrap_or_else(|| id.canonical())),
+                    .map(|id| asset_path(id).unwrap_or_else(|| id.canonical())),
                 skybox_intensity: environment.skybox_intensity,
                 skybox_rotation: environment.skybox_rotation,
             });
@@ -234,6 +297,12 @@ pub fn scene_to_document_with_camera(
             .map(|script| ScriptValue {
                 module: script.module.clone(),
             });
+        let extensions = scene::values::read_extensions(
+            scene,
+            entity,
+            |target| ids.get(&target).copied(),
+            &asset_path,
+        );
         nodes.push(Node {
             id: ids[&entity],
             parent,
@@ -250,6 +319,7 @@ pub fn scene_to_document_with_camera(
             rigid_body,
             character,
             script,
+            extensions,
             prefab: None,
         });
     }

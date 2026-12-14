@@ -211,6 +211,21 @@ pub trait Component: Clone + 'static {
         None
     }
 
+    /// A value the dynamic path builds from named fields — a saved scene, a cooked blob, a
+    /// prefab — with an absent field left at its `Default`.
+    ///
+    /// The default implementation asks the type for its dynamic default and overwrites the named
+    /// fields, so a type that can be created already supports being loaded; a type with neither
+    /// a default nor an override is not loadable by name. Refuses when a value of the wrong kind
+    /// arrives, the same rule [`Component::set_field`] applies.
+    fn from_field(fields: &[(&'static FieldSchema, FieldValue)]) -> Option<Self> {
+        let mut value = Self::default_value()?;
+        for (field, field_value) in fields {
+            value.set_field(field, field_value).ok()?;
+        }
+        Some(value)
+    }
+
     /// A fresh erased column for the dynamic path, which creates one before the first typed
     /// insert.
     fn make_column() -> Box<dyn ErasedColumn> {

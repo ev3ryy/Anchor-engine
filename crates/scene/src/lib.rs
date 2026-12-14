@@ -1,5 +1,7 @@
 pub mod component;
 pub mod cooked;
+pub mod prefab;
+pub mod values;
 
 mod column;
 mod commands;
@@ -27,6 +29,7 @@ pub use components::{
 pub use entity::{Entity, Error};
 pub use glam::{Mat2, Mat4, Quat, Vec2, Vec3, Vec4};
 pub use mesh::{Aabb, MeshData, MeshVertex};
+pub use prefab::{Prefab, PrefabNode};
 pub use query::{Contact, RayHit};
 pub use scene_macros::Component;
 pub use tick::TickAccess;
@@ -470,6 +473,33 @@ impl Scene {
         .then(|| self.spawn_seq[slot])
     }
 
+    /// Heap bytes this scene holds, for the editor's undo budget.
+    ///
+    /// An estimate: fixed-size arrays by capacity, columns through their erased `heap_bytes`. A
+    /// string-valued component reports its capacity, not its allocation, which over-reports a
+    /// short string and never under-reports.
+    pub fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let per_slot = size_of::<u32>() * 4 + size_of::<bool>() + size_of::<ComponentMask>();
+        let per_dense = size_of::<Transform>() + size_of::<Mat4>() + size_of::<u32>() * 2;
+        self.generations.capacity() * size_of::<u32>()
+            + self.live.capacity()
+            + self.free.capacity() * size_of::<u32>()
+            + self.sparse.capacity() * per_slot
+            + self.dense_to_slot.capacity() * per_dense
+            + self.masks.capacity() * size_of::<ComponentMask>()
+            + self.spawn_seq.capacity() * size_of::<u64>()
+            + self.local.capacity() * size_of::<Transform>()
+            + self.world.capacity() * size_of::<Mat4>()
+            + self.removed_log.capacity() * size_of::<(ComponentId, Entity, u64)>()
+            + self
+                .columns
+                .iter()
+                .flatten()
+                .map(|column| column.heap_bytes())
+                .sum::<usize>()
+    }
+
     /// Authoritative copy. `world` and `parent_dense` are omitted; [`Self::restore`] rebuilds them.
     pub fn snapshot(&self) -> Self {
         Self {
@@ -887,6 +917,104 @@ impl Scene {
             self.masks[slot].insert(id);
         }
         Ok(created)
+    }
+
+    /// Inserts a value the dynamic path built from named fields. Returns whether the type could be
+    /// created; an unregistered id, a live value and a type without a dynamic constructor are
+    /// `false`.
+    pub fn insert_value(
+        &mut self,
+        entity: Entity,
+        id: ComponentId,
+        fields: &[(&'static FieldSchema, FieldValue)],
+    ) -> Result<bool, Error> {
+        let Some(make_column) = with_registry(|registry| registry.make_column(id)) else {
+            return Err(Error::ComponentUnregistered);
+        };
+        self.insert_value_with(entity, id, make_column, fields)
+    }
+
+    /// [`Self::insert_value`] with the type's column factory already looked up.
+    ///
+    /// The dynamic consumers that hold a registry borrow — a cooked blob, a saved scene — use
+    /// this so they never take the process registry lock a second time.
+    pub fn insert_value_with(
+        &mut self,
+        entity: Entity,
+        id: ComponentId,
+        make_column: fn() -> Box<dyn ErasedColumn>,
+        fields: &[(&'static FieldSchema, FieldValue)],
+    ) -> Result<bool, Error> {
+        let slot = self.slot(entity)?;
+        if self.masks[slot].contains(id) {
+            return Ok(false);
+        }
+        let epoch = self.change_tick;
+        if self.columns.len() <= id.index() {
+            self.columns.resize_with(id.index() + 1, || None);
+        }
+        let column = &mut self.columns[id.index()];
+        let column = column.get_or_insert_with(make_column);
+        let created = column.insert_value(entity, fields, epoch);
+        if created {
+            self.masks[slot].insert(id);
+        }
+        Ok(created)
+    }
+
+    /// Copies component `id` from `from` to `to` without naming its type, for duplicate and
+    /// prefab expansion. A component `to` already holds stays as it is.
+    pub fn copy_component(&mut self, from: Entity, to: Entity, id: ComponentId) -> bool {
+        if self.slot(to).is_err() || self.has_id(to, id) {
+            return false;
+        }
+        let Some(value) = self
+            .columns
+            .get(id.index())
+            .and_then(|column| column.as_ref())
+            .and_then(|column| column.clone_value(from))
+        else {
+            return false;
+        };
+        let epoch = self.change_tick;
+        let Some(column) = self
+            .columns
+            .get_mut(id.index())
+            .and_then(|column| column.as_mut())
+        else {
+            return false;
+        };
+        if !column.insert_any(to, value, epoch) {
+            return false;
+        }
+        self.masks[to.index() as usize].insert(id);
+        true
+    }
+
+    /// The entity's name as text, for a saved scene or an inspector label.
+    pub fn entity_name(&self, entity: Entity) -> Result<Option<String>, Error> {
+        Ok(self
+            .get::<Name>(entity)?
+            .map(|name| name.as_str().to_string()))
+    }
+
+    /// The entity holding `Name` equal to `name`, in live order.
+    pub fn find_named(&self, name: &str) -> Option<Entity> {
+        self.iter::<Name>()
+            .find(|(_, value)| value.as_str() == name)
+            .map(|(entity, _)| entity)
+    }
+
+    fn has_id(&self, entity: Entity, id: ComponentId) -> bool {
+        self.masks
+            .get(entity.index() as usize)
+            .is_some_and(|mask| mask.contains(id))
+    }
+
+    /// Every component id whose value the format keeps, engine ids then the registry's project
+    /// ids in issue order: what a saved or cooked scene may carry.
+    pub fn registered_ids() -> impl Iterator<Item = ComponentId> {
+        with_registry(|registry| registry.iter().map(|(id, _)| id).collect::<Vec<_>>()).into_iter()
     }
 
     /// The schema registered under `id`, even when no scene column holds it yet.

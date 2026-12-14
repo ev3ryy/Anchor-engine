@@ -35,95 +35,6 @@ fn scene_with_character() -> (Scene, scene::Entity) {
     (scene, entity)
 }
 
-#[test]
-fn idle_input_is_an_empty_command() {
-    let (mut scene, _) = scene_with_character();
-    let input = input::Input::default();
-    let mut game = Game::new(&settings()).unwrap();
-    let mut physics = physics::Physics::new(&physics::PhysicsSettings::default()).unwrap();
-    physics.sync(&scene);
-
-    game.set_playing(true);
-    game.update(&mut scene, None, &input, Capture::default(), false, 1.0 / 64.0)
-        .unwrap();
-    game.write_commands(Some(&physics));
-
-    let cmd = *game.commands().first().expect("one character slot");
-    assert_eq!(cmd.view, [0.0, 0.0]);
-    assert_eq!(cmd.move_axis, [0.0, 0.0]);
-    assert_eq!(cmd.buttons, physics::Buttons::NONE);
-}
-
-#[test]
-fn moving_the_mouse_and_pressing_w_samples_a_forward_command() {
-    let (mut scene, _) = scene_with_character();
-    let mut input = input::Input::default();
-    input.add_mouse_delta(10.0, 0.0);
-    input.set_key(input::Key::W, true, false);
-    input.set_key(input::Key::Space, true, false);
-
-    let mut game = Game::new(&settings()).unwrap();
-    let mut physics = physics::Physics::new(&physics::PhysicsSettings::default()).unwrap();
-    physics.sync(&scene);
-    game.set_playing(true);
-    game.update(&mut scene, Some(&physics), &input, Capture::default(), true, 1.0 / 64.0).unwrap();
-    game.write_commands(Some(&physics));
-
-    let cmd = *game.commands().first().expect("one character slot");
-    assert!(cmd.view[0] > 0.0, "mouse right must turn right");
-    assert_eq!(cmd.move_axis, [0.0, 1.0]);
-    assert!(cmd.buttons.contains(physics::Buttons::JUMP));
-}
-
-#[test]
-fn pausing_clears_the_sampled_command() {
-    let (mut scene, _) = scene_with_character();
-    let mut game = Game::new(&settings()).unwrap();
-    let mut input = input::Input::default();
-    input.set_key(input::Key::W, true, false);
-    game.set_playing(true);
-    game.update(&mut scene, None, &input, Capture::default(), false, 1.0 / 64.0).unwrap();
-    game.set_playing(false);
-    assert!(game.commands().is_empty());
-}
-
-#[test]
-fn stale_local_player_is_re_resolved_after_despawn() {
-    let (mut scene, entity) = scene_with_character();
-    let mut game = Game::new(&settings()).unwrap();
-    let input = input::Input::default();
-    game.set_playing(true);
-    game.update(&mut scene, None, &input, Capture::default(), false, 1.0 / 64.0).unwrap();
-    assert_eq!(game.local_player(), Some(entity));
-
-    scene.despawn(entity).unwrap();
-    game.update(&mut scene, None, &input, Capture::default(), false, 1.0 / 64.0).unwrap();
-    assert_eq!(game.local_player(), None);
-}
-
-#[test]
-fn commands_are_laid_out_per_character_slot() {
-    let (mut scene, first) = scene_with_character();
-    let second = scene.spawn();
-    scene.insert(second, scene::Character::default()).unwrap();
-    scene.update();
-
-    let mut physics = physics::Physics::new(&physics::PhysicsSettings::default()).unwrap();
-    physics.sync(&scene);
-    assert_eq!(physics.character_count(), 2);
-
-    let mut game = Game::new(&settings()).unwrap();
-    game.set_playing(true);
-    game.update(&mut scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
-        .unwrap();
-    game.write_commands(Some(&physics));
-
-    assert_eq!(game.commands().len(), 2);
-    let first_slot = physics.character_slot(first).unwrap() as usize;
-    let other_slot = physics.character_slot(second).unwrap() as usize;
-    assert_ne!(first_slot, other_slot);
-}
-
 fn temp_scene(name: &str, text: &str) -> (std::path::PathBuf, Scene, scene::Entity) {
     let folder = std::env::temp_dir().join(format!("engine-game-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&folder);
@@ -151,7 +62,7 @@ fn play(folder: &std::path::Path, scene: &mut Scene, frames: usize) -> Game {
     game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
     for _ in 0..frames {
-        game.update(scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
+        game.update(scene, None, &input::Input::default(), Capture::default(), 1.0 / 64.0)
             .unwrap();
     }
     game
@@ -198,7 +109,7 @@ return M
     let mut game = Game::new(&settings()).unwrap();
     game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
-    game.update(&mut scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
+    game.update(&mut scene, None, &input::Input::default(), Capture::default(), 1.0 / 64.0)
         .unwrap();
     assert!(scene.local(entity).unwrap().translation.y > 0.0);
 
@@ -223,7 +134,7 @@ return M
         game.set_script_root(&folder.join(script::DEFAULT_ROOT));
         game.set_playing(true);
         for _ in 0..120 {
-            game.update(&mut scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
+            game.update(&mut scene, None, &input::Input::default(), Capture::default(), 1.0 / 64.0)
                 .unwrap();
         }
         let hash = state_hash(&scene);
@@ -252,7 +163,7 @@ return M
     let mut game = Game::new(&settings()).unwrap();
     game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
-    game.update(&mut scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
+    game.update(&mut scene, None, &input::Input::default(), Capture::default(), 1.0 / 64.0)
         .unwrap();
     assert_eq!(scene.len(), before + 1);
     let _ = std::fs::remove_dir_all(&folder);
@@ -276,7 +187,7 @@ return M
     game.set_playing(true);
     let mut lines = Vec::new();
     for _ in 0..2 {
-        game.update(&mut scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
+        game.update(&mut scene, None, &input::Input::default(), Capture::default(), 1.0 / 64.0)
             .unwrap();
         game.take_console(&mut lines);
     }
@@ -291,7 +202,7 @@ fn failing_script_is_quarantined_and_reported_once() {
     let mut game = Game::new(&settings()).unwrap();
     game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
-    game.update(&mut scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
+    game.update(&mut scene, None, &input::Input::default(), Capture::default(), 1.0 / 64.0)
         .unwrap();
     assert_eq!(game.failed_scripts().len(), 1);
     assert!(game.take_status().is_none(), "start failures are per-entity");
@@ -306,7 +217,7 @@ fn disabled_scripts_never_start() {
     let mut game = Game::new(&settings).unwrap();
     game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
-    game.update(&mut scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
+    game.update(&mut scene, None, &input::Input::default(), Capture::default(), 1.0 / 64.0)
         .unwrap();
     assert!(game.failed_scripts().is_empty());
     let _ = std::fs::remove_dir_all(&folder);
@@ -328,7 +239,7 @@ return M
     let mut game = Game::new(&settings()).unwrap();
     game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
-    game.update(&mut scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
+    game.update(&mut scene, None, &input::Input::default(), Capture::default(), 1.0 / 64.0)
         .unwrap();
 
     std::fs::write(
@@ -343,7 +254,7 @@ return M
     )
     .unwrap();
     game.reload_scripts(&scene);
-    game.update(&mut scene, None, &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
+    game.update(&mut scene, None, &input::Input::default(), Capture::default(), 1.0 / 64.0)
         .unwrap();
 
     let name = scene
@@ -545,7 +456,7 @@ return M
     let mut game = Game::new(&settings()).unwrap();
     game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
-    game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
+    game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), 1.0 / 64.0)
         .unwrap();
     assert!(game.failed_scripts().is_empty(), "{:?}", game.failed_scripts());
 
@@ -592,13 +503,13 @@ return M
     let mut game = Game::new(&settings()).unwrap();
     game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
-    game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), false, 1.0 / 64.0)
+    game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), 1.0 / 64.0)
         .unwrap();
     assert!(game.failed_scripts().is_empty(), "{:?}", game.failed_scripts());
     assert_eq!(game.body_commands().len(), 1, "the impulse must reach the game queue");
 
     physics.queue_body_commands(game.body_commands());
-    physics.step(&[]).unwrap();
+    physics.step().unwrap();
     let velocity = physics.linear_velocity(prop).expect("the prop is dynamic");
     assert!((velocity.z - 6.0).abs() < 0.01, "{velocity:?}");
     let _ = std::fs::remove_dir_all(&folder);
@@ -658,7 +569,7 @@ fn sampled_input_reaches_a_script() {
     let mut game = Game::new(&settings()).unwrap();
     game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
-    game.update(&mut scene, None, &device, Capture::default(), false, 1.0 / 64.0)
+    game.update(&mut scene, None, &device, Capture::default(), 1.0 / 64.0)
         .unwrap();
 
     assert_eq!(reported_input(&scene, entity), "w,space,left,move,wheel");
@@ -679,7 +590,7 @@ fn captured_keyboard_is_hidden_from_scripts() {
         keyboard: true,
         pointer: false,
     };
-    game.update(&mut scene, None, &device, capture, false, 1.0 / 64.0)
+    game.update(&mut scene, None, &device, capture, 1.0 / 64.0)
         .unwrap();
 
     assert_eq!(reported_input(&scene, entity), "");
@@ -701,7 +612,7 @@ fn captured_pointer_is_hidden_from_scripts() {
         keyboard: false,
         pointer: true,
     };
-    game.update(&mut scene, None, &device, capture, false, 1.0 / 64.0)
+    game.update(&mut scene, None, &device, capture, 1.0 / 64.0)
         .unwrap();
 
     assert_eq!(reported_input(&scene, entity), "");
@@ -793,7 +704,6 @@ return M
         None,
         &input::Input::default(),
         Capture::default(),
-        false,
         1.0 / 64.0,
     )
     .unwrap();
@@ -981,17 +891,17 @@ return M
     // Two fixed ticks in one frame: the first script pass still sees t = 0, because scripts run
     // before the step.
     let step = 2.0 * physics::TICK_INTERVAL;
-    game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), false, step)
+    game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), step)
         .unwrap();
-    physics.advance(step, &[]).unwrap();
-    game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), false, step)
+    physics.advance(step).unwrap();
+    game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), step)
         .unwrap();
-    physics.advance(step, &[]).unwrap();
-    game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), false, step)
+    physics.advance(step).unwrap();
+    game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), step)
         .unwrap();
 
     // A frame with a dt too small for a tick must not move the clock.
-    game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), false, 0.001)
+    game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), 0.001)
         .unwrap();
 
     let mut lines = Vec::new();
@@ -1140,10 +1050,7 @@ mod systems {
         };
         for _ in 0..2 {
             physics
-                .advance_with(
-                    physics::TICK_INTERVAL,
-                    &[],
-                    Some(&mut scene),
+                .advance_with(physics::TICK_INTERVAL, Some(&mut scene),
                     Some(&mut hook),
                 )
                 .unwrap();
@@ -1302,7 +1209,7 @@ mod replay {
             };
             let before = physics.tick().0;
             physics
-                .advance_with(dt, &[], Some(&mut scene), Some(&mut hook))
+                .advance_with(dt, Some(&mut scene), Some(&mut hook))
                 .unwrap();
             physics.write_back(&mut scene);
             scene.update();
@@ -1342,7 +1249,7 @@ mod replay {
                 resources: &mut resources,
             };
             physics
-                .advance_with(physics::TICK_INTERVAL, &[], Some(&mut scene), Some(&mut hook))
+                .advance_with(physics::TICK_INTERVAL, Some(&mut scene), Some(&mut hook))
                 .unwrap();
         }
         assert_eq!(resources.get::<FireQueue>().unwrap().events.len(), 1);
@@ -1353,7 +1260,7 @@ mod replay {
         // Ticks 1..=5; the event applied on tick 5 and left the queue then.
         for _ in 0..5 {
             physics
-                .advance_with(physics::TICK_INTERVAL, &[], Some(&mut scene), Some(&mut hook))
+                .advance_with(physics::TICK_INTERVAL, Some(&mut scene), Some(&mut hook))
                 .unwrap();
         }
         drop(hook);
@@ -1458,7 +1365,6 @@ return M
         Some(&physics),
         &input::Input::default(),
         Capture::default(),
-        false,
         1.0 / 64.0,
     )
     .unwrap();

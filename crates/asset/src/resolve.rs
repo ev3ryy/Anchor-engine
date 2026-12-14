@@ -383,11 +383,6 @@ fn to_character(value: &CharacterValue) -> Character {
     Character {
         height: value.height,
         radius: value.radius,
-        eye_height: value.eye_height,
-        walk_speed: value.walk_speed,
-        sprint_speed: value.sprint_speed,
-        jump_speed: value.jump_speed,
-        gravity: value.gravity,
     }
 }
 

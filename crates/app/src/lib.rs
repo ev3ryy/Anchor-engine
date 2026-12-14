@@ -143,6 +143,18 @@ impl<P: game::Project> App<P> {
         }
     }
 
+    /// Captures or releases the cursor, for first-person mouse look in game mode.
+    fn grab_cursor(&self, grabbed: bool) {
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        if grabbed {
+            window::grab_cursor(window);
+        } else {
+            window::release_cursor(window);
+        }
+    }
+
     /// Runs `Project::init` once, after the window and renderer exist and before the project's
     /// scene loads, so a project can register components or load data it owns.
     fn init_project(&mut self) {
@@ -155,10 +167,13 @@ impl<P: game::Project> App<P> {
             scene: &mut self.scene,
             physics: self.physics.as_mut(),
             input: &self.input,
+            capture: game::Capture::default(),
+            game_mode: self.mode == Mode::Game,
             scripts: &mut self.game,
             resources: &mut self.resources,
             calls: &[],
             tick,
+            alpha: 1.0,
             playing: false,
         };
         if let Err(err) = self.project.init(&mut ctx) {
@@ -336,10 +351,13 @@ impl<P: game::Project> App<P> {
                 scene: &mut self.scene,
                 physics: self.physics.as_mut(),
                 input: &self.input,
+                capture: game::Capture::default(),
+                game_mode: self.mode == Mode::Game,
                 scripts: &mut self.game,
                 resources: &mut self.resources,
                 calls: &[],
                 tick,
+                alpha: 1.0,
                 playing: false,
             };
             self.project.stop(&mut ctx);
@@ -363,10 +381,13 @@ impl<P: game::Project> App<P> {
                 scene: &mut self.scene,
                 physics: self.physics.as_mut(),
                 input: &self.input,
+                capture: game::Capture::default(),
+                game_mode: self.mode == Mode::Game,
                 scripts: &mut self.game,
                 resources: &mut self.resources,
                 calls: &[],
                 tick,
+                alpha: 1.0,
                 playing: true,
             };
             self.project.play(&mut ctx);
@@ -531,6 +552,9 @@ impl<P: game::Project> ApplicationHandler for App<P> {
         }
         if self.mode == Mode::Game {
             self.set_playback(editor::PlaybackState::Playing);
+            // Game mode has no dock to click back into, so the cursor is captured from the start:
+            // mouse look only works while it cannot leave the window.
+            self.grab_cursor(true);
         }
     }
 
@@ -585,6 +609,11 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     } else if self.input.key_pressed(input::Key::Escape) {
                         self.set_playback(editor::PlaybackState::Stopped);
                     }
+                }
+                if self.mode == Mode::Game && self.input.key_pressed(input::Key::Escape) {
+                    // Give the cursor back so the player can reach the desktop; clicking the
+                    // window again recaptures it.
+                    self.grab_cursor(false);
                 }
                 if self.playback.state == editor::PlaybackState::Stopped {
                     let _span = profile::span!("camera", profile::COLOR_FRAME);
@@ -662,24 +691,6 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     self.calls = self.game.take_calls();
                     self.project_debug_lines.clear();
                     self.scene.begin_epoch();
-                    if self.playback.playing() {
-                        self.game
-                            .set_local_player(self.project.local_player(&self.scene));
-                        let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
-                        let mut ctx = game::Context {
-                            scene: &mut self.scene,
-                            physics: self.physics.as_mut(),
-                            input: &self.input,
-                            scripts: &mut self.game,
-                            resources: &mut self.resources,
-                            calls: &self.calls,
-                            tick,
-                            playing: true,
-                        };
-                        self.project.update(&mut ctx, dt);
-                        self.project
-                            .debug_draw(&mut self.project_debug_lines);
-                    }
                     let capture = game::Capture {
                         keyboard: keyboard_captured,
                         pointer: self
@@ -687,16 +698,38 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                             .as_ref()
                             .is_some_and(|editor| editor.egui_is_using_pointer()),
                     };
-                    let bindings = self.project.bindings();
+                    if self.playback.playing() {
+                        let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
+                        // The weight this frame's write-back will use, so a camera the project
+                        // places now matches the bodies physics writes after its update.
+                        let alpha = self
+                            .physics
+                            .as_ref()
+                            .map_or(1.0, |physics| physics.interpolation_alpha_after(dt));
+                        let mut ctx = game::Context {
+                            scene: &mut self.scene,
+                            physics: self.physics.as_mut(),
+                            input: &self.input,
+                            capture,
+                            game_mode: self.mode == Mode::Game,
+                            scripts: &mut self.game,
+                            resources: &mut self.resources,
+                            calls: &self.calls,
+                            tick,
+                            alpha,
+                            playing: true,
+                        };
+                        self.project.update(&mut ctx, dt);
+                        self.project
+                            .debug_draw(&mut self.project_debug_lines);
+                    }
                     let api = self.project.bridge();
                     if let Err(err) = self.game.update_with_bridge(
                         &mut self.scene,
                         self.physics.as_ref(),
                         &self.input,
                         capture,
-                        self.looking,
                         dt,
-                        &bindings,
                         api,
                     ) {
                         self.game_status.set(err.to_string());
@@ -704,7 +737,6 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     if let Some(status) = self.game.take_status() {
                         self.game_status.set(status);
                     }
-                    self.game.write_commands(self.physics.as_ref());
                 }
                 if let Some(physics) = self.physics.as_mut() {
                     let _span = profile::span!("physics", profile::COLOR_PHYSICS);
@@ -715,17 +747,17 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                             project: &mut self.project,
                             resources: &mut self.resources,
                         };
-                        match physics.advance_with(
-                            dt,
-                            self.game.commands(),
-                            Some(&mut self.scene),
-                            Some(&mut hook),
-                        ) {
-                            Ok(steps) if steps > 0 => {
-                                physics.write_back(&mut self.scene);
+                        match physics.advance_with(dt, Some(&mut self.scene), Some(&mut hook)) {
+                            Ok(_) => {
+                                // Every frame writes a pose, even one that ran no tick: the blend
+                                // toward the previous tick is what makes motion continuous
+                                // between 64 Hz steps instead of stepping with them.
+                                physics.write_back_interpolated(
+                                    &mut self.scene,
+                                    physics.interpolation_alpha(),
+                                );
                                 self.scene.update();
                             }
-                            Ok(_) => {}
                             Err(err) => {
                                 // One report per frame at the boundary, never inside the tick loop.
                                 self.game_status.set(format!("Physics: {err}"));
@@ -734,16 +766,38 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     }
                 }
                 let playing = self.playback.state != editor::PlaybackState::Stopped;
-                self.view.apply_game(&self.scene, playing);
-                if playing
-                    && let Some(entity) = self.game.local_player()
-                    && let Some(pose) = self
+                // The project places its game camera from the poses this frame draws, which only
+                // exist after the step and its write-back.
+                if playing {
+                    let alpha = self
                         .physics
                         .as_ref()
-                        .and_then(|physics| physics.character_pose(entity))
-                {
-                    self.view.apply_character(pose.eye, self.game.view());
+                        .map_or(1.0, |physics| physics.interpolation_alpha());
+                    let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
+                    let capture = game::Capture {
+                        keyboard: keyboard_captured,
+                        pointer: self
+                            .editor
+                            .as_ref()
+                            .is_some_and(|editor| editor.egui_is_using_pointer()),
+                    };
+                    let mut ctx = game::Context {
+                        scene: &mut self.scene,
+                        physics: self.physics.as_mut(),
+                        input: &self.input,
+                        capture,
+                        game_mode: self.mode == Mode::Game,
+                        scripts: &mut self.game,
+                        resources: &mut self.resources,
+                        calls: &[],
+                        tick,
+                        alpha,
+                        playing: true,
+                    };
+                    self.project.post_physics(&mut ctx);
                 }
+                self.scene.update();
+                self.view.apply_game(&self.scene, playing);
                 {
                     let _span = profile::span!("materials", profile::COLOR_FRAME);
                     self.sync_materials();
@@ -925,6 +979,10 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     return;
                 };
                 let pressed = state.is_pressed();
+                if button == input::MouseButton::Left && self.mode == Mode::Game && pressed {
+                    // A click anywhere in the window recaptures a cursor Escape released.
+                    self.grab_cursor(true);
+                }
                 if button == input::MouseButton::Right {
                     if pressed {
                         let cursor = self.input.cursor();
@@ -969,6 +1027,10 @@ impl<P: game::Project> ApplicationHandler for App<P> {
             }
             WindowEvent::Focused(focused) => {
                 self.input.set_focused(focused);
+                // Losing focus drops the grab; regaining it in game mode takes it back.
+                if self.mode == Mode::Game {
+                    self.grab_cursor(focused);
+                }
                 self.request_redraw();
             }
             _ => {}
@@ -1004,6 +1066,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.grab_cursor(false);
         self.persist_editor_settings();
         self.persist_engine_settings();
         self.persist_project_game_settings();

@@ -712,7 +712,7 @@ fn setting_a_character_with_a_partial_table_only_changes_that_field() {
         r#"
 local M = {}
 function M.update(world, self, dt, me)
-    me:set_character({ walk_speed = 10 })
+    me:set_character({ radius = 0.5 })
 end
 return M
 "#,
@@ -727,7 +727,7 @@ return M
     match &out[0] {
         Command::SetCharacter { value, target } => {
             assert_eq!(*target, crate::Target::Entity(entity));
-            assert_eq!(value.walk_speed, Some(10.0));
+            assert_eq!(value.radius, Some(0.5));
             assert_eq!(value.height, None);
         }
         other => panic!("expected SetCharacter, got {other:?}"),

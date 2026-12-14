@@ -106,15 +106,7 @@ fn derived_engine_components_describe_their_fields() {
         ),
         (
             <Character as Component>::KEY.as_str(),
-            &[
-                "height",
-                "radius",
-                "eye_height",
-                "walk_speed",
-                "sprint_speed",
-                "jump_speed",
-                "gravity",
-            ],
+            &["height", "radius"],
         ),
         (
             <Environment as Component>::KEY.as_str(),

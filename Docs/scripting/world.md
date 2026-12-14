@@ -372,7 +372,7 @@ local body = world:rigid_body(me)
 world:character(handle: Entity): CharacterInfo?
 ```
 
-**Returns** a table describing the character controller, or `nil`. See [components.md](components.md#characterinfo).
+**Returns** a table describing the character capsule, or `nil`. See [components.md](components.md#characterinfo).
 
 **Example**
 

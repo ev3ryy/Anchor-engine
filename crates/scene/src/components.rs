@@ -410,21 +410,16 @@ impl RigidBody {
     }
 }
 
-/// A player or NPC driven by a kinematic character controller rather than by rigid-body dynamics.
+/// A kinematic capsule the project moves by setting a velocity each tick.
 ///
-/// Lengths are metres, speeds metres per second. The entity's world position is the character's
-/// feet; the controller never tips over, so only yaw is simulated.
+/// The engine owns collision, grounding and step handling; it has no notion of input, walking or
+/// jumping. Lengths are metres. The entity's world position is the capsule's feet, and the
+/// controller never tips over.
 #[derive(Clone, Copy, Debug, PartialEq, crate::Component)]
 #[component(name = "character", crate = crate, default = true)]
 pub struct Character {
     pub height: f32,
     pub radius: f32,
-    /// Eye height above the feet, used to place a first-person camera.
-    pub eye_height: f32,
-    pub walk_speed: f32,
-    pub sprint_speed: f32,
-    pub jump_speed: f32,
-    pub gravity: f32,
 }
 
 impl Default for Character {
@@ -432,11 +427,6 @@ impl Default for Character {
         Self {
             height: 1.8,
             radius: 0.3,
-            eye_height: 1.6,
-            walk_speed: 5.0,
-            sprint_speed: 8.0,
-            jump_speed: 5.5,
-            gravity: 9.81,
         }
     }
 }

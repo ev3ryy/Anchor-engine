@@ -13,6 +13,12 @@ pub struct BodyEntry {
     pub rigid: RigidBody,
     /// The pose physics last wrote to the scene, used to detect edits made elsewhere.
     pub last_pose: Pose,
+    /// Pose before the step just taken, so a frame between ticks can blend the two.
+    pub previous_pose: Pose,
+    /// What the last write-back left in the scene: `last_pose` blended toward `previous_pose`.
+    /// Kept apart from `last_pose` because a blend is not an edit, and `sync` compares the scene
+    /// pose against this to tell an editor moving the body from an interpolated frame.
+    pub written: Pose,
     /// Where a kinematic body is being driven, refreshed by `sync` and applied once per tick.
     pub target: Pose,
 }
@@ -45,6 +51,15 @@ impl Pose {
     pub fn close_enough(&self, other: &Self) -> bool {
         (self.translation - other.translation).length_squared() < 1.0e-6
             && (self.rotation.dot(other.rotation).abs() - 1.0).abs() < 1.0e-6
+    }
+
+    /// The pose `alpha` of the way from `previous` to `current`, for a frame drawn between two
+    /// ticks. Rotations take the shorter arc, so a blend across a turn never flips the body.
+    pub fn blend(previous: &Self, current: &Self, alpha: f32) -> Self {
+        Self {
+            translation: previous.translation.lerp(current.translation, alpha),
+            rotation: previous.rotation.slerp(current.rotation, alpha),
+        }
     }
 }
 
@@ -115,5 +130,21 @@ pub(crate) fn pose_of(
         translation: crate::shape::scene_rvec3(reference.position()),
         rotation: crate::shape::scene_quat(reference.rotation()),
     })
+}
+
+/// The pose a frame drawn between ticks shows for a dynamic body: `alpha` of the way from the
+/// pose before the last step to the one it produced.
+pub(crate) fn blended_pose(
+    world: &oxijolt::PhysicsWorld,
+    entry: &crate::BodyEntry,
+    alpha: f32,
+) -> Pose {
+    if entry.rigid.motion != scene::MotionType::Dynamic {
+        return entry.last_pose;
+    }
+    match pose_of(world, entry.body) {
+        Ok(current) => Pose::blend(&entry.previous_pose, &current, alpha),
+        Err(_) => entry.last_pose,
+    }
 }
 

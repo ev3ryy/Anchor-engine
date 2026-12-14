@@ -74,7 +74,7 @@ static GLOBAL: anchor::profile::ProfiledAllocator<std::alloc::System> =
     anchor::profile::ProfiledAllocator::new(std::alloc::System, 16);
 
 use anchor::game::{Context, Project, TickContext};
-use anchor::scene::{Component, Entity};
+use anchor::scene::Entity;
 use anchor::script::BridgeValue;
 
 /// A per-entity component stored in the scene: Rust systems read it through queries, Luau reads
@@ -135,9 +135,6 @@ impl Project for Game {
     /// Deterministic gameplay: runs at 64 Hz, before the world advances. Write data components
     /// through `ctx.scene`, queue body changes in `ctx.out`, and spawn or despawn through
     /// `ctx.commands`, which applies at the end of this tick.
-    /// Deterministic gameplay: runs at 64 Hz, before the world advances. Write data components
-    /// through `ctx.scene`, queue body changes in `ctx.out`, and spawn or despawn through
-    /// `ctx.commands`, which applies at the end of this tick.
     fn tick(&mut self, ctx: &mut TickContext<'_>) {
         // A `Health` at zero loses a point of a resource's shield, once per tick.
         for (entity, health) in ctx.scene.iter::<Health>() {
@@ -148,13 +145,6 @@ impl Project for Game {
             shield.points = shield.points.saturating_sub(1);
             let _ = entity;
         }
-    }
-
-    fn local_player(&self, scene: &anchor::scene::Scene) -> Option<Entity> {
-        scene
-            .iter::<anchor::scene::Character>()
-            .map(|(entity, _)| entity)
-            .min_by_key(|entity| entity.index())
     }
 
     /// Without this the Lua `game` table does not exist, whatever `GameApi` says.

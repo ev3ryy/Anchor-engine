@@ -142,25 +142,20 @@ Read from `world:rigid_body`.
 
 ## CharacterDescriptor
 
-A character is simulated by the controller, not as a rigid body: its [collider](#colliderdescriptor) is ignored while the component is present, and its shape comes from `height` and `radius`. A scene may still carry `collider` on the entity for its mesh and editor gizmo. Removing `character` gives the collider back to rigid-body simulation.
+A character is a kinematic capsule moved by the project, not by rigid-body dynamics or an engine controller. Its [collider](#colliderdescriptor) is ignored while the component is present: the shape comes from `height` and `radius`. The engine owns collision, grounding and stairs; each tick the project supplies the capsule's velocity and the engine moves it by exactly that, adding no gravity or acceleration of its own. Removing `character` gives the collider back to rigid-body simulation.
 
 | Field | Type | Default |
 |---|---|---|
 | `height` | `number?` | `1.8` |
 | `radius` | `number?` | `0.3` |
-| `eye_height` | `number?` | `1.6` |
-| `walk_speed` | `number?` | `5` |
-| `sprint_speed` | `number?` | `8` |
-| `jump_speed` | `number?` | `5.5` |
-| `gravity` | `number?` | `9.81` |
 
-Lengths are metres, speeds metres per second.
+Lengths are metres. The entity's world position is the capsule's feet.
 
 ### CharacterInfo
 
 Read from `world:character`.
 
-All of `height`, `radius`, `eye_height`, `walk_speed`, `sprint_speed`, `jump_speed`, `gravity`, each a `number`.
+All of `height`, `radius`, each a `number`.
 
 ## SpawnDescriptor
 

@@ -391,11 +391,6 @@ fn from_character(character: Character) -> CharacterValue {
     CharacterValue {
         height: character.height,
         radius: character.radius,
-        eye_height: character.eye_height,
-        walk_speed: character.walk_speed,
-        sprint_speed: character.sprint_speed,
-        jump_speed: character.jump_speed,
-        gravity: character.gravity,
     }
 }
 

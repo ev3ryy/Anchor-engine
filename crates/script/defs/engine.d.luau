@@ -67,11 +67,6 @@ export type MotionKind = "static" | "kinematic" | "dynamic"
 export type CharacterDescriptor = {
     height: number?,
     radius: number?,
-    eye_height: number?,
-    walk_speed: number?,
-    sprint_speed: number?,
-    jump_speed: number?,
-    gravity: number?,
 }
 
 export type SpawnDescriptor = {
@@ -122,11 +117,6 @@ export type RigidBodyInfo = {
 export type CharacterInfo = {
     height: number,
     radius: number,
-    eye_height: number,
-    walk_speed: number,
-    sprint_speed: number,
-    jump_speed: number,
-    gravity: number,
 }
 
 export type RayHit = {

@@ -96,11 +96,6 @@ pub struct RigidBodyDescriptor {
 pub struct CharacterDescriptor {
     pub height: Option<f32>,
     pub radius: Option<f32>,
-    pub eye_height: Option<f32>,
-    pub walk_speed: Option<f32>,
-    pub sprint_speed: Option<f32>,
-    pub jump_speed: Option<f32>,
-    pub gravity: Option<f32>,
 }
 
 /// A scene mutation requested by a script.

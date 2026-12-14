@@ -221,7 +221,19 @@ float3 shade_surface(uint2 id, float2 pixel, uint2 tile_pixel) {
     float2 s0 = clip_to_pixel(c0, camera.screen_size);
     float2 s1 = clip_to_pixel(c1, camera.screen_size);
     float2 s2 = clip_to_pixel(c2, camera.screen_size);
-    float3 bary = perspective_bary(barycentrics(pixel, s0, s1, s2), c0.w, c1.w, c2.w);
+    // Barycentrics are only meaningful inside the triangle that won visibility. An MSAA sample
+    // sits up to half a pixel off the center, so on a shared edge it lands outside the triangle
+    // and `barycentrics` returns weights that are negative yet still sum to one: the reconstructed
+    // point leaves the surface and a face picks up a sliver of its neighbour's shading along the
+    // edge. Dropping the negative weights and renormalizing pulls the point back onto the
+    // triangle, which moves it no further than the sample itself was.
+    float3 raw = barycentrics(pixel, s0, s1, s2);
+    if (raw.x < 0.0 || raw.y < 0.0 || raw.z < 0.0) {
+        raw = max(raw, float3(0.0, 0.0, 0.0));
+        float sum = raw.x + raw.y + raw.z;
+        raw = sum > 1.0e-6 ? raw / sum : float3(1.0, 0.0, 0.0);
+    }
+    float3 bary = perspective_bary(raw, c0.w, c1.w, c2.w);
     float3 bary_dx = perspective_bary(
         barycentrics(pixel + float2(1.0, 0.0), s0, s1, s2),
         c0.w,

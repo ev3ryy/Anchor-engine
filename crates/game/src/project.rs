@@ -1,7 +1,5 @@
 use std::fmt;
 
-use scene::{Entity, Scene};
-
 use crate::{Game, GameSettings, TickContext};
 
 /// One debug line a project draws for the current frame, in world space.
@@ -13,9 +11,15 @@ pub type DebugLine = (scene::Vec3, scene::Vec3, [f32; 4]);
 /// queues writes the same way a script does. Deterministic gameplay belongs in [`TickHook`], not
 /// here: this runs once per frame with a variable `dt`.
 pub struct Context<'a> {
-    pub scene: &'a mut Scene,
+    pub scene: &'a mut scene::Scene,
     pub physics: Option<&'a mut physics::Physics>,
     pub input: &'a input::Input,
+    /// Which channels the editor is consuming this frame, so a project reading [`Self::input`]
+    /// does not react to keys typed into a UI field or a click adjusting a gizmo.
+    pub capture: crate::Capture,
+    /// True when the binary runs without the editor UI (`--game`), so the project may look with
+    /// the mouse unconditionally and draw no docks. False when an editor owns the window.
+    pub game_mode: bool,
     pub scripts: &'a mut Game,
     /// Deterministic project state, shared with the tick phase.
     pub resources: &'a mut crate::Resources,
@@ -24,6 +28,12 @@ pub struct Context<'a> {
     /// The physics tick the next step will simulate, from [`physics::Physics::tick`]. `0` when the
     /// app has no physics backend. Frame count lives on [`Game::tick`], not here.
     pub tick: u64,
+    /// Weight of the coming tick in `0..1` for this frame, from
+    /// [`physics::Physics::interpolation_alpha_after`]. Physics writes body and character poses
+    /// blended by the same value after this call, so a camera placed from them should blend by it
+    /// too: a camera snapped to the whole tick while its body is drawn between ticks drifts
+    /// against the world and stutters.
+    pub alpha: f32,
     pub playing: bool,
 }
 
@@ -59,6 +69,17 @@ pub trait Project: Sized + 'static {
         let _ = (ctx, dt);
     }
 
+    /// Runs after the frame's fixed ticks have been simulated and written back into the scene.
+    ///
+    /// [`Self::update`] runs before the step, so the poses it can read are a tick or more behind
+    /// what this frame draws; a camera or crosshair that follows a simulated body belongs here, so
+    /// it is placed from the same interpolated pose the renderer uses. `ctx.alpha` is that pose's
+    /// weight between the last two ticks. Keep this to pose placement: gameplay state changes
+    /// belong in [`Self::update`] or [`Self::tick`].
+    fn post_physics(&mut self, ctx: &mut Context<'_>) {
+        let _ = ctx;
+    }
+
     /// Play was pressed: the scene snapshot was taken and scripts are about to start.
     fn play(&mut self, ctx: &mut Context<'_>) {
         let _ = ctx;
@@ -67,16 +88,6 @@ pub trait Project: Sized + 'static {
     /// Play stopped: scripts are stopped and the scene is about to be restored.
     fn stop(&mut self, ctx: &mut Context<'_>) {
         let _ = ctx;
-    }
-
-    /// Entity local input drives. `None` leaves every character idle.
-    fn local_player(&self, scene: &Scene) -> Option<Entity> {
-        crate::first_character(scene)
-    }
-
-    /// Key bindings and look sensitivity for the local player's [`physics::UserCmd`].
-    fn bindings(&self) -> Bindings {
-        Bindings::default()
     }
 
     /// The Rust → Lua bridge, when the project exposes one.
@@ -89,42 +100,17 @@ pub trait Project: Sized + 'static {
         let _ = out;
     }
 
-    /// Fixed-tick gameplay: runs at 64 Hz, before the world advances, with its body writes applied
-    /// in the same tick. This is the only place deterministic logic belongs; `update` is per frame.
+    /// Fixed-tick gameplay: runs at 64 Hz, before the world advances, with its writes applied in
+    /// the same tick. This is the only place deterministic logic belongs; `update` is per frame.
     ///
     /// Data components are readable and writable through `ctx.scene`; transforms are read-only
     /// (a moving body's pose comes from `ctx.physics`), a body moves through `ctx.out`, and a
     /// spawn, despawn or reparent goes through `ctx.commands`, which is applied at the end of the
-    /// same tick. The hook must not allocate.
+    /// same tick. A character moves by queuing `BodyCommand::CharacterVelocity` in `ctx.out`; with
+    /// none it stands still, so movement, gravity and jumping are the project's to compute. The
+    /// hook must not allocate.
     fn tick(&mut self, ctx: &mut TickContext<'_>) {
         let _ = ctx;
-    }
-}
-
-/// Which keys drive the local character. Defaults match the engine's built-in controls.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Bindings {
-    pub forward: input::Key,
-    pub back: input::Key,
-    pub left: input::Key,
-    pub right: input::Key,
-    pub jump: input::Key,
-    pub sprint: input::Key,
-    /// Radians of view per mouse pixel.
-    pub look_sensitivity: f32,
-}
-
-impl Default for Bindings {
-    fn default() -> Self {
-        Self {
-            forward: input::Key::W,
-            back: input::Key::S,
-            left: input::Key::A,
-            right: input::Key::D,
-            jump: input::Key::Space,
-            sprint: input::Key::ShiftLeft,
-            look_sensitivity: crate::LOOK_SENSITIVITY,
-        }
     }
 }
 

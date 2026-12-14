@@ -827,11 +827,6 @@ fn physics_components_survive_cooking() {
             scene::Character {
                 height: 1.7,
                 radius: 0.35,
-                eye_height: 1.5,
-                walk_speed: 4.5,
-                sprint_speed: 7.0,
-                jump_speed: 5.0,
-                gravity: 12.0,
             },
         )
         .unwrap();

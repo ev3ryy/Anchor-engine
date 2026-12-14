@@ -114,7 +114,7 @@ fn sync_and_write_back_allocate_nothing_once_warm() {
     // Long enough for every body to settle: creation, teleport and sleeping paths all run once
     // before the measured window.
     for _ in 0..256 {
-        physics.step(&[]).unwrap();
+        physics.step().unwrap();
         physics.write_back(&mut scene);
         scene.update();
         physics.sync(&scene);
@@ -139,7 +139,7 @@ fn a_tick_with_no_structural_command_allocates_nothing_but_the_backend_events() 
     physics.sync(&scene);
     let mut hook = Idle;
     for _ in 0..256 {
-        physics.step_with(&[], &mut scene, &mut hook).unwrap();
+        physics.step_with(&mut scene, &mut hook).unwrap();
         physics.write_back(&mut scene);
         scene.update();
     }
@@ -148,7 +148,7 @@ fn a_tick_with_no_structural_command_allocates_nothing_but_the_backend_events() 
     // recorded event kind per step. A contact event stops being recorded once the pair is at
     // rest, which is why a settled scene costs less than a constant per tick.
     let with_events = measure(64, || {
-        physics.step_with(&[], &mut scene, &mut hook).unwrap();
+        physics.step_with(&mut scene, &mut hook).unwrap();
     });
     eprintln!("step_with, contacts recorded: {with_events} allocations over 64 ticks");
     assert!(
@@ -160,10 +160,10 @@ fn a_tick_with_no_structural_command_allocates_nothing_but_the_backend_events() 
     // backend's and nothing of ours.
     physics.set_event_settings(oxijolt::EventSettings::default());
     for _ in 0..64 {
-        physics.step_with(&[], &mut scene, &mut hook).unwrap();
+        physics.step_with(&mut scene, &mut hook).unwrap();
     }
     let without_events = measure(64, || {
-        physics.step_with(&[], &mut scene, &mut hook).unwrap();
+        physics.step_with(&mut scene, &mut hook).unwrap();
     });
     assert_eq!(
         without_events, 0,

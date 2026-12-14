@@ -261,28 +261,6 @@ pub struct CharacterValue {
     pub height: f32,
     #[serde(default = "default_radius", skip_serializing_if = "is_default_radius")]
     pub radius: f32,
-    #[serde(
-        default = "default_eye_height",
-        skip_serializing_if = "is_default_eye_height"
-    )]
-    pub eye_height: f32,
-    #[serde(
-        default = "default_walk_speed",
-        skip_serializing_if = "is_default_walk_speed"
-    )]
-    pub walk_speed: f32,
-    #[serde(
-        default = "default_sprint_speed",
-        skip_serializing_if = "is_default_sprint_speed"
-    )]
-    pub sprint_speed: f32,
-    #[serde(
-        default = "default_jump_speed",
-        skip_serializing_if = "is_default_jump_speed"
-    )]
-    pub jump_speed: f32,
-    #[serde(default = "default_gravity", skip_serializing_if = "is_default_gravity")]
-    pub gravity: f32,
 }
 
 fn identity_quat() -> [f32; 4] {
@@ -359,46 +337,6 @@ fn default_radius() -> f32 {
 
 fn is_default_radius(value: &f32) -> bool {
     *value == default_radius()
-}
-
-fn default_eye_height() -> f32 {
-    1.6
-}
-
-fn is_default_eye_height(value: &f32) -> bool {
-    *value == default_eye_height()
-}
-
-fn default_walk_speed() -> f32 {
-    5.0
-}
-
-fn is_default_walk_speed(value: &f32) -> bool {
-    *value == default_walk_speed()
-}
-
-fn default_sprint_speed() -> f32 {
-    8.0
-}
-
-fn is_default_sprint_speed(value: &f32) -> bool {
-    *value == default_sprint_speed()
-}
-
-fn default_jump_speed() -> f32 {
-    5.5
-}
-
-fn is_default_jump_speed(value: &f32) -> bool {
-    *value == default_jump_speed()
-}
-
-fn default_gravity() -> f32 {
-    9.81
-}
-
-fn is_default_gravity(value: &f32) -> bool {
-    *value == default_gravity()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

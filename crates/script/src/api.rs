@@ -567,11 +567,6 @@ impl UserData for WorldView<'_> {
             let table = lua.create_table()?;
             table.set("height", character.height)?;
             table.set("radius", character.radius)?;
-            table.set("eye_height", character.eye_height)?;
-            table.set("walk_speed", character.walk_speed)?;
-            table.set("sprint_speed", character.sprint_speed)?;
-            table.set("jump_speed", character.jump_speed)?;
-            table.set("gravity", character.gravity)?;
             Ok(Value::Table(table))
         });
 
@@ -1283,11 +1278,6 @@ fn read_character(table: &Table) -> mlua::Result<CharacterDescriptor> {
     Ok(CharacterDescriptor {
         height: table.get::<Option<f32>>("height")?,
         radius: table.get::<Option<f32>>("radius")?,
-        eye_height: table.get::<Option<f32>>("eye_height")?,
-        walk_speed: table.get::<Option<f32>>("walk_speed")?,
-        sprint_speed: table.get::<Option<f32>>("sprint_speed")?,
-        jump_speed: table.get::<Option<f32>>("jump_speed")?,
-        gravity: table.get::<Option<f32>>("gravity")?,
     })
 }
 

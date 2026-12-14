@@ -95,21 +95,48 @@ The engine never invokes Cargo. `rust.package` and `rust.bin` in `project.ron` a
 | `register_components` | once, before the first scene | The project's component types; ids stay stable for every scene this run. |
 | `init` | once, after the window exists | Loading data the project owns. |
 | `update` | once per frame, before scripts | Input-driven state, HUD data, draining bridge calls. Not deterministic gameplay. |
+| `post_physics` | once per frame, after the write-back | Placing a camera or crosshair on a simulated body, from the pose this frame draws. |
 | `play` / `stop` | Play pressed / stopped | Resetting project state; the scene is snapshotted and restored around these. |
-| `tick` | once per 64 Hz tick, before the world advances | Deterministic gameplay: weapons, damage, timers. Receives a `TickContext`. |
-| `local_player` | every frame | Which entity local input drives. Default: first `Character` by entity index. |
-| `bindings` | every frame | Movement keys and look sensitivity. Default: WASD, Space, Shift, `0.002` rad/px. |
+| `tick` | once per 64 Hz tick, before the world advances | Deterministic gameplay: movement, weapons, damage, timers. Receives a `TickContext`. |
 | `bridge` | every frame | The `GameApi` exposed to Luau as `game`. |
 | `debug_draw` | every frame | Debug lines. |
 
 ### Frame order
 
-1. input is sampled;
+1. input is sampled (the project reads `ctx.input` and `ctx.capture` itself);
 2. the project's `update` runs;
 3. scripts run and emit commands;
 4. commands are applied to the scene;
 5. `physics.advance` runs 0..n fixed ticks, calling `Project::tick` inside each one before the world moves;
-6. dynamic body poses are written back to the scene.
+6. dynamic body and character poses are written back to the scene, blended between the last two ticks;
+7. the project's `post_physics` runs. It sees the poses this frame draws; `update` ran before the step and could not.
+
+### Interpolation
+
+The world ticks at 64 Hz and the loop draws at the display's rate, so a frame usually covers a
+fraction of a tick and sometimes no tick at all. `Physics::write_back_interpolated` runs every
+playing frame with `Physics::interpolation_alpha()` and writes each dynamic body and character
+blended that far from the pose before the last tick to the one it produced, so consecutive frames
+are one frame of motion apart instead of a whole tick or nothing. Without it, motion visibly steps
+at the tick rate and a camera that follows a character drifts against the world.
+
+A project that follows a simulated body does so in `post_physics`, not in `update`: `update` runs
+before the ticks, so the capsule it reads there is a frame or more behind what is drawn. The
+weight to blend by arrives as `Context::alpha`, the same value the write-back just used:
+
+```rust
+fn post_physics(&mut self, ctx: &mut Context<'_>) {
+    let Some(feet) = ctx.physics.as_ref().and_then(|physics| {
+        physics.character_pose_interpolated(self.player, ctx.alpha)
+    }) else {
+        return;
+    };
+    let _ = ctx.scene.set_world_pose(self.camera, players::eye(feet.position, self.eye_height), rotation);
+}
+```
+
+`Physics::character_pose` and `Physics::character_velocity` report the last whole tick, which is
+what the simulation itself reads; only the frame layer blends.
 
 ### Change epochs
 
@@ -138,9 +165,16 @@ fn update(&mut self, ctx: &mut Context<'_>, dt: f32) {
 | `scene` | `scene::TickAccess` | Data components: reads, `get_mut`, `iter`, `iter_mut`, `query`, `for_each_mut`; transforms and names are read-only. |
 | `resources` | `&mut game::Resources` | Type-keyed deterministic state shared with `update` and the schedule. |
 | `commands` | `&mut scene::CommandBuffer` | Spawn, despawn, insert, remove, reparent and local poses, applied at the end of this tick. |
-| `out` | `&mut Vec<BodyCommand>` | Impulses and velocities, applied in this tick before the solver. |
+| `out` | `&mut Vec<BodyCommand>` | Impulses, velocities and character velocities, applied in this tick before the solver. |
+
+`SimView::alpha` is the interpolation weight the frame that contains this tick will draw with,
+`0..1`. The scene a hook reads holds poses blended by it; `SimView::character_position` and
+`physics.character_pose` report the last whole tick, so deterministic gameplay never has to undo
+the blend.
 
 A tick must not allocate: the command buffer, the body-command vector and the resources are created once and reused. `TickAccess` deliberately has no spawn, despawn or transform write — a body's pose belongs to `Physics::write_back` after the last tick, and structural changes go through `commands`, which `step_with` applies, updates and syncs before the world steps. A body spawned that tick collides in it; a despawned one stops colliding in it.
+
+A `scene::Character` is a kinematic capsule. The engine adds no gravity, input or acceleration of its own: each tick it moves the capsule by exactly the `BodyCommand::CharacterVelocity` the project queued for it, and a character with none stands still. Movement, gravity, jumping and the camera are the project's; `ctx.physics` reads the capsule's feet and ground state (through `SimView`, or `Physics::character_pose` after the last tick) so the project can compute the next velocity.
 
 `update` runs once per frame with a variable `dt` and may allocate freely. Logic that affects the simulation belongs in `tick`; anything else belongs in `update`.
 

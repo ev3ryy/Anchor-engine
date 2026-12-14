@@ -32,6 +32,21 @@ pub fn instantiate_or_recook(
     path: Option<&str>,
     registry: &Registry,
 ) -> Result<(Scene, Option<AlignedBytes>), Error> {
+    // A blob from an older container version has a different engine-section layout, so it cannot
+    // be trusted field for field; rebuild it from the document, which the caller wrote alongside.
+    if !scene::cooked::is_current(bytes) {
+        profile::message("cooked scene rebuilt: container version changed");
+        eprintln!(
+            "cooked scene rebuilt from {}: container version changed",
+            path.unwrap_or("scene")
+        );
+        let fresh = cook(document, assets, path)?;
+        let scene = CookedScene::validate(fresh.as_slice())
+            .map_err(Error::Cook)?
+            .instantiate_with(registry)
+            .map_err(Error::Cook)?;
+        return Ok((scene, Some(fresh)));
+    }
     let cooked = CookedScene::validate(bytes).map_err(Error::Cook)?;
     match cooked.schema_status(registry) {
         Ok(()) => Ok((cooked.instantiate_with(registry).map_err(Error::Cook)?, None)),

@@ -1,4 +1,3 @@
-mod player;
 mod project;
 mod resources;
 mod schedule;
@@ -16,14 +15,9 @@ use script::{
     ScriptHost, Target,
 };
 
-use player::InputSampler;
-pub use project::{Bindings, Context, DebugLine, Empty, Project, ProjectHook};
+pub use project::{Context, DebugLine, Empty, Project, ProjectHook};
 pub use resources::{Resources, Rng};
 pub use schedule::{Schedule, SystemContext, TickContext};
-
-/// Radians the view turns per mouse pixel, matching `render::Camera`'s fly speed. A project may
-/// override it in its [`Bindings`].
-pub const LOOK_SENSITIVITY: f32 = 0.002;
 
 /// [`script::Query`] over the current physics state.
 ///
@@ -190,18 +184,16 @@ impl From<script::Error> for Error {
     }
 }
 
-/// Local-player input and the authoritative game layer.
+/// The authoritative game layer: it hosts Luau outside the fixed tick and turns what scripts ask
+/// for into scene and physics changes.
 ///
-/// The simulation stays in [`physics`]: this type samples one [`physics::UserCmd`] per frame for
-/// the local player and runs Luau outside the fixed tick. Scripts only ever read the scene and
-/// emit [`Command`]s, which this type applies in emission order.
+/// The simulation stays in [`physics`]. Input, view, movement and the camera belong to the
+/// project; this type runs scripts, applies their [`Command`]s in emission order, and hands the
+/// resulting body and character writes to `app` before it advances physics.
 pub struct Game {
     settings: GameSettings,
     #[cfg(debug_assertions)]
     watcher: Option<Watcher>,
-    sampler: InputSampler,
-    local_player: Option<Entity>,
-    commands: Vec<physics::UserCmd>,
     debug_lines: Vec<(scene::Vec3, scene::Vec3, [f32; 4])>,
     /// Body writes scripts requested this frame, handed to `physics` before it steps.
     body_commands: Vec<physics::BodyCommand>,
@@ -226,9 +218,6 @@ impl Game {
             settings: settings.clone(),
             #[cfg(debug_assertions)]
             watcher: None,
-            sampler: InputSampler::new(),
-            local_player: None,
-            commands: Vec::new(),
             debug_lines: Vec::new(),
             body_commands: Vec::new(),
             playing: false,
@@ -266,14 +255,7 @@ impl Game {
     }
 
     pub fn set_playing(&mut self, playing: bool) {
-        if self.playing == playing {
-            return;
-        }
         self.playing = playing;
-        if !playing {
-            self.sampler.reset();
-            self.commands.clear();
-        }
     }
 
     pub fn playing(&self) -> bool {
@@ -354,7 +336,6 @@ impl Game {
             &host,
         );
         self.host = Some(host);
-        self.resolve_local_player(scene);
         Ok(())
     }
 
@@ -384,36 +365,12 @@ impl Game {
         physics: Option<&physics::Physics>,
         input: &input::Input,
         capture: Capture,
-        look: bool,
         dt: f32,
     ) -> Result<(), Error> {
-        self.update_with(
-            scene,
-            physics,
-            input,
-            capture,
-            look,
-            dt,
-            &Bindings::default(),
-        )
+        self.update_with_bridge(scene, physics, input, capture, dt, None)
     }
 
-    /// [`Self::update`] with the project's key bindings and look sensitivity.
-    #[allow(clippy::too_many_arguments)]
-    pub fn update_with(
-        &mut self,
-        scene: &mut Scene,
-        physics: Option<&physics::Physics>,
-        input: &input::Input,
-        capture: Capture,
-        look: bool,
-        dt: f32,
-        bindings: &Bindings,
-    ) -> Result<(), Error> {
-        self.update_with_bridge(scene, physics, input, capture, look, dt, bindings, None)
-    }
-
-    /// [`Self::update_with`] with the project's bridge, refreshed before the scripts run.
+    /// [`Self::update`] with the project's bridge, refreshed before the scripts run.
     #[allow(clippy::too_many_arguments)]
     pub fn update_with_bridge(
         &mut self,
@@ -421,16 +378,12 @@ impl Game {
         physics: Option<&physics::Physics>,
         input: &input::Input,
         capture: Capture,
-        look: bool,
         dt: f32,
-        bindings: &Bindings,
         api: Option<&dyn script::GameApi>,
     ) -> Result<(), Error> {
         if !self.playing {
             return Ok(());
         }
-        self.resolve_local_player(scene);
-        self.sampler.sample(input, bindings, look, capture.keyboard);
         let state = snapshot(input, capture);
         let query = QueryView { physics };
         let sim_tick = physics.map_or(0, |physics| physics.tick().0);
@@ -590,32 +543,6 @@ impl Game {
         None
     }
 
-    /// Builds the per-character command slice physics reads: the sampled command sits at the
-    /// local player's slot, every other character gets an idle command.
-    pub fn write_commands(&mut self, physics: Option<&physics::Physics>) {
-        let count = physics.map_or(0, physics::Physics::character_count);
-        self.commands.clear();
-        self.commands.resize(count, physics::UserCmd::EMPTY);
-        let (Some(physics), Some(player)) = (physics, self.local_player) else {
-            return;
-        };
-        if let Some(slot) = physics.character_slot(player)
-            && let Some(cmd) = self.commands.get_mut(slot as usize)
-        {
-            *cmd = self.sampler.command();
-        }
-    }
-
-    /// Replaces the sampled command's view and buttons for this frame, for a project that drives
-    /// the local player itself.
-    pub fn set_sampled_view(&mut self, view: [f32; 2]) {
-        self.sampler.set_view(view);
-    }
-
-    pub fn commands(&self) -> &[physics::UserCmd] {
-        &self.commands
-    }
-
     /// Calls scripts made into the project this frame, in call order. The project drains them in
     /// its own `update`.
     pub fn take_calls(&mut self) -> Vec<script::BridgeCall> {
@@ -629,29 +556,14 @@ impl Game {
         &self.body_commands
     }
 
-    /// Entity the local input drives. Without a project that is the first [`scene::Character`].
-    pub fn set_local_player(&mut self, entity: Option<Entity>) {
-        self.local_player = entity;
-    }
-
-    /// First character in entity order: the entity the local input drives.
-    pub fn local_player(&self) -> Option<Entity> {
-        self.local_player
-    }
-
     /// Debug lines scripts emitted this frame, in world space. Recomputed every frame.
     pub fn debug_lines(&self) -> &[(scene::Vec3, scene::Vec3, [f32; 4])] {
         &self.debug_lines
     }
 
-    /// Accumulated view angles for a first-person camera; `yaw` 0 looks down -Z.
-    pub fn view(&self) -> [f32; 2] {
-        self.sampler.view()
-    }
-
     /// Whether the game is running and can still change something, so the app keeps redrawing.
     pub fn active(&self) -> bool {
-        self.playing && (self.local_player.is_some() || self.host.is_some())
+        self.playing && self.host.is_some()
     }
 
     /// Moves `print` lines queued since the last call into `out`, in call order. The editor owns
@@ -680,28 +592,6 @@ impl Game {
     pub fn failed_scripts(&self) -> &HashMap<Entity, String> {
         &self.failed
     }
-
-    fn resolve_local_player(&mut self, scene: &Scene) {
-        if let Some(entity) = self.local_player
-            && scene
-                .get::<scene::Character>(entity)
-                .ok()
-                .flatten()
-                .is_some()
-        {
-            return;
-        }
-        self.local_player = first_character(scene);
-    }
-}
-
-/// First character in entity order: the entity local input drives when the project does not pick
-/// one.
-pub fn first_character(scene: &Scene) -> Option<Entity> {
-    scene
-        .iter::<scene::Character>()
-        .map(|(entity, _)| entity)
-        .min_by_key(|entity| entity.index())
 }
 
 /// Script bindings in entity order, skipping disabled modules.
@@ -1067,11 +957,6 @@ fn merge_character(current: Option<Character>, value: CharacterDescriptor) -> Ch
     Character {
         height: value.height.unwrap_or(current.height),
         radius: value.radius.unwrap_or(current.radius),
-        eye_height: value.eye_height.unwrap_or(current.eye_height),
-        walk_speed: value.walk_speed.unwrap_or(current.walk_speed),
-        sprint_speed: value.sprint_speed.unwrap_or(current.sprint_speed),
-        jump_speed: value.jump_speed.unwrap_or(current.jump_speed),
-        gravity: value.gravity.unwrap_or(current.gravity),
     }
 }
 

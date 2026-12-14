@@ -187,12 +187,12 @@ me:set_rigid_body({ motion = "dynamic", mass = 5, restitution = 0.4 })
 handle:set_character(character: CharacterDescriptor): ()
 ```
 
-Adds or updates a character controller. See [components.md](components.md#characterdescriptor).
+Adds or updates the character capsule. See [components.md](components.md#characterdescriptor).
 
 **Example**
 
 ```lua
-me:set_character({ walk_speed = 7.5 })
+me:set_character({ height = 1.8, radius = 0.35 })
 ```
 
 ## Entity.set_component
@@ -289,7 +289,7 @@ end
 handle:set_linear_velocity(velocity: vector): ()
 ```
 
-Replaces the body's linear velocity in metres per second, instead of adding to it. Same timing and rules as [apply_impulse](#entityapply_impulse). To change a character's velocity, write the `Character` component; the controller overwrites it every tick.
+Replaces the body's linear velocity in metres per second, instead of adding to it. Same timing and rules as [apply_impulse](#entityapply_impulse). This targets rigid bodies only; a character capsule is moved by the project through the fixed tick, not from a script.
 
 **Example**
 

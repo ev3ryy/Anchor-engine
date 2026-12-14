@@ -799,7 +799,7 @@ fn collider_and_body_survive_snapshot_and_clear_on_despawn() {
     let collider = super::Collider::from_primitive(Primitive::Sphere);
     let body = super::RigidBody::new(super::MotionType::Kinematic);
     let character = super::Character {
-        jump_speed: 6.0,
+        radius: 0.4,
         ..super::Character::default()
     };
     scene.insert(entity, collider).unwrap();
@@ -1280,7 +1280,7 @@ fn engine_component_schemas_cover_their_public_fields() {
     let character = <super::Character as Component>::schema();
     assert_eq!(character.name, "character");
     let names: Vec<&str> = character.fields.iter().map(|field| field.name).collect();
-    assert!(names.contains(&"walk_speed") && names.contains(&"eye_height"));
+    assert!(names.contains(&"height") && names.contains(&"radius"));
     assert_eq!(<super::Character as Component>::KEY, ComponentKey::new("character"));
 }
 

@@ -31,9 +31,26 @@ pub const HEADER_SIZE: usize = 128;
 pub const NONE: u32 = u32::MAX;
 pub const MAGIC: u32 = u32::from_le_bytes(*b"SCN1");
 /// The format this writer emits.
-pub const VERSION: u32 = 5;
+///
+/// Version 6 reduced the character record to its capsule geometry; the tuning fields are gone
+/// because the controller is driven by the project. A version 5 blob is rebuilt from its `.ron`
+/// document (see `asset::instantiate_or_recook`), not read as v6.
+pub const VERSION: u32 = 6;
 /// The last format without a component table; still readable.
 pub const VERSION_V4: u32 = 4;
+
+/// Whether `bytes` is a header of the format this build writes. A blob from another version (or
+/// one too short to hold a header) cannot be trusted, so a reader rebuilds it from the document
+/// instead of misreading engine sections whose layout moved.
+pub fn is_current(bytes: &[u8]) -> bool {
+    if bytes.len() < HEADER_SIZE || bytes.as_ptr() as usize % ALIGN != 0 {
+        return false;
+    }
+    let Ok(header) = try_from_bytes::<Header>(&bytes[..HEADER_SIZE]) else {
+        return false;
+    };
+    header.magic == MAGIC && header.version == VERSION
+}
 pub const MESH_CUBE: u32 = 0;
 pub const MESH_SPHERE: u32 = 1;
 pub const MESH_CYLINDER: u32 = 2;
@@ -383,28 +400,20 @@ impl CookedRigidBody {
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct CookedCharacter {
     pub entity: u32,
+    pub _pad0: u32,
     pub height: f32,
     pub radius: f32,
-    pub eye_height: f32,
-    pub walk_speed: f32,
-    pub sprint_speed: f32,
-    pub jump_speed: f32,
-    pub gravity: f32,
-    pub _pad: [u32; 4],
+    pub _pad: [u32; 8],
 }
 
 impl CookedCharacter {
     pub fn from_character(entity: u32, character: &Character) -> Self {
         Self {
             entity,
+            _pad0: 0,
             height: character.height,
             radius: character.radius,
-            eye_height: character.eye_height,
-            walk_speed: character.walk_speed,
-            sprint_speed: character.sprint_speed,
-            jump_speed: character.jump_speed,
-            gravity: character.gravity,
-            _pad: [0; 4],
+            _pad: [0; 8],
         }
     }
 
@@ -412,11 +421,6 @@ impl CookedCharacter {
         Character {
             height: self.height,
             radius: self.radius,
-            eye_height: self.eye_height,
-            walk_speed: self.walk_speed,
-            sprint_speed: self.sprint_speed,
-            jump_speed: self.jump_speed,
-            gravity: self.gravity,
         }
     }
 }
@@ -534,8 +538,7 @@ const _: () =
     assert!(size_of::<CookedEnvironment>() == 64 && align_of::<CookedEnvironment>() == 16);
 const _: () = assert!(size_of::<CookedCollider>() == 80 && align_of::<CookedCollider>() == 16);
 const _: () = assert!(size_of::<CookedRigidBody>() == 48 && align_of::<CookedRigidBody>() == 16);
-const _: () = assert!(size_of::<CookedCharacter>() == 48 && align_of::<CookedCharacter>() == 16);
-const _: () = assert!(size_of::<CookedScript>() == 16 && align_of::<CookedScript>() == 16);
+const _: () = assert!(size_of::<CookedCharacter>() == 48 && align_of::<CookedCharacter>() == 16);const _: () = assert!(size_of::<CookedScript>() == 16 && align_of::<CookedScript>() == 16);
 const _: () = assert!(size_of::<CookedStr>() == 8 && align_of::<CookedStr>() == 4);
 const _: () = assert!(size_of::<ComponentEntry>() == 32 && align_of::<ComponentEntry>() == 8);
 const _: () = assert!(size_of::<Mat4>() == 64 && align_of::<Mat4>() == 16);

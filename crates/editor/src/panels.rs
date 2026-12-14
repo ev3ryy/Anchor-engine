@@ -1085,12 +1085,7 @@ fn edit_character(
     let mut next = character;
     let height = scalar_row(ui, "Height", &mut next.height, 0.01, 0.1..=10.0);
     let radius = scalar_row(ui, "Radius", &mut next.radius, 0.01, 0.05..=5.0);
-    let eye = scalar_row(ui, "Eye height", &mut next.eye_height, 0.01, 0.0..=next.height);
-    let walk = scalar_row(ui, "Walk speed", &mut next.walk_speed, 0.05, 0.0..=50.0);
-    let sprint = scalar_row(ui, "Sprint speed", &mut next.sprint_speed, 0.05, 0.0..=50.0);
-    let jump = scalar_row(ui, "Jump speed", &mut next.jump_speed, 0.05, 0.0..=50.0);
-    let gravity = scalar_row(ui, "Gravity", &mut next.gravity, 0.05, 0.0..=100.0);
-    let responses = [height, radius, eye, walk, sprint, jump, gravity];
+    let responses = [height, radius];
     if next != character {
         commit_drag(history, world, selection, materials, &responses);
         let _ = world.insert(entity, next);

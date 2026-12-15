@@ -191,36 +191,34 @@ fn ortho_fit(direction: Vec3, corners: &[Vec3; 8]) -> (Mat4, f32) {
         Vec3::Y
     };
     let view = Mat4::look_to_rh(Vec3::ZERO, direction, up);
-    let mut minimum = Vec3::splat(f32::MAX);
-    let mut maximum = Vec3::splat(f32::MIN);
-    for corner in corners {
-        let light = view.transform_point3(*corner);
-        minimum = minimum.min(light);
-        maximum = maximum.max(light);
-    }
-    // +Z points back toward the light. Keep casters in front of the slice inside the map.
-    maximum.z += CASTER_PAD;
-    minimum.z -= 4.0;
-
-    let texel_x = (maximum.x - minimum.x).max(1.0e-4) / CSM_SIZE;
-    let texel_y = (maximum.y - minimum.y).max(1.0e-4) / CSM_SIZE;
-    let shift_x = snap_center(minimum.x, maximum.x, texel_x);
-    let shift_y = snap_center(minimum.y, maximum.y, texel_y);
-    minimum.x += shift_x - texel_x * 3.0;
-    maximum.x += shift_x + texel_x * 3.0;
-    minimum.y += shift_y - texel_y * 3.0;
-    maximum.y += shift_y + texel_y * 3.0;
-
-    let texel = (maximum.x - minimum.x)
-        .max(maximum.y - minimum.y)
+    // A sphere, not a box: the slice turns with the camera, and an AABB around it grows, shrinks
+    // and drifts sideways on every mouse move, so the texel size and grid origin change per frame
+    // and the depth comparison flickers along shadow edges. The radius depends on the lens and the
+    // split distances alone, so the map keeps its texel size while the camera turns.
+    let center = corners.iter().copied().sum::<Vec3>() / 8.0;
+    let radius = corners
+        .iter()
+        .map(|corner| corner.distance(center))
+        .fold(0.0_f32, f32::max)
         .max(1.0e-4)
-        / CSM_SIZE;
+        * 1.02;
+    let texel = 2.0 * radius / CSM_SIZE;
+    let light_center = view.transform_point3(center);
+    // Whole texels only: a fractional shift resamples the depth map for every receiver.
+    let snapped_x = (light_center.x / texel).round() * texel;
+    let snapped_y = (light_center.y / texel).round() * texel;
+    // +Z points back toward the light. Keep casters in front of the slice inside the map.
+    let minimum = Vec3::new(
+        snapped_x - radius,
+        snapped_y - radius,
+        light_center.z - radius - 4.0,
+    );
+    let maximum = Vec3::new(
+        snapped_x + radius,
+        snapped_y + radius,
+        light_center.z + radius + CASTER_PAD,
+    );
     (light_ortho(minimum, maximum) * view, texel)
-}
-
-fn snap_center(min: f32, max: f32, texel: f32) -> f32 {
-    let mid = (min + max) * 0.5;
-    (mid / texel).floor() * texel - mid
 }
 
 /// Light-view AABB to Vulkan NDC. `max.z` (toward the light) becomes depth 0.
@@ -286,6 +284,7 @@ fn vulkan_y(mut projection: Mat4) -> Mat4 {
 mod tests {
     use super::{fit_cascades, frustum_corners, point_matrices};
     use crate::camera::Camera;
+    use ash::vk;
     use glam::{Mat4, Vec3, Vec4};
 
     #[test]
@@ -426,5 +425,94 @@ mod tests {
     fn project(matrix: Mat4, point: Vec3) -> Vec3 {
         let clip = matrix * Vec4::new(point.x, point.y, point.z, 1.0);
         clip.truncate() / clip.w
+    }
+
+    /// A camera that turns must not resample the cascade: the texel size holds, and a fixed world
+    /// point moves by whole texels only. A fractional step resamples the depth map and the PCF
+    /// kernel, which is what makes shadow edges shimmer and drop out.
+    #[test]
+    fn turning_the_camera_moves_the_cascade_grid_by_whole_texels() {
+        let direction = Vec3::new(-0.45, -0.75, -0.35).normalize();
+        let aspect = 16.0 / 9.0;
+        let point = Vec3::new(2.0, 0.0, 0.0);
+        let mut base = None;
+        for step in 0..8 {
+            let mut camera = Camera::new();
+            camera.fly([0.0; 3], [step as f32 * 4.0, 0.0], 0.0, 1.0);
+            let fit = fit_cascades(&camera, aspect, direction);
+            let texel = fit.texel_sizes[0];
+            let pixel = project(fit.matrices[0], point).truncate() * super::CSM_SIZE;
+            let (base_texel, base_pixel) = *base.get_or_insert((texel, pixel));
+            assert!(
+                (texel - base_texel).abs() < 1.0e-6,
+                "step {step}: texel size moved {base_texel} -> {texel}"
+            );
+            let shift = pixel - base_pixel;
+            assert!(
+                (shift.x - shift.x.round()).abs() < 1.0e-2
+                    && (shift.y - shift.y.round()).abs() < 1.0e-2,
+                "step {step}: fixed point moved a fraction of a texel: {shift}"
+            );
+        }
+    }
+
+    /// `shade_lib.slang` rebuilds the surface point under a pixel from the eye ray and the
+    /// triangle's plane. Screen-space barycentrics, which it used before, are only valid while
+    /// every corner is in front of the eye; a 100 m floor at a grazing angle has corners behind
+    /// it, and the rebuilt point then sits metres off. Shadows are sampled from that point, so
+    /// the error showed up as flickering, vanishing shadow on the floor.
+    #[test]
+    fn eye_ray_reconstruction_is_exact_with_corners_behind_the_camera() {
+        let mut camera = Camera::new();
+        camera.fly([0.0; 3], [-380.0, 250.0], 0.0, 1.0);
+        let aspect = 1280.0 / 720.0;
+        let view = camera.view();
+        let view_proj = camera.view_proj(vk::Extent2D {
+            width: 1280,
+            height: 720,
+        });
+        let inverse_proj = camera.projection(aspect).inverse();
+        let quad = [
+            Vec3::new(-50.0, -0.25, 50.0),
+            Vec3::new(50.0, -0.25, 50.0),
+            Vec3::new(50.0, -0.25, -50.0),
+            Vec3::new(-50.0, -0.25, -50.0),
+        ];
+        let behind = quad
+            .iter()
+            .filter(|corner| (view_proj * Vec4::new(corner.x, corner.y, corner.z, 1.0)).w <= 0.0)
+            .count();
+        assert!(
+            behind > 0,
+            "the scene must reproduce the case: a corner behind the camera"
+        );
+
+        let plane_normal = (quad[1] - quad[0]).cross(quad[2] - quad[0]);
+        let mut worst = 0.0_f32;
+        for y in (40..720).step_by(40) {
+            for x in (40..1280).step_by(40) {
+                let pixel = Vec3::new(x as f32 + 0.5, y as f32 + 0.5, 0.0);
+                let ndc = Vec4::new(
+                    pixel.x / 1280.0 * 2.0 - 1.0,
+                    -(pixel.y / 720.0 * 2.0 - 1.0),
+                    1.0,
+                    1.0,
+                );
+                let view_dir = inverse_proj * ndc;
+                let view_dir = view_dir.truncate() / view_dir.w;
+                // The view matrix is world -> view; its rotation is orthonormal.
+                let world_dir = (view.transpose() * view_dir.extend(0.0))
+                    .truncate()
+                    .normalize();
+                let hit = camera.position()
+                    + world_dir
+                        * (plane_normal.dot(quad[0] - camera.position())
+                            / plane_normal.dot(world_dir));
+                let exact =
+                    camera.position() + world_dir * ((-0.25 - camera.position().y) / world_dir.y);
+                worst = worst.max((hit - exact).length());
+            }
+        }
+        assert!(worst < 1.0e-3, "reconstructed point is {worst} m off");
     }
 }

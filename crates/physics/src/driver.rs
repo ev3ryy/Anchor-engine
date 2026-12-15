@@ -50,6 +50,34 @@ impl Driver {
         self.max_steps
     }
 
+    /// How far the accumulator has moved toward the next tick, in `0..1`.
+    ///
+    /// A frame that draws more often than the world ticks places bodies between the two most
+    /// recent tick poses with this weight; without it the picture advances in whole-tick jumps.
+    /// The blend is continuous: when a tick is consumed, the newer pose becomes the older one and
+    /// the weight drops from one to zero at the same instant.
+    pub(crate) fn fraction(&self) -> f32 {
+        (self.accumulator / TICK_INTERVAL).clamp(0.0, 1.0)
+    }
+
+    /// [`Self::fraction`] as it will be once this frame's `dt` has been advanced and its ticks
+    /// run, so a caller that has to place something before the step agrees with what the
+    /// write-back after it will blend. A frame capped by `max_steps` drops its backlog, leaving
+    /// weight zero.
+    pub(crate) fn fraction_after(&self, dt: f32) -> f32 {
+        let dt = if dt.is_finite() && dt > 0.0 {
+            dt.min(MAX_FRAME_DT)
+        } else {
+            0.0
+        };
+        let total = self.accumulator + dt;
+        let whole = (total / TICK_INTERVAL).floor();
+        if whole >= self.max_steps as f32 {
+            return 0.0;
+        }
+        (total - whole * TICK_INTERVAL) / TICK_INTERVAL
+    }
+
     pub(crate) fn set_max_steps(&mut self, max_steps: u32) {
         self.max_steps = max_steps.max(1);
     }

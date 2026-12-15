@@ -1,8 +1,9 @@
-use scene::{CollisionLayer, Entity, Vec3};
+use scene::{ColliderShape, CollisionLayer, Entity, Vec3};
 
+use crate::character::CharacterEntry;
 use crate::Error;
 use crate::shape;
-use crate::{Physics, STATIC_PROP_LAYER};
+use crate::{Physics, STATIC_PROP_LAYER, ShapeKey};
 
 /// Steps a destroyed body stays resolvable: Jolt reports its contacts as `Removed` in the step
 /// after the body was removed, and a sync can destroy a body between two steps.
@@ -72,6 +73,37 @@ impl Physics {
         }))
     }
 
+    /// [`Self::raycast`] that also tests character capsules, returning the nearest of the two.
+    ///
+    /// A character is a capsule built from its tuning, so a ray at `layer = Character` (or `None`)
+    /// hits it. `entity` is the character's entity; `point` and `normal` are on the capsule.
+    pub fn raycast_including_characters(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        layer: Option<CollisionLayer>,
+    ) -> Result<Option<scene::RayHit>, Error> {
+        let body = self.raycast(origin, direction, max_distance, layer)?;
+        let length = direction.length();
+        if length <= f32::EPSILON {
+            return Err(Error::Invalid("ray direction is zero"));
+        }
+        let unit = direction / length;
+        let mut nearest = body;
+        if layer.is_none() || layer == Some(CollisionLayer::Character) {
+            for entry in &self.characters {
+                let Some(hit) = capsule_ray(entry, origin, unit, max_distance) else {
+                    continue;
+                };
+                if nearest.is_none_or(|body| hit.distance < body.distance) {
+                    nearest = Some(hit);
+                }
+            }
+        }
+        Ok(nearest)
+    }
+
     /// Entities whose collider overlaps a sphere at `center`, appended to `out` in ascending
     /// [`Entity`] order and without duplicates.
     pub fn overlaps_sphere(
@@ -108,6 +140,88 @@ impl Physics {
         out.sort_unstable_by_key(|entity| (entity.index(), entity.packed()));
         out.dedup();
         Ok(())
+    }
+
+    /// [`Self::overlaps_sphere`] that also reports character capsules.
+    pub fn overlaps_sphere_including_characters(
+        &self,
+        center: Vec3,
+        radius: f32,
+        layer: Option<CollisionLayer>,
+        out: &mut Vec<Entity>,
+    ) -> Result<(), Error> {
+        self.overlaps_sphere(center, radius, layer, out)?;
+        if layer.is_none() || layer == Some(CollisionLayer::Character) {
+            for entry in &self.characters {
+                let (a, b, capsule_radius) = capsule_segment(entry);
+                if point_segment_distance(center, a, b) <= radius + capsule_radius {
+                    out.push(entry.entity);
+                }
+            }
+        }
+        out.sort_unstable_by_key(|entity| (entity.index(), entity.packed()));
+        out.dedup();
+        Ok(())
+    }
+
+    /// The first body a `shape` (given in `origin` and `rotation`) hits while moving along
+    /// `direction` for `max_distance` metres, or `None`.
+    ///
+    /// Character controllers are not bodies and are never hit; they are capsules, queryable with
+    /// [`Self::raycast_including_characters`]. `shape` is not allowed to be a plane, which Jolt
+    /// rejects as a query shape. The shape is built once per distinct geometry and cached in the
+    /// cast cache, so a repeated cast in a tick allocates nothing. Takes `&self` so a tick system
+    /// holding `&Physics` and the script query layer can call it.
+    pub fn shape_cast(
+        &self,
+        shape: &ColliderShape,
+        origin: Vec3,
+        rotation: scene::Quat,
+        direction: Vec3,
+        max_distance: f32,
+        layer: Option<CollisionLayer>,
+    ) -> Result<Option<scene::RayHit>, Error> {
+        if !(origin.is_finite() && direction.is_finite()) || !rotation.is_finite() {
+            return Err(Error::Invalid("shape cast is not finite"));
+        }
+        if !(max_distance.is_finite() && max_distance > 0.0) {
+            return Err(Error::Invalid("shape cast distance must be finite and positive"));
+        }
+        let length = direction.length();
+        if length <= f32::EPSILON {
+            return Err(Error::Invalid("shape cast direction is zero"));
+        }
+        let unit = direction / length;
+        let key = ShapeKey::new(shape, Vec3::ZERO, scene::Quat::IDENTITY);
+        let mut cache = self.cast_shapes.borrow_mut();
+        if !cache.contains_key(&key) {
+            let built = shape::build(&key)?;
+            cache.insert(key, built);
+        }
+        let jolt_shape = cache
+            .get(&key)
+            .ok_or(Error::Invalid("shape cast shape is not resident"))?;
+        let cast = oxijolt::ShapeCast::new(
+            jolt_shape,
+            shape::rvec3(origin),
+            shape::quat(rotation),
+            shape::vec3(unit * max_distance),
+        );
+        let mut filter = oxijolt::QueryFilter::new();
+        if let Some(layers) = layers(layer) {
+            filter = filter.object_layers(layers);
+        }
+        let Ok(hit) = self.world.cast_shape(&cast, &filter) else {
+            return Ok(None);
+        };
+        Ok(hit.and_then(|hit| {
+            Some(scene::RayHit {
+                entity: self.entity_of_body(hit.body)?,
+                point: shape::scene_rvec3(hit.point),
+                normal: shape::scene_vec3(hit.normal),
+                distance: hit.distance,
+            })
+        }))
     }
 
     /// Contacts of the step just simulated, one entry per entity pair.
@@ -208,4 +322,93 @@ impl Physics {
         });
         self.contacts.dedup();
     }
+}
+
+/// The capsule of `entry` as a segment `a..b` with a radius, against the controller's feet.
+fn capsule_segment(entry: &CharacterEntry) -> (Vec3, Vec3, f32) {
+    let radius = entry.tuning.radius;
+    let feet = entry.state.position;
+    let a = feet + Vec3::Y * radius;
+    let b = feet + Vec3::Y * (entry.tuning.height - radius);
+    (a, b, radius)
+}
+
+/// Squared distance from `point` to segment `a..b`.
+fn point_segment_distance_squared(point: Vec3, a: Vec3, b: Vec3) -> f32 {
+    let ab = b - a;
+    let length_squared = ab.length_squared();
+    if length_squared <= f32::EPSILON {
+        return (point - a).length_squared();
+    }
+    let t = ((point - a).dot(ab) / length_squared).clamp(0.0, 1.0);
+    (point - (a + ab * t)).length_squared()
+}
+
+fn point_segment_distance(point: Vec3, a: Vec3, b: Vec3) -> f32 {
+    point_segment_distance_squared(point, a, b).sqrt()
+}
+
+/// Closest approach of the ray `origin + unit * t` (`t >= 0`) to segment `a..b`. Returns the ray
+/// parameter `t` at the closest point and the squared distance between the two.
+fn ray_segment_closest(origin: Vec3, unit: Vec3, a: Vec3, b: Vec3) -> (f32, f32) {
+    // Ericson, Real-Time Collision Detection, 5.1.9, with `s` clamped to the segment and `t`
+    // clamped to the ray.
+    let segment = b - a;
+    let e = segment.length_squared();
+    if e <= f32::EPSILON {
+        let t = (a - origin).dot(unit).max(0.0);
+        return (t, (origin + unit * t - a).length_squared());
+    }
+    let r = origin - a;
+    let c = unit.dot(r);
+    let f = segment.dot(r);
+    let b_dot = unit.dot(segment);
+    let denominator = e - b_dot * b_dot;
+    let mut u = if denominator.abs() > 1.0e-6 {
+        ((f - b_dot * c) / denominator).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let t = (b_dot * u - c).max(0.0);
+    if t > 0.0 {
+        u = ((f + b_dot * t) / e).clamp(0.0, 1.0);
+    }
+    let closest = a + segment * u;
+    let distance = (origin + unit * t - closest).length_squared();
+    (t, distance)
+}
+
+/// A character capsule hit by the ray `origin + unit * t`, `t` in `0..=max_distance`.
+fn capsule_ray(entry: &CharacterEntry, origin: Vec3, unit: Vec3, max_distance: f32) -> Option<scene::RayHit> {
+    let (a, b, radius) = capsule_segment(entry);
+    let (t, distance_squared) = ray_segment_closest(origin, unit, a, b);
+    if distance_squared > radius * radius || t > max_distance {
+        return None;
+    }
+    // The ray enters the capsule a little before the closest point; the offset is the half-chord
+    // of the circle the ray cuts through.
+    let half_chord = (radius * radius - distance_squared).sqrt();
+    let entry_distance = (t - half_chord).clamp(0.0, max_distance);
+    let segment = b - a;
+    let length_squared = segment.length_squared();
+    let u = if length_squared <= f32::EPSILON {
+        0.0
+    } else {
+        ((origin + unit * entry_distance - a).dot(segment) / length_squared).clamp(0.0, 1.0)
+    };
+    let axis_point = a + segment * u;
+    // Outward normal: from the capsule's axis to the point the ray enters at.
+    let mut normal = origin + unit * entry_distance - axis_point;
+    let normal_length = normal.length();
+    normal = if normal_length <= f32::EPSILON {
+        -unit
+    } else {
+        normal / normal_length
+    };
+    Some(scene::RayHit {
+        entity: entry.entity,
+        point: origin + unit * entry_distance,
+        normal,
+        distance: entry_distance,
+    })
 }

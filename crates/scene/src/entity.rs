@@ -11,6 +11,14 @@ impl Entity {
         Self { index, generation }
     }
 
+    /// A handle for a saved entity index: the slot, with a generation no live entity has.
+    ///
+    /// The loader replaces it with the spawned entity before the value reaches a component; a
+    /// value that somehow survives is a stale handle, which every scene call already rejects.
+    pub fn from_saved(index: u32) -> Self {
+        Self { index, generation: 0 }
+    }
+
     /// Slot index. Reused after despawn, so it is stable only while the entity is alive.
     pub fn index(self) -> u32 {
         self.index
@@ -44,6 +52,10 @@ pub enum Error {
     Cycle,
     Singular,
     NonFinite,
+    /// World matrices are stale; call [`crate::Scene::update`] before reading them.
+    Dirty,
+    /// The component type was registered after the mask/column array could hold it, or not at all.
+    ComponentUnregistered,
 }
 
 impl std::fmt::Display for Error {
@@ -53,6 +65,8 @@ impl std::fmt::Display for Error {
             Self::Cycle => write!(f, "parent cycle"),
             Self::Singular => write!(f, "singular parent transform"),
             Self::NonFinite => write!(f, "non-finite transform"),
+            Self::Dirty => write!(f, "scene transforms are dirty"),
+            Self::ComponentUnregistered => write!(f, "component type is not registered"),
         }
     }
 }

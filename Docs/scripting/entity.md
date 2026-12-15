@@ -187,12 +187,31 @@ me:set_rigid_body({ motion = "dynamic", mass = 5, restitution = 0.4 })
 handle:set_character(character: CharacterDescriptor): ()
 ```
 
-Adds or updates a character controller. See [components.md](components.md#characterdescriptor).
+Adds or updates the character capsule. See [components.md](components.md#characterdescriptor).
 
 **Example**
 
 ```lua
-me:set_character({ walk_speed = 7.5 })
+me:set_character({ height = 1.8, radius = 0.35 })
+```
+
+## Entity.set_component
+
+**Signature**
+
+```lua
+handle:set_component(component: string, fields: { [string]: any }): ()
+```
+
+Adds or updates a component by its registered name and writes the named fields; a field not in `fields` keeps its current value, or the type's default when the entity lacks the component. This is how a project component is written from Lua; the typed `set_mesh` and siblings are the equivalent for the engine's own.
+
+Field values follow the schema kinds, the same forms [`world:get_component`](world.md#worldget_component) returns. An enum takes its variant name. A component whose type has no default cannot be added this way; the write is dropped on apply. Add it through the typed `set_*` instead. Camera, environment and script are editor-owned and raise an error. An unknown component or field name raises an error.
+
+**Example**
+
+```lua
+me:set_component("health", { current = 50, max = 100 })
+me:set_component("inventory", { slots = 4 })
 ```
 
 ## Entity.remove
@@ -200,10 +219,10 @@ me:set_character({ walk_speed = 7.5 })
 **Signature**
 
 ```lua
-handle:remove(component: ComponentName): ()
+handle:remove(component: string): ()
 ```
 
-Removes a component. `ComponentName` is one of `"name"`, `"mesh"`, `"light"`, `"collider"`, `"rigid_body"`, `"character"`. Removing a component the entity does not have does nothing.
+Removes a component by its registered name, engine or project. Removing a component the entity does not have does nothing. An unknown name, or an editor-owned component (`camera`, `environment`, `script`), raises an error.
 
 **Example**
 
@@ -270,7 +289,7 @@ end
 handle:set_linear_velocity(velocity: vector): ()
 ```
 
-Replaces the body's linear velocity in metres per second, instead of adding to it. Same timing and rules as [apply_impulse](#entityapply_impulse). To change a character's velocity, write the `Character` component; the controller overwrites it every tick.
+Replaces the body's linear velocity in metres per second, instead of adding to it. Same timing and rules as [apply_impulse](#entityapply_impulse). This targets rigid bodies only; a character capsule is moved by the project through the fixed tick, not from a script.
 
 **Example**
 

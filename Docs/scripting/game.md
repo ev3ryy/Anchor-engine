@@ -8,7 +8,7 @@ if game == nil then
 end
 ```
 
-`game` is valid for one callback, like `world`. It carries no scene access: reads go through `world`, and the project answers through its own snapshot and call names.
+`game` is valid for one callback, like `world`. It carries no scene access: reads go through `world`, and the project answers through its snapshot and call names. The project's `GameApi::snapshot` receives the scene, so state kept in a component is reported without a parallel copy.
 
 ## Fields
 
@@ -62,6 +62,28 @@ The project's `script::GameApi` supplies two things:
 | Method | Meaning |
 |---|---|
 | `calls` | `&'static [&'static str]`, indexed by the number `game:call` queues. `game:call("fire", ...)` finds `"fire"` in this list. |
-| `snapshot` | Fills `(entity, field, value)` rows once per frame, before scripts run. `game:state` reads the rows for one entity. |
+| `snapshot` | Fills `(entity, field, value)` rows from the scene once per frame, before scripts run. `game:state` reads the rows for one entity. |
 
 An empty `calls` list makes every `game:call` an error; an empty snapshot makes every `game:state` return an empty table. A project without a bridge is not required to implement either.
+
+## Implementing in Rust
+
+```rust
+impl anchor::script::GameApi for Game {
+    fn calls(&self) -> &'static [&'static str] {
+        &["fire"]
+    }
+
+    fn snapshot(
+        &self,
+        scene: &anchor::scene::Scene,
+        out: &mut Vec<(Entity, &'static str, BridgeValue)>,
+    ) {
+        for (entity, health) in scene.iter::<Health>() {
+            out.push((entity, "health", BridgeValue::Number(f64::from(health.current))));
+        }
+    }
+}
+```
+
+`snapshot` runs once per frame before scripts, with the scene's world matrices valid. Keep the published fields small: every row is rebuilt and crossed into Lua each frame.

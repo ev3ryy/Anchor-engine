@@ -14,5 +14,6 @@ physics = { path = "../physics" }
 profile = { path = "../profile" }
 render = { path = "../render" }
 scene = { path = "../scene" }
+scene_macros = { path = "../scene_macros" }
 script = { path = "../script" }
 window = { path = "../window" }

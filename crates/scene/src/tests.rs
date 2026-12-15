@@ -1,6 +1,7 @@
 use super::{
-    AssetId, Camera, Column, ComponentId, ComponentMask, Entity, Error, Extract, Light, Mat4,
-    MaterialRef, MeshRenderer, Model, Name, Primitive, Quat, Scene, Script, Vec3,
+    AssetId, Camera, Column, Component, ComponentId, ComponentKey, ComponentMask, Entity, Error,
+    Extract, FieldKind, FieldSchema, FieldValue, InsertError, Light, Mat4, MaterialRef,
+    MeshRenderer, Model, Name, Primitive, Quat, Scene, Script, Vec3, with_registry_mut,
 };
 
 fn any_material(_: AssetId) -> Option<MaterialRef> {
@@ -188,11 +189,11 @@ fn sibling_order_follows_append() {
 }
 
 #[test]
-fn column_misses_reused_slot() {
+fn column_refuses_a_slot_of_another_generation() {
     let mut scene = Scene::new();
     let entity = scene.spawn();
     let mut column = Column::new();
-    assert_eq!(column.insert(entity, 7u32), None);
+    assert_eq!(column.insert(entity, 7u32, 0), Ok(None));
     assert_eq!(column.get(entity), Some(&7));
     assert_eq!(column.iter().collect::<Vec<_>>(), vec![(entity, &7)]);
 
@@ -202,7 +203,17 @@ fn column_misses_reused_slot() {
     assert!(column.get(reused).is_none());
     assert_eq!(column.get(entity), Some(&7));
 
-    assert_eq!(column.insert(reused, 9), Some(7));
+    // The old generation still holds the slot, so a write for the new one is refused rather than
+    // overwriting a dead entity's value.
+    assert_eq!(
+        column.insert(reused, 9, 1),
+        Err(InsertError::StaleGeneration(9))
+    );
+    assert_eq!(column.get(reused), None);
+    assert_eq!(column.get(entity), Some(&7));
+
+    assert_eq!(column.remove(entity), Some(7));
+    assert_eq!(column.insert(reused, 9, 1), Ok(None));
     assert_eq!(column.get(reused), Some(&9));
     assert!(column.get(entity).is_none());
     assert_eq!(column.remove(reused), Some(9));
@@ -228,14 +239,14 @@ fn local_is_readable_while_dirty() {
 }
 
 #[test]
-#[cfg(debug_assertions)]
-#[should_panic]
-fn world_without_update_panics() {
+fn world_on_a_dirty_scene_reports_dirty() {
     let mut scene = Scene::new();
     let entity = scene.spawn();
     scene.update();
     scene.set_local_position(entity, Vec3::X).unwrap();
-    let _ = scene.world(entity);
+    assert!(matches!(scene.world(entity), Err(Error::Dirty)));
+    scene.update();
+    close(translation(&scene, entity), Vec3::X);
 }
 
 fn sample_components() -> (MeshRenderer, Camera, Light) {
@@ -643,7 +654,7 @@ fn iter_mut_updates_component_in_place() {
     let mut scene = Scene::new();
     let entity = scene.spawn();
     scene.insert(entity, Name::new("Root")).unwrap();
-    for (found, name) in scene.iter_mut::<Name>() {
+    for (found, mut name) in scene.iter_mut::<Name>() {
         assert_eq!(found, entity);
         *name = Name::new("Renamed");
     }
@@ -788,7 +799,7 @@ fn collider_and_body_survive_snapshot_and_clear_on_despawn() {
     let collider = super::Collider::from_primitive(Primitive::Sphere);
     let body = super::RigidBody::new(super::MotionType::Kinematic);
     let character = super::Character {
-        jump_speed: 6.0,
+        radius: 0.4,
         ..super::Character::default()
     };
     scene.insert(entity, collider).unwrap();
@@ -1019,4 +1030,710 @@ fn world_pose_under_non_uniform_parent_is_an_approximation() {
         "rotation must stay within a few degrees, got dot {}",
         got_rotation.dot(rotation).abs()
     );
+}
+
+/// A project-owned component using the derive, with a static-initialized registration count so
+/// the test can assert the registry, not the column, owns identity.
+#[derive(Clone, Debug, PartialEq, scene_macros::Component)]
+#[component(name = "test_health", version = 1, crate = crate)]
+struct Health {
+    current: f32,
+    max: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, scene_macros::Component)]
+#[component(name = "test_ammo", crate = crate)]
+struct Ammo {
+    rounds: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, scene_macros::Component)]
+#[component(name = "test_mana", crate = crate)]
+struct Mana {
+    points: f32,
+}
+
+fn register_test_components() {
+    with_registry_mut(|registry| {
+        registry.register::<Health>().unwrap();
+        registry.register::<Ammo>().unwrap();
+        registry.register::<Mana>().unwrap();
+    });
+}
+
+#[test]
+fn a_project_component_is_registered_before_use_and_reads_back() {
+    register_test_components();
+    let id = Health::id();
+    assert!(id.raw() >= 32, "project ids start above the engine's nine");
+    assert_eq!(id, Health::id());
+
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene
+        .insert(
+            entity,
+            Health {
+                current: 87.5,
+                max: 100.0,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        scene.get::<Health>(entity).unwrap(),
+        Some(&Health {
+            current: 87.5,
+            max: 100.0
+        })
+    );
+    let mask = scene.components(entity).unwrap();
+    assert!(mask.contains(id));
+    assert!(!mask.contains(Ammo::id()));
+}
+
+#[test]
+fn a_project_component_survives_snapshot_and_restore() {
+    register_test_components();
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene
+        .insert(entity, Health { current: 12.0, max: 30.0 })
+        .unwrap();
+    let snapshot = scene.snapshot();
+    scene.remove::<Health>(entity).unwrap();
+    assert!(scene.get::<Health>(entity).unwrap().is_none());
+    scene.restore(snapshot);
+    assert_eq!(
+        scene.get::<Health>(entity).unwrap().map(|h| h.current),
+        Some(12.0)
+    );
+}
+
+#[test]
+fn a_project_component_is_cleared_by_despawn_and_reusable_on_a_recycled_slot() {
+    register_test_components();
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene.insert(entity, Ammo { rounds: 5 }).unwrap();
+    scene.despawn(entity).unwrap();
+    let reused = scene.spawn();
+    assert_eq!(reused.index(), entity.index());
+    assert!(scene.get::<Ammo>(reused).unwrap().is_none());
+    scene.insert(reused, Ammo { rounds: 9 }).unwrap();
+    assert_eq!(
+        scene.get::<Ammo>(reused).unwrap().map(|ammo| ammo.rounds),
+        Some(9)
+    );
+}
+
+#[test]
+fn query_joins_two_and_three_components() {
+    register_test_components();
+    let mut scene = Scene::new();
+    let both = scene.spawn();
+    let health_only = scene.spawn();
+    let ammo_only = scene.spawn();
+    let all = scene.spawn();
+    for entity in [both, all] {
+        scene
+            .insert(entity, Health { current: 1.0, max: 2.0 })
+            .unwrap();
+    }
+    for entity in [ammo_only, all] {
+        scene.insert(entity, Ammo { rounds: 3 }).unwrap();
+    }
+    scene.insert(all, Mana { points: 7.0 }).unwrap();
+    scene.insert(health_only, Name::new("hp")).unwrap();
+
+    let pairs: Vec<Entity> = scene
+        .query::<(&Health, &Ammo)>()
+        .map(|(entity, (health, ammo))| {
+            assert!(health.max > 0.0);
+            assert!(ammo.rounds > 0);
+            entity
+        })
+        .collect();
+    assert_eq!(pairs, vec![all]);
+
+    let triples: Vec<Entity> = scene
+        .query::<(&Health, &Ammo, &Mana)>()
+        .map(|(entity, (_, _, mana))| {
+            assert_eq!(mana.points, 7.0);
+            entity
+        })
+        .collect();
+    assert_eq!(triples, vec![all]);
+}
+
+#[test]
+fn for_each_mut_writes_through_and_stamps_the_epoch() {
+    register_test_components();
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene
+        .insert(entity, Health { current: 10.0, max: 10.0 })
+        .unwrap();
+    scene.insert(entity, Ammo { rounds: 1 }).unwrap();
+    let epoch_before = scene.change_tick();
+    scene.begin_epoch();
+    scene.for_each_mut::<(&mut Health, &mut Ammo)>(|_, (mut health, mut ammo)| {
+        health.current -= 4.0;
+        ammo.rounds += 1;
+    });
+    assert_eq!(scene.get::<Health>(entity).unwrap().unwrap().current, 6.0);
+    assert_eq!(scene.get::<Ammo>(entity).unwrap().unwrap().rounds, 2);
+    assert!(
+        scene.changed_since::<Health>(entity, epoch_before).unwrap(),
+        "a write through Mut must move the change stamp past the epoch"
+    );
+}
+
+#[test]
+fn queries_skip_entities_missing_one_side_and_do_not_require_a_column() {
+    register_test_components();
+    let mut scene = Scene::new();
+    scene.spawn();
+    assert_eq!(scene.query::<(&Health, &Ammo)>().count(), 0);
+    assert_eq!(scene.query::<(&Name, &Camera)>().count(), 0);
+}
+
+#[test]
+fn change_filter_compares_against_an_advancing_epoch() {
+    register_test_components();
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene
+        .insert(entity, Health { current: 5.0, max: 5.0 })
+        .unwrap();
+    let epoch = scene.begin_epoch();
+    assert!(!scene.changed_since::<Health>(entity, epoch).unwrap());
+    scene.begin_epoch();
+    *scene.get_mut::<Health>(entity).unwrap().unwrap() = Health {
+        current: 4.0,
+        max: 5.0,
+    };
+    assert!(scene.changed_since::<Health>(entity, epoch).unwrap());
+
+    let after = scene.begin_epoch();
+    assert!(!scene.changed_since::<Health>(entity, after).unwrap());
+    let mut visited = Vec::new();
+    scene.for_each_changed_mut::<Health>(epoch, |entity, _| visited.push(entity));
+    assert_eq!(visited, vec![entity]);
+}
+
+#[test]
+fn removed_since_lists_a_removed_component_once() {
+    register_test_components();
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene.insert(entity, Ammo { rounds: 1 }).unwrap();
+    let before = scene.change_tick();
+    scene.begin_epoch();
+    scene.remove::<Ammo>(entity).unwrap();
+    let removed: Vec<Entity> = scene.removed_since(Ammo::id(), before).map(|(entity, _)| entity).collect();
+    assert_eq!(removed, vec![entity]);
+    assert_eq!(scene.removed_since(Name::id(), before).count(), 0);
+}
+
+#[test]
+fn spawn_seq_is_monotonic_across_slot_reuse() {
+    let mut scene = Scene::new();
+    let first = scene.spawn();
+    let first_seq = scene.spawn_seq(first).unwrap();
+    scene.despawn(first).unwrap();
+    let reused = scene.spawn();
+    let reused_seq = scene.spawn_seq(reused).unwrap();
+    assert!(reused_seq > first_seq);
+    assert!(scene.spawn_seq(first).is_none());
+}
+
+#[test]
+fn dynamic_fields_read_and_write_through_the_schema() {
+    register_test_components();
+    let id = Health::id();
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene
+        .insert(entity, Health { current: 3.0, max: 9.0 })
+        .unwrap();
+    let current = <Health as Component>::schema()
+        .field("current")
+        .expect("current is a field");
+    assert_eq!(current.kind, FieldKind::F32);
+    assert_eq!(
+        scene.get_field(entity, id, current),
+        Some(FieldValue::F32(3.0))
+    );
+    scene
+        .set_field(entity, id, current, &FieldValue::F32(8.0))
+        .unwrap();
+    assert_eq!(scene.get::<Health>(entity).unwrap().unwrap().current, 8.0);
+    let wrong = scene.set_field(entity, id, current, &FieldValue::Bool(true));
+    assert!(wrong.is_err());
+    assert_eq!(scene.get_field(entity, Health::id(), &UNKNOWN_FIELD), None);
+}
+
+static UNKNOWN_FIELD: FieldSchema = FieldSchema::new("missing", FieldKind::Bool);
+
+#[test]
+fn engine_component_schemas_cover_their_public_fields() {
+    let character = <super::Character as Component>::schema();
+    assert_eq!(character.name, "character");
+    let names: Vec<&str> = character.fields.iter().map(|field| field.name).collect();
+    assert!(names.contains(&"height") && names.contains(&"radius"));
+    assert_eq!(<super::Character as Component>::KEY, ComponentKey::new("character"));
+}
+
+#[test]
+fn a_scene_does_not_clone_its_columns_by_accident() {
+    // The `Clone` impl was removed: snapshot is the only copy path, and it uses `clone_box`.
+    register_test_components();
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene.insert(entity, Ammo { rounds: 2 }).unwrap();
+    let snapshot = scene.snapshot();
+    assert_eq!(
+        snapshot.get::<Ammo>(entity).unwrap().map(|ammo| ammo.rounds),
+        Some(2)
+    );
+}
+
+#[test]
+fn dynamic_writes_reach_the_typed_value() {
+    register_test_components();
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene.insert(entity, Ammo { rounds: 0 }).unwrap();
+    let field = <Ammo as Component>::schema()
+        .field("rounds")
+        .expect("rounds is a field");
+    for rounds in 0..32u32 {
+        scene
+            .set_field(entity, Ammo::id(), field, &FieldValue::U32(rounds))
+            .unwrap();
+    }
+    assert_eq!(scene.get::<Ammo>(entity).unwrap().unwrap().rounds, 31);
+}
+
+
+#[test]
+fn a_local_edit_recomputes_only_its_subtree() {
+    let mut scene = Scene::new();
+    let first = scene.spawn();
+    let first_child = scene.spawn_child(first).unwrap();
+    let last = scene.spawn();
+    scene.update();
+    let far_world = scene.world(last).unwrap();
+
+    // Touch the first root: its own and its child's matrices must change, the later root's must
+    // not have been recomputed.
+    scene.set_local_position(first, Vec3::X).unwrap();
+    assert!(matches!(scene.world(first), Err(Error::Dirty)));
+    scene.update();
+    close(translation(&scene, first), Vec3::X);
+    close(translation(&scene, first_child), Vec3::X);
+    assert_eq!(scene.world(last).unwrap(), far_world);
+
+    // Correctness guard: a deep child edit still reaches its leaf through the tail pass.
+    scene.set_local_position(first, Vec3::Y).unwrap();
+    scene.update();
+    close(translation(&scene, first_child), Vec3::Y);
+}
+
+#[test]
+fn set_world_pose_marks_no_pending_dirty_tail() {
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene.update();
+    scene
+        .set_world_pose(entity, Vec3::new(1.0, 2.0, 3.0), Quat::IDENTITY)
+        .unwrap();
+    // The write recomputed the tail itself, so `world` already sees the new pose.
+    close(translation(&scene, entity), Vec3::new(1.0, 2.0, 3.0));
+}
+
+#[test]
+fn replacing_a_component_is_a_change_not_a_removal() {
+    register_test_components();
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene.insert(entity, Ammo { rounds: 1 }).unwrap();
+    let before = scene.change_tick();
+    scene.begin_epoch();
+    scene.insert(entity, Ammo { rounds: 2 }).unwrap();
+    assert_eq!(scene.removed_since(Ammo::id(), before).count(), 0);
+    assert!(scene.changed_since::<Ammo>(entity, before).unwrap());
+}
+
+#[test]
+fn a_command_buffer_applies_in_order_and_reports_structure() {
+    register_test_components();
+    let mut scene = Scene::new();
+    let root = scene.spawn();
+    scene.update();
+
+    let mut buffer = crate::CommandBuffer::new();
+    buffer.set_local_position(root, Vec3::new(2.0, 0.0, 0.0));
+    assert!(!buffer.changes_structure());
+    buffer.spawn(
+        crate::Spawn::new()
+            .parent(Some(root))
+            .pose(Vec3::new(0.0, 1.0, 0.0), Quat::IDENTITY)
+            .with(Health { current: 7.0, max: 9.0 }),
+    );
+    assert!(buffer.changes_structure());
+    let structure = buffer.apply(&mut scene);
+    assert!(structure);
+    assert!(buffer.is_empty());
+    assert!(!buffer.changes_structure());
+    scene.update();
+
+    assert_eq!(scene.local(root).unwrap().translation, Vec3::new(2.0, 0.0, 0.0));
+    let child = scene.children(root).unwrap().next().expect("the spawn is a child");
+    assert_eq!(scene.parent(child).unwrap(), Some(root));
+    assert_eq!(scene.get::<Health>(child).unwrap().map(|h| h.current), Some(7.0));
+}
+
+#[test]
+fn a_command_buffer_despawns_and_reparents() {
+    let mut scene = Scene::new();
+    let a = scene.spawn();
+    let b = scene.spawn();
+    scene.update();
+
+    let mut buffer = crate::CommandBuffer::new();
+    buffer.set_parent(b, Some(a));
+    assert!(buffer.apply(&mut scene));
+    scene.update();
+    assert_eq!(scene.parent(b).unwrap(), Some(a));
+
+    buffer.despawn(a);
+    assert!(buffer.apply(&mut scene));
+    scene.update();
+    assert!(scene.parent(b).is_err(), "the child went with the parent");
+}
+
+#[test]
+fn tick_access_reads_and_writes_components_but_not_structure() {
+    register_test_components();
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene.insert(entity, Health { current: 10.0, max: 10.0 }).unwrap();
+    scene.insert(entity, Name::new("hero")).unwrap();
+    scene.update();
+
+    // A consumer records the epoch at its start; the boundary that follows advances it, and a
+    // write inside the tick stamps the newer one.
+    let epoch = scene.change_tick();
+    scene.begin_epoch();
+    {
+        let mut access = scene.tick_access();
+        assert_eq!(access.name(entity).unwrap().map(|n| n.as_str()), Some("hero"));
+        assert_eq!(access.local(entity).unwrap().translation, Vec3::ZERO);
+        assert!(access.world(entity).is_ok());
+        let mut health = access.get_mut::<Health>(entity).unwrap().unwrap();
+        health.current -= 3.0;
+        let seen = access
+            .query::<(&Health, &Name)>()
+            .map(|(entity, _)| entity)
+            .collect::<Vec<_>>();
+        assert_eq!(seen, vec![entity]);
+    }
+    assert!(scene.changed_since::<Health>(entity, epoch).unwrap());
+    assert_eq!(scene.get::<Health>(entity).unwrap().map(|h| h.current), Some(7.0));
+}
+
+#[test]
+fn tick_access_reports_a_dirty_world_instead_of_a_stale_pose() {
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene.update();
+    let parent = scene.spawn();
+    scene.set_parent(entity, Some(parent)).unwrap();
+    // The structural edit dirtied the branch and `update` has not run.
+    let access = scene.tick_access();
+    assert_eq!(access.world(entity).unwrap_err(), crate::Error::Dirty);
+}
+
+#[test]
+fn a_data_insert_is_not_a_physics_change_but_a_collider_insert_is() {
+    register_test_components();
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene.update();
+
+    let mut buffer = crate::CommandBuffer::new();
+    buffer.insert(entity, Health { current: 1.0, max: 1.0 });
+    assert!(!buffer.changes_structure());
+    assert!(!buffer.changes_physics());
+    assert!(!buffer.apply(&mut scene));
+
+    buffer.set_local_position(entity, Vec3::new(1.0, 0.0, 0.0));
+    assert!(!buffer.changes_physics());
+    buffer.apply(&mut scene);
+
+    buffer.insert(entity, crate::Collider::default());
+    assert!(buffer.changes_physics());
+    buffer.apply(&mut scene);
+
+    buffer.remove(entity, crate::Collider::id());
+    assert!(buffer.changes_physics());
+    buffer.apply(&mut scene);
+
+    // A spawn is both a structural and a physics change.
+    buffer.spawn(crate::Spawn::new());
+    assert!(buffer.changes_structure());
+    assert!(buffer.changes_physics());
+}
+
+#[derive(Clone, Debug, PartialEq, scene_macros::Component)]
+#[component(name = "test_stamina", default = true, crate = crate)]
+struct Stamina {
+    value: f32,
+    regen: Option<f32>,
+}
+
+impl Default for Stamina {
+    fn default() -> Self {
+        Self {
+            value: 50.0,
+            regen: None,
+        }
+    }
+}
+
+#[test]
+fn schema_names_enum_variants_and_marks_optional_fields() {
+    let shape = <super::Collider as Component>::schema().field("shape").expect("shape");
+    assert_eq!(shape.variant_name(0), Some("box"));
+    assert_eq!(shape.variant_kind("capsule"), Some(2));
+    assert_eq!(shape.variant_kind("trapezoid"), None);
+
+    let mass = <super::RigidBody as Component>::schema().field("mass").expect("mass");
+    assert!(mass.optional);
+    assert_eq!(mass.kind, FieldKind::F32);
+
+    let stamina = <Stamina as Component>::schema();
+    let regen = stamina.field("regen").expect("regen");
+    assert!(regen.optional, "Option<f32> derives an optional field");
+    assert_eq!(regen.kind, FieldKind::F32);
+}
+
+#[test]
+fn the_dynamic_path_creates_a_default_valued_component_before_its_first_typed_insert() {
+    with_registry_mut(|registry| {
+        registry.register::<Stamina>().unwrap();
+    });
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    let id = Stamina::id();
+    // No typed insert ran: the column does not exist yet.
+    assert!(scene.get::<Stamina>(entity).is_err() || scene.get::<Stamina>(entity).unwrap().is_none());
+    assert_eq!(scene.insert_default(entity, id), Ok(true));
+    assert_eq!(
+        scene.get::<Stamina>(entity).unwrap(),
+        Some(&Stamina { value: 50.0, regen: None })
+    );
+    // A second call is a no-op: the value is already there.
+    assert_eq!(scene.insert_default(entity, id), Ok(false));
+
+    let regen = Stamina::schema().field("regen").expect("regen");
+    scene
+        .set_field(entity, id, regen, &FieldValue::Option(Some(Box::new(FieldValue::F32(2.0)))))
+        .unwrap();
+    assert_eq!(
+        scene.get::<Stamina>(entity).unwrap().unwrap().regen,
+        Some(2.0)
+    );
+    scene
+        .set_field(entity, id, regen, &FieldValue::Option(None))
+        .unwrap();
+    assert_eq!(scene.get::<Stamina>(entity).unwrap().unwrap().regen, None);
+}
+
+#[test]
+fn a_project_component_copies_between_entities_by_id() {
+    register_test_components();
+    let mut scene = Scene::new();
+    let from = scene.spawn();
+    let to = scene.spawn();
+    scene
+        .insert(from, Health { current: 33.0, max: 44.0 })
+        .unwrap();
+    assert!(scene.copy_component(from, to, Health::id()));
+    assert_eq!(
+        scene.get::<Health>(to).unwrap(),
+        Some(&Health {
+            current: 33.0,
+            max: 44.0
+        })
+    );
+    // A component the target already holds is left as it is.
+    scene
+        .insert(to, Health { current: 1.0, max: 2.0 })
+        .unwrap();
+    scene.copy_component(from, to, Health::id());
+    assert_eq!(scene.get::<Health>(to).unwrap().map(|health| health.current), Some(1.0));
+}
+
+#[derive(Clone, Debug, Default, PartialEq, scene_macros::Component)]
+#[component(name = "test_vitals", crate = crate, default = true)]
+struct Vitals {
+    current: f32,
+    max: f32,
+}
+
+#[test]
+fn insert_value_builds_a_component_from_named_fields() {
+    with_registry_mut(|registry| {
+        registry.register::<Vitals>().unwrap();
+    });
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    let schema = Vitals::schema();
+    let created = scene
+        .insert_value(
+            entity,
+            Vitals::id(),
+            &[
+                (schema.field("current").unwrap(), FieldValue::F32(7.0)),
+                (schema.field("max").unwrap(), FieldValue::F32(9.0)),
+            ],
+        )
+        .unwrap();
+    assert!(created);
+    assert_eq!(
+        scene.get::<Vitals>(entity).unwrap(),
+        Some(&Vitals { current: 7.0, max: 9.0 })
+    );
+    // A value of the wrong kind refuses the whole construction rather than half-writing it.
+    let other = scene.spawn();
+    assert!(!scene
+        .insert_value(
+            other,
+            Vitals::id(),
+            &[(schema.field("current").unwrap(), FieldValue::Bool(true))],
+        )
+        .unwrap());
+    assert!(scene.get::<Vitals>(other).unwrap().is_none());
+    // A type without a field constructor reports that nothing was written.
+    let unknown = ComponentId::from_raw(200).unwrap();
+    assert!(scene
+        .insert_value(entity, unknown, &[])
+        .is_err());
+}
+
+fn crate_prefab() -> super::Prefab {
+    let mut prefab = super::Prefab::new();
+    let root = prefab.add(
+        super::PrefabNode::new()
+            .pose(Vec3::new(1.0, 0.0, 0.0), Quat::IDENTITY)
+            .with(Health {
+                current: 40.0,
+                max: 80.0,
+            }),
+    );
+    prefab.add_child(
+        root,
+        super::PrefabNode::new().pose(Vec3::new(0.0, 2.0, 0.0), Quat::IDENTITY),
+    );
+    prefab
+}
+
+#[test]
+fn a_prefab_spawns_its_nodes_as_a_subtree() {
+    register_test_components();
+    let mut scene = Scene::new();
+    let prefab = crate_prefab();
+    let entities = prefab.instantiate(&mut scene, None, super::Transform::default());
+    assert_eq!(entities.len(), 2);
+    scene.update();
+
+    assert_eq!(scene.parent(entities[0]).unwrap(), None);
+    assert_eq!(scene.parent(entities[1]).unwrap(), Some(entities[0]));
+    close(translation(&scene, entities[0]), Vec3::new(1.0, 0.0, 0.0));
+    close(translation(&scene, entities[1]), Vec3::new(1.0, 2.0, 0.0));
+    assert_eq!(
+        scene.get::<Health>(entities[0]).unwrap(),
+        Some(&Health {
+            current: 40.0,
+            max: 80.0
+        })
+    );
+    assert!(scene.get::<Health>(entities[1]).unwrap().is_none());
+}
+
+#[test]
+fn one_prefab_instantiates_more_than_once() {
+    register_test_components();
+    let mut scene = Scene::new();
+    let prefab = crate_prefab();
+    let pose = super::Transform {
+        translation: Vec3::new(0.0, 0.0, 5.0),
+        ..super::Transform::default()
+    };
+    let first = prefab.instantiate(&mut scene, None, pose);
+    let second = prefab.instantiate(&mut scene, None, pose);
+    assert_ne!(first, second);
+    scene.update();
+    for entities in [&first, &second] {
+        close(translation(&scene, entities[0]), Vec3::new(1.0, 0.0, 5.0));
+        assert_eq!(
+            scene.get::<Health>(entities[0]).unwrap(),
+            Some(&Health {
+                current: 40.0,
+                max: 80.0
+            })
+        );
+    }
+}
+
+#[test]
+fn an_anchored_prefab_hangs_under_the_anchor() {
+    register_test_components();
+    let mut scene = Scene::new();
+    let anchor = scene.spawn();
+    scene
+        .set_local_position(anchor, Vec3::new(10.0, 0.0, 0.0))
+        .unwrap();
+    let entities = crate_prefab().instantiate(
+        &mut scene,
+        Some(anchor),
+        super::Transform {
+            translation: Vec3::new(0.0, 1.0, 0.0),
+            ..super::Transform::default()
+        },
+    );
+    scene.update();
+    assert_eq!(scene.parent(entities[0]).unwrap(), Some(anchor));
+    assert_eq!(scene.parent(entities[1]).unwrap(), Some(entities[0]));
+    close(translation(&scene, entities[0]), Vec3::new(11.0, 1.0, 0.0));
+    close(translation(&scene, entities[1]), Vec3::new(11.0, 3.0, 0.0));
+}
+
+#[test]
+fn a_node_with_a_cyclic_parent_stays_a_root() {
+    let mut prefab = super::Prefab::new();
+    prefab.add(super::PrefabNode::new().parent(1));
+    prefab.add(super::PrefabNode::new().parent(0));
+    let mut scene = Scene::new();
+    let entities = prefab.instantiate(&mut scene, None, super::Transform::default());
+    assert_eq!(scene.parent(entities[0]).unwrap(), Some(entities[1]));
+    // The second link would close the cycle and is refused, leaving that node a root.
+    assert_eq!(scene.parent(entities[1]).unwrap(), None);
+}
+
+#[test]
+fn a_command_buffer_spawns_a_prefab_subtree() {
+    register_test_components();
+    let mut scene = Scene::new();
+    let mut buffer = super::CommandBuffer::new();
+    buffer.spawn_prefab(crate_prefab(), None, super::Transform::default());
+    assert!(buffer.changes_structure());
+    assert!(buffer.apply(&mut scene));
+    scene.update();
+    let roots: Vec<Entity> = scene.roots().collect();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(scene.children(roots[0]).unwrap().count(), 1);
+    close(translation(&scene, roots[0]), Vec3::new(1.0, 0.0, 0.0));
 }

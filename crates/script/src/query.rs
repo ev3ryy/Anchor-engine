@@ -1,4 +1,4 @@
-use scene::{CollisionLayer, Contact, Entity, RayHit, Vec3};
+use scene::{ColliderShape, CollisionLayer, Contact, Entity, Quat, RayHit, Vec3};
 
 use crate::Error;
 
@@ -10,6 +10,7 @@ use crate::Error;
 /// reports it.
 pub trait Query {
     /// Closest body along the ray, `direction` being a direction rather than a displacement.
+    /// Character controllers are capsules and are hit too.
     fn raycast(
         &self,
         origin: Vec3,
@@ -33,4 +34,16 @@ pub trait Query {
 
     /// Linear velocity in m/s, or `None` when the entity has no simulated velocity.
     fn linear_velocity(&self, entity: Entity) -> Option<Vec3>;
+
+    /// Sweeps `shape`, in `origin` and `rotation`, along `direction` for `max_distance` metres and
+    /// reports the first body it meets. Character controllers are not swept.
+    fn shape_cast(
+        &self,
+        shape: &ColliderShape,
+        origin: Vec3,
+        rotation: Quat,
+        direction: Vec3,
+        max_distance: f32,
+        layer: Option<CollisionLayer>,
+    ) -> Result<Option<RayHit>, Error>;
 }

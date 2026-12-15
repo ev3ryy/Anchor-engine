@@ -147,6 +147,7 @@ impl<'a> Importer<'a> {
             rigid_body: None,
             character: None,
             script: None,
+            extensions: Default::default(),
             prefab: None,
         });
         if kept.len() > 1 {
@@ -170,6 +171,7 @@ impl<'a> Importer<'a> {
                     rigid_body: None,
                     character: None,
                     script: None,
+                    extensions: Default::default(),
                     prefab: None,
                 });
             }

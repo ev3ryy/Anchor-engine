@@ -11,9 +11,33 @@ Scripts read components as tables and write them with descriptor tables. Both us
 | collider shape | `box`, `sphere`, `capsule`, `cylinder`, `plane` |
 | motion | `static`, `kinematic`, `dynamic` |
 | collision layer | `world`, `prop`, `character` |
-| component | `name`, `mesh`, `light`, `collider`, `rigid_body`, `character` |
+| component | any registered name: `name`, `mesh`, `light`, `collider`, `rigid_body`, `character`, and the project's own |
 
 An unknown value raises a Lua error naming the field and the value.
+
+## Project components
+
+A component the project registers through `Project::register_components` is a schema like the engine's: a stable name, a field list and a version. Scripts read it with [`world:get_component`](world.md#worldget_component) and write it with [`Entity:set_component`](entity.md#entityset_component), using the same field names the Rust struct declares. `world:query`, `world:for_each` and `world:has` accept its name too.
+
+Field kinds map to Lua as follows:
+
+| Kind | Lua form |
+|---|---|
+| `bool` | `boolean` |
+| `i32`, `u32` | `number` |
+| `f32` | `number` |
+| `Vec2` | `{ x: number, y: number }` |
+| `Vec3` | `vector` |
+| `Vec4`, `Quat` | `{ x, y, z, w }` (rotations are normalised on write) |
+| `string` | `string` |
+| `AssetId` | `string` (GUID) |
+| `entity` | `Entity` |
+| `enum` | variant name as `string`, the raw number when the field names no variants |
+| `Option<T>` | `T?`, `nil` for absent |
+
+A component with a field type outside this table (`Nested` from `Option` of a non-field, or a custom field kind) is refused on write. A component whose type has no `Default` cannot be created by `set_component`; the write is dropped. Its typed `set_*` adds it. Camera, environment and script are editor-owned: scripts cannot read or write them.
+
+A component that a script adds through `set_component` is created on the first write if the type has a default.
 
 ## MeshDescriptor
 
@@ -118,25 +142,20 @@ Read from `world:rigid_body`.
 
 ## CharacterDescriptor
 
-A character is simulated by the controller, not as a rigid body: its [collider](#colliderdescriptor) is ignored while the component is present, and its shape comes from `height` and `radius`. A scene may still carry `collider` on the entity for its mesh and editor gizmo. Removing `character` gives the collider back to rigid-body simulation.
+A character is a kinematic capsule moved by the project, not by rigid-body dynamics or an engine controller. Its [collider](#colliderdescriptor) is ignored while the component is present: the shape comes from `height` and `radius`. The engine owns collision, grounding and stairs; each tick the project supplies the capsule's velocity and the engine moves it by exactly that, adding no gravity or acceleration of its own. Removing `character` gives the collider back to rigid-body simulation.
 
 | Field | Type | Default |
 |---|---|---|
 | `height` | `number?` | `1.8` |
 | `radius` | `number?` | `0.3` |
-| `eye_height` | `number?` | `1.6` |
-| `walk_speed` | `number?` | `5` |
-| `sprint_speed` | `number?` | `8` |
-| `jump_speed` | `number?` | `5.5` |
-| `gravity` | `number?` | `9.81` |
 
-Lengths are metres, speeds metres per second.
+Lengths are metres. The entity's world position is the capsule's feet.
 
 ### CharacterInfo
 
 Read from `world:character`.
 
-All of `height`, `radius`, `eye_height`, `walk_speed`, `sprint_speed`, `jump_speed`, `gravity`, each a `number`.
+All of `height`, `radius`, each a `number`.
 
 ## SpawnDescriptor
 

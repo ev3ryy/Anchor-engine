@@ -112,4 +112,6 @@ Scripts never hold `&mut Scene`; they queue commands. A command that targets an 
 - [`modules.md`](modules.md) — module contract details, `require`, lifecycle and errors.
 - `crates/script/defs/engine.d.luau` — the same types, checked by `luau-analyze --defs` in strict mode.
 
-Not exposed to scripts: shape casts, mouse cursor position, and the Camera, Environment and Script components. These need `physics` or `app` changes first.
+Not exposed to scripts: mouse cursor position, and the Camera, Environment and Script components. These need `physics` or `app` changes first.
+
+A project's components are part of the scripting surface: register them with `Project::register_components`, derive `Component` with `default = true` when a script may create them, and they are readable and writable by name exactly like the engine's own. Deterministic gameplay still belongs in a Rust tick system, not in a script; Lua is the content layer.

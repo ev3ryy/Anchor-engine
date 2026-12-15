@@ -394,9 +394,9 @@ impl ScriptHost {
 
     /// Refreshes the `game` table's snapshot from the project. Called once per frame before the
     /// scripts run, so they read this frame's state.
-    pub fn refresh_bridge(&self, api: &dyn crate::GameApi) {
+    pub fn refresh_bridge(&self, api: &dyn crate::GameApi, scene: &scene::Scene) {
         if let Some(bridge) = self.bridge.as_ref() {
-            bridge.refresh(api);
+            bridge.refresh(api, scene);
         }
     }
 

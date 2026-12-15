@@ -13,17 +13,23 @@ mod tests;
 use std::collections::HashMap;
 use std::fmt;
 
-pub use body::BodyEntry;
-pub use character::{
-    CharacterPose, CharacterState, CharacterTuning, PITCH_LIMIT, process_user_cmd,
-};
-pub use cmd::{BodyCommand, Buttons, UserCmd};
+pub use body::{BodyEntry, Pose};
+pub use character::{CharacterPose, CharacterState, CharacterTuning};
+pub use cmd::BodyCommand;
 pub use hook::{SimView, TickHook};
 pub use shape::ShapeKey;
 pub use tick::Tick;
 
 use character::CharacterEntry;
-use scene::{Collider, Entity, RigidBody, Scene};
+use scene::{Collider, CommandBuffer, Entity, RigidBody, Scene, Vec3};
+
+/// The body-targeted commands, split from the character one so [`Physics::apply_body_commands`]
+/// borrows `self.body_commands` immutably while writing bodies.
+enum Kind {
+    Impulse(scene::Vec3),
+    ImpulseAt(scene::Vec3, scene::Vec3),
+    LinearVelocity(scene::Vec3),
+}
 
 /// Smallest world scale a collider may have. A zero or inverted-degenerate scale cannot be
 /// represented as a Jolt shape, and `to_scale_rotation_translation` would divide by it.
@@ -147,11 +153,15 @@ pub struct Physics {
     shapes: HashMap<ShapeKey, oxijolt::Shape>,
     bodies: Vec<BodyEntry>,
     lookup: HashMap<Entity, u32>,
+    /// Shapes built for [`Physics::shape_cast`], which takes `&self`; see its note.
+    cast_shapes: std::cell::RefCell<HashMap<ShapeKey, oxijolt::Shape>>,
     /// Characters in ascending [`Entity::index`] order; `commands[i]` drives `characters[i]`.
     characters: Vec<CharacterEntry>,
     character_lookup: HashMap<Entity, u32>,
     /// Entities seen last sync, ascending by index, reused to avoid per-frame allocation.
     scratch: Vec<Entity>,
+    /// Characters seen last sync_characters, reused like `scratch`.
+    character_scratch: Vec<Entity>,
     /// Contacts of the last step, cleared and refilled by [`Physics::step`].
     contacts: Vec<scene::Contact>,
     /// Bodies destroyed since the last contact drain, with the entity they belonged to and how
@@ -160,13 +170,13 @@ pub struct Physics {
     /// something.
     retired: Vec<(oxijolt::BodyId, Entity, u8)>,
     /// Body commands waiting for the next [`Physics::step`]; drained there, so a frame with
-    /// several ticks applies each one once.
+    /// several ticks applies each one once. Character velocities are read from this queue too.
     body_commands: Vec<BodyCommand>,
-    /// Commands reused to retarget one frame's input at each tick in [`Physics::advance`].
-    retargeted: Vec<UserCmd>,
     /// Body writes the project's tick hook produced last tick, reused to keep the hook
     /// allocation-free.
     hook_commands: Vec<BodyCommand>,
+    /// Structural changes the tick hook recorded last tick, reused like `hook_commands`.
+    structural: CommandBuffer,
     driver: driver::Driver,
     tick: Tick,
     settings: PhysicsSettings,
@@ -202,16 +212,18 @@ impl Physics {
         Ok(Self {
             world,
             shapes: HashMap::new(),
+            cast_shapes: std::cell::RefCell::new(HashMap::new()),
             bodies: Vec::new(),
             lookup: HashMap::new(),
             characters: Vec::new(),
             character_lookup: HashMap::new(),
             scratch: Vec::new(),
+            character_scratch: Vec::new(),
             contacts: Vec::new(),
             retired: Vec::new(),
             body_commands: Vec::new(),
-            retargeted: Vec::new(),
             hook_commands: Vec::new(),
+            structural: CommandBuffer::new(),
             driver: driver::Driver::new(settings.max_steps_per_frame.max(1)),
             tick: Tick::ZERO,
             settings: settings.clone(),
@@ -231,14 +243,16 @@ impl Physics {
         }
         self.retired.clear();
         self.body_commands.clear();
-        self.retargeted.clear();
+        self.structural.clear();
         for entry in self.characters.drain(..) {
             let _ = self.world.remove_character(entry.id);
         }
         self.lookup.clear();
         self.character_lookup.clear();
         self.shapes.clear();
+        self.cast_shapes.borrow_mut().clear();
         self.scratch.clear();
+        self.character_scratch.clear();
         self.contacts.clear();
         self.driver.reset();
         self.tick = Tick::ZERO;
@@ -267,7 +281,10 @@ impl Physics {
             }
             self.scratch.push(entity);
         }
-        self.scratch.sort_unstable_by_key(|entity| entity.index());
+        // Creation order, not slot order: a despawned slot is handed to a later entity, and the
+        // solver's body order must not depend on that history.
+        self.scratch
+            .sort_unstable_by_key(|entity| (scene.spawn_seq(*entity).unwrap_or(u64::MAX), entity.index()));
     }
 
     fn destroy_stale(&mut self, scene: &Scene) {
@@ -367,6 +384,8 @@ impl Physics {
                 collider,
                 rigid,
                 last_pose: pose,
+                previous_pose: pose,
+                written: pose,
                 target: pose,
             });
         }
@@ -386,7 +405,10 @@ impl Physics {
                 entry.target = pose;
                 continue;
             }
-            if pose.close_enough(&entry.last_pose) {
+            // Compare against the pose physics left behind, which may be an interpolated frame and
+            // not a whole tick: blending would otherwise read back as a third-party edit and
+            // teleport the body every frame.
+            if pose.close_enough(&entry.written) {
                 continue;
             }
             let _ = self.world.body_mut(entry.body).and_then(|mut body| {
@@ -397,6 +419,8 @@ impl Physics {
                 )
             });
             entry.last_pose = pose;
+            entry.previous_pose = pose;
+            entry.written = pose;
         }
     }
 
@@ -441,12 +465,11 @@ impl Physics {
             self.character_lookup.insert(entry.entity, slot as u32);
         }
 
-        let mut entities: Vec<Entity> = scene
-            .iter::<scene::Character>()
-            .map(|(entity, _)| entity)
-            .collect();
-        entities.sort_unstable_by_key(|entity| entity.index());
-        for entity in entities {
+        let mut entities = std::mem::take(&mut self.character_scratch);
+        entities.clear();
+        entities.extend(scene.iter::<scene::Character>().map(|(entity, _)| entity));
+        entities.sort_unstable_by_key(|entity| (scene.spawn_seq(*entity).unwrap_or(u64::MAX), entity.index()));
+        for entity in entities.iter().copied() {
             if self.character_lookup.contains_key(&entity) {
                 continue;
             }
@@ -458,7 +481,7 @@ impl Physics {
                 continue;
             };
             let feet = scene.world_dense(dense).w_axis.truncate();
-            let Ok(id) = character::create(&mut self.world, entity, &tuning.into(), feet, 0.0) else {
+            let Ok(id) = character::create(&mut self.world, entity, &tuning.into(), feet) else {
                 continue;
             };
             self.character_lookup
@@ -468,12 +491,18 @@ impl Physics {
                 id,
                 tuning: tuning.into(),
                 state: CharacterState::new(feet),
+                previous: feet,
                 last_pose: body::Pose {
+                    translation: feet,
+                    rotation: scene::Quat::IDENTITY,
+                },
+                written: body::Pose {
                     translation: feet,
                     rotation: scene::Quat::IDENTITY,
                 },
             });
         }
+        self.character_scratch = entities;
 
         // Teleport characters whose scene pose was edited elsewhere (gizmo, undo).
         for entry in &mut self.characters {
@@ -485,22 +514,36 @@ impl Physics {
                 continue;
             }
             let pose = body::Pose::from_matrix(world_matrix);
-            if pose.close_enough(&entry.last_pose) {
+            if pose.close_enough(&entry.written) {
                 continue;
             }
             let _ = self.world.character_mut(entry.id).and_then(|mut character| {
                 character.set_position(shape::rvec3(pose.translation))
             });
             entry.state.position = pose.translation;
+            entry.previous = pose.translation;
             entry.last_pose = pose;
+            entry.written = pose;
         }
     }
 
-    /// Runs one tick of every character controller, in ascending entity order.
-    fn update_characters(&mut self, commands: &[UserCmd]) -> Result<(), Error> {
-        for (slot, entry) in self.characters.iter_mut().enumerate() {
-            let cmd = commands.get(slot).copied().unwrap_or_default();
-            character::update(&mut self.world, entry, &cmd)?;
+    /// Runs one tick of every character controller in ascending entity order. Each character is
+    /// moved by the `CharacterVelocity` queued for it this tick, or stands still when none was
+    /// queued. The commands are not consumed here; [`Self::step`] drains the queue afterwards.
+    fn update_characters(&mut self) -> Result<(), Error> {
+        for entry in self.characters.iter_mut() {
+            let velocity = self
+                .body_commands
+                .iter()
+                .rev()
+                .find_map(|command| match command {
+                    BodyCommand::CharacterVelocity { entity, velocity } if *entity == entry.entity => {
+                        Some(*velocity)
+                    }
+                    _ => None,
+                })
+                .unwrap_or(Vec3::ZERO);
+            character::update(&mut self.world, entry, velocity)?;
         }
         Ok(())
     }
@@ -515,13 +558,21 @@ impl Physics {
     }
 
     /// Applies queued body changes. Runs before the solver, so a velocity set here is integrated
-    /// in the same tick.
+    /// in the same tick. Character velocities are read by [`Self::update_characters`] and skipped
+    /// here; the queue is emptied at the end.
     fn apply_body_commands(&mut self) {
-        for command in self.body_commands.drain(..) {
-            let entity = match command {
-                BodyCommand::Impulse { entity, .. }
-                | BodyCommand::ImpulseAt { entity, .. }
-                | BodyCommand::SetLinearVelocity { entity, .. } => entity,
+        for command in self.body_commands.iter() {
+            let (entity, kind) = match *command {
+                BodyCommand::Impulse { entity, impulse } => (entity, Kind::Impulse(impulse)),
+                BodyCommand::ImpulseAt {
+                    entity,
+                    impulse,
+                    point,
+                } => (entity, Kind::ImpulseAt(impulse, point)),
+                BodyCommand::SetLinearVelocity { entity, velocity } => {
+                    (entity, Kind::LinearVelocity(velocity))
+                }
+                BodyCommand::CharacterVelocity { .. } => continue,
             };
             let Some(slot) = self.lookup.get(&entity).copied() else {
                 continue;
@@ -536,19 +587,19 @@ impl Physics {
             let Ok(mut body) = self.world.body_mut(body) else {
                 continue;
             };
-            match command {
-                BodyCommand::Impulse { impulse, .. } => {
+            match kind {
+                Kind::Impulse(impulse) => {
                     if impulse.is_finite() {
                         let _ = body.add_impulse(shape::vec3(impulse));
                     }
                 }
-                BodyCommand::ImpulseAt { impulse, point, .. } => {
+                Kind::ImpulseAt(impulse, point) => {
                     if impulse.is_finite() && point.is_finite() {
                         let _ = body
                             .add_impulse_at_point(shape::vec3(impulse), shape::rvec3(point));
                     }
                 }
-                BodyCommand::SetLinearVelocity { velocity, .. } => {
+                Kind::LinearVelocity(velocity) => {
                     if velocity.is_finite() {
                         let _ = body.set_linear_velocity(shape::vec3(velocity));
                     }
@@ -558,22 +609,24 @@ impl Physics {
     }
 
     /// Runs `dt` seconds of fixed steps. Returns how many ticks ran.
-    ///
-    /// Every tick reuses `commands` with its `tick` retargeted, so one frame's input sample
-    /// drives all the ticks it covers.
-    pub fn advance(&mut self, dt: f32, commands: &[UserCmd]) -> Result<u32, Error> {
-        self.advance_with(dt, commands, None, None)
+    pub fn advance(&mut self, dt: f32) -> Result<u32, Error> {
+        self.advance_with(dt, None, None)
     }
 
     /// [`Self::advance`] with a project hook, run inside every fixed tick before the world moves.
     ///
-    /// `scene` is the frame's snapshot: physics writes body poses back only after the last tick,
-    /// so a hook that needs mid-tick state reads `physics` in [`SimView`], not the scene.
+    /// `scene` is handed to the hook as a [`scene::TickAccess`]; physics writes body poses back
+    /// only after the last tick, so a hook that needs mid-tick state reads `physics` in
+    /// [`SimView`], not the scene's transforms. Structural changes a hook records in its command
+    /// buffer are applied at the end of its tick, and the world is synced before the step, so a
+    /// body spawned or despawned that tick collides accordingly.
+    ///
+    /// The queue [`Self::queue_body_commands`] fills applies in the first tick and then empties.
+    /// A character moves by the `CharacterVelocity` queued for it; with none, it stands still.
     pub fn advance_with(
         &mut self,
         dt: f32,
-        commands: &[UserCmd],
-        scene: Option<&Scene>,
+        scene: Option<&mut Scene>,
         hook: Option<&mut dyn TickHook>,
     ) -> Result<u32, Error> {
         if !self.settings.enabled {
@@ -581,23 +634,19 @@ impl Physics {
         }
         self.driver.accumulate(dt);
         let mut steps = 0;
-        let mut retargeted = std::mem::take(&mut self.retargeted);
         let mut hook = hook;
+        let mut scene = scene;
         while steps < self.driver.max_steps() && self.driver.consume() {
-            let tick = self.tick;
-            retargeted.clear();
-            retargeted.extend(commands.iter().map(|cmd| cmd.at(tick)));
-            let result = match (hook.as_mut(), scene) {
-                (Some(hook), Some(scene)) => self.step_with(&retargeted, scene, *hook),
-                _ => self.step(&retargeted),
+            let alpha = self.driver.fraction();
+            let result = match (hook.as_mut(), scene.as_mut()) {
+                (Some(hook), Some(scene)) => self.step_with_alpha(scene, *hook, alpha),
+                _ => self.step(),
             };
             steps += 1;
             if result.is_err() {
-                self.retargeted = retargeted;
                 return result.map(|()| steps);
             }
         }
-        self.retargeted = retargeted;
         if steps == self.driver.max_steps() {
             self.driver.drop_backlog();
         }
@@ -605,44 +654,91 @@ impl Physics {
     }
 
     /// Advances the world by exactly one tick. The only entry point that changes simulation state.
-    pub fn step(&mut self, commands: &[UserCmd]) -> Result<(), Error> {
+    pub fn step(&mut self) -> Result<(), Error> {
         let _span = profile::span!("physics step", profile::COLOR_PHYSICS);
         self.drive_kinematic();
-        self.update_characters(commands)?;
+        self.update_characters()?;
         self.apply_body_commands();
+        self.snapshot_previous();
         let report = self.world.step(TICK_INTERVAL)?;
         debug_assert!(report.is_complete(), "physics step dropped work");
         self.drain_contacts();
+        self.body_commands.clear();
         self.tick = self.tick.next();
         Ok(())
     }
 
+    /// Records the pose each body has before the step, which the next frame blends from. Reads
+    /// only dynamic bodies, so a static scene costs nothing here. Characters record their own
+    /// previous feet in [`character::update`], before they move.
+    fn snapshot_previous(&mut self) {
+        for entry in &mut self.bodies {
+            if entry.rigid.motion != scene::MotionType::Dynamic {
+                continue;
+            }
+            if let Ok(pose) = body::pose_of(&self.world, entry.body) {
+                entry.previous_pose = pose;
+            }
+        }
+    }
+
     /// [`Self::step`] with a project hook, run before kinematic bodies and characters move.
+    ///
+    /// The hook records structural changes in its command buffer, which is applied right after it
+    /// and before the world steps: the scene is updated, and synced when the structure changed, so
+    /// a body a hook spawned collides in this tick and one it despawned stops colliding. The
+    /// buffer is owned by `self` and reused across ticks, so a tick that records nothing allocates
+    /// nothing.
     pub fn step_with(
         &mut self,
-        commands: &[UserCmd],
-        scene: &Scene,
+        scene: &mut Scene,
         hook: &mut dyn TickHook,
     ) -> Result<(), Error> {
+        self.step_with_alpha(scene, hook, 1.0)
+    }
+
+    /// [`Self::step_with`] with the frame weight the hook sees in [`SimView::alpha`].
+    pub fn step_with_alpha(
+        &mut self,
+        scene: &mut Scene,
+        hook: &mut dyn TickHook,
+        alpha: f32,
+    ) -> Result<(), Error> {
         let _span = profile::span!("physics step", profile::COLOR_PHYSICS);
+        // Opens the epoch for this tick, so a frame-phase consumer that recorded the previous
+        // epoch sees everything a tick system writes from here on.
+        scene.begin_epoch();
+        let mut structural = std::mem::take(&mut self.structural);
+        structural.clear();
         let mut out = std::mem::take(&mut self.hook_commands);
         out.clear();
         {
             let sim = SimView {
                 tick: self.tick,
                 physics: &*self,
-                scene,
+                alpha,
             };
-            hook.tick(&sim, &mut out);
+            hook.tick(&sim, scene.tick_access(), &mut structural, &mut out);
         }
+        let affects_physics = structural.changes_physics();
+        let structure_changed = structural.apply(scene);
+        if structure_changed {
+            scene.update();
+        }
+        if affects_physics {
+            self.sync(scene);
+        }
+        self.structural = structural;
         self.body_commands.append(&mut out);
         self.hook_commands = out;
         self.drive_kinematic();
-        self.update_characters(commands)?;
+        self.update_characters()?;
         self.apply_body_commands();
+        self.snapshot_previous();
         let report = self.world.step(TICK_INTERVAL)?;
         debug_assert!(report.is_complete(), "physics step dropped work");
         self.drain_contacts();
+        self.body_commands.clear();
         self.tick = self.tick.next();
         Ok(())
     }
@@ -652,15 +748,33 @@ impl Physics {
         self.tick
     }
 
-    /// Pose of the character attached to `entity`, for a first-person camera.
+    /// Pose of the character attached to `entity`: its feet and whether it stands on ground.
     pub fn character_pose(&self, entity: Entity) -> Option<CharacterPose> {
         let slot = *self.character_lookup.get(&entity)? as usize;
         self.characters.get(slot).map(CharacterEntry::pose)
     }
 
-    /// Slot of the character attached to `entity` in the command slice [`Self::step`] reads.
-    pub fn character_slot(&self, entity: Entity) -> Option<u32> {
-        self.character_lookup.get(&entity).copied()
+    /// [`Self::character_pose`] with the feet blended toward the previous tick by `alpha`.
+    ///
+    /// A camera placed on the capsule uses this so it moves with the frame and not in 64 Hz steps;
+    /// the ground state is the tick's, since it has no continuous form.
+    pub fn character_pose_interpolated(
+        &self,
+        entity: Entity,
+        alpha: f32,
+    ) -> Option<CharacterPose> {
+        let slot = *self.character_lookup.get(&entity)? as usize;
+        let entry = self.characters.get(slot)?;
+        Some(CharacterPose {
+            position: character::blended_position(entry, alpha.clamp(0.0, 1.0)),
+            on_ground: entry.state.on_ground,
+        })
+    }
+
+    /// Linear velocity of the character attached to `entity`, as last commanded.
+    pub fn character_velocity(&self, entity: Entity) -> Option<Vec3> {
+        let slot = *self.character_lookup.get(&entity)? as usize;
+        self.characters.get(slot).map(|entry| entry.state.velocity)
     }
 
     /// Applies settings that can change at runtime. `worker_threads` is read when the world is
@@ -677,46 +791,73 @@ impl Physics {
     /// Every dynamic body is read, including sleeping ones: a body that fell asleep during the
     /// last step is still owed its final pose, and `is_active` is false for it.
     pub fn write_back(&mut self, scene: &mut Scene) {
+        self.write_back_interpolated(scene, 1.0);
+    }
+
+    /// [`Self::write_back`] with the poses blended toward the previous tick by `alpha` in `0..1`.
+    ///
+    /// A frame that runs no tick would otherwise show the same pose twice; a frame drawn between
+    /// ticks uses [`Self::interpolation_alpha`] so movement is continuous rather than stepping at
+    /// 64 Hz. `1.0` writes the tick's exact poses. The scene keeps the blended pose, and `sync`
+    /// recognises it as physics' own write rather than an editor edit.
+    pub fn write_back_interpolated(&mut self, scene: &mut Scene, alpha: f32) {
         let _span = profile::span!("physics write", profile::COLOR_PHYSICS);
+        let alpha = alpha.clamp(0.0, 1.0);
         let world = &self.world;
         for entry in &mut self.bodies {
             if entry.rigid.motion != scene::MotionType::Dynamic {
                 continue;
             }
-            let Ok(reference) = world.body(entry.body) else {
-                continue;
-            };
-            let pose = body::Pose {
-                translation: shape::scene_rvec3(reference.position()),
-                rotation: shape::scene_quat(reference.rotation()),
-            };
-            if pose.close_enough(&entry.last_pose) {
+            let pose = body::blended_pose(world, entry, alpha);
+            if pose.close_enough(&entry.written) {
                 continue;
             }
-            if let Some(dense) = scene.dense_of(entry.entity)
-                && scene
-                    .set_world_pose_dense(dense, pose.translation, pose.rotation)
-                    .is_ok()
+            let Some(dense) = scene.dense_of(entry.entity) else {
+                continue;
+            };
+            if scene
+                .set_world_pose_dense(dense, pose.translation, pose.rotation)
+                .is_ok()
             {
-                entry.last_pose = pose;
+                entry.written = pose;
             }
         }
         for entry in &mut self.characters {
-            let pose = body::Pose {
-                translation: entry.state.position,
-                rotation: scene::Quat::from_rotation_y(entry.state.yaw),
+            let translation = character::blended_position(entry, alpha);
+            let rotation = scene::Quat::IDENTITY;
+            let written = body::Pose {
+                translation,
+                rotation,
             };
-            if pose.close_enough(&entry.last_pose) {
+            if written.close_enough(&entry.written) {
                 continue;
-            }
-            if let Some(dense) = scene.dense_of(entry.entity)
-                && scene
-                    .set_world_pose_dense(dense, pose.translation, pose.rotation)
-                    .is_ok()
+            }            let Some(dense) = scene.dense_of(entry.entity) else {
+                continue;
+            };
+            if scene
+                .set_world_pose_dense(dense, translation, rotation)
+                .is_ok()
             {
-                entry.last_pose = pose;
+                entry.written = written;
             }
         }
+    }
+
+    /// Weight of the coming tick for a frame drawn now, in `0..1`.
+    ///
+    /// Pass it to [`Self::write_back_interpolated`]; a loop that only writes whole ticks passes
+    /// `1.0` and does not need this.
+    pub fn interpolation_alpha(&self) -> f32 {
+        self.driver.fraction()
+    }
+
+    /// [`Self::interpolation_alpha`] as it will be once `dt` is advanced this frame.
+    ///
+    /// A frame places its camera before it steps physics, but the bodies are written after; both
+    /// need the same weight or the view and the world it moves through disagree by up to one
+    /// tick. This is a pure read: nothing is consumed or accumulated.
+    pub fn interpolation_alpha_after(&self, dt: f32) -> f32 {
+        self.driver.fraction_after(dt)
     }
 
     /// True while any dynamic body is awake, a kinematic body still has to reach its target, or a
@@ -747,6 +888,13 @@ impl Physics {
     #[cfg(test)]
     pub(crate) fn created_order(&self) -> Vec<u32> {
         self.bodies.iter().map(|entry| entry.entity.index()).collect()
+    }
+
+    /// Chooses which events the world records; contacts only, by default. Exposed so a caller can
+    /// turn contacts off when nothing reads them, which also removes the backend's per-step event
+    /// batch allocations.
+    pub fn set_event_settings(&mut self, settings: oxijolt::EventSettings) {
+        self.world.set_event_settings(settings);
     }
 
     pub fn set_gravity(&mut self, gravity: scene::Vec3) -> Result<(), Error> {

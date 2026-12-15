@@ -646,6 +646,9 @@ fn copy_components(world: &mut scene::Scene, from: scene::Entity, to: scene::Ent
                 };
                 let _ = world.insert(to, script.clone());
             }
+            other => {
+                world.copy_component(from, to, other);
+            }
         }
     }
 }
@@ -708,20 +711,17 @@ fn inspector(
     let mask = world
         .components(entity)
         .unwrap_or(scene::ComponentMask::EMPTY);
-    let missing = [
-        scene::ComponentId::Name,
-        scene::ComponentId::Mesh,
-        scene::ComponentId::Camera,
-        scene::ComponentId::Light,
-        scene::ComponentId::Environment,
-        scene::ComponentId::Collider,
-        scene::ComponentId::RigidBody,
-        scene::ComponentId::Character,
-        scene::ComponentId::Script,
-    ]
-    .into_iter()
-    .filter(|id| !mask.contains(*id))
-    .collect::<Vec<_>>();
+    let missing: Vec<scene::ComponentId> =
+        scene::Scene::registered_ids()
+            .filter(|id| !mask.contains(*id))
+            .filter(|id| {
+                scene::with_registry(|registry| {
+                    registry
+                        .schema(*id)
+                        .is_some_and(|schema| !schema.fields.is_empty())
+                })
+            })
+            .collect();
     if missing.is_empty() {
         ui.add_enabled(false, egui::Button::new("Add Component"));
         return;
@@ -877,7 +877,175 @@ fn edit_component(
         scene::ComponentId::Script => {
             edit_script(ui, history, world, selection, materials, entity)
         }
+        other => edit_schema_component(ui, history, world, selection, materials, entity, other),
     }
+}
+
+/// A component without a hand-written editor: every field from its schema, written through the
+/// dynamic path. The same widgets serve a project component and any engine type that has no
+/// custom `edit_*` yet.
+fn edit_schema_component(
+    ui: &mut egui::Ui,
+    history: &mut History,
+    world: &mut scene::Scene,
+    selection: &Selection,
+    materials: &[MaterialBinding],
+    entity: scene::Entity,
+    id: scene::ComponentId,
+) {
+    let Some(schema) = scene::Scene::schema(id) else {
+        ui.label("unknown component");
+        return;
+    };
+    for field in schema.fields {
+        let Some(value) = world.get_field(entity, id, field) else {
+            continue;
+        };
+        let Some(edited) = edit_field_value(ui, field, &value) else {
+            continue;
+        };
+        if edited == value {
+            continue;
+        }
+        history.record(
+            world,
+            selection,
+            materials,
+            Some(Gesture::Drag(egui::Id::new((id.raw(), field.name)))),
+        );
+        let _ = world.set_field(entity, id, field, &edited);
+    }
+    // A widget's gesture id lives only for the frame it drew on; a drag that nobody confirmed is
+    // closed by `History::finish_frame`.
+}
+
+/// One field widget. `None` when the value did not change or this widget set cannot edit it.
+fn edit_field_value(
+    ui: &mut egui::Ui,
+    field: &'static scene::FieldSchema,
+    value: &scene::FieldValue,
+) -> Option<scene::FieldValue> {
+    use scene::FieldKind;
+    // An optional field is an `Option` shape the plain widgets below cannot express; the typed
+    // `edit_*` functions own their option handling.
+    if field.optional {
+        ui.label(field.label());
+        return None;
+    }
+    let label = field.label();
+    match (field.kind, value) {
+        (FieldKind::Bool, scene::FieldValue::Bool(stored)) => {
+            let mut next = *stored;
+            ui.checkbox(&mut next, &label);
+            (next != *stored).then_some(scene::FieldValue::Bool(next))
+        }
+        (FieldKind::I32, scene::FieldValue::I32(stored)) => {
+            let mut next = *stored;
+            flag_row(ui, &label, &mut next);
+            (next != *stored).then_some(scene::FieldValue::I32(next))
+        }
+        (FieldKind::U32, scene::FieldValue::U32(stored)) => {
+            let mut next = *stored;
+            flag_row(ui, &label, &mut next);
+            (next != *stored).then_some(scene::FieldValue::U32(next))
+        }
+        (FieldKind::F32, scene::FieldValue::F32(stored)) => {
+            let mut next = *stored;
+            scalar_row(ui, &label, &mut next, 0.01, f32::MIN..=f32::MAX);
+            (next != *stored).then_some(scene::FieldValue::F32(next))
+        }
+        (FieldKind::Vec2, scene::FieldValue::Vec2(stored)) => {
+            let mut next = *stored;
+            ui.horizontal(|ui| {
+                ui.label(&label);
+                component_row(ui, &mut next.x);
+                component_row(ui, &mut next.y);
+            });
+            (next != *stored).then_some(scene::FieldValue::Vec2(next))
+        }
+        (FieldKind::Vec3, scene::FieldValue::Vec3(stored)) => {
+            let mut next = *stored;
+            ui.horizontal(|ui| {
+                ui.label(&label);
+                component_row(ui, &mut next.x);
+                component_row(ui, &mut next.y);
+                component_row(ui, &mut next.z);
+            });
+            (next != *stored).then_some(scene::FieldValue::Vec3(next))
+        }
+        (FieldKind::Vec4, scene::FieldValue::Vec4(stored)) => {
+            let mut next = *stored;
+            ui.horizontal(|ui| {
+                ui.label(&label);
+                component_row(ui, &mut next.x);
+                component_row(ui, &mut next.y);
+                component_row(ui, &mut next.z);
+                component_row(ui, &mut next.w);
+            });
+            (next != *stored).then_some(scene::FieldValue::Vec4(next))
+        }
+        (FieldKind::Quat, scene::FieldValue::Quat(stored)) => {
+            let (yaw, pitch, roll) = stored.to_euler(glam::EulerRot::YXZ);
+            let stored_degrees = [yaw.to_degrees(), pitch.to_degrees(), roll.to_degrees()];
+            let mut degrees = stored_degrees;
+            drag_euler(ui, &mut degrees);
+            // Rebuilding the quaternion only on a change keeps `from_euler(-q)` from recording a
+            // step every frame.
+            if degrees == stored_degrees {
+                return None;
+            }
+            Some(scene::FieldValue::Quat(scene::Quat::from_euler(
+                glam::EulerRot::YXZ,
+                degrees[0].to_radians(),
+                degrees[1].to_radians(),
+                degrees[2].to_radians(),
+            )))
+        }
+        (FieldKind::String, scene::FieldValue::String(stored)) => {
+            ui.label(&label);
+            let mut next = stored.clone();
+            ui.text_edit_singleline(&mut next);
+            (next != *stored).then_some(scene::FieldValue::String(next))
+        }
+        (FieldKind::AssetId, scene::FieldValue::AssetId(stored)) => {
+            ui.label(format!("{label} {}", stored.canonical()));
+            None
+        }
+        (FieldKind::Entity, scene::FieldValue::Entity(entity)) => {
+            ui.label(format!("{label} entity {}", entity.index()));
+            None
+        }
+        (FieldKind::Enum, scene::FieldValue::Enum(stored)) => {
+            let mut next = *stored;
+            ui.horizontal(|ui| {
+                ui.label(&label);
+                egui::ComboBox::from_id_salt(("schema-enum", field.name))
+                    .selected_text(field.variant_name(next).unwrap_or("?"))
+                    .show_ui(ui, |ui| {
+                        for (index, name) in field.variants.iter().enumerate() {
+                            ui.selectable_value(&mut next, index as u32, *name);
+                        }
+                    });
+            });
+            (next != *stored).then_some(scene::FieldValue::Enum(next))
+        }
+        _ => None,
+    }
+}
+
+fn component_row(ui: &mut egui::Ui, value: &mut f32) {
+    ui.add(
+        egui::DragValue::new(value)
+            .speed(0.01)
+            .fixed_decimals(2),
+    );
+}
+
+fn flag_row<T: egui::emath::Numeric>(ui: &mut egui::Ui, label: &str, value: &mut T) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.add(egui::DragValue::new(value).speed(0.1));
+    });
 }
 
 fn edit_script(
@@ -923,12 +1091,7 @@ fn edit_character(
     let mut next = character;
     let height = scalar_row(ui, "Height", &mut next.height, 0.01, 0.1..=10.0);
     let radius = scalar_row(ui, "Radius", &mut next.radius, 0.01, 0.05..=5.0);
-    let eye = scalar_row(ui, "Eye height", &mut next.eye_height, 0.01, 0.0..=next.height);
-    let walk = scalar_row(ui, "Walk speed", &mut next.walk_speed, 0.05, 0.0..=50.0);
-    let sprint = scalar_row(ui, "Sprint speed", &mut next.sprint_speed, 0.05, 0.0..=50.0);
-    let jump = scalar_row(ui, "Jump speed", &mut next.jump_speed, 0.05, 0.0..=50.0);
-    let gravity = scalar_row(ui, "Gravity", &mut next.gravity, 0.05, 0.0..=100.0);
-    let responses = [height, radius, eye, walk, sprint, jump, gravity];
+    let responses = [height, radius];
     if next != character {
         commit_drag(history, world, selection, materials, &responses);
         let _ = world.insert(entity, next);
@@ -1952,6 +2115,7 @@ fn edit_environment(
     );
 }
 
+
 fn add_component(
     world: &mut scene::Scene,
     entity: scene::Entity,
@@ -2020,6 +2184,11 @@ fn add_component(
                 },
             );
         }
+        // A project component the registry can create gains its default; one it cannot is
+        // silently skipped, the same rule the Lua `set_component` follows.
+        _ => {
+            let _ = world.insert_default(entity, id);
+        }
     }
 }
 
@@ -2052,6 +2221,9 @@ fn remove_component(world: &mut scene::Scene, entity: scene::Entity, id: scene::
         scene::ComponentId::Script => {
             let _ = world.remove::<scene::Script>(entity);
         }
+        _ => {
+            let _ = world.remove_id(entity, id);
+        }
     }
 }
 
@@ -2066,6 +2238,10 @@ fn component_label(id: scene::ComponentId) -> &'static str {
         scene::ComponentId::RigidBody => "Rigid Body",
         scene::ComponentId::Character => "Character",
         scene::ComponentId::Script => "Script",
+        other => scene::with_registry(|registry| registry
+            .key_of(other)
+            .map(|key| key.as_str())
+            .unwrap_or("unknown")),
     }
 }
 
@@ -2191,6 +2367,59 @@ mod tests {
             leaf.active,
             egui_dock::TabIndex(0),
             "Stats stays the visible tab"
+        );
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, scene::Component)]
+    #[component(name = "editor_test_health", crate = scene, default = true)]
+    struct InspectorHealth {
+        current: f32,
+        max: f32,
+    }
+
+    #[test]
+    fn a_project_component_gains_a_removal_and_add_button() {
+        scene::with_registry_mut(|registry| {
+            registry.register::<InspectorHealth>().unwrap();
+        });
+        let mut world = scene::Scene::new();
+        let entity = world.spawn();
+        let id = <InspectorHealth as scene::Component>::id();
+        // `add_component`'s generic arm gives the component its default.
+        add_component(&mut world, entity, id, scene::DEFAULT_MATERIAL);
+        assert_eq!(
+            world.get::<InspectorHealth>(entity).unwrap(),
+            Some(&InspectorHealth::default())
+        );
+        // `remove_component` falls through to the masked removal for a project component.
+        remove_component(&mut world, entity, id);
+        assert!(world.get::<InspectorHealth>(entity).unwrap().is_none());
+        remove_component(&mut world, entity, scene::ComponentId::Collider);
+    }
+
+    #[test]
+    fn a_project_component_duplicates_with_its_values() {
+        scene::with_registry_mut(|registry| {
+            registry.register::<InspectorHealth>().unwrap();
+        });
+        let mut world = scene::Scene::new();
+        let source = world.spawn();
+        world
+            .insert(
+                source,
+                InspectorHealth {
+                    current: 4.0,
+                    max: 9.0,
+                },
+            )
+            .unwrap();
+        let copy = duplicate(&mut world, source).expect("duplicate");
+        assert_eq!(
+            world.get::<InspectorHealth>(copy).unwrap(),
+            Some(&InspectorHealth {
+                current: 4.0,
+                max: 9.0
+            })
         );
     }
 

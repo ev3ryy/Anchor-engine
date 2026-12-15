@@ -32,36 +32,57 @@ Fetched fetch_vertex(InstanceData instance, uint vertex_index) {
     return vertex;
 }
 
-float3 barycentrics(float2 point, float2 a, float2 b, float2 c) {
-    float2 v0 = b - a;
-    float2 v1 = c - a;
-    float2 v2 = point - a;
-    float denom = v0.x * v1.y - v1.x * v0.y;
-    if (abs(denom) < 1.0e-6) {
-        return float3(1.0, 0.0, 0.0);
-    }
-    float v = (v2.x * v1.y - v1.x * v2.y) / denom;
-    float w = (v0.x * v2.y - v2.x * v0.y) / denom;
-    return float3(1.0 - v - w, v, w);
-}
-
-float2 clip_to_pixel(float4 clip, float2 screen) {
-    // view_proj already flips Y for Vulkan, so NDC -1 is the top row.
-    float2 ndc = clip.xy / clip.w;
-    return (ndc * 0.5 + 0.5) * screen;
-}
-
-float3 perspective_bary(float3 bary, float w0, float w1, float w2) {
-    float3 weighted = float3(bary.x / w0, bary.y / w1, bary.z / w2);
-    return weighted / max(weighted.x + weighted.y + weighted.z, 1.0e-6);
-}
-
 float3 interpolate_float3(float3 bary, float3 a, float3 b, float3 c) {
     return a * bary.x + b * bary.y + c * bary.z;
 }
 
 float2 interpolate_float2(float3 bary, float2 a, float2 b, float2 c) {
     return a * bary.x + b * bary.y + c * bary.z;
+}
+
+// World position under a pixel, from the eye ray and the triangle's plane.
+//
+// Screen-space barycentrics are only valid while every vertex is in front of the eye. A large
+// floor's triangles have corners behind the camera and still cover the screen: `p / w` wraps them
+// across, the weights land inside `0..1` for the wrong reason and the rebuilt point sits metres
+// away. At a grazing angle one of the three corners is always behind the eye, which made every
+// shadow lookup for the floor wander. The ray meets the surface exactly once, whatever the
+// corners do.
+float3 pixel_direction(float2 pixel, float2 screen) {
+    float2 ndc = pixel / screen * 2.0 - 1.0;
+    // view_proj already flips Y for Vulkan, so NDC -1 is the top row.
+    ndc.y = -ndc.y;
+    float4 clip = mul(frame_data[0].inv_proj, float4(ndc, 1.0, 1.0));
+    float3 view_dir = normalize(clip.xyz / clip.w);
+    // inv_proj is the view-space projection alone, so the direction is still in view space. The
+    // view matrix is world -> view and its rotation is orthonormal, so going back means the
+    // transpose: each world component is one column of `view` dotted with the view direction,
+    // the same construction `sample_sky` uses.
+    float4x4 view = frame_data[0].view;
+    return normalize(float3(
+        dot(float3(view[0].x, view[1].x, view[2].x), view_dir),
+        dot(float3(view[0].y, view[1].y, view[2].y), view_dir),
+        dot(float3(view[0].z, view[1].z, view[2].z), view_dir)
+    ));
+}
+
+float3 plane_hit(float3 eye, float3 direction, float3 p0, float3 plane_normal) {
+    float denom = dot(plane_normal, direction);
+    if (abs(denom) < 1.0e-8) {
+        return p0;
+    }
+    return eye + direction * (dot(plane_normal, p0 - eye) / denom);
+}
+
+// Barycentrics of a point on the triangle's plane, which are its perspective-correct weights.
+float3 plane_barycentrics(float3 point, float3 p0, float3 p1, float3 p2, float3 plane_normal) {
+    float3 w = float3(
+        dot(cross(p1 - point, p2 - point), plane_normal),
+        dot(cross(p2 - point, p0 - point), plane_normal),
+        dot(cross(p0 - point, p1 - point), plane_normal)
+    );
+    float sum = w.x + w.y + w.z;
+    return abs(sum) > 1.0e-12 ? w / sum : float3(1.0, 0.0, 0.0);
 }
 
 float sample_cascade(float3 world_pos, float3 normal, float3 light_dir, uint cascade) {
@@ -215,26 +236,28 @@ float3 shade_surface(uint2 id, float2 pixel, uint2 tile_pixel) {
     float3 n0 = mul(normal_matrix, v0.normal);
     float3 n1 = mul(normal_matrix, v1.normal);
     float3 n2 = mul(normal_matrix, v2.normal);
-    float4 c0 = mul(camera.view_proj, float4(p0, 1.0));
-    float4 c1 = mul(camera.view_proj, float4(p1, 1.0));
-    float4 c2 = mul(camera.view_proj, float4(p2, 1.0));
-    float2 s0 = clip_to_pixel(c0, camera.screen_size);
-    float2 s1 = clip_to_pixel(c1, camera.screen_size);
-    float2 s2 = clip_to_pixel(c2, camera.screen_size);
-    float3 bary = perspective_bary(barycentrics(pixel, s0, s1, s2), c0.w, c1.w, c2.w);
-    float3 bary_dx = perspective_bary(
-        barycentrics(pixel + float2(1.0, 0.0), s0, s1, s2),
-        c0.w,
-        c1.w,
-        c2.w
+    // A triangle whose pixels reach the screen through a vertex behind the eye cannot be covered
+    // by screen-space barycentrics at all; the ray is the surface point, and an MSAA sample that
+    // sits off the centre lands on the same plane by construction.
+    float3 plane_normal = cross(p1 - p0, p2 - p0);
+    float3 eye = camera.view_position.xyz;
+    float3 world_dir = pixel_direction(pixel, camera.screen_size);
+    float3 world_pos = plane_hit(eye, world_dir, p0, plane_normal);
+    float3 bary = plane_barycentrics(world_pos, p0, p1, p2, plane_normal);
+    float3 bary_dx = plane_barycentrics(
+        plane_hit(eye, pixel_direction(pixel + float2(1.0, 0.0), camera.screen_size), p0, plane_normal),
+        p0,
+        p1,
+        p2,
+        plane_normal
     );
-    float3 bary_dy = perspective_bary(
-        barycentrics(pixel + float2(0.0, 1.0), s0, s1, s2),
-        c0.w,
-        c1.w,
-        c2.w
+    float3 bary_dy = plane_barycentrics(
+        plane_hit(eye, pixel_direction(pixel + float2(0.0, 1.0), camera.screen_size), p0, plane_normal),
+        p0,
+        p1,
+        p2,
+        plane_normal
     );
-    float3 world_pos = interpolate_float3(bary, p0, p1, p2);
     float3 geometric = interpolate_float3(bary, n0, n1, n2);
     geometric = dot(geometric, geometric) > 1.0e-8 ? normalize(geometric) : float3(0.0, 1.0, 0.0);
     float2 uv = interpolate_float2(bary, v0.uv, v1.uv, v2.uv);

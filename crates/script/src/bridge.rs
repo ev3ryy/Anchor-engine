@@ -82,8 +82,11 @@ pub trait GameApi {
     }
 
     /// Per-entity state for this frame, read by scripts as `game:state(entity)`.
-    fn snapshot(&self, out: &mut Vec<(Entity, &'static str, BridgeValue)>) {
-        let _ = out;
+    ///
+    /// `scene` is the live scene before scripts run, so a project whose state lives in
+    /// components reads it here instead of mirroring it.
+    fn snapshot(&self, scene: &scene::Scene, out: &mut Vec<(Entity, &'static str, BridgeValue)>) {
+        let _ = (scene, out);
     }
 }
 
@@ -102,22 +105,21 @@ impl Bridge {
         queue: &Rc<RefCell<Vec<crate::Command>>>,
         tokens: &Rc<RefCell<HashMap<u64, Entity>>>,
     ) -> Self {
-        let mut snapshot = Vec::new();
-        api.snapshot(&mut snapshot);
+        // Seeded empty: the host has no scene yet, and `refresh` fills it before scripts run.
         Self {
             names: api.calls(),
             calls: Rc::new(RefCell::new(Vec::new())),
-            snapshot: Rc::new(RefCell::new(snapshot)),
+            snapshot: Rc::new(RefCell::new(Vec::new())),
             queue: Rc::clone(queue),
             tokens: Rc::clone(tokens),
         }
     }
 
     /// Refreshes the snapshot scripts read this frame.
-    pub(crate) fn refresh(&self, api: &dyn GameApi) {
+    pub(crate) fn refresh(&self, api: &dyn GameApi, scene: &scene::Scene) {
         let mut snapshot = self.snapshot.borrow_mut();
         snapshot.clear();
-        api.snapshot(&mut snapshot);
+        api.snapshot(scene, &mut snapshot);
     }
 
     /// Collects the calls scripts queued since the last drain into `out`.

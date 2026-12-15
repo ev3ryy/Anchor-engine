@@ -10,8 +10,8 @@ mod tests;
 
 pub use bridge::{BridgeCall, BridgeValue, GameApi};
 pub use command::{
-    CharacterDescriptor, ColliderDescriptor, Command, ComponentName, LightDescriptor, LightKind,
-    MeshDescriptor, RigidBodyDescriptor, SpawnDescriptor, Target,
+    CharacterDescriptor, ColliderDescriptor, Command, LightDescriptor, LightKind, MeshDescriptor,
+    RigidBodyDescriptor, SpawnDescriptor, Target, component_id,
 };
 pub use host::{DEFAULT_ROOT, Error, Frame, GLOBAL_MODULE, Instance, SandboxConfig, ScriptHost};
 pub use input::{InputState, KEY_NAMES, MOUSE_NAMES, key_index, mouse_index};

@@ -13,6 +13,10 @@ pub struct Loaded {
     pub meshes: BTreeMap<String, String>,
     pub skyboxes: HashMap<AssetId, PathBuf>,
     pub game_camera: Option<scene::Entity>,
+    /// Project components the registry could not place; the scene keeps the rest.
+    pub warnings: Vec<scene::values::ExtensionWarning>,
+    /// The parsed document, kept so a save can carry a component name this build does not know.
+    pub document: asset::Document,
 }
 
 pub fn read(path: &Path) -> Result<Loaded, String> {
@@ -26,8 +30,20 @@ pub fn read(path: &Path) -> Result<Loaded, String> {
     let meshes = document.meshes.clone();
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
     let (assets, skyboxes) = skybox_assets(&document, directory)?;
-    let (scene, game_camera) = asset::document_to_scene_with_camera(&document, &assets)
-        .map_err(|err| err.to_string())?;
+    let (scene, game_camera, warnings) = match cooked_scene(path, &document, &assets) {
+        Some(cooked) => cooked,
+        None => {
+            let loaded = asset::document_to_scene_with_report(&document, &assets)
+                .map_err(|err| err.to_string())?;
+            (loaded.scene, loaded.game_camera, loaded.warnings)
+        }
+    };
+    for warning in &warnings {
+        eprintln!(
+            "scene component {} skipped: {}",
+            warning.component, warning.reason
+        );
+    }
     Ok(Loaded {
         scene,
         guid,
@@ -35,6 +51,8 @@ pub fn read(path: &Path) -> Result<Loaded, String> {
         meshes,
         skyboxes,
         game_camera,
+        warnings,
+        document,
     })
 }
 
@@ -50,10 +68,25 @@ pub fn write(
     meshes: &[(AssetId, PathBuf)],
     skyboxes: &HashMap<AssetId, PathBuf>,
     game_camera: Option<scene::Entity>,
+    previous: Option<&asset::Document>,
 ) -> Result<Option<String>, String> {
+    let lookups: Vec<(AssetId, PathBuf)> = materials
+        .iter()
+        .chain(meshes)
+        .cloned()
+        .chain(skyboxes.iter().map(|(id, path)| (*id, path.clone())))
+        .collect();
+    let asset_path = |id: AssetId| -> Option<String> {
+        let source = lookups
+            .iter()
+            .find(|(candidate, _)| *candidate == id)
+            .map(|(_, path)| path)?;
+        Some(asset::scene_material_path(source, path).0)
+    };
     let mut document =
-        asset::scene_to_document_with_camera(scene, guid, &asset::Assets::default(), game_camera)
+        asset::scene_to_document_with_lookup(scene, guid, asset_path, game_camera)
             .map_err(|err| err.to_string())?;
+    preserve_unknown(&mut document, previous);
     let mut outside = false;
     for (id, material_path) in materials {
         if *id == DEFAULT {
@@ -102,9 +135,98 @@ pub fn write(
     }
     let text = asset::format_document(&document).map_err(|err| err.to_string())?;
     std::fs::write(path, text).map_err(|err| err.to_string())?;
+    write_cooked(scene, path).map_err(|err| err.to_string())?;
     Ok(outside.then(|| {
         "an asset is outside the scene folder and was saved with an absolute path".to_string()
     }))
+}
+
+/// Writes `<scene folder>/cooked/<guid>.scene`, the blob [`read`] prefers while it is fresh.
+///
+/// Re-reads the document for its guid rather than threading it through: `write` has just written
+/// it under that name, and the blob must match.
+fn write_cooked(scene: &scene::Scene, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = scene::cooked::write_scene(scene)?;
+    let text = std::fs::read_to_string(path)?;
+    let document = asset::parse_document(&text)?;
+    let directory = path.parent().unwrap_or_else(|| Path::new(".")).join("cooked");
+    std::fs::create_dir_all(&directory)?;
+    std::fs::write(directory.join(format!("{}.scene", document.guid)), bytes.as_slice())?;
+    Ok(())
+}
+
+/// Loads the scene from `<scene>/cooked/<guid>.scene` when it is fresh, and rebuilds it when a
+/// component schema moved.
+///
+/// `None` means there is no cooked blob (the document path is used); an explicit schema-version
+/// mismatch is an error the document path would not see, so it surfaces here.
+fn cooked_scene(
+    path: &Path,
+    document: &asset::Document,
+    assets: &asset::Assets,
+) -> Option<(scene::Scene, Option<scene::Entity>, Vec<scene::values::ExtensionWarning>)> {
+    let id = AssetId::parse(&document.guid)?;
+    let directory = path.parent().unwrap_or_else(|| Path::new(".")).join("cooked");
+    let blob = directory.join(format!("{}.scene", id.canonical()));
+    let source_modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let fresh = std::fs::metadata(&blob)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .is_some_and(|modified| modified >= source_modified);
+    if !fresh {
+        return None;
+    }
+    let bytes = std::fs::read(&blob).ok()?;
+    let aligned = scene::cooked::AlignedBytes::from_slice(&bytes);
+    match scene::with_registry(|registry| {
+        asset::instantiate_or_recook(
+            aligned.as_slice(),
+            document,
+            assets,
+            path.file_name().and_then(|name| name.to_str()),
+            registry,
+        )
+    }) {
+        Ok((scene, rebuilt)) => {
+            if let Some(rebuilt) = rebuilt
+                && let Err(err) = std::fs::write(&blob, rebuilt.as_slice())
+            {
+                eprintln!("failed to replace cooked scene: {err}");
+            }
+            // A cooked scene carries no node ids; the game camera resolves by name against the
+            // same document.
+            let game_camera = document
+                .game_camera
+                .and_then(|id| document.nodes.iter().find(|node| node.id == id))
+                .and_then(|node| node.name.as_deref())
+                .and_then(|name| scene.find_named(name));
+            Some((scene, game_camera, Vec::new()))
+        }
+        Err(err) => {
+            eprintln!("cooked scene skipped: {err}");
+            None
+        }
+    }
+}
+
+/// Keeps a component name the current registry does not know, so saving from a build without it
+/// does not delete another build's data. Nodes are matched by id.
+fn preserve_unknown(document: &mut asset::Document, previous: Option<&asset::Document>) {
+    let Some(previous) = previous else {
+        return;
+    };
+    for node in &mut document.nodes {
+        let Some(prior) = previous.nodes.iter().find(|prior| prior.id == node.id) else {
+            continue;
+        };
+        for (name, fields) in &prior.extensions {
+            let known = scene::with_registry(|registry| registry.id_named(name).is_some());
+            if known || node.extensions.contains_key(name) {
+                continue;
+            }
+            node.extensions.insert(name.clone(), fields.clone());
+        }
+    }
 }
 
 /// Cooks every skybox referenced by a stored path and maps its guid to the absolute texture.
@@ -133,4 +255,82 @@ fn skybox_assets(
         skyboxes.insert(cooked.id, absolute);
     }
     Ok((assets, skyboxes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Debug, Default, PartialEq, scene::Component)]
+    #[component(name = "scene_io_test_health", crate = scene, default = true)]
+    struct Health {
+        current: f32,
+        max: f32,
+    }
+
+    #[test]
+    fn a_saved_scene_reloads_from_its_cooked_blob_with_a_project_component() {
+        scene::with_registry_mut(|registry| {
+            registry.register::<Health>().unwrap();
+        });
+        let root = std::env::temp_dir().join(format!("anchor-scene-io-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.ron");
+        let guid = "11111111-1111-4111-8111-111111111111";
+
+        let mut scene = scene::Scene::new();
+        let entity = scene.spawn();
+        let _ = scene.insert(entity, scene::Name::new("Player"));
+        scene
+            .insert(
+                entity,
+                Health {
+                    current: 77.0,
+                    max: 99.0,
+                },
+            )
+            .unwrap();
+        scene.update();
+        write(&scene, guid, &path, &[], &[], &HashMap::new(), None, None).unwrap();
+
+        // A fresh load uses the cooked blob the save wrote.
+        let loaded = read(&path).expect("load");
+        let player = loaded.scene.find_named("Player").expect("player");
+        assert_eq!(
+            loaded.scene.get::<Health>(player).unwrap(),
+            Some(&Health {
+                current: 77.0,
+                max: 99.0
+            })
+        );
+        assert!(root.join("cooked").is_dir());
+
+        // Prove the blob was the source: strip the component from the document text. A load that
+        // fell back to the document would see no `Health` at all.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut document = asset::parse_document(&text).unwrap();
+        for node in &mut document.nodes {
+            node.extensions.clear();
+        }
+        std::fs::write(&path, asset::format_document(&document).unwrap()).unwrap();
+        // The document write above could be newer than the blob; make the blob fresh so the
+        // cooked path is the one under test.
+        let directory = root.join("cooked");
+        let blob = directory.join(format!("{guid}.scene"));
+        let blob_bytes = std::fs::read(&blob).unwrap();
+        std::fs::write(&blob, &blob_bytes).unwrap();
+
+        let from_blob = read(&path).expect("load from cooked");
+        let player = from_blob.scene.find_named("Player").expect("player");
+        assert_eq!(
+            from_blob.scene.get::<Health>(player).unwrap(),
+            Some(&Health {
+                current: 77.0,
+                max: 99.0
+            })
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

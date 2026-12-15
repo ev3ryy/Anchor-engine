@@ -47,6 +47,18 @@ impl Query for StubQuery {
             .find(|(candidate, _)| *candidate == entity)
             .map(|(_, velocity)| *velocity)
     }
+
+    fn shape_cast(
+        &self,
+        _shape: &scene::ColliderShape,
+        _origin: Vec3,
+        _rotation: scene::Quat,
+        _direction: Vec3,
+        max_distance: f32,
+        _layer: Option<scene::CollisionLayer>,
+    ) -> Result<Option<scene::RayHit>, crate::Error> {
+        Ok(self.hit.filter(|hit| hit.distance <= max_distance))
+    }
 }
 
 fn temp_root(name: &str) -> std::path::PathBuf {
@@ -700,7 +712,7 @@ fn setting_a_character_with_a_partial_table_only_changes_that_field() {
         r#"
 local M = {}
 function M.update(world, self, dt, me)
-    me:set_character({ walk_speed = 10 })
+    me:set_character({ radius = 0.5 })
 end
 return M
 "#,
@@ -715,7 +727,7 @@ return M
     match &out[0] {
         Command::SetCharacter { value, target } => {
             assert_eq!(*target, crate::Target::Entity(entity));
-            assert_eq!(value.walk_speed, Some(10.0));
+            assert_eq!(value.radius, Some(0.5));
             assert_eq!(value.height, None);
         }
         other => panic!("expected SetCharacter, got {other:?}"),
@@ -1158,7 +1170,11 @@ impl crate::GameApi for BridgeStub {
         &["damage", "heal"]
     }
 
-    fn snapshot(&self, out: &mut Vec<(scene::Entity, &'static str, crate::BridgeValue)>) {
+    fn snapshot(
+        &self,
+        _scene: &scene::Scene,
+        out: &mut Vec<(scene::Entity, &'static str, crate::BridgeValue)>,
+    ) {
         out.push((self.entity, "health", crate::BridgeValue::Number(42.0)));
     }
 }
@@ -1187,7 +1203,7 @@ return M
     let instance = host
         .start_instance(&scene, &no_query(), entity, "m.luau", frame(0.0))
         .unwrap();
-    host.refresh_bridge(&api);
+    host.refresh_bridge(&api, &scene);
     host.update_instance(&instance, &scene, &no_query(), frame(0.1))
         .unwrap();
     let mut calls = Vec::new();
@@ -1228,7 +1244,7 @@ return M
     let instance = host
         .start_instance(&scene, &no_query(), entity, "m.luau", frame(0.0))
         .unwrap();
-    host.refresh_bridge(&api);
+    host.refresh_bridge(&api, &scene);
     let err = host
         .update_instance(&instance, &scene, &no_query(), frame(0.1))
         .unwrap_err();
@@ -1304,7 +1320,11 @@ fn bridge_entity_round_trips_as_a_handle() {
             &["target"]
         }
 
-        fn snapshot(&self, out: &mut Vec<(scene::Entity, &'static str, crate::BridgeValue)>) {
+        fn snapshot(
+        &self,
+        _scene: &scene::Scene,
+        out: &mut Vec<(scene::Entity, &'static str, crate::BridgeValue)>,
+    ) {
             out.push((
                 self.entity,
                 "target",
@@ -1336,7 +1356,7 @@ return M
     let instance = host
         .start_instance(&scene, &no_query(), entity, "m.luau", frame(0.0))
         .unwrap();
-    host.refresh_bridge(&api);
+    host.refresh_bridge(&api, &scene);
     host.update_instance(&instance, &scene, &no_query(), frame(0.1))
         .unwrap();
     let mut calls = Vec::new();
@@ -1348,4 +1368,244 @@ return M
             args: vec![crate::BridgeValue::Entity(entity)],
         }]
     );
+}
+
+#[derive(Clone, Debug, PartialEq, scene::Component)]
+#[component(name = "script_test_health", default = true)]
+struct TestHealth {
+    current: f32,
+    max: f32,
+}
+
+impl Default for TestHealth {
+    fn default() -> Self {
+        Self {
+            current: 100.0,
+            max: 100.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, scene::Component)]
+#[component(name = "script_test_marker")]
+struct TestMarker {
+    level: u32,
+}
+
+fn health_scene() -> (Scene, scene::Entity, scene::Entity) {
+    scene::with_registry_mut(|registry| {
+        registry.register::<TestHealth>().unwrap();
+        registry.register::<TestMarker>().unwrap();
+    });
+    let mut scene = Scene::new();
+    let player = scene.spawn();
+    scene.insert(player, Name::new("Player")).unwrap();
+    scene
+        .insert(
+            player,
+            TestHealth {
+                current: 40.0,
+                max: 100.0,
+            },
+        )
+        .unwrap();
+    let crate_entity = scene.spawn();
+    scene.insert(crate_entity, Name::new("Crate")).unwrap();
+    scene.insert(crate_entity, TestMarker { level: 3 }).unwrap();
+    scene.update();
+    (scene, player, crate_entity)
+}
+
+#[test]
+fn world_names_registered_components_and_reads_them_by_name() {
+    let root = temp_root("component-names");
+    write(
+        &root,
+        "names.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local names = world:component_names()
+    local found = false
+    for _, name in names do
+        if name == "script_test_health" then found = true end
+    end
+    if not found then error("project component is not registered") end
+
+    local health = world:get_component(me, "script_test_health")
+    if health == nil then error("health missing") end
+    if health.current ~= 40 then error("current is " .. tostring(health.current)) end
+    if health.max ~= 100 then error("max is " .. tostring(health.max)) end
+    if world:get_component(me, "script_test_marker") ~= nil then
+        error("a component the entity lacks must read nil")
+    end
+end
+return M
+"#,
+    );
+    let (scene, player, _) = health_scene();
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), player, "names.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
+}
+
+#[test]
+fn set_component_queues_a_dynamic_write_and_each_field_keeps_its_kind() {
+    let root = temp_root("component-write");
+    write(
+        &root,
+        "write.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    world:find("Crate"):set_component("script_test_marker", { level = 7 })
+end
+return M
+"#,
+    );
+    let (scene, player, _) = health_scene();
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), player, "write.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
+    let commands = drain(&host);
+    let [Command::SetComponent { id, fields, .. }] = commands.as_slice() else {
+        panic!("one dynamic write, got {commands:?}");
+    };
+    assert_eq!(*id, <TestMarker as scene::Component>::id());
+    let [(field, value)] = fields.as_slice() else {
+        panic!("one field");
+    };
+    assert_eq!(field.name, "level");
+    assert_eq!(*value, scene::FieldValue::U32(7));
+}
+
+#[test]
+fn set_component_rejects_an_unknown_field_and_an_editor_owned_component() {
+    let root = temp_root("component-rejects");
+    write(
+        &root,
+        "bad.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    me:set_component("script_test_marker", { nonsense = 1 })
+end
+return M
+"#,
+    );
+    let (scene, player, _) = health_scene();
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), player, "bad.luau", frame(0.0))
+        .unwrap();
+    assert!(host.update_instance(&instance, &scene, &no_query(), frame(0.0)).is_err());
+
+    write(
+        &root,
+        "camera.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    me:set_component("camera", { fov_y = 1.0 })
+end
+return M
+"#,
+    );
+    let instance = host
+        .start_instance(&scene, &no_query(), player, "camera.luau", frame(0.0))
+        .unwrap();
+    assert!(host.update_instance(&instance, &scene, &no_query(), frame(0.0)).is_err());
+}
+
+#[test]
+fn query_joins_components_and_for_each_visits_every_match() {
+    let root = temp_root("component-query");
+    write(
+        &root,
+        "query.luau",
+        r#"
+local M = { visited = 0 }
+function M.update(world, self, dt, me)
+    local hits = world:query({ "name", "script_test_marker" })
+    if #hits ~= 1 then error("query matched " .. #hits) end
+    if world:name(hits[1]) ~= "Crate" then error("wrong match") end
+
+    self.visited = 0
+    world:for_each({ "script_test_health" }, function(handle)
+        self.visited += 1
+        local health = world:get_component(handle, "script_test_health")
+        if health.current ~= 40 then error("for_each saw the wrong entity") end
+    end)
+    if self.visited ~= 1 then error("for_each visited " .. self.visited) end
+end
+return M
+"#,
+    );
+    let (scene, player, _) = health_scene();
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), player, "query.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
+}
+
+#[test]
+fn has_accepts_a_project_component_by_name() {
+    let root = temp_root("component-has");
+    write(
+        &root,
+        "has.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    if not world:has(me, "script_test_health") then error("health not seen") end
+    if world:has(me, "script_test_marker") then error("false positive") end
+end
+return M
+"#,
+    );
+    let (scene, player, _) = health_scene();
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), player, "has.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
+}
+
+#[test]
+fn shape_cast_returns_the_stub_hit_as_a_table() {
+    let root = temp_root("shape-cast");
+    write(
+        &root,
+        "cast.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local hit = world:shape_cast({ shape = "sphere", radius = 0.25 }, vector.create(0, 5, 0), nil, vector.create(0, -1, 0), 10, "world")
+    if hit == nil then error("sphere cast missed the floor") end
+    if hit.distance ~= 4.75 then error("distance " .. tostring(hit.distance)) end
+end
+return M
+"#,
+    );
+    let (mut scene, entity) = named_scene("Root");
+    let other = scene.spawn();
+    let queries = StubQuery {
+        hit: Some(scene::RayHit {
+            entity: other,
+            point: Vec3::new(0.0, 0.0, 0.0),
+            normal: Vec3::Y,
+            distance: 4.75,
+        }),
+        ..StubQuery::default()
+    };
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &queries, entity, "cast.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &queries, frame(0.0)).unwrap();
 }

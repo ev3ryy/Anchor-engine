@@ -12,10 +12,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 pub use convert::{
-    document_to_scene, document_to_scene_with_camera, scene_to_document,
-    scene_to_document_with_camera,
+    Loaded, document_to_scene, document_to_scene_with_camera, document_to_scene_with_report,
+    scene_to_document, scene_to_document_with_camera, scene_to_document_with_lookup,
 };
-pub use cook::cook;
+pub use cook::{cook, instantiate_or_recook};
 pub use document::{Document, Node};
 pub use gltf::{ImportReport, import_model};
 pub use material::{
@@ -50,6 +50,8 @@ pub enum Error {
     Mesh(String),
     Import(String),
     Script(String),
+    /// A cooked scene was written against another schema version; the document must be migrated.
+    SchemaVersion(String),
 }
 
 impl std::fmt::Display for Error {
@@ -73,6 +75,7 @@ impl std::fmt::Display for Error {
             Self::Mesh(message) => write!(f, "mesh: {message}"),
             Self::Import(message) => write!(f, "import: {message}"),
             Self::Script(message) => write!(f, "script: {message}"),
+            Self::SchemaVersion(message) => write!(f, "cooked scene: {message}; migrate the scene document"),
         }
     }
 }

@@ -6,6 +6,7 @@ members = [
     "crates/input",
     "crates/editor",
     "crates/scene",
+    "crates/scene_macros",
     "crates/asset",
     "crates/profile",
     "crates/physics",

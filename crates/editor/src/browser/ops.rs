@@ -1,0 +1,228 @@
+use std::path::{Path, PathBuf};
+
+use crate::browser::AssetKind;
+
+/// Every path a rename touches: the file, then the sidecar or cooked output that must move with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RenamePlan {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    /// `(from, to)` pairs for the files that follow the rename.
+    pub follow: Vec<(PathBuf, PathBuf)>,
+}
+
+/// A texture's import sidecar is keyed by file name, so renaming the image renames it too.
+pub(crate) fn rename_plan(path: &Path, new_stem: &str, kind: AssetKind) -> RenamePlan {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    let to = match (extension, kind) {
+        // `.mat.ron` has two components: the stem is everything before `.mat.ron`.
+        (_, AssetKind::Material) => parent.join(format!("{new_stem}.mat.ron")),
+        (Some(extension), _) => parent.join(format!("{new_stem}.{extension}")),
+        (None, _) => parent.join(new_stem),
+    };
+    let mut follow = Vec::new();
+    if matches!(kind, AssetKind::Texture | AssetKind::Hdri) {
+        let sidecar = asset::texture_import_path(path);
+        if sidecar.exists() {
+            // The sidecar is `<file name>.import.ron`, so it follows the new full name.
+            let new_name = to
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            follow.push((sidecar, parent.join(format!("{new_name}.import.ron"))));
+        }
+    }
+    RenamePlan { from: path.to_path_buf(), to, follow }
+}
+
+/// Every path a delete removes: the file plus its cooked and sidecar output.
+pub(crate) fn delete_plan(path: &Path, kind: AssetKind) -> Vec<PathBuf> {
+    let mut plan = vec![path.to_path_buf()];
+    match kind {
+        AssetKind::Texture | AssetKind::Hdri => {
+            let sidecar = asset::texture_import_path(path);
+            if sidecar.exists() {
+                plan.push(sidecar);
+            }
+            if let Some(id) = texture_id(path) {
+                let cooked = path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("cooked");
+                for extension in ["ktx2", "thumb", "rev"] {
+                    plan.push(cooked.join(format!("{}.{extension}", id.canonical())));
+                }
+            }
+        }
+        AssetKind::Scene => {
+            if let Some(guid) = scene_guid(path) {
+                let cooked = path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("cooked");
+                plan.push(cooked.join(format!("{}.scene", guid.canonical())));
+            }
+        }
+        AssetKind::Material | AssetKind::Mesh | AssetKind::Script | AssetKind::Model => {}
+    }
+    plan
+}
+
+/// A fresh material path beside `directory`, never colliding with an existing file.
+pub(crate) fn unique_material_path(directory: &Path, stem: &str) -> PathBuf {
+    let base = directory.join(format!("{stem}-unique.mat.ron"));
+    if !base.exists() {
+        return base;
+    }
+    for suffix in 2.. {
+        let candidate = directory.join(format!("{stem}-unique-{suffix}.mat.ron"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    base
+}
+
+fn texture_id(path: &Path) -> Option<scene::AssetId> {
+    asset::read_import_settings(path)
+        .ok()
+        .flatten()
+        .and_then(|settings| scene::AssetId::parse(&settings.guid))
+}
+
+fn scene_guid(path: &Path) -> Option<scene::AssetId> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let document = asset::parse_document(&text).ok()?;
+    scene::AssetId::parse(&document.guid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{delete_plan, rename_plan, unique_material_path};
+    use crate::browser::AssetKind;
+    use std::path::{Path, PathBuf};
+
+    const GUID: &str = "00112233-4455-6677-8899-aabbccddeeff";
+
+    fn root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("engine-ops-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn deleting_a_texture_takes_its_sidecar_and_three_cooked_files() {
+        let root = root("delete-texture");
+        let source = root.join("wood.png");
+        std::fs::write(&source, b"png").unwrap();
+        std::fs::write(
+            root.join("wood.png.import.ron"),
+            format!("(guid: \"{GUID}\", usage: Color, max_extent: 2048)"),
+        )
+        .unwrap();
+        let plan = delete_plan(&source, AssetKind::Texture);
+        let names: Vec<_> = plan
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(plan.len(), 5, "{names:?}");
+        assert!(names.contains(&"wood.png".to_string()));
+        assert!(names.contains(&"wood.png.import.ron".to_string()));
+        assert!(names.contains(&format!("{GUID}.ktx2")));
+        assert!(names.contains(&format!("{GUID}.thumb")));
+        assert!(names.contains(&format!("{GUID}.rev")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deleting_a_scene_takes_its_cooked_blob() {
+        let root = root("delete-scene");
+        let scene = root.join("main.ron");
+        std::fs::write(&scene, format!("(guid: \"{GUID}\", nodes: [])")).unwrap();
+        let plan = delete_plan(&scene, AssetKind::Scene);
+        assert_eq!(plan.len(), 2);
+        assert_eq!(
+            plan[1],
+            root.join("cooked").join(format!("{GUID}.scene"))
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn renaming_a_texture_moves_its_sidecar() {
+        let root = root("rename-texture");
+        let source = root.join("wood.png");
+        std::fs::write(&source, b"png").unwrap();
+        std::fs::write(root.join("wood.png.import.ron"), b"(guid: \"x\")").unwrap();
+        let plan = rename_plan(&source, "oak", AssetKind::Texture);
+        assert_eq!(plan.to, root.join("oak.png"));
+        assert_eq!(
+            plan.follow,
+            vec![(
+                root.join("wood.png.import.ron"),
+                root.join("oak.png.import.ron")
+            )]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn renaming_a_material_keeps_the_mat_suffix_and_no_guid_changes() {
+        let root = root("rename-material");
+        let source = root.join("wood.mat.ron");
+        std::fs::write(&source, b"(guid: \"x\")").unwrap();
+        let plan = rename_plan(&source, "oak", AssetKind::Material);
+        assert_eq!(plan.to, root.join("oak.mat.ron"));
+        assert!(plan.follow.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_unique_material_never_overwrites() {
+        let root = root("unique");
+        assert_eq!(
+            unique_material_path(&root, "wood"),
+            root.join("wood-unique.mat.ron")
+        );
+        std::fs::write(root.join("wood-unique.mat.ron"), b"").unwrap();
+        assert_eq!(
+            unique_material_path(&root, "wood"),
+            root.join("wood-unique-2.mat.ron")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_sidecar_is_not_in_the_plan() {
+        let root = root("no-sidecar");
+        let source = root.join("plain.png");
+        std::fs::write(&source, b"png").unwrap();
+        assert_eq!(rename_plan(&source, "other", AssetKind::Texture).follow.len(), 0);
+        assert_eq!(delete_plan(&source, AssetKind::Texture).len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A rename that keeps the same stem is the collision case the browser refuses.
+    #[test]
+    fn a_rename_to_the_same_stem_targets_the_same_path() {
+        let plan = rename_plan(Path::new("wood.png"), "wood", AssetKind::Texture);
+        assert_eq!(plan.to, PathBuf::from("wood.png"));
+    }
+
+    #[test]
+    fn a_scene_without_a_guid_still_deletes_its_file() {
+        let root = root("bad-scene");
+        let scene = root.join("bad.ron");
+        std::fs::write(&scene, b"not ron").unwrap();
+        assert_eq!(delete_plan(&scene, AssetKind::Scene), vec![scene]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_rename_plan_keeps_the_original_path() {
+        let plan = rename_plan(Path::new("a/b.png"), "c", AssetKind::Texture);
+        assert_eq!(plan.from, PathBuf::from("a/b.png"));
+    }
+}

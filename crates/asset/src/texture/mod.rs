@@ -20,6 +20,15 @@ pub struct CookedTexture {
     pub rebuilt: bool,
 }
 
+/// A decoded source image, unfiltered and uncooked. The editor previews with it so browsing a
+/// folder writes no sidecar and no `cooked/` output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preview {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ImportSettings {
     pub guid: String,
@@ -95,6 +104,79 @@ pub fn thumbnail(source: &Path) -> Result<Vec<u8>, Error> {
     fs::read(&cooked.thumb).map_err(|err| Error::Texture(err.to_string()))
 }
 
+/// Decodes `source` and fits it to `max_extent` without writing anything.
+///
+/// `.hdr`/`.exr` are read in linear light; everything else through sRGB.
+pub fn preview(source: &Path, max_extent: u32) -> Result<Preview, Error> {
+    let hdri = is_hdri(source);
+    let (width, height, pixels) = if hdri {
+        let (width, height, pixels) = load_hdri(source)?;
+        let image = color::fit(
+            color::Image {
+                width,
+                height,
+                pixels,
+            },
+            max_extent,
+            color::WorkingSpace::Linear,
+        );
+        let rgba = color::to_rgba8(&image, color::WorkingSpace::Linear);
+        (image.width, image.height, rgba)
+    } else {
+        let (width, height, pixels) = load_rgba(source)?;
+        let image = color::from_rgba8(width, height, &pixels, color::WorkingSpace::Srgb);
+        let image = color::fit(image, max_extent, color::WorkingSpace::Srgb);
+        let rgba = color::to_rgba8(&image, color::WorkingSpace::Srgb);
+        (image.width, image.height, rgba)
+    };
+    let mut bytes = Vec::with_capacity((width * height * 4) as usize);
+    for pixel in pixels {
+        bytes.extend_from_slice(&pixel);
+    }
+    Ok(Preview {
+        width,
+        height,
+        rgba: bytes,
+    })
+}
+
+fn is_hdri(source: &Path) -> bool {
+    source
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("hdr") || extension.eq_ignore_ascii_case("exr")
+        })
+}
+
+/// The import sidecar beside `source` (`<name>.import.ron`), whether or not it exists.
+pub fn import_path(source: &Path) -> PathBuf {
+    let name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("texture");
+    source.with_file_name(format!("{name}.import.ron"))
+}
+
+/// `None` when the image has no sidecar: it was never imported as an asset.
+pub fn read_import_settings(source: &Path) -> Result<Option<ImportSettings>, Error> {
+    match fs::read_to_string(import_path(source)) {
+        Ok(text) => ron::Options::default()
+            .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
+            .from_str(&text)
+            .map(Some)
+            .map_err(|err| Error::Texture(err.to_string())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(Error::Texture(err.to_string())),
+    }
+}
+
+pub fn write_import_settings(source: &Path, settings: &ImportSettings) -> Result<(), Error> {
+    let text = ron::ser::to_string_pretty(settings, ron::ser::PrettyConfig::default())
+        .map_err(|err| Error::Texture(err.to_string()))?;
+    fs::write(import_path(source), text).map_err(|err| Error::Texture(err.to_string()))
+}
+
 /// Writes an import sidecar when the image has none, then cooks it.
 pub fn prepare_texture(source: &Path, usage: TextureUsage) -> Result<CookedTexture, Error> {
     let sidecar = import_path(source);
@@ -149,14 +231,6 @@ fn read_settings(source: &Path) -> Result<ImportSettings, Error> {
         .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
         .from_str(&text)
         .map_err(|err| Error::Texture(err.to_string()))
-}
-
-fn import_path(source: &Path) -> PathBuf {
-    let name = source
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("texture");
-    source.with_file_name(format!("{name}.import.ron"))
 }
 
 fn input_paths(source: &Path, settings: &ImportSettings) -> Vec<PathBuf> {

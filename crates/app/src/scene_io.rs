@@ -135,10 +135,35 @@ pub fn write(
     }
     let text = asset::format_document(&document).map_err(|err| err.to_string())?;
     std::fs::write(path, text).map_err(|err| err.to_string())?;
+    // An imported mesh is not cookable, so the blob is skipped rather than failing the save. A
+    // stale blob from an earlier save would shadow the document, so it goes too.
+    if has_imported_mesh(scene) {
+        remove_cooked(path);
+        return Ok(Some(
+            "imported meshes: scene saved without a cooked blob".to_string(),
+        ));
+    }
     write_cooked(scene, path).map_err(|err| err.to_string())?;
     Ok(outside.then(|| {
         "an asset is outside the scene folder and was saved with an absolute path".to_string()
     }))
+}
+
+fn has_imported_mesh(scene: &scene::Scene) -> bool {
+    scene
+        .iter::<scene::MeshRenderer>()
+        .any(|(_, mesh)| matches!(mesh.model, scene::Model::Mesh(_)))
+}
+
+fn remove_cooked(path: &Path) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(document) = asset::parse_document(&text) else {
+        return;
+    };
+    let directory = path.parent().unwrap_or_else(|| Path::new(".")).join("cooked");
+    let _ = std::fs::remove_file(directory.join(format!("{}.scene", document.guid)));
 }
 
 /// Writes `<scene folder>/cooked/<guid>.scene`, the blob [`read`] prefers while it is fresh.
@@ -266,6 +291,51 @@ mod tests {
     struct Health {
         current: f32,
         max: f32,
+    }
+
+    #[test]
+    fn a_scene_with_an_imported_mesh_saves_the_document_without_a_blob() {
+        let root = std::env::temp_dir().join(format!("anchor-scene-mesh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.ron");
+        let guid = "22222222-2222-4222-8222-222222222222";
+        let mesh_id = scene::AssetId::parse("33333333-3333-4333-8333-333333333333").unwrap();
+        let material = scene::AssetId::parse("44444444-4444-4444-8444-444444444444").unwrap();
+
+        let mut scene = scene::Scene::new();
+        let entity = scene.spawn();
+        scene
+            .insert(
+                entity,
+                scene::MeshRenderer {
+                    model: scene::Model::Mesh(mesh_id),
+                    material,
+                },
+            )
+            .unwrap();
+        scene.update();
+
+        let materials = [(material, root.join("materials/wood.mat.ron"))];
+        let meshes = [(mesh_id, root.join("meshes/sample.mesh"))];
+        let warning = write(
+            &scene,
+            guid,
+            &path,
+            &materials,
+            &meshes,
+            &HashMap::new(),
+            None,
+            None,
+        )
+        .expect("the save must succeed");
+        assert!(
+            warning.as_deref().is_some_and(|warning| warning.contains("cooked blob")),
+            "{warning:?}"
+        );
+        assert!(!root.join("cooked").join(format!("{guid}.scene")).exists());
+        assert!(path.is_file());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

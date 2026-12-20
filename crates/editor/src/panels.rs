@@ -16,6 +16,7 @@ use glam::Vec3;
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Tab {
     Hierarchy,
+    Assets,
     Viewport,
     Inspector,
     Stats,
@@ -44,14 +45,22 @@ pub(crate) struct Panels<'a> {
     pub failed_scripts: &'a [(String, String)],
     /// Console history, oldest first; the app appends `print` lines.
     pub console: &'a mut Vec<String>,
+    pub browser: &'a mut crate::browser::Browser,
+    /// Project roots the browser indexes; `None` without a project.
+    pub roots: Option<crate::browser::Roots>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum HierarchyAction {
     CreateRoot,
     CreateChild(scene::Entity),
     Delete,
     Duplicate,
+    /// A mesh or material dragged from the browser onto a row.
+    DropAsset {
+        entity: scene::Entity,
+        asset: crate::browser::AssetDrag,
+    },
 }
 
 pub(crate) fn dock_state() -> DockState<Tab> {
@@ -60,8 +69,26 @@ pub(crate) fn dock_state() -> DockState<Tab> {
     surface.split_left(NodeIndex::root(), 0.21796943, vec![Tab::Hierarchy]);
     surface.split_right(NodeIndex::root(), 0.8270833, vec![Tab::Inspector]);
     surface.split_below(NodeIndex::root(), 0.7944734, vec![Tab::Stats, Tab::Console]);
+    if let Some((node, _)) = surface.find_tab(&Tab::Hierarchy) {
+        surface.split_below(node, 0.5, vec![Tab::Assets]);
+    }
     surface.set_focused_node(NodeIndex(8));
     dock
+}
+
+/// Adds the Assets tab to a saved layout that predates it, beside Hierarchy, without stealing the
+/// active tab.
+pub(crate) fn ensure_assets(dock: &mut DockState<Tab>) {
+    if dock.find_tab(&Tab::Assets).is_some() {
+        return;
+    }
+    let surface = dock.main_surface_mut();
+    match surface.find_tab(&Tab::Hierarchy) {
+        Some((node, _)) => {
+            surface.split_below(node, 0.5, vec![Tab::Assets]);
+        }
+        None => surface.push_to_first_leaf(Tab::Assets),
+    }
 }
 
 /// Adds the Console tab to a saved layout that predates it, after Stats and without stealing the
@@ -121,6 +148,7 @@ impl TabViewer for Panels<'_> {
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
         match tab {
             Tab::Hierarchy => "Hierarchy",
+            Tab::Assets => "Assets",
             Tab::Viewport => "Viewport",
             Tab::Inspector => "Inspector",
             Tab::Stats => "Stats",
@@ -139,7 +167,12 @@ impl TabViewer for Panels<'_> {
                     self.history,
                     self.materials,
                     action,
+                    self.actions,
                 );
+            }
+            Tab::Assets => {
+                self.browser
+                    .show(ui, self.roots.as_ref(), self.materials, self.window);
             }
             Tab::Viewport => {
                 let rect = ui.max_rect();
@@ -199,8 +232,28 @@ impl TabViewer for Panels<'_> {
                     self.history,
                     self.materials,
                 );
+                // A mesh dragged from the browser lands in front of the eye where it was dropped.
+                let drop = ui
+                    .interact(rect, egui::Id::new("viewport-asset-drop"), egui::Sense::hover())
+                    .dnd_hover_payload::<crate::browser::AssetDrag>()
+                    .map(|payload| (*payload).clone());
+                if let Some(asset) = drop
+                    && asset.kind == crate::browser::AssetKind::Mesh
+                {
+                    spawn_mesh_at(
+                        self.world,
+                        self.selection,
+                        self.history,
+                        self.materials,
+                        self.camera,
+                        &asset,
+                        self.default_material,
+                        self.actions,
+                    );
+                }
             }
             Tab::Inspector => {
+                let (catalog, thumbs) = self.browser.catalog_and_thumbs();
                 inspector(
                     ui,
                     self.world,
@@ -211,6 +264,8 @@ impl TabViewer for Panels<'_> {
                     self.actions,
                     self.window,
                     self.game_camera,
+                    catalog,
+                    thumbs,
                 );
             }
             Tab::Stats => {
@@ -265,8 +320,8 @@ impl TabViewer for Panels<'_> {
     }
 
     fn scroll_bars(&self, tab: &Self::Tab) -> [bool; 2] {
-        // Hierarchy scrolls itself so only the visible rows become widgets.
-        if matches!(tab, Tab::Viewport | Tab::Hierarchy) {
+        // Hierarchy and the browser scroll themselves so only the visible rows become widgets.
+        if matches!(tab, Tab::Viewport | Tab::Hierarchy | Tab::Assets) {
             [false, false]
         } else {
             [true, true]
@@ -415,6 +470,12 @@ fn hierarchy_row(
             if response.secondary_clicked() && !selection.contains(entity) {
                 selection.select_only(entity);
             }
+            if let Some(asset) = response.dnd_hover_payload::<crate::browser::AssetDrag>() {
+                action = Some(HierarchyAction::DropAsset {
+                    entity,
+                    asset: (*asset).clone(),
+                });
+            }
             response.context_menu(|ui| {
                 if ui.button("Child").clicked() {
                     expand_hierarchy(ui.ctx(), entity);
@@ -429,6 +490,45 @@ fn hierarchy_row(
         });
     });
     action
+}
+
+/// Spawns an entity carrying `asset` two metres in front of the eye, selecting it.
+#[allow(clippy::too_many_arguments)]
+fn spawn_mesh_at(
+    world: &mut scene::Scene,
+    selection: &mut Selection,
+    history: &mut History,
+    materials: &[MaterialBinding],
+    camera: &render::Camera,
+    asset: &crate::browser::AssetDrag,
+    default_material: scene::AssetId,
+    actions: &mut Vec<EditorAction>,
+) {
+    let Some(id) = asset
+        .path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(scene::AssetId::parse)
+    else {
+        return;
+    };
+    let position = camera.position() + camera.forward() * 2.0;
+    history.record(world, selection, materials, None);
+    let entity = world.spawn();
+    let _ = world.set_local_position(entity, position);
+    let _ = world.insert(
+        entity,
+        scene::MeshRenderer {
+            model: scene::Model::Mesh(id),
+            material: default_material,
+        },
+    );
+    selection.select_only(entity);
+    actions.push(EditorAction::AssignMesh {
+        entity,
+        asset: id,
+        path: asset.path.clone(),
+    });
 }
 
 fn hierarchy_collapse_id(entity: scene::Entity) -> egui::Id {
@@ -476,6 +576,7 @@ fn apply_hierarchy(
     history: &mut History,
     materials: &[MaterialBinding],
     action: Option<HierarchyAction>,
+    actions: &mut Vec<EditorAction>,
 ) {
     let Some(action) = action else {
         return;
@@ -512,6 +613,84 @@ fn apply_hierarchy(
                 selection.set(copies);
             }
         }
+        HierarchyAction::DropAsset { entity, asset } => {
+            drop_asset(world, history, selection, materials, entity, &asset, actions);
+        }
+    }
+}
+
+/// Applies a browser drop: a mesh sets the model, a material is assigned, a texture is ignored.
+fn drop_asset(
+    world: &mut scene::Scene,
+    history: &mut History,
+    selection: &Selection,
+    materials: &[MaterialBinding],
+    entity: scene::Entity,
+    asset: &crate::browser::AssetDrag,
+    actions: &mut Vec<EditorAction>,
+) {
+    let Some(current) = world
+        .get::<scene::MeshRenderer>(entity)
+        .ok()
+        .flatten()
+        .copied()
+    else {
+        return;
+    };
+    match asset.kind {
+        crate::browser::AssetKind::Material => {
+            let Ok(document) = asset::load_material(&asset.path) else {
+                actions.push(EditorAction::Status(format!(
+                    "material: {}",
+                    asset.path.display()
+                )));
+                return;
+            };
+            let Some(id) = scene::AssetId::parse(&document.guid) else {
+                actions.push(EditorAction::Status(format!("asset guid: {}", document.guid)));
+                return;
+            };
+            history.record(world, selection, materials, None);
+            let _ = world.insert(
+                entity,
+                scene::MeshRenderer {
+                    model: current.model,
+                    material: id,
+                },
+            );
+            actions.push(EditorAction::AssignMaterial {
+                entity,
+                path: asset::absolute_path(&asset.path),
+            });
+        }
+        crate::browser::AssetKind::Mesh => {
+            let Some(id) = asset
+                .path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(scene::AssetId::parse)
+            else {
+                actions.push(EditorAction::Status(format!(
+                    "mesh guid: {}",
+                    asset.path.display()
+                )));
+                return;
+            };
+            history.record(world, selection, materials, None);
+            let _ = world.insert(
+                entity,
+                scene::MeshRenderer {
+                    model: scene::Model::Mesh(id),
+                    material: current.material,
+                },
+            );
+            actions.push(EditorAction::AssignMesh {
+                entity,
+                asset: id,
+                path: asset.path.clone(),
+            });
+        }
+        _ => {}
     }
 }
 
@@ -653,7 +832,8 @@ fn copy_components(world: &mut scene::Scene, from: scene::Entity, to: scene::Ent
     }
 }
 
-fn inspector(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inspector(
     ui: &mut egui::Ui,
     world: &mut scene::Scene,
     selection: &Selection,
@@ -663,6 +843,8 @@ fn inspector(
     actions: &mut Vec<EditorAction>,
     window: &Window,
     game_camera: Option<scene::Entity>,
+    catalog: &crate::browser::Catalog,
+    thumbs: &mut crate::browser::thumbs::Cache,
 ) {
     let Some(entity) = selection.primary() else {
         ui.label("No selection");
@@ -705,6 +887,8 @@ fn inspector(
             actions,
             window,
             game_camera,
+            catalog,
+            thumbs,
         );
     }
     ui.separator();
@@ -789,6 +973,7 @@ fn edit_transform(
     settle_drags(history, &scale_drag);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn edit_component(
     ui: &mut egui::Ui,
     history: &mut History,
@@ -801,6 +986,8 @@ fn edit_component(
     actions: &mut Vec<EditorAction>,
     window: &Window,
     game_camera: Option<scene::Entity>,
+    catalog: &crate::browser::Catalog,
+    thumbs: &mut crate::browser::thumbs::Cache,
 ) {
     match id {
         scene::ComponentId::Name => {
@@ -837,7 +1024,18 @@ fn edit_component(
             else {
                 return;
             };
-            let mesh = edit_model(ui, history, world, selection, materials, entity, mesh);
+            let mesh = edit_model(
+                ui,
+                history,
+                world,
+                selection,
+                materials,
+                entity,
+                mesh,
+                catalog,
+                thumbs,
+                actions,
+            );
             edit_material(
                 ui,
                 history,
@@ -849,6 +1047,8 @@ fn edit_component(
                 materials,
                 actions,
                 window,
+                catalog,
+                thumbs,
             );
         }
         scene::ComponentId::Camera => edit_camera(
@@ -1371,27 +1571,70 @@ fn edit_model(
     materials: &[MaterialBinding],
     entity: scene::Entity,
     mut mesh: scene::MeshRenderer,
+    catalog: &crate::browser::Catalog,
+    thumbs: &mut crate::browser::thumbs::Cache,
+    actions: &mut Vec<EditorAction>,
 ) -> scene::MeshRenderer {
-    match mesh.model {
-        scene::Model::Mesh(id) => {
-            ui.label(id.canonical());
-        }
-        scene::Model::Primitive(current) => {
-            let mut selected = current;
-            egui::ComboBox::from_id_salt(("mesh-model", entity))
-                .selected_text(primitive_name(selected))
-                .show_ui(ui, |ui| {
-                    for primitive in scene::Primitive::ALL {
-                        ui.selectable_value(&mut selected, primitive, primitive_name(primitive));
+    ui.horizontal(|ui| {
+        ui.label("Model");
+        let mut chosen: Option<scene::Model> = None;
+        let text = match mesh.model {
+            scene::Model::Primitive(primitive) => primitive_name(primitive).to_string(),
+            scene::Model::Mesh(id) => catalog
+                .mesh(id)
+                .map(|entry| crate::browser::preview::file_label(&entry.path))
+                .unwrap_or_else(|| id.canonical()),
+        };
+        egui::ComboBox::from_id_salt(("model-kind", entity))
+            .selected_text(text)
+            .show_ui(ui, |ui| {
+                for primitive in scene::Primitive::ALL {
+                    let selected = mesh.model == scene::Model::Primitive(primitive);
+                    if ui
+                        .selectable_label(selected, primitive_name(primitive))
+                        .clicked()
+                    {
+                        chosen = Some(scene::Model::Primitive(primitive));
                     }
-                });
-            if selected != current {
-                history.record(world, selection, materials, None);
-                mesh.model = scene::Model::Primitive(selected);
-                let _ = world.insert(entity, mesh);
+                }
+                ui.separator();
+                if catalog.meshes.is_empty() {
+                    ui.label("No imported meshes in the project");
+                }
+                for entry in &catalog.meshes {
+                    let Some(id) = entry.id else { continue };
+                    let selected = mesh.model == scene::Model::Mesh(id);
+                    if ui
+                        .selectable_label(
+                            selected,
+                            crate::browser::preview::file_label(&entry.path),
+                        )
+                        .clicked()
+                    {
+                        chosen = Some(scene::Model::Mesh(id));
+                        actions.push(EditorAction::AssignMesh {
+                            entity,
+                            asset: id,
+                            path: entry.path.clone(),
+                        });
+                    }
+                }
+            });
+        if let Some(chosen) = chosen {
+            history.record(world, selection, materials, None);
+            mesh.model = chosen;
+            let _ = world.insert(entity, mesh);
+        }
+        if let scene::Model::Mesh(id) = mesh.model {
+            if let Some(entry) = catalog.mesh(id) {
+                if let Some(thumb) = thumbs.thumb(ui.ctx(), &entry.path, crate::browser::AssetKind::Mesh) {
+                    if let crate::browser::thumbs::Thumb::Ready(texture) = thumb {
+                        ui.add(egui::Image::new(texture).fit_to_exact_size(egui::Vec2::splat(48.0)));
+                    }
+                }
             }
         }
-    }
+    });
     mesh
 }
 
@@ -1407,6 +1650,22 @@ fn primitive_name(primitive: scene::Primitive) -> &'static str {
     }
 }
 
+/// An in-progress material edit: the document plus whether this frame changed it.
+pub(crate) struct MaterialDraft {
+    pub document: asset::Material,
+    pub changed: bool,
+}
+
+impl MaterialDraft {
+    pub(crate) fn new(document: asset::Material) -> Self {
+        Self {
+            document,
+            changed: false,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn edit_material(
     ui: &mut egui::Ui,
     history: &mut History,
@@ -1418,25 +1677,60 @@ fn edit_material(
     materials: &[MaterialBinding],
     actions: &mut Vec<EditorAction>,
     window: &Window,
+    catalog: &crate::browser::Catalog,
+    thumbs: &mut crate::browser::thumbs::Cache,
 ) {
     let binding = materials
         .iter()
-        .find(|material| material.id == mesh.material);
+        .find(|material| material.id == mesh.material)
+        .filter(|binding| binding.error.is_none());
+    let id = egui::Id::new(("material", entity));
+    let mut chosen: Option<(PathBuf, asset::Material)> = None;
+    let mut dropped: Option<(PathBuf, asset::Material)> = None;
+    let mut make_unique = false;
     ui.horizontal(|ui| {
-        if mesh.material == default_material {
-            ui.label("Checker");
-        } else if let Some(binding) = binding {
-            ui.label(binding.path.display().to_string());
-        } else {
-            ui.label(mesh.material.canonical());
-        }
+        ui.label("Material");
+        let label = match binding {
+            Some(binding) => crate::browser::preview::file_label(&binding.path),
+            None if mesh.material == default_material => "Checker".to_string(),
+            None => mesh.material.canonical(),
+        };
+        egui::ComboBox::from_id_salt(("material-choice", entity))
+            .selected_text(label)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(mesh.material == default_material, "Checker")
+                    .clicked()
+                {
+                    history.record(world, selection, materials, None);
+                    let _ = world.insert(
+                        entity,
+                        scene::MeshRenderer {
+                            model: mesh.model,
+                            material: default_material,
+                        },
+                    );
+                }
+                for entry in &catalog.materials {
+                    let Some(guid) = entry.id else { continue };
+                    let selected = guid == mesh.material;
+                    if ui
+                        .selectable_label(
+                            selected,
+                            crate::browser::preview::file_label(&entry.path),
+                        )
+                        .clicked()
+                        && let Ok(document) = asset::load_material(&entry.path)
+                    {
+                        chosen = Some((entry.path.clone(), document));
+                    }
+                }
+            });
         if ui.button("Open...").clicked()
             && let Some(path) = material_dialog(window).pick_file()
         {
             match asset::load_material(&path) {
-                Ok(document) => assign_material(
-                    history, world, selection, materials, entity, mesh, path, document, actions,
-                ),
+                Ok(document) => chosen = Some((path, document)),
                 Err(err) => actions.push(EditorAction::Status(err.to_string())),
             }
         }
@@ -1445,268 +1739,297 @@ fn edit_material(
         {
             let document = asset::Material::white(asset::new_guid());
             match asset::save_material(&path, &document) {
-                Ok(()) => assign_material(
-                    history, world, selection, materials, entity, mesh, path, document, actions,
-                ),
+                Ok(()) => chosen = Some((path, document)),
                 Err(err) => actions.push(EditorAction::Status(err.to_string())),
             }
         }
+        let unique = ui.add_enabled(
+            binding.is_some() && mesh.material != default_material,
+            egui::Button::new("Make Unique"),
+        );
+        make_unique = unique.clicked();
+        if let Some(payload) = ui
+            .interact(
+                ui.max_rect(),
+                egui::Id::new(("material-drop", entity)),
+                egui::Sense::hover(),
+            )
+            .dnd_hover_payload::<crate::browser::AssetDrag>()
+            && payload.kind == crate::browser::AssetKind::Material
+            && let Ok(document) = asset::load_material(&payload.path)
+        {
+            dropped = Some((payload.path.clone(), document));
+        }
     });
+    if let Some((path, document)) = chosen {
+        assign_material(
+            history, world, selection, materials, entity, mesh, path, document, actions,
+        );
+        return;
+    }
+    if let Some((path, document)) = dropped {
+        assign_material(
+            history, world, selection, materials, entity, mesh, path, document, actions,
+        );
+        return;
+    }
+    if make_unique
+        && let Some(binding) = binding
+    {
+        let directory = binding.path.parent().unwrap_or_else(|| Path::new("."));
+        let stem = binding
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".mat.ron"))
+            .unwrap_or("material");
+        let path = crate::browser::ops::unique_material_path(directory, stem);
+        let mut document = binding.document.clone();
+        document.guid = asset::new_guid();
+        match asset::save_material(&path, &document) {
+            Ok(()) => {
+                actions.push(EditorAction::Status(format!(
+                    "Made {}",
+                    crate::browser::preview::file_label(&path)
+                )));
+                assign_material(
+                    history, world, selection, materials, entity, mesh, path, document, actions,
+                );
+                return;
+            }
+            Err(err) => actions.push(EditorAction::Status(err.to_string())),
+        }
+    }
     if let Some(error) = binding.and_then(|binding| binding.error.as_ref()) {
         ui.colored_label(egui::Color32::from_rgb(220, 60, 140), error);
     }
-    let Some(binding) = binding.filter(|binding| binding.error.is_none()) else {
+    let Some(binding) = binding else {
         return;
     };
-
-    let mut color = binding.document.color;
-    let response = ui.color_edit_button_rgba_unmultiplied(&mut color);
-    let changed = color != binding.document.color;
-    let drag = egui::Id::new(("mat-color", entity));
-    let was_dirty = ui.data(|data| data.get_temp::<bool>(drag).unwrap_or(false));
-    if changed {
-        history.record(world, selection, materials, Some(Gesture::Drag(drag)));
-        ui.data_mut(|data| data.insert_temp(drag, true));
-        let mut document = binding.document.clone();
-        document.color = color;
+    let mut draft = MaterialDraft::new(binding.document.clone());
+    material_body(
+        ui,
+        id,
+        &mut draft,
+        &binding.path,
+        catalog,
+        thumbs,
+        actions,
+        window,
+    );
+    if draft.changed {
+        history.record(world, selection, materials, Some(Gesture::Drag(id)));
         actions.push(EditorAction::MaterialEdited {
             path: binding.path.clone(),
-            document,
+            document: draft.document.clone(),
             write_disk: false,
         });
     }
-    let dirty = was_dirty || changed;
-    let pointer_down = ui.input(|input| input.pointer.any_down());
     let released = ui.input(|input| input.pointer.any_released());
-    if dirty && (response.dragged() || changed || pointer_down) {
-        history.keep(drag);
-    }
-    if dirty && (released || (response.lost_focus() && !pointer_down)) {
-        history.end_drag(drag);
-        ui.data_mut(|data| data.remove::<bool>(drag));
-        let mut document = binding.document.clone();
-        document.color = color;
+    if released && draft.changed {
+        history.end_drag(id);
         actions.push(EditorAction::MaterialEdited {
             path: binding.path.clone(),
-            document,
+            document: draft.document.clone(),
             write_disk: true,
         });
     }
-
-    ui.horizontal(|ui| {
-        ui.label("Albedo");
-        ui.label(binding.document.albedo.as_deref().unwrap_or("white"));
-        if ui.button("Open...").clicked()
-            && let Some(file) = rfd::FileDialog::new()
-                .set_parent(window)
-                .add_filter("Image", &["png", "jpg", "jpeg", "tga"])
-                .pick_file()
-        {
-            match asset::prepare_color_texture(&file) {
-                Ok(_) => {
-                    let directory = binding.path.parent().unwrap_or_else(|| Path::new("."));
-                    let mut document = binding.document.clone();
-                    document.albedo = Some(asset::relative_to(&file, directory));
-                    history.record(world, selection, materials, None);
-                    actions.push(EditorAction::MaterialEdited {
-                        path: binding.path.clone(),
-                        document,
-                        write_disk: true,
-                    });
-                }
-                Err(err) => actions.push(EditorAction::Status(err.to_string())),
-            }
-        }
-        if binding.document.albedo.is_some() && ui.button("Clear").clicked() {
-            let mut document = binding.document.clone();
-            document.albedo = None;
-            history.record(world, selection, materials, None);
-            actions.push(EditorAction::MaterialEdited {
-                path: binding.path.clone(),
-                document,
-                write_disk: true,
-            });
-        }
-    });
-
-    let mut sampler = binding.document.sampler;
-    egui::ComboBox::from_id_salt(("mat-sampler", entity))
-        .selected_text(sampler.label())
-        .show_ui(ui, |ui| {
-            for value in asset::MaterialSampler::ALL {
-                ui.selectable_value(&mut sampler, value, value.label());
-            }
-        });
-    if sampler != binding.document.sampler {
-        let mut document = binding.document.clone();
-        document.sampler = sampler;
-        history.record(world, selection, materials, None);
-        actions.push(EditorAction::MaterialEdited {
-            path: binding.path.clone(),
-            document,
-            write_disk: true,
-        });
-    }
-
-    edit_pbr_factors(
-        ui, history, world, selection, materials, entity, binding, actions,
-    );
-    edit_texture_map(
-        ui,
-        history,
-        world,
-        selection,
-        materials,
-        binding,
-        window,
-        actions,
-        "Normal",
-        "flat",
-        asset::TextureUsage::Normal,
-        |document| document.normal.as_deref(),
-        |document, path| document.normal = path,
-    );
-    edit_texture_map(
-        ui,
-        history,
-        world,
-        selection,
-        materials,
-        binding,
-        window,
-        actions,
-        "ORM",
-        "default",
-        asset::TextureUsage::Orm,
-        |document| document.orm.as_deref(),
-        |document, path| document.orm = path,
-    );
 }
 
-fn edit_pbr_factors(
+/// The material fields, shared by the Inspector and the browser's preview pane.
+///
+/// `draft.changed` is set when any field was touched. The caller owns the history step and the
+/// disk write, so one drag stays one undo step on both surfaces.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn material_body(
     ui: &mut egui::Ui,
-    history: &mut History,
-    world: &scene::Scene,
-    selection: &Selection,
-    materials: &[MaterialBinding],
-    entity: scene::Entity,
-    binding: &MaterialBinding,
+    id: egui::Id,
+    draft: &mut MaterialDraft,
+    path: &Path,
+    catalog: &crate::browser::Catalog,
+    thumbs: &mut crate::browser::thumbs::Cache,
     actions: &mut Vec<EditorAction>,
-) {
-    let mut metallic = binding.document.metallic;
-    let mut roughness = binding.document.roughness;
-    let mut cutoff = binding.document.alpha_cutoff;
-    let metallic_drag = factor_row(ui, "Metallic", &mut metallic);
-    let roughness_drag = factor_row(ui, "Roughness", &mut roughness);
-    let cutoff_drag = factor_row(ui, "Alpha Cutoff", &mut cutoff);
-    let changed = metallic != binding.document.metallic
-        || roughness != binding.document.roughness
-        || cutoff != binding.document.alpha_cutoff;
-    let drag = egui::Id::new(("mat-factors", entity));
-    let was_dirty = ui.data(|data| data.get_temp::<bool>(drag).unwrap_or(false));
-    if changed {
-        history.record(world, selection, materials, Some(Gesture::Drag(drag)));
-        ui.data_mut(|data| data.insert_temp(drag, true));
-        let mut document = binding.document.clone();
-        document.metallic = metallic;
-        document.roughness = roughness;
-        document.alpha_cutoff = cutoff;
-        actions.push(EditorAction::MaterialEdited {
-            path: binding.path.clone(),
-            document,
-            write_disk: false,
-        });
-    }
-    let dirty = was_dirty || changed;
-    let pointer_down = ui.input(|input| input.pointer.any_down());
-    let released = ui.input(|input| input.pointer.any_released());
-    let active = metallic_drag.dragged()
-        || roughness_drag.dragged()
-        || cutoff_drag.dragged()
-        || changed
-        || pointer_down;
-    if dirty && active {
-        history.keep(drag);
-    }
-    let lost_focus =
-        (metallic_drag.lost_focus() || roughness_drag.lost_focus() || cutoff_drag.lost_focus())
-            && !pointer_down;
-    if dirty && (released || lost_focus) {
-        history.end_drag(drag);
-        ui.data_mut(|data| data.remove::<bool>(drag));
-        let mut document = binding.document.clone();
-        document.metallic = metallic;
-        document.roughness = roughness;
-        document.alpha_cutoff = cutoff;
-        actions.push(EditorAction::MaterialEdited {
-            path: binding.path.clone(),
-            document,
-            write_disk: true,
-        });
-    }
-}
-
-fn factor_row(ui: &mut egui::Ui, label: &str, value: &mut f32) -> egui::Response {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        ui.add(egui::DragValue::new(value).speed(0.01).range(0.0..=1.0))
-    })
-    .inner
-}
-
-fn edit_texture_map(
-    ui: &mut egui::Ui,
-    history: &mut History,
-    world: &mut scene::Scene,
-    selection: &Selection,
-    materials: &[MaterialBinding],
-    binding: &MaterialBinding,
     window: &Window,
-    actions: &mut Vec<EditorAction>,
-    label: &str,
-    empty: &str,
-    usage: asset::TextureUsage,
-    current: impl Fn(&asset::Material) -> Option<&str>,
-    assign: impl Fn(&mut asset::Material, Option<String>),
 ) {
+    let before = draft.document.clone();
     ui.horizontal(|ui| {
-        ui.label(label);
-        ui.label(current(&binding.document).unwrap_or(empty));
-        if ui.button("Open...").clicked()
-            && let Some(file) = image_dialog(window).pick_file()
-        {
-            match asset::prepare_texture(&file, usage) {
-                Ok(_) => {
-                    let directory = binding.path.parent().unwrap_or_else(|| Path::new("."));
-                    let mut document = binding.document.clone();
-                    assign(&mut document, Some(asset::relative_to(&file, directory)));
-                    history.record(world, selection, materials, None);
-                    actions.push(EditorAction::MaterialEdited {
-                        path: binding.path.clone(),
-                        document,
-                        write_disk: true,
-                    });
+        ui.label("Color");
+        ui.color_edit_button_rgba_unmultiplied(&mut draft.document.color);
+    });
+    ui.horizontal(|ui| {
+        ui.label("Metallic");
+        ui.add(
+            egui::DragValue::new(&mut draft.document.metallic)
+                .speed(0.01)
+                .range(0.0..=1.0),
+        );
+        ui.label("Roughness");
+        ui.add(
+            egui::DragValue::new(&mut draft.document.roughness)
+                .speed(0.01)
+                .range(0.0..=1.0),
+        );
+    });
+    ui.horizontal(|ui| {
+        ui.label("Alpha Cutoff");
+        ui.add(
+            egui::DragValue::new(&mut draft.document.alpha_cutoff)
+                .speed(0.01)
+                .range(0.0..=1.0),
+        );
+        let mut sampler = draft.document.sampler;
+        egui::ComboBox::from_id_salt(egui::Id::new((id, "sampler")))
+            .selected_text(sampler.label())
+            .show_ui(ui, |ui| {
+                for value in asset::MaterialSampler::ALL {
+                    ui.selectable_value(&mut sampler, value, value.label());
                 }
-                Err(err) => actions.push(EditorAction::Status(err.to_string())),
-            }
-        }
-        if current(&binding.document).is_some() && ui.button("Clear").clicked() {
-            let mut document = binding.document.clone();
-            assign(&mut document, None);
-            history.record(world, selection, materials, None);
-            actions.push(EditorAction::MaterialEdited {
-                path: binding.path.clone(),
-                document,
-                write_disk: true,
             });
+        draft.document.sampler = sampler;
+    });
+    for (label, usage, field) in [
+        ("Albedo", asset::TextureUsage::Color, MapField::Albedo),
+        ("Normal", asset::TextureUsage::Normal, MapField::Normal),
+        ("ORM", asset::TextureUsage::Orm, MapField::Orm),
+    ] {
+        map_row(
+            ui,
+            egui::Id::new((id, label)),
+            label,
+            path,
+            draft,
+            thumbs,
+            catalog,
+            actions,
+            window,
+            usage,
+            field,
+        );
+    }
+    if draft.document != before {
+        draft.changed = true;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MapField {
+    Albedo,
+    Normal,
+    Orm,
+}
+
+impl MapField {
+    fn get(self, document: &asset::Material) -> Option<String> {
+        match self {
+            Self::Albedo => document.albedo.clone(),
+            Self::Normal => document.normal.clone(),
+            Self::Orm => document.orm.clone(),
         }
+    }
+
+    fn set(self, document: &mut asset::Material, value: Option<String>) {
+        match self {
+            Self::Albedo => document.albedo = value,
+            Self::Normal => document.normal = value,
+            Self::Orm => document.orm = value,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn map_row(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    label: &str,
+    material_path: &Path,
+    draft: &mut MaterialDraft,
+    thumbs: &mut crate::browser::thumbs::Cache,
+    catalog: &crate::browser::Catalog,
+    actions: &mut Vec<EditorAction>,
+    window: &Window,
+    usage: asset::TextureUsage,
+    field: MapField,
+) {
+    let _ = catalog;
+    let directory = material_path.parent().unwrap_or_else(|| Path::new("."));
+    let stored = field.get(&draft.document);
+    let source = stored
+        .as_deref()
+        .map(|stored| asset::resolve_stored(stored, directory));
+    ui.push_id(id, |ui| {
+        ui.horizontal(|ui| {
+            let response = map_thumbnail(ui, thumbs, source.as_deref());
+            ui.vertical(|ui| {
+                ui.label(label);
+                ui.label(stored.clone().unwrap_or_else(|| "none".to_string()));
+            });
+            if ui.button("Open...").clicked()
+                && let Some(file) = image_dialog(window, usage).pick_file()
+            {
+                match asset::prepare_texture(&file, usage) {
+                    Ok(_) => {
+                        field.set(
+                            &mut draft.document,
+                            Some(asset::relative_to(&file, directory)),
+                        );
+                        draft.changed = true;
+                    }
+                    Err(err) => actions.push(EditorAction::Status(err.to_string())),
+                }
+            }
+            if stored.is_some() && ui.button("Clear").clicked() {
+                field.set(&mut draft.document, None);
+                draft.changed = true;
+            }
+            if let Some(payload) = response.dnd_hover_payload::<crate::browser::AssetDrag>()
+                && payload.kind.texture_usage().is_some()
+            {
+                match asset::prepare_texture(&payload.path, usage) {
+                    Ok(_) => {
+                        field.set(
+                            &mut draft.document,
+                            Some(asset::relative_to(&payload.path, directory)),
+                        );
+                        draft.changed = true;
+                    }
+                    Err(err) => actions.push(EditorAction::Status(err.to_string())),
+                }
+            }
+        });
     });
 }
 
-fn image_dialog(window: &Window) -> rfd::FileDialog {
-    rfd::FileDialog::new()
-        .set_parent(window)
-        .add_filter("Image", &["png", "jpg", "jpeg", "tga"])
+/// A 48-point map thumbnail, or an empty slot when the map is clear.
+fn map_thumbnail(
+    ui: &mut egui::Ui,
+    thumbs: &mut crate::browser::thumbs::Cache,
+    source: Option<&Path>,
+) -> egui::Response {
+    let size = egui::Vec2::splat(48.0);
+    let Some(source) = source else {
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+        ui.painter().rect_filled(rect, 2.0, egui::Color32::from_gray(28));
+        return response;
+    };
+    match thumbs.thumb(ui.ctx(), source, crate::browser::AssetKind::Texture) {
+        Some(crate::browser::thumbs::Thumb::Ready(texture)) => ui
+            .add(egui::Image::new(texture).fit_to_exact_size(size))
+            .on_hover_text(source.to_string_lossy().to_string()),
+        _ => {
+            let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+            ui.painter().rect_filled(rect, 2.0, egui::Color32::from_gray(34));
+            response
+        }
+    }
+}
+
+fn image_dialog(window: &Window, usage: asset::TextureUsage) -> rfd::FileDialog {
+    let dialog = rfd::FileDialog::new().set_parent(window);
+    if usage == asset::TextureUsage::Hdri {
+        dialog.add_filter("HDRI", &["hdr", "exr"])
+    } else {
+        dialog.add_filter("Image", &["png", "jpg", "jpeg", "tga"])
+    }
 }
 
 fn hdri_dialog(window: &Window) -> rfd::FileDialog {
@@ -2349,6 +2672,30 @@ mod tests {
         surface.split_right(NodeIndex::root(), 0.8, vec![Tab::Inspector]);
         surface.split_below(NodeIndex::root(), 0.8, vec![Tab::Stats]);
         dock
+    }
+
+    #[test]
+    fn ensure_assets_adds_the_tab_once_below_hierarchy() {
+        let mut dock = studio_layout_without_console();
+        ensure_assets(&mut dock);
+        ensure_assets(&mut dock);
+
+        let surface = dock.main_surface();
+        let (hierarchy, _) = surface.find_tab(&Tab::Hierarchy).expect("hierarchy survives");
+        let (assets, _) = surface.find_tab(&Tab::Assets).expect("assets is added");
+        assert_ne!(hierarchy, assets, "Assets gets its own leaf");
+        let leaf = surface.leaf(assets).unwrap();
+        assert_eq!(leaf.tabs(), [Tab::Assets]);
+        // A node count is what proves the third call did nothing.
+        let before = dock.iter_all_nodes().count();
+        ensure_assets(&mut dock);
+        assert_eq!(dock.iter_all_nodes().count(), before);
+    }
+
+    #[test]
+    fn a_default_layout_already_has_assets() {
+        let dock = dock_state();
+        assert!(dock.find_tab(&Tab::Assets).is_some());
     }
 
     #[test]

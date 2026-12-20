@@ -1158,3 +1158,66 @@ fn a_cooked_project_component_recooks_when_its_schema_hash_moves() {
         })
     );
 }
+
+fn temp_root(tag: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!("engine-asset-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn write_test_png(path: &std::path::Path, width: u32, height: u32) {
+    let mut bytes = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            bytes.extend_from_slice(&[
+                (x * 8) as u8,
+                (y * 8) as u8,
+                if x < width / 2 { 0 } else { 255 },
+                255,
+            ]);
+        }
+    }
+    let image = image::RgbaImage::from_raw(width, height, bytes).expect("image");
+    image.save(path).expect("png");
+}
+
+#[test]
+fn preview_fits_the_extent_and_writes_nothing() {
+    let root = temp_root("preview");
+    let source = root.join("brick.png");
+    write_test_png(&source, 64, 16);
+    let preview = crate::texture_preview(&source, 32).expect("preview");
+    assert_eq!((preview.width, preview.height), (32, 8));
+    assert_eq!(preview.rgba.len(), (32 * 8 * 4) as usize);
+    assert!(!crate::texture_import_path(&source).exists());
+    assert!(!root.join("cooked").exists());
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn import_settings_roundtrip_and_absent_sidecar_reads_none() {
+    use crate::texture::{ImportSettings, MipFilter, TextureUsage};
+
+    let root = temp_root("import-settings");
+    let source = root.join("rock.png");
+    write_test_png(&source, 4, 4);
+    assert!(crate::read_import_settings(&source).unwrap().is_none());
+
+    let settings = ImportSettings {
+        guid: "44444444-4444-4444-8444-444444444444".to_string(),
+        usage: TextureUsage::Normal,
+        max_extent: 512,
+        mip_filter: MipFilter::Box,
+        ao: None,
+        roughness: None,
+        metallic: None,
+    };
+    crate::write_import_settings(&source, &settings).unwrap();
+    assert_eq!(
+        crate::read_import_settings(&source).unwrap(),
+        Some(settings)
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

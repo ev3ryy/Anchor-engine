@@ -6,6 +6,61 @@
 //! GPU contexts must be created only after the profiler connects (`ondemand`); creating
 //! them earlier can crash the Tracy GUI (see wolfpld/tracy#1150).
 
+use std::alloc::{GlobalAlloc, Layout};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ALLOC_EVENTS: AtomicU64 = AtomicU64::new(0);
+static REALLOC_EVENTS: AtomicU64 = AtomicU64::new(0);
+static DEALLOC_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AllocationStats {
+    pub allocs: u64,
+    pub reallocs: u64,
+    pub deallocs: u64,
+}
+
+pub fn allocation_stats() -> AllocationStats {
+    AllocationStats {
+        allocs: ALLOC_EVENTS.load(Ordering::Relaxed),
+        reallocs: REALLOC_EVENTS.load(Ordering::Relaxed),
+        deallocs: DEALLOC_EVENTS.load(Ordering::Relaxed),
+    }
+}
+
+/// Wraps a `GlobalAlloc` and counts calls for the baseline report. The fixture binary installs it
+/// through `anchor::profile`; the engine binary keeps its Tracy allocator.
+pub struct CountingAllocator<A> {
+    inner: A,
+}
+
+impl<A> CountingAllocator<A> {
+    pub const fn new(inner: A) -> Self {
+        Self { inner }
+    }
+}
+
+// SAFETY: every method forwards to `inner` unchanged; the counters are the only added work.
+unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAllocator<A> {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: the caller's layout contract is forwarded unchanged to `inner`.
+        unsafe { self.inner.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        DEALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: `pointer` came from a matching `alloc` on `inner`.
+        unsafe { self.inner.dealloc(pointer, layout) }
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        REALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: `pointer` came from `alloc` and `size` is the requested new size.
+        unsafe { self.inner.realloc(pointer, layout, size) }
+    }
+}
+
 pub const COLOR_FRAME: u32 = 0x42A5F5;
 pub const COLOR_SCENE: u32 = 0x66BB6A;
 pub const COLOR_RENDER: u32 = 0xFFA726;

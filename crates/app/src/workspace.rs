@@ -259,4 +259,20 @@ mod tests {
         assert_eq!(locate(&root), Some(root.join("project.ron")));
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn a_legacy_anchor_project_file_with_core_fields_loads() {
+        let root = std::env::temp_dir().join(format!("anchor-legacy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("legacy.anchor");
+        fs::write(&path, "(name: \"legacy\", version: 1, editor: \"editor.ron\")").unwrap();
+        assert_eq!(locate(&path), Some(path.clone()));
+        let project = load(&path).unwrap();
+        assert_eq!(project.name, "legacy");
+        assert_eq!(project.scripts, DEFAULT_SCRIPTS);
+        assert_eq!(project.assets, DEFAULT_ASSETS);
+        assert_eq!(project.engine, DEFAULT_ENGINE);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

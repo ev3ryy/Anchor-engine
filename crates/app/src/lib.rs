@@ -1,3 +1,4 @@
+mod baseline;
 mod camera;
 mod map;
 mod materials;
@@ -134,6 +135,7 @@ pub struct App<P: game::Project> {
     project_initialized: bool,
     /// Deterministic project state read and written by the tick phase.
     resources: game::Resources,
+    baseline: Option<baseline::Recorder>,
 }
 
 impl<P: game::Project> App<P> {
@@ -621,6 +623,8 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     return;
                 }
                 let _frame = profile::span!("frame", profile::COLOR_FRAME);
+                let baseline_start = self.baseline.as_ref().map(|_| std::time::Instant::now());
+                let mut ticks_this_frame = 0u32;
                 let now = std::time::Instant::now();
                 let dt = self
                     .last_frame
@@ -793,7 +797,8 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                             resources: &mut self.resources,
                         };
                         match physics.advance_with(dt, Some(&mut self.scene), Some(&mut hook)) {
-                            Ok(_) => {
+                            Ok(steps) => {
+                                ticks_this_frame = steps;
                                 // Every frame writes a pose, even one that ran no tick: the blend
                                 // toward the previous tick is what makes motion continuous
                                 // between 64 Hz steps instead of stepping with them.
@@ -967,6 +972,23 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     self.request_redraw();
                 }
                 self.input.end_frame();
+                let baseline_done = if let (Some(recorder), Some(start)) =
+                    (self.baseline.as_mut(), baseline_start)
+                {
+                    let frame_ms = start.elapsed().as_secs_f32() * 1000.0;
+                    let wait_ms = self
+                        .render
+                        .as_ref()
+                        .map_or(0.0, |render| render.last_wait_ms());
+                    let gpu_ms = self.render.as_ref().and_then(|render| render.last_gpu_ms());
+                    recorder.on_frame(frame_ms, wait_ms, gpu_ms, ticks_this_frame)
+                } else {
+                    false
+                };
+                if baseline_done {
+                    event_loop.exit();
+                    return;
+                }
                 if failed {
                     profile::frame_mark();
                     event_loop.exit();
@@ -984,6 +1006,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     || self.input.any_down()
                     || self.looking
                     || streaming
+                    || self.baseline.is_some()
                     || (self.playback.playing()
                         && self
                             .physics
@@ -1119,6 +1142,8 @@ impl<P: game::Project> ApplicationHandler for App<P> {
 }
 
 pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), window::winit::error::EventLoopError> {
+    let started = std::time::Instant::now();
+    let baseline = baseline::Recorder::from_env(started);
     let _ = rayon::ThreadPoolBuilder::new()
         .thread_name(|index| format!("rayon-{index}"))
         .start_handler(|_| {
@@ -1185,6 +1210,7 @@ pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), window::w
         project_debug_lines: Vec::new(),
         project_initialized: false,
         resources: game::Resources::new(),
+        baseline,
     })
 }
 

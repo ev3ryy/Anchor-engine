@@ -5,6 +5,7 @@ mod culling;
 mod depth;
 mod device;
 mod frame;
+mod frame_time;
 mod gpu;
 mod instance;
 mod instances;
@@ -216,6 +217,8 @@ pub struct Context {
     draw_batches: Vec<instances::Batch>,
     draw_list: instances::DrawList,
     outline: Outline,
+    frame_time: frame_time::FrameTimer,
+    last_wait_ms: f32,
     settings: RenderSettings,
     sample_support: vk::SampleCountFlags,
     current_msaa: vk::SampleCountFlags,
@@ -324,6 +327,11 @@ impl Context {
             &commands,
             device.graphics.handle,
         );
+        let frame_time = frame_time::FrameTimer::new(
+            &instance.instance,
+            device.physical_device,
+            &device.device,
+        );
         Ok(Self {
             shaders,
             bindless,
@@ -341,6 +349,8 @@ impl Context {
             draw_batches: Vec::new(),
             draw_list: instances::DrawList::new(),
             outline: Outline::default(),
+            frame_time,
+            last_wait_ms: 0.0,
             settings,
             sample_support,
             current_msaa: vk::SampleCountFlags::TYPE_1,
@@ -497,6 +507,20 @@ impl Context {
         self.textures.busy() || self.meshes.streaming()
     }
 
+    /// GPU duration of the last submitted frame from Vulkan timestamps, when supported.
+    ///
+    /// App diagnostics only; not part of the script surface.
+    pub fn last_gpu_ms(&self) -> Option<f32> {
+        self.frame_time.last_ms()
+    }
+
+    /// Wall time spent waiting for the previous frame's GPU fence during the last [`Self::draw`].
+    ///
+    /// App diagnostics only; not part of the script surface.
+    pub fn last_wait_ms(&self) -> f32 {
+        self.last_wait_ms
+    }
+
     pub fn queue_mesh(&mut self, id: scene::AssetId, mesh: &scene::MeshData) {
         self.meshes.queue(id, mesh);
     }
@@ -524,8 +548,11 @@ impl Context {
     ) -> Result<DrawStatus, Error> {
         {
             let _span = profile::span!("wait", profile::COLOR_RENDER);
+            let wait_start = std::time::Instant::now();
             self.wait_frame()?;
+            self.last_wait_ms = wait_start.elapsed().as_secs_f32() * 1000.0;
         }
+        self.frame_time.collect(&self.device.device);
         self.gpu.collect(&self.device.device)?;
         {
             let _span = profile::span!("streaming", profile::COLOR_RENDER);
@@ -857,6 +884,7 @@ impl Context {
         let recorded = {
             let _span = profile::span!("record", profile::COLOR_RENDER);
             self.commands.record(|device, command_buffer| {
+                self.frame_time.begin(device, command_buffer);
                 self.gpu.begin_commands(device, command_buffer);
                 let mut uploads = profile::gpu_zone!(self.gpu, device, command_buffer, "uploads");
                 self.bindless.record_upload(device, command_buffer);
@@ -865,7 +893,7 @@ impl Context {
                 }
                 self.gpu.end(&mut uploads, device, command_buffer);
                 record_material_visibility(device, command_buffer, &material_buffers);
-                record_frame(
+                let result = record_frame(
                     device,
                     command_buffer,
                     swapchain_image,
@@ -890,7 +918,11 @@ impl Context {
                     capture,
                     source_format,
                     overlay,
-                )
+                );
+                if result.is_ok() {
+                    self.frame_time.end(device, command_buffer);
+                }
+                result
             })
         };
         self.draw_list = draw_list;
@@ -902,6 +934,7 @@ impl Context {
         }
         if recorded.is_err() {
             self.gpu.discard();
+            self.frame_time.discard();
         }
         recorded?;
         self.bindless.flush();
@@ -916,9 +949,11 @@ impl Context {
                 .submit_frame(queue, image_available, signal, in_flight)
             {
                 self.gpu.discard();
+                self.frame_time.discard();
                 return Err(err);
             }
             self.gpu.mark_submitted();
+            self.frame_time.mark_submitted();
         }
         self.bindless.arm_texture_inflight();
         self.swapchain.layouts[index] = vk::ImageLayout::PRESENT_SRC_KHR;

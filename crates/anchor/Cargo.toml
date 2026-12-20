@@ -13,6 +13,7 @@ input = { path = "../input" }
 physics = { path = "../physics" }
 profile = { path = "../profile" }
 render = { path = "../render" }
+runtime = { path = "../runtime" }
 scene = { path = "../scene" }
 scene_macros = { path = "../scene_macros" }
 script = { path = "../script" }

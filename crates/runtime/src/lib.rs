@@ -1,0 +1,427 @@
+pub mod clock;
+pub mod input;
+pub mod playback;
+mod plugin;
+pub mod scene_io;
+pub mod workspace;
+
+pub use clock::{MAX_FRAME_DT_NS, TICK_HZ, TICK_INTERVAL_NS, TickClock};
+pub use playback::{Playback, PlaybackState};
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use scene::AssetId;
+
+pub use input::{InputEvent, ingest_batch};
+
+/// Result of one simulated frame for the hosting loop.
+#[derive(Debug, Default)]
+pub struct FrameReport {
+    pub ticks: u32,
+    pub messages: Vec<String>,
+}
+
+/// Side data produced when a scene is installed, for consumers that still own GPU or editor state.
+pub struct InstalledScene {
+    pub game_camera: Option<scene::Entity>,
+}
+
+/// Descriptor activation result for a headless or tooling caller.
+pub struct ActivatedProject {
+    pub name: String,
+    pub session: workspace::Session,
+}
+
+/// Owns the session state shared by the windowed launch and the headless runtime plugin:
+/// the scene, project layer, script host, physics world, input and the single fixed-tick
+/// accumulator. Rendering, windowing and editor state stay with their hosts.
+pub struct Runtime<P: game::Project> {
+    pub project: P,
+    pub scene: scene::Scene,
+    pub physics: Option<physics::Physics>,
+    pub game: game::Game,
+    pub input: ::input::Input,
+    pub playback: Playback,
+    pub resources: game::Resources,
+    pub workspace: Option<workspace::Session>,
+    pub scene_path: Option<PathBuf>,
+    pub loaded_document: Option<asset::Document>,
+    pub scene_guid: String,
+    pub skyboxes: HashMap<AssetId, PathBuf>,
+    pub calls: Vec<script::BridgeCall>,
+    pub project_debug_lines: Vec<game::DebugLine>,
+    pub game_camera: Option<scene::Entity>,
+    pub project_initialized: bool,
+    pub game_mode: bool,
+    pub clock: TickClock,
+}
+
+impl<P: game::Project> Runtime<P> {
+    pub fn new(project: P, game_mode: bool) -> Self {
+        Self::new_with_physics(project, game_mode, None)
+    }
+
+    /// Builds a runtime around an already opened physics backend (for example the `physics`
+    /// plugin's scoped service). `None` uses the in-process Rust adapter.
+    pub fn new_with_physics(
+        project: P,
+        game_mode: bool,
+        physics: Option<physics::Physics>,
+    ) -> Self {
+        let settings = project.settings();
+        let physics = match physics {
+            Some(physics) => Some(physics),
+            None => match physics::Physics::new(&physics::PhysicsSettings::default()) {
+                Ok(physics) => Some(physics),
+                Err(err) => {
+                    eprintln!("failed to initialize physics: {err}");
+                    None
+                }
+            },
+        };
+        scene::with_registry_mut(|registry| project.register_components(registry));
+        let scene = scene::Scene::new();
+        let game = game::Game::new(&settings).expect("game host init");
+        Self {
+            project,
+            scene,
+            physics,
+            game,
+            input: ::input::Input::default(),
+            playback: Playback::new(),
+            resources: game::Resources::new(),
+            workspace: None,
+            scene_path: None,
+            loaded_document: None,
+            scene_guid: asset::new_guid(),
+            skyboxes: HashMap::new(),
+            calls: Vec::new(),
+            project_debug_lines: Vec::new(),
+            game_camera: None,
+            project_initialized: false,
+            game_mode,
+            clock: TickClock::new(physics::PhysicsSettings::default().max_steps_per_frame),
+        }
+    }
+
+    pub fn game_mode(mut self, game_mode: bool) -> Self {
+        self.game_mode = game_mode;
+        self
+    }
+
+    pub fn init_project(&mut self) -> Result<(), String> {
+        if self.project_initialized {
+            return Ok(());
+        }
+        self.project_initialized = true;
+        let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
+        let mut ctx = game::Context {
+            scene: &mut self.scene,
+            physics: self.physics.as_mut(),
+            input: &self.input,
+            capture: game::Capture::default(),
+            game_mode: self.game_mode,
+            scripts: &mut self.game,
+            resources: &mut self.resources,
+            calls: &[],
+            tick,
+            alpha: 1.0,
+            playing: false,
+        };
+        self.project.init(&mut ctx).map_err(|err| err.to_string())
+    }
+
+    pub fn apply_physics_settings(
+        &mut self,
+        settings: &physics::PhysicsSettings,
+    ) -> Result<(), physics::Error> {
+        self.clock.set_max_steps(settings.max_steps_per_frame.max(1));
+        if let Some(physics) = self.physics.as_mut() {
+            physics.apply_settings(settings)?;
+        }
+        Ok(())
+    }
+
+    pub fn script_root(&self, scene_directory: &Path) -> PathBuf {
+        match self.workspace.as_ref() {
+            Some(session) => session.scripts.clone(),
+            None => scene_directory.join(workspace::DEFAULT_SCRIPTS),
+        }
+    }
+
+    pub fn asset_roots(&self, scene_directory: &Path) -> Vec<PathBuf> {
+        let mut roots = vec![scene_directory.to_path_buf()];
+        if let Some(session) = self.workspace.as_ref() {
+            roots.push(session.assets.clone());
+        }
+        roots
+    }
+
+    /// Installs loaded scene side data into the session. Asset tables and GPU caches stay with the
+    /// caller; scene swap, playback reset, script stop and physics clear happen here once.
+    pub fn install_loaded_scene(
+        &mut self,
+        path: PathBuf,
+        loaded: scene_io::Loaded,
+    ) -> InstalledScene {
+        let directory = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        self.skyboxes = loaded.skyboxes;
+        self.scene = loaded.scene;
+        self.scene_guid = loaded.guid;
+        self.scene_path = Some(path);
+        self.loaded_document = Some(loaded.document);
+        self.game_camera = loaded.game_camera;
+        self.playback.reset();
+        let script_root = self.script_root(&directory);
+        self.game.set_script_root(&script_root);
+        self.game.stop(&mut self.scene);
+        if let Some(physics) = self.physics.as_mut() {
+            physics.clear();
+        }
+        self.clock.reset();
+        self.scene.update();
+        InstalledScene {
+            game_camera: self.game_camera,
+        }
+    }
+
+    pub fn open_scene_at(&mut self, path: PathBuf) -> Result<InstalledScene, String> {
+        let loaded = scene_io::read(&path)?;
+        Ok(self.install_loaded_scene(path, loaded))
+    }
+
+    /// Loads a `project.ron`, applies its gameplay settings, starts its scene and remembers the
+    /// session paths. Used directly by the headless entry; the windowed launch layers editor
+    /// settings around the same descriptor parser and scene install.
+    pub fn open_project_file(&mut self, path: &Path) -> Result<ActivatedProject, String> {
+        let path = workspace::locate(path).unwrap_or_else(|| path.to_path_buf());
+        let project = workspace::load(&path)?;
+        if let Some(settings) = project.game.as_ref() {
+            self.game
+                .apply_settings(settings)
+                .map_err(|err| err.to_string())?;
+        }
+        let editor_path = workspace::editor_path(&path, &project.editor);
+        let engine_path = workspace::engine_path(&path, &project.engine);
+        let scripts = workspace::resolve_path(&path, &project.scripts);
+        let assets = workspace::resolve_path(&path, &project.assets);
+        let session = workspace::Session {
+            project_path: path.clone(),
+            editor_path,
+            engine_path,
+            scripts,
+            assets,
+            persist_editor: false,
+            persist_engine: false,
+        };
+        self.workspace = Some(session.clone());
+        let start_scene = project.start_scene.trim().to_string();
+        if !start_scene.is_empty() {
+            let scene = workspace::start_scene_path(&path, &start_scene);
+            self.open_scene_at(scene)?;
+        }
+        Ok(ActivatedProject {
+            name: project.name,
+            session,
+        })
+    }
+
+    /// Enters, pauses or stops the simulation. The caller owns editor history and console
+    /// clearing around this transition; scripts, snapshot and physics rebuild live here.
+    pub fn set_playback(
+        &mut self,
+        next: PlaybackState,
+        capture: game::Capture,
+    ) -> Option<String> {
+        let entering =
+            self.playback.state == PlaybackState::Stopped && next == PlaybackState::Playing;
+        let mut status = None;
+        if next == PlaybackState::Stopped && self.playback.state != next {
+            self.game.stop(&mut self.scene);
+            let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
+            let mut ctx = game::Context {
+                scene: &mut self.scene,
+                physics: self.physics.as_mut(),
+                input: &self.input,
+                capture: game::Capture::default(),
+                game_mode: self.game_mode,
+                scripts: &mut self.game,
+                resources: &mut self.resources,
+                calls: &[],
+                tick,
+                alpha: 1.0,
+                playing: false,
+            };
+            self.project.stop(&mut ctx);
+        }
+        if self.playback.set(&mut self.scene, next) {
+            if let Some(physics) = self.physics.as_mut() {
+                physics.clear();
+                physics.sync(&self.scene);
+            }
+            self.clock.reset();
+        }
+        if entering {
+            let api = self.project.bridge();
+            if let Err(err) =
+                self.game
+                    .start_with(&mut self.scene, self.physics.as_ref(), api)
+            {
+                status = Some(err.to_string());
+            }
+            let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
+            let mut ctx = game::Context {
+                scene: &mut self.scene,
+                physics: self.physics.as_mut(),
+                input: &self.input,
+                capture,
+                game_mode: self.game_mode,
+                scripts: &mut self.game,
+                resources: &mut self.resources,
+                calls: &[],
+                tick,
+                alpha: 1.0,
+                playing: true,
+            };
+            self.project.play(&mut ctx);
+        }
+        self.game.set_playing(next == PlaybackState::Playing);
+        status
+    }
+
+    /// Runs one frame of the simulation phase: project update, scripts and their commands,
+    /// whole fixed ticks on the runtime accumulator, interpolated write-back and `post_physics`.
+    pub fn simulate_frame(&mut self, dt_ns: u64, capture: game::Capture) -> FrameReport {
+        let dt_ns = dt_ns.min(MAX_FRAME_DT_NS);
+        let dt = (dt_ns as f64 / 1_000_000_000.0) as f32;
+        let mut report = FrameReport::default();
+        {
+            let _span = profile::span!("scene", profile::COLOR_FRAME);
+            self.scene.update();
+        }
+        {
+            let _span = profile::span!("game", profile::COLOR_GAME);
+            #[cfg(debug_assertions)]
+            if self.playback.playing()
+                && let Some(status) = self.game.poll_reload(&mut self.scene)
+            {
+                report.messages.push(status);
+            }
+            self.calls = self.game.take_calls();
+            self.project_debug_lines.clear();
+            self.scene.begin_epoch();
+            if self.playback.playing() {
+                let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
+                let alpha = if self.physics.is_some() {
+                    self.clock.fraction_after(dt_ns)
+                } else {
+                    1.0
+                };
+                let mut ctx = game::Context {
+                    scene: &mut self.scene,
+                    physics: self.physics.as_mut(),
+                    input: &self.input,
+                    capture,
+                    game_mode: self.game_mode,
+                    scripts: &mut self.game,
+                    resources: &mut self.resources,
+                    calls: &self.calls,
+                    tick,
+                    alpha,
+                    playing: true,
+                };
+                self.project.update(&mut ctx, dt);
+                self.project.debug_draw(&mut self.project_debug_lines);
+            }
+            let api = self.project.bridge();
+            if let Err(err) = self.game.update_with_bridge(
+                &mut self.scene,
+                self.physics.as_ref(),
+                &self.input,
+                capture,
+                dt,
+                api,
+            ) {
+                report.messages.push(err.to_string());
+            }
+            if let Some(status) = self.game.take_status() {
+                report.messages.push(status);
+            }
+        }
+        let mut physics_ok = true;
+        if let Some(physics) = self.physics.as_mut() {
+            let _span = profile::span!("physics", profile::COLOR_PHYSICS);
+            physics.sync(&self.scene);
+            if self.playback.playing() && physics.is_enabled() {
+                physics.queue_body_commands(self.game.body_commands());
+                self.clock.accumulate(dt_ns);
+                while report.ticks < self.clock.max_steps() && self.clock.consume() {
+                    let alpha = self.clock.fraction();
+                    let mut hook = game::ProjectHook {
+                        project: &mut self.project,
+                        resources: &mut self.resources,
+                    };
+                    match physics.step_with_alpha(&mut self.scene, &mut hook, alpha) {
+                        Ok(()) => report.ticks += 1,
+                        Err(err) => {
+                            report.messages.push(format!("Physics: {err}"));
+                            physics_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if report.ticks == self.clock.max_steps() {
+                    self.clock.drop_backlog();
+                }
+            }
+            if self.playback.playing() && physics_ok {
+                // Every playing frame writes a pose, even one that ran no tick: the blend toward
+                // the previous tick keeps motion continuous between 64 Hz steps.
+                physics.write_back_interpolated(&mut self.scene, self.clock.fraction());
+                self.scene.update();
+            }
+        }
+        let playing = self.playback.state != PlaybackState::Stopped;
+        if playing {
+            let alpha = if self.physics.is_some() {
+                self.clock.fraction()
+            } else {
+                1.0
+            };
+            let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
+            let mut ctx = game::Context {
+                scene: &mut self.scene,
+                physics: self.physics.as_mut(),
+                input: &self.input,
+                capture,
+                game_mode: self.game_mode,
+                scripts: &mut self.game,
+                resources: &mut self.resources,
+                calls: &[],
+                tick,
+                alpha,
+                playing: true,
+            };
+            self.project.post_physics(&mut ctx);
+        }
+        self.scene.update();
+        report
+    }
+
+    pub fn end_input_frame(&mut self) {
+        self.input.end_frame();
+    }
+
+    /// True while any dynamic body is awake, a kinematic body still moves, or a tick is owed.
+    pub fn is_active(&self) -> bool {
+        self.clock.pending()
+            || self
+                .physics
+                .as_ref()
+                .is_some_and(physics::Physics::is_active)
+    }
+}

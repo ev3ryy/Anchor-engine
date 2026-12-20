@@ -61,15 +61,6 @@ pub(crate) struct CharacterEntry {
     pub written: Pose,
 }
 
-impl CharacterEntry {
-    pub(crate) fn pose(&self) -> CharacterPose {
-        CharacterPose {
-            position: self.state.position,
-            on_ground: self.state.on_ground,
-        }
-    }
-}
-
 /// Gravity the controller presses characters on their support with. It is not added to the
 /// velocity; the engine never accelerates a character. Jolt uses it only to keep a character on
 /// the ground it stands on, so it is the world's downward direction, not a movement rule.
@@ -121,7 +112,3 @@ pub(crate) fn update(
     Ok(())
 }
 
-/// Feet for a frame drawn between ticks: `alpha` of the way from the last tick to this one.
-pub(crate) fn blended_position(entry: &CharacterEntry, alpha: f32) -> Vec3 {
-    entry.previous.lerp(entry.state.position, alpha)
-}

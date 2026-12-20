@@ -1,9 +1,13 @@
+pub mod abi;
+mod backend;
 mod body;
 mod character;
 mod cmd;
 mod driver;
 mod hook;
+mod plugin;
 mod query;
+mod service;
 mod shape;
 mod tick;
 
@@ -11,8 +15,14 @@ mod tick;
 mod tests;
 
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::fmt;
 
+pub use abi::{
+    AnchorPhysics, AnchorPhysicsBody, AnchorPhysicsCommand, AnchorPhysicsContact, AnchorPhysicsHit,
+    AnchorPhysicsPose, AnchorPhysicsQuery, AnchorPhysicsSettings, AnchorPhysicsShape,
+    AnchorPhysicsStats, AnchorPhysicsWorldConfig,
+};
 pub use body::{BodyEntry, Pose};
 pub use character::{CharacterPose, CharacterState, CharacterTuning};
 pub use cmd::BodyCommand;
@@ -20,43 +30,19 @@ pub use hook::{SimView, TickHook};
 pub use shape::ShapeKey;
 pub use tick::Tick;
 
-use character::CharacterEntry;
-use scene::{Collider, CommandBuffer, Entity, RigidBody, Scene, Vec3};
-
-/// The body-targeted commands, split from the character one so [`Physics::apply_body_commands`]
-/// borrows `self.body_commands` immutably while writing bodies.
-enum Kind {
-    Impulse(scene::Vec3),
-    ImpulseAt(scene::Vec3, scene::Vec3),
-    LinearVelocity(scene::Vec3),
-}
-
-/// Smallest world scale a collider may have. A zero or inverted-degenerate scale cannot be
-/// represented as a Jolt shape, and `to_scale_rotation_translation` would divide by it.
-const MIN_WORLD_SCALE: f32 = 1.0e-6;
-
-fn valid_scale(scale: scene::Vec3) -> bool {
-    scale.is_finite() && scale.min_element() > MIN_WORLD_SCALE
-}
-
-/// A `Character` is moved by the controller, which builds its own shape from the tuning and never
-/// reads the `Collider`. A body for the same entity would put a second capsule at the same spot,
-/// and the two would push each other apart every step.
-fn is_character(scene: &Scene, entity: Entity) -> bool {
-    scene
-        .get::<scene::Character>(entity)
-        .ok()
-        .flatten()
-        .is_some()
-}
+use abi::*;
+use scene::{Collider, CommandBuffer, Entity, MotionType, RigidBody, Scene, Vec3};
 
 /// Simulation rate. Every step advances the world by exactly [`TICK_INTERVAL`].
 pub const TICK_HZ: u32 = 64;
 pub const TICK_INTERVAL: f32 = 1.0 / TICK_HZ as f32;
 
-/// Object layer for static props, kept in Jolt's `NON_MOVING` broad phase. Its index is the
-/// one [`Physics::new`] creates after the three scene layers.
+/// Object layer for static props, kept in Jolt's `NON_MOVING` broad phase.
 const STATIC_PROP_LAYER: oxijolt::ObjectLayer = oxijolt::ObjectLayer::new(3);
+
+const DEFAULT_CAPACITY_BODIES: u64 = 256;
+const DEFAULT_CAPACITY_CHARACTERS: u64 = 32;
+const DEFAULT_CAPACITY_CONTACTS: u64 = 4096;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PhysicsSettings {
@@ -89,6 +75,10 @@ pub enum Error {
     Scene(scene::Error),
     /// A collider or body setting the backend rejects before it reaches Jolt.
     Invalid(&'static str),
+    /// The scoped physics service returned an error status.
+    Backend(&'static str),
+    /// A caller-provided output buffer was too small for a step result.
+    Overflow(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -101,6 +91,8 @@ impl fmt::Display for Error {
             Self::Character(err) => write!(f, "physics character: {err}"),
             Self::Scene(err) => write!(f, "physics scene: {err}"),
             Self::Invalid(what) => write!(f, "physics: {what}"),
+            Self::Backend(what) => write!(f, "physics backend: {what}"),
+            Self::Overflow(what) => write!(f, "physics: {what} buffer overflow"),
         }
     }
 }
@@ -143,468 +135,925 @@ impl From<scene::Error> for Error {
     }
 }
 
-/// Owns one Jolt world and mirrors the colliders of a [`Scene`] into it.
-///
-/// Bodies are created in ascending [`Entity::index`] order so the call history — which Jolt
-/// treats as state — does not depend on the scene's internal storage order. Nothing here reads
-/// the clock; [`Physics::step`] advances exactly one tick.
+fn status_error(status: Status, what: &'static str) -> Error {
+    match status {
+        INVALID => Error::Invalid(what),
+        OVERFLOW => Error::Overflow(what),
+        _ => Error::Backend(what),
+    }
+}
+
+struct BackendHandle {
+    ops: &'static AnchorPhysics,
+    state: *mut c_void,
+    /// Non-null only for the in-process Rust adapter, whose root this handle owns.
+    owned_root: Option<*mut service::PhysicsServiceRoot>,
+}
+
+impl BackendHandle {
+    fn close(&mut self) {
+        if !self.state.is_null() {
+            // SAFETY: the provider state is live for the whole Physics lifetime.
+            let status = unsafe { (self.ops.close_world)(self.state) };
+            if status != OK {
+                eprintln!("physics: close_world returned {status}");
+            }
+        }
+        if let Some(root) = self.owned_root.take() {
+            // SAFETY: root came from allocate_root and close_world released the backend.
+            unsafe { service::free_root(root) };
+        }
+    }
+}
+
+impl Drop for BackendHandle {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn raw_settings(settings: &PhysicsSettings, event_contacts: bool) -> AnchorPhysicsSettings {
+    AnchorPhysicsSettings {
+        struct_size: std::mem::size_of::<AnchorPhysicsSettings>() as u32,
+        enabled: u32::from(settings.enabled),
+        worker_threads: settings.worker_threads,
+        max_steps_per_frame: settings.max_steps_per_frame,
+        event_contacts: u32::from(event_contacts),
+        reserved: 0,
+        gravity: settings.gravity,
+    }
+}
+
+fn raw_config(settings: &PhysicsSettings, event_contacts: bool) -> AnchorPhysicsWorldConfig {
+    AnchorPhysicsWorldConfig {
+        struct_size: std::mem::size_of::<AnchorPhysicsWorldConfig>() as u32,
+        enabled: u32::from(settings.enabled),
+        worker_threads: settings.worker_threads,
+        event_contacts: u32::from(event_contacts),
+        gravity: settings.gravity,
+    }
+}
+
+fn default_capacity() -> AnchorPhysicsCapacity {
+    AnchorPhysicsCapacity {
+        struct_size: std::mem::size_of::<AnchorPhysicsCapacity>() as u32,
+        reserved: 0,
+        bodies: DEFAULT_CAPACITY_BODIES,
+        characters: DEFAULT_CAPACITY_CHARACTERS,
+        contacts: DEFAULT_CAPACITY_CONTACTS,
+    }
+}
+
+/// Scene-side character mirror. The backend owns the controller id; this side keeps the tuning,
+/// feet state and interpolation poses.
+struct SceneCharacter {
+    entity: Entity,
+    tuning: CharacterTuning,
+    state: CharacterState,
+    /// Feet before the last step, so a frame between ticks can blend the two.
+    previous: Vec3,
+    last_pose: Pose,
+    written: Pose,
+}
+
+impl SceneCharacter {
+    fn pose(&self) -> CharacterPose {
+        CharacterPose {
+            position: self.state.position,
+            on_ground: self.state.on_ground,
+        }
+    }
+}
+
+/// Owns one physics world behind the scoped backend contract and mirrors scene physics components
+/// into it as deltas. The crate itself links no scene state into the backend: the same vtable is
+/// implemented by the in-process Rust adapter and the `physics` plugin.
 pub struct Physics {
-    world: oxijolt::PhysicsWorld,
-    shapes: HashMap<ShapeKey, oxijolt::Shape>,
+    backend: BackendHandle,
     bodies: Vec<BodyEntry>,
     lookup: HashMap<Entity, u32>,
-    /// Shapes built for [`Physics::shape_cast`], which takes `&self`; see its note.
-    cast_shapes: std::cell::RefCell<HashMap<ShapeKey, oxijolt::Shape>>,
-    /// Characters in ascending [`Entity::index`] order; `commands[i]` drives `characters[i]`.
-    characters: Vec<CharacterEntry>,
+    characters: Vec<SceneCharacter>,
     character_lookup: HashMap<Entity, u32>,
-    /// Entities seen last sync, ascending by index, reused to avoid per-frame allocation.
+    /// Reused scratch for the full scan path and incremental candidate collection.
     scratch: Vec<Entity>,
-    /// Characters seen last sync_characters, reused like `scratch`.
     character_scratch: Vec<Entity>,
-    /// Contacts of the last step, cleared and refilled by [`Physics::step`].
-    contacts: Vec<scene::Contact>,
-    /// Bodies destroyed since the last contact drain, with the entity they belonged to and how
-    /// many drains ago that happened. A `Removed` contact names a body that no longer exists, so
-    /// its user data is gone; this is the only way to report which entity stopped touching
-    /// something.
-    retired: Vec<(oxijolt::BodyId, Entity, u8)>,
-    /// Body commands waiting for the next [`Physics::step`]; drained there, so a frame with
-    /// several ticks applies each one once. Character velocities are read from this queue too.
+    candidate_scratch: Vec<Entity>,
+    new_bodies: Vec<Entity>,
+    new_chars: Vec<Entity>,
+    removals: Vec<u64>,
+    upserts: Vec<AnchorPhysicsBody>,
     body_commands: Vec<BodyCommand>,
-    /// Body writes the project's tick hook produced last tick, reused to keep the hook
-    /// allocation-free.
     hook_commands: Vec<BodyCommand>,
-    /// Structural changes the tick hook recorded last tick, reused like `hook_commands`.
+    command_scratch: Vec<AnchorPhysicsCommand>,
     structural: CommandBuffer,
+    step_poses: Vec<AnchorPhysicsPose>,
+    step_contacts: Vec<AnchorPhysicsContact>,
+    contacts: Vec<scene::Contact>,
     driver: driver::Driver,
     tick: Tick,
     settings: PhysicsSettings,
+    event_contacts: bool,
+    last_epoch: Option<u64>,
+    query_hits: std::cell::RefCell<Vec<AnchorPhysicsHit>>,
+}
+
+fn entity_bits(entity: Entity) -> (u32, u32) {
+    let packed = entity.packed();
+    (packed as u32, (packed >> 32) as u32)
+}
+
+fn is_character(scene: &Scene, entity: Entity) -> bool {
+    scene
+        .get::<scene::Character>(entity)
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+fn valid_scale(scale: Vec3) -> bool {
+    scale.is_finite() && scale.min_element() > 1.0e-6
+}
+
+fn encode_shape(shape: scene::ColliderShape) -> (u32, [f32; 4]) {
+    match shape {
+        scene::ColliderShape::Box { half_extent } => {
+            (SHAPE_BOX, [half_extent.x, half_extent.y, half_extent.z, 0.0])
+        }
+        scene::ColliderShape::Sphere { radius } => (SHAPE_SPHERE, [radius, 0.0, 0.0, 0.0]),
+        scene::ColliderShape::Capsule {
+            half_height,
+            radius,
+        } => (SHAPE_CAPSULE, [half_height, radius, 0.0, 0.0]),
+        scene::ColliderShape::Cylinder {
+            half_height,
+            radius,
+        } => (SHAPE_CYLINDER, [half_height, radius, 0.0, 0.0]),
+        scene::ColliderShape::Plane { normal, constant } => {
+            (SHAPE_PLANE, [normal.x, normal.y, normal.z, constant])
+        }
+    }
+}
+
+fn motion_raw(motion: MotionType) -> u32 {
+    match motion {
+        MotionType::Static => MOTION_STATIC,
+        MotionType::Kinematic => MOTION_KINEMATIC,
+        MotionType::Dynamic => MOTION_DYNAMIC,
+    }
+}
+
+fn layer_raw(layer: scene::CollisionLayer) -> u32 {
+    match layer {
+        scene::CollisionLayer::World => LAYER_WORLD,
+        scene::CollisionLayer::Prop => LAYER_PROP,
+        scene::CollisionLayer::Character => LAYER_CHARACTER,
+    }
+}
+
+fn describe_body(entry: &BodyEntry, pose: Pose) -> AnchorPhysicsBody {
+    let scaled = entry.collider.shape.scaled_by(entry.scale);
+    let (shape_kind, shape_params) = encode_shape(scaled);
+    let offset = entry.collider.offset * entry.scale;
+    let mut flags = 0u32;
+    if entry.collider.sensor {
+        flags |= BODY_SENSOR;
+    }
+    if entry.rigid.allow_sleeping {
+        flags |= BODY_ALLOW_SLEEPING;
+    }
+    if entry.rigid.continuous {
+        flags |= BODY_CONTINUOUS;
+    }
+    if entry.rigid.mass.is_some() {
+        flags |= BODY_HAS_MASS;
+    }
+    let (entity_index, entity_generation) = entity_bits(entry.entity);
+    AnchorPhysicsBody {
+        struct_size: std::mem::size_of::<AnchorPhysicsBody>() as u32,
+        flags,
+        entity_index,
+        entity_generation,
+        motion: motion_raw(entry.rigid.motion),
+        layer: layer_raw(entry.collider.layer),
+        position: pose.translation.to_array(),
+        rotation: pose.rotation.to_array(),
+        shape: AnchorPhysicsShape {
+            kind: shape_kind,
+            params: shape_params,
+        },
+        shape_offset: offset.to_array(),
+        shape_rotation: entry.collider.rotation.to_array(),
+        mass: entry.rigid.mass.unwrap_or(0.0),
+        friction: entry.rigid.friction,
+        restitution: entry.rigid.restitution,
+        linear_damping: entry.rigid.linear_damping,
+        angular_damping: entry.rigid.angular_damping,
+        gravity_factor: entry.rigid.gravity_factor,
+        character_height: 0.0,
+        character_radius: 0.0,
+        reserved: [0; 2],
+    }
+}
+
+fn describe_character(entity: Entity, tuning: CharacterTuning, feet: Vec3) -> AnchorPhysicsBody {
+    let (entity_index, entity_generation) = entity_bits(entity);
+    AnchorPhysicsBody {
+        struct_size: std::mem::size_of::<AnchorPhysicsBody>() as u32,
+        flags: BODY_CHARACTER,
+        entity_index,
+        entity_generation,
+        motion: MOTION_DYNAMIC,
+        layer: LAYER_CHARACTER,
+        position: feet.to_array(),
+        rotation: scene::Quat::IDENTITY.to_array(),
+        shape: AnchorPhysicsShape::default(),
+        shape_offset: [0.0; 3],
+        shape_rotation: scene::Quat::IDENTITY.to_array(),
+        mass: 0.0,
+        friction: 0.0,
+        restitution: 0.0,
+        linear_damping: 0.0,
+        angular_damping: 0.0,
+        gravity_factor: 0.0,
+        character_height: tuning.height,
+        character_radius: tuning.radius,
+        reserved: [0; 2],
+    }
+}
+
+fn raw_command(command: &BodyCommand) -> AnchorPhysicsCommand {
+    let (entity_index, entity_generation, kind, vector, point) = match *command {
+        BodyCommand::Impulse { entity, impulse } => (
+            entity_bits(entity).0,
+            entity_bits(entity).1,
+            COMMAND_IMPULSE,
+            impulse,
+            Vec3::ZERO,
+        ),
+        BodyCommand::ImpulseAt {
+            entity,
+            impulse,
+            point,
+        } => (
+            entity_bits(entity).0,
+            entity_bits(entity).1,
+            COMMAND_IMPULSE_AT,
+            impulse,
+            point,
+        ),
+        BodyCommand::SetLinearVelocity { entity, velocity } => (
+            entity_bits(entity).0,
+            entity_bits(entity).1,
+            COMMAND_SET_LINEAR_VELOCITY,
+            velocity,
+            Vec3::ZERO,
+        ),
+        BodyCommand::CharacterVelocity { entity, velocity } => (
+            entity_bits(entity).0,
+            entity_bits(entity).1,
+            COMMAND_CHARACTER_VELOCITY,
+            velocity,
+            Vec3::ZERO,
+        ),
+    };
+    AnchorPhysicsCommand {
+        struct_size: std::mem::size_of::<AnchorPhysicsCommand>() as u32,
+        kind,
+        entity_index,
+        entity_generation,
+        vector: vector.to_array(),
+        point: point.to_array(),
+    }
 }
 
 impl Physics {
     pub fn new(settings: &PhysicsSettings) -> Result<Self, Error> {
-        let mut layers = oxijolt::CollisionLayers::new(2);
-        let world_layer = layers.add_object_layer(oxijolt::BroadPhaseLayer::NON_MOVING);
-        let prop_layer = layers.add_object_layer(oxijolt::BroadPhaseLayer::MOVING);
-        let character_layer = layers.add_object_layer(oxijolt::BroadPhaseLayer::MOVING);
-        let static_prop_layer = layers.add_object_layer(oxijolt::BroadPhaseLayer::NON_MOVING);
-        debug_assert_eq!(STATIC_PROP_LAYER, static_prop_layer);
-        layers
-            .enable_collision(prop_layer, world_layer)
-            .enable_collision(prop_layer, prop_layer)
-            .enable_collision(prop_layer, character_layer)
-            .enable_collision(character_layer, world_layer)
-            .enable_collision(character_layer, character_layer)
-            // Both sides of a NON_MOVING pair never generate contacts, so `world` is left out.
-            .enable_collision(prop_layer, static_prop_layer)
-            .enable_collision(character_layer, static_prop_layer);
+        let root = service::allocate_root();
+        let handle = BackendHandle {
+            ops: service::vtable(),
+            state: root.cast(),
+            owned_root: Some(root),
+        };
+        let config = raw_config(settings, true);
+        let capacity = default_capacity();
+        // SAFETY: handle's state is the live Rust adapter root and structs are valid locals.
+        let status = unsafe { (handle.ops.open_world)(handle.state, &config, &capacity) };
+        if status != OK {
+            return Err(status_error(status, "open world"));
+        }
+        Ok(Self::with_handle(handle, settings, true))
+    }
 
-        let world_settings = oxijolt::WorldSettings::default()
-            .gravity(shape::vec3(scene::Vec3::from_array(settings.gravity)))
-            .layers(layers)
-            .worker_threads(settings.worker_threads.max(1));
-        let mut world = oxijolt::PhysicsWorld::new(world_settings)?;
-        // Only contacts are needed for scripts; body activation would grow the event queue for
-        // nothing and is never read.
-        world.set_event_settings(oxijolt::EventSettings::default().contacts(true));
+    /// Opens a scoped `anchor.physics/v1` provider published by another module (the `physics`
+    /// plugin). The provider root must stay live for the returned `Physics` lifetime.
+    ///
+    /// # Safety
+    ///
+    /// `ops` must point to a valid `AnchorPhysics` table and `state` to the matching provider
+    /// state, both alive until this value is dropped.
+    pub unsafe fn open_service(
+        ops: *const c_void,
+        state: *mut c_void,
+        settings: &PhysicsSettings,
+    ) -> Result<Self, Error> {
+        if ops.is_null() || state.is_null() {
+            return Err(Error::Invalid("physics service is null"));
+        }
+        // SAFETY: the caller guarantees ops points to the canonical table.
+        let table = unsafe { &*ops.cast::<AnchorPhysics>() };
+        if table.struct_size < std::mem::size_of::<AnchorPhysics>() as u32
+            || table.version != VERSION
+        {
+            return Err(Error::Invalid("physics service ABI mismatch"));
+        }
+        let handle = BackendHandle {
+            // SAFETY: checked header and non-null pointers; lifetime is the provider session.
+            ops: unsafe { &*ops.cast::<AnchorPhysics>() },
+            state,
+            owned_root: None,
+        };
+        let config = raw_config(settings, true);
+        let capacity = default_capacity();
+        // SAFETY: the caller guarantees state is the provider root for this session.
+        let status = unsafe { (handle.ops.open_world)(handle.state, &config, &capacity) };
+        if status != OK {
+            return Err(status_error(status, "open world"));
+        }
+        Ok(Self::with_handle(handle, settings, true))
+    }
 
-        Ok(Self {
-            world,
-            shapes: HashMap::new(),
-            cast_shapes: std::cell::RefCell::new(HashMap::new()),
-            bodies: Vec::new(),
-            lookup: HashMap::new(),
-            characters: Vec::new(),
-            character_lookup: HashMap::new(),
-            scratch: Vec::new(),
-            character_scratch: Vec::new(),
-            contacts: Vec::new(),
-            retired: Vec::new(),
-            body_commands: Vec::new(),
-            hook_commands: Vec::new(),
+    fn with_handle(backend: BackendHandle, settings: &PhysicsSettings, event_contacts: bool) -> Self {
+        let pose_len = DEFAULT_CAPACITY_BODIES as usize + DEFAULT_CAPACITY_CHARACTERS as usize;
+        let contact_len = DEFAULT_CAPACITY_CONTACTS as usize;
+        Self {
+            backend,
+            bodies: Vec::with_capacity(DEFAULT_CAPACITY_BODIES as usize),
+            lookup: HashMap::with_capacity(DEFAULT_CAPACITY_BODIES as usize),
+            characters: Vec::with_capacity(DEFAULT_CAPACITY_CHARACTERS as usize),
+            character_lookup: HashMap::with_capacity(DEFAULT_CAPACITY_CHARACTERS as usize),
+            scratch: Vec::with_capacity(DEFAULT_CAPACITY_BODIES as usize),
+            character_scratch: Vec::with_capacity(DEFAULT_CAPACITY_CHARACTERS as usize),
+            candidate_scratch: Vec::with_capacity(64),
+            new_bodies: Vec::with_capacity(32),
+            new_chars: Vec::with_capacity(16),
+            removals: Vec::with_capacity(32),
+            upserts: Vec::with_capacity(DEFAULT_CAPACITY_BODIES as usize),
+            body_commands: Vec::with_capacity(64),
+            hook_commands: Vec::with_capacity(64),
+            command_scratch: Vec::with_capacity(64),
             structural: CommandBuffer::new(),
+            step_poses: vec![AnchorPhysicsPose::default(); pose_len],
+            step_contacts: vec![AnchorPhysicsContact::default(); contact_len],
+            contacts: Vec::with_capacity(contact_len),
             driver: driver::Driver::new(settings.max_steps_per_frame.max(1)),
             tick: Tick::ZERO,
             settings: settings.clone(),
-        })
+            event_contacts,
+            last_epoch: None,
+            query_hits: std::cell::RefCell::new(vec![AnchorPhysicsHit::default(); 64]),
+        }
     }
 
-    /// Destroys every body and drops the shape cache. Call when the scene is replaced wholesale:
-    /// a fresh scene restarts entity generations, so old `Entity` keys could collide.
+    /// Destroys every body and drops the shape cache. Call when the scene is replaced wholesale.
     pub fn clear(&mut self) {
-        // `remove_body` refuses an id it cannot find and would stop a one-by-one loop, so the
-        // batch variant, which checks every id before touching any, removes what survives.
-        let bodies: Vec<oxijolt::BodyId> = self.bodies.drain(..).map(|entry| entry.body).collect();
-        if self.world.remove_bodies(&bodies).is_err() {
-            for body in bodies {
-                let _ = self.world.remove_body(body);
-            }
+        // SAFETY: backend state is live for the Physics lifetime.
+        let status = unsafe { (self.backend.ops.reset_world)(self.backend.state) };
+        if status != OK {
+            eprintln!("physics: reset_world returned {status}");
         }
-        self.retired.clear();
-        self.body_commands.clear();
-        self.structural.clear();
-        for entry in self.characters.drain(..) {
-            let _ = self.world.remove_character(entry.id);
-        }
+        self.bodies.clear();
         self.lookup.clear();
+        self.characters.clear();
         self.character_lookup.clear();
-        self.shapes.clear();
-        self.cast_shapes.borrow_mut().clear();
         self.scratch.clear();
         self.character_scratch.clear();
+        self.candidate_scratch.clear();
+        self.new_bodies.clear();
+        self.new_chars.clear();
+        self.removals.clear();
+        self.upserts.clear();
+        self.body_commands.clear();
+        self.hook_commands.clear();
+        self.command_scratch.clear();
+        self.structural.clear();
         self.contacts.clear();
         self.driver.reset();
         self.tick = Tick::ZERO;
+        self.last_epoch = None;
     }
 
-    /// Mirrors the scene's colliders into the world: creates, destroys and teleports bodies.
+    /// Mirrors the scene's colliders and characters into the backend as a delta.
     ///
-    /// Scene world matrices must be valid (call after [`Scene::update`]). A body whose scene pose
-    /// differs from the pose physics last wrote is teleported, which is how editor edits and
-    /// undo/redo reach the simulation. A body whose `Collider` or `RigidBody` changed is destroyed
-    /// and recreated from the new components, which resets its velocity.
+    /// The scene must have current world matrices (call after [`Scene::update`]). Normally the
+    /// caller advances the scene change epoch at phase boundaries; between epochs only the
+    /// changed physics columns and edits to known transforms are visited, so a tick does not scan
+    /// every ECS component. A caller that mutates the scene without beginning an epoch falls back
+    /// to a full physics-column scan so direct API use stays correct.
     pub fn sync(&mut self, scene: &Scene) {
         let _span = profile::span!("physics sync", profile::COLOR_PHYSICS);
-        self.collect(scene);
-        self.destroy_stale(scene);
-        self.create_missing(scene);
-        self.teleport_edited(scene);
-        self.sync_characters(scene);
-    }
-
-    fn collect(&mut self, scene: &Scene) {
-        self.scratch.clear();
-        for (entity, _) in scene.iter::<Collider>() {
-            if is_character(scene, entity) {
-                continue;
+        let current_epoch = scene.change_tick();
+        let incremental = self
+            .last_epoch
+            .is_some_and(|last| current_epoch > last);
+        self.removals.clear();
+        self.upserts.clear();
+        self.new_bodies.clear();
+        self.new_chars.clear();
+        if incremental {
+            let since = self.last_epoch.unwrap_or(0);
+            self.candidate_scratch.clear();
+            scene.for_each_changed::<Collider>(since, |entity, _| {
+                self.candidate_scratch.push(entity);
+            });
+            scene.for_each_changed::<RigidBody>(since, |entity, _| {
+                self.candidate_scratch.push(entity);
+            });
+            scene.for_each_changed::<scene::Character>(since, |entity, _| {
+                self.candidate_scratch.push(entity);
+            });
+            for (entity, _) in scene.removed_since(scene::ComponentId::Collider, since) {
+                self.candidate_scratch.push(entity);
             }
-            self.scratch.push(entity);
-        }
-        // Creation order, not slot order: a despawned slot is handed to a later entity, and the
-        // solver's body order must not depend on that history.
-        self.scratch
-            .sort_unstable_by_key(|entity| (scene.spawn_seq(*entity).unwrap_or(u64::MAX), entity.index()));
-    }
-
-    fn destroy_stale(&mut self, scene: &Scene) {
-        let mut index = 0;
-        while index < self.bodies.len() {
-            let entry = &self.bodies[index];
-            let scale = scene
-                .dense_of(entry.entity)
-                .map(|dense| scene::world_scale(scene.world_dense(dense)));
-            let keep = !is_character(scene, entry.entity)
-                && scene
-                .get::<Collider>(entry.entity)
-                .ok()
-                .flatten()
-                .is_some_and(|collider| {
-                    *collider == entry.collider
+            for (entity, _) in scene.removed_since(scene::ComponentId::RigidBody, since) {
+                self.candidate_scratch.push(entity);
+            }
+            for (entity, _) in scene.removed_since(scene::ComponentId::Character, since) {
+                self.candidate_scratch.push(entity);
+            }
+            self.candidate_scratch
+                .sort_unstable_by_key(|entity| (entity.index(), entity.packed()));
+            self.candidate_scratch.dedup();
+            for slot in 0..self.candidate_scratch.len() {
+                let entity = self.candidate_scratch[slot];
+                let has_character = is_character(scene, entity);
+                if let Some(index) = self.lookup.get(&entity).copied() {
+                    let index = index as usize;
+                    let scale = scene
+                        .dense_of(entity)
+                        .map(|dense| scene::world_scale(scene.world_dense(dense)));
+                    let keep = !has_character
                         && scene
-                            .get::<RigidBody>(entry.entity)
+                            .get::<Collider>(entity)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|collider| *collider == self.bodies[index].collider)
+                        && scene
+                            .get::<RigidBody>(entity)
                             .ok()
                             .flatten()
                             .copied()
                             .unwrap_or_default()
-                            == entry.rigid
-                        && scale == Some(entry.scale)
+                            == self.bodies[index].rigid
+                        && scale == Some(self.bodies[index].scale);
+                    if !keep {
+                        self.remove_body_at_index(index);
+                    }
+                }
+                if let Some(index) = self.character_lookup.get(&entity).copied() {
+                    let index = index as usize;
+                    let keep = scene
+                        .get::<scene::Character>(entity)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|character| {
+                            CharacterTuning::from(*character) == self.characters[index].tuning
+                        });
+                    if !keep {
+                        self.remove_character_at_index(index);
+                    }
+                }
+                if has_character {
+                    if !self.character_lookup.contains_key(&entity) {
+                        self.new_chars.push(entity);
+                    }
+                } else if scene.get::<Collider>(entity).ok().flatten().is_some()
+                    && !self.lookup.contains_key(&entity)
+                {
+                    self.new_bodies.push(entity);
+                }
+            }
+            self.new_bodies.sort_unstable_by_key(|entity| {
+                (scene.spawn_seq(*entity).unwrap_or(u64::MAX), entity.index())
+            });
+            self.new_chars.sort_unstable_by_key(|entity| {
+                (scene.spawn_seq(*entity).unwrap_or(u64::MAX), entity.index())
+            });
+            for slot in 0..self.new_bodies.len() {
+                let entity = self.new_bodies[slot];
+                self.add_new_body(scene, entity);
+            }
+            for slot in 0..self.new_chars.len() {
+                let entity = self.new_chars[slot];
+                self.add_new_character(scene, entity);
+            }
+        } else {
+            self.sync_full(scene);
+        }
+        self.sync_edits(scene);
+        if !self.removals.is_empty() || !self.upserts.is_empty() {
+            let removal_count = self.removals.len().min(u32::MAX as usize) as u32;
+            let upsert_count = self.upserts.len().min(u32::MAX as usize) as u32;
+            // SAFETY: backend state is live; arrays are borrowed for this synchronous call.
+            let status = unsafe {
+                (self.backend.ops.apply_body_delta)(
+                    self.backend.state,
+                    self.removals.as_ptr(),
+                    removal_count,
+                    self.upserts.as_ptr(),
+                    upsert_count,
+                )
+            };
+            debug_assert_eq!(status, OK, "physics body delta rejected");
+        }
+        self.removals.clear();
+        self.upserts.clear();
+        let needed = self.bodies.len() + self.characters.len();
+        if self.step_poses.len() < needed {
+            self.step_poses.resize(needed, AnchorPhysicsPose::default());
+        }
+        self.last_epoch = Some(scene.change_tick());
+    }
+
+    fn sync_full(&mut self, scene: &Scene) {
+        self.scratch.clear();
+        for (entity, _) in scene.iter::<Collider>() {
+            if !is_character(scene, entity) {
+                self.scratch.push(entity);
+            }
+        }
+        self.scratch.sort_unstable_by_key(|entity| {
+            (scene.spawn_seq(*entity).unwrap_or(u64::MAX), entity.index())
+        });
+        let mut index = 0;
+        while index < self.bodies.len() {
+            let entity = self.bodies[index].entity;
+            let scale = scene
+                .dense_of(entity)
+                .map(|dense| scene::world_scale(scene.world_dense(dense)));
+            let keep = !is_character(scene, entity)
+                && scene
+                    .get::<Collider>(entity)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|collider| *collider == self.bodies[index].collider)
+                && scene
+                    .get::<RigidBody>(entity)
+                    .ok()
+                    .flatten()
+                    .copied()
+                    .unwrap_or_default()
+                    == self.bodies[index].rigid
+                && scale == Some(self.bodies[index].scale);
+            if keep {
+                index += 1;
+            } else {
+                self.remove_body_at_index(index);
+            }
+        }
+        for slot in 0..self.scratch.len() {
+            let entity = self.scratch[slot];
+            if !self.lookup.contains_key(&entity) {
+                self.add_new_body(scene, entity);
+            }
+        }
+        let mut index = 0;
+        while index < self.characters.len() {
+            let entity = self.characters[index].entity;
+            let keep = scene
+                .get::<scene::Character>(entity)
+                .ok()
+                .flatten()
+                .is_some_and(|character| {
+                    CharacterTuning::from(*character) == self.characters[index].tuning
                 });
             if keep {
                 index += 1;
-                continue;
+            } else {
+                self.remove_character_at_index(index);
             }
-            let entry = self.bodies.remove(index);
-            self.lookup.remove(&entry.entity);
-            self.retired.push((entry.body, entry.entity, 0));
-            // `remove_body` also wakes the bodies sleeping around it, so an edited or deleted
-            // floor does not leave a stack hanging in mid-air.
-            let _ = self.world.remove_body(entry.body);
         }
-        // `remove` shifts later entries down, so the lookup indices must be rebuilt.
-        for (slot, entry) in self.bodies.iter().enumerate() {
+        self.character_scratch.clear();
+        self.character_scratch
+            .extend(scene.iter::<scene::Character>().map(|(entity, _)| entity));
+        self.character_scratch.sort_unstable_by_key(|entity| {
+            (scene.spawn_seq(*entity).unwrap_or(u64::MAX), entity.index())
+        });
+        for slot in 0..self.character_scratch.len() {
+            let entity = self.character_scratch[slot];
+            if !self.character_lookup.contains_key(&entity) {
+                self.add_new_character(scene, entity);
+            }
+        }
+    }
+
+    fn remove_body_at_index(&mut self, index: usize) {
+        let entry = self.bodies.remove(index);
+        self.lookup.remove(&entry.entity);
+        self.removals.push(entry.entity.packed());
+        for (slot, entry) in self.bodies.iter().enumerate().skip(index) {
             self.lookup.insert(entry.entity, slot as u32);
         }
     }
 
-    fn create_missing(&mut self, scene: &Scene) {
-        for slot in 0..self.scratch.len() {
-            let entity = self.scratch[slot];
-            if self.lookup.contains_key(&entity) {
-                continue;
-            }
-            let Some(collider) = scene.get::<Collider>(entity).ok().flatten().copied() else {
-                continue;
-            };
-            let rigid = scene
-                .get::<RigidBody>(entity)
-                .ok()
-                .flatten()
-                .copied()
-                .unwrap_or_default();
-            let Some(dense) = scene.dense_of(entity) else {
-                continue;
-            };
-            let world_matrix = scene.world_dense(dense);
-            let scale = scene::world_scale(world_matrix);
-            if !valid_scale(scale) {
-                continue;
-            }
-            let shape = collider.shape.scaled_by(scale);
-            let offset = collider.offset * scale;
-            let key = ShapeKey::new(&shape, offset, collider.rotation);
-            let shape = match self.shapes.get(&key) {
-                Some(shape) => shape,
-                None => {
-                    let Ok(shape) = shape::build(&key) else {
-                        continue;
-                    };
-                    self.shapes.entry(key).or_insert(shape)
-                }
-            };
-            let layer = body::layer_of(&collider, &rigid);
-            let Ok(body) = body::create(
-                &mut self.world,
-                shape,
-                entity,
-                &collider,
-                &rigid,
-                world_matrix,
-                layer,
-            ) else {
-                continue;
-            };
-            let pose = body::pose_of(&self.world, body).unwrap_or(body::Pose::IDENTITY);
-            self.lookup.insert(entity, self.bodies.len() as u32);
-            self.bodies.push(BodyEntry {
-                entity,
-                body,
-                key,
-                scale,
-                collider,
-                rigid,
-                last_pose: pose,
-                previous_pose: pose,
-                written: pose,
-                target: pose,
-            });
-        }
-    }
-
-    fn teleport_edited(&mut self, scene: &Scene) {
-        for entry in &mut self.bodies {
-            let Some(dense) = scene.dense_of(entry.entity) else {
-                continue;
-            };
-            let world_matrix = scene.world_dense(dense);
-            if !valid_scale(scene::world_scale(world_matrix)) {
-                continue;
-            }
-            let pose = body::Pose::from_matrix(world_matrix);
-            if entry.rigid.motion == scene::MotionType::Kinematic {
-                entry.target = pose;
-                continue;
-            }
-            // Compare against the pose physics left behind, which may be an interpolated frame and
-            // not a whole tick: blending would otherwise read back as a third-party edit and
-            // teleport the body every frame.
-            if pose.close_enough(&entry.written) {
-                continue;
-            }
-            let _ = self.world.body_mut(entry.body).and_then(|mut body| {
-                body.set_position_and_rotation(
-                    shape::rvec3(pose.translation),
-                    shape::quat(pose.rotation),
-                    oxijolt::Activation::Activate,
-                )
-            });
-            entry.last_pose = pose;
-            entry.previous_pose = pose;
-            entry.written = pose;
-        }
-    }
-
-    /// Drives kinematic bodies toward their scene pose. Runs once per tick, before the step.
-    fn drive_kinematic(&mut self) {
-        for entry in &mut self.bodies {
-            if entry.rigid.motion != scene::MotionType::Kinematic {
-                continue;
-            }
-            let _ = self.world.body_mut(entry.body).and_then(|mut body| {
-                body.move_kinematic(
-                    shape::rvec3(entry.target.translation),
-                    shape::quat(entry.target.rotation),
-                    TICK_INTERVAL,
-                )
-            });
-            entry.last_pose = entry.target;
-        }
-    }
-
-    /// Creates, destroys and teleports characters to match the scene's `Character` components.
-    ///
-    /// A character whose tuning changed is recreated, so an edited `scene::Character` reaches Jolt.
-    fn sync_characters(&mut self, scene: &Scene) {
-        let mut index = 0;
-        while index < self.characters.len() {
-            let entry = &self.characters[index];
-            let keep = scene
-                .get::<scene::Character>(entry.entity)
-                .ok()
-                .flatten()
-                .is_some_and(|character| CharacterTuning::from(*character) == entry.tuning);
-            if keep {
-                index += 1;
-                continue;
-            }
-            let entry = self.characters.remove(index);
-            self.character_lookup.remove(&entry.entity);
-            let _ = self.world.remove_character(entry.id);
-        }
-        for (slot, entry) in self.characters.iter().enumerate() {
+    fn remove_character_at_index(&mut self, index: usize) {
+        let entry = self.characters.remove(index);
+        self.character_lookup.remove(&entry.entity);
+        self.removals.push(entry.entity.packed());
+        for (slot, entry) in self.characters.iter().enumerate().skip(index) {
             self.character_lookup.insert(entry.entity, slot as u32);
         }
+    }
 
-        let mut entities = std::mem::take(&mut self.character_scratch);
-        entities.clear();
-        entities.extend(scene.iter::<scene::Character>().map(|(entity, _)| entity));
-        entities.sort_unstable_by_key(|entity| (scene.spawn_seq(*entity).unwrap_or(u64::MAX), entity.index()));
-        for entity in entities.iter().copied() {
-            if self.character_lookup.contains_key(&entity) {
-                continue;
-            }
-            let Some(tuning) = scene.get::<scene::Character>(entity).ok().flatten().copied()
-            else {
-                continue;
-            };
-            let Some(dense) = scene.dense_of(entity) else {
-                continue;
-            };
-            let feet = scene.world_dense(dense).w_axis.truncate();
-            let Ok(id) = character::create(&mut self.world, entity, &tuning.into(), feet) else {
-                continue;
-            };
-            self.character_lookup
-                .insert(entity, self.characters.len() as u32);
-            self.characters.push(CharacterEntry {
-                entity,
-                id,
-                tuning: tuning.into(),
-                state: CharacterState::new(feet),
-                previous: feet,
-                last_pose: body::Pose {
-                    translation: feet,
-                    rotation: scene::Quat::IDENTITY,
-                },
-                written: body::Pose {
-                    translation: feet,
-                    rotation: scene::Quat::IDENTITY,
-                },
-            });
+    fn add_new_body(&mut self, scene: &Scene, entity: Entity) {
+        let Some(collider) = scene.get::<Collider>(entity).ok().flatten().copied() else {
+            return;
+        };
+        let rigid = scene
+            .get::<RigidBody>(entity)
+            .ok()
+            .flatten()
+            .copied()
+            .unwrap_or_default();
+        let Some(dense) = scene.dense_of(entity) else {
+            return;
+        };
+        let world_matrix = scene.world_dense(dense);
+        let scale = scene::world_scale(world_matrix);
+        if !valid_scale(scale) {
+            return;
         }
-        self.character_scratch = entities;
+        let pose = Pose::from_matrix(world_matrix);
+        if !pose.translation.is_finite() || !pose.rotation.is_finite() {
+            return;
+        }
+        let shape = collider.shape.scaled_by(scale);
+        let offset = collider.offset * scale;
+        let key = ShapeKey::new(&shape, offset, collider.rotation);
+        let entry = BodyEntry {
+            entity,
+            key,
+            scale,
+            collider,
+            rigid,
+            last_pose: pose,
+            previous_pose: pose,
+            written: pose,
+            target: pose,
+        };
+        self.upserts.push(describe_body(&entry, pose));
+        self.lookup.insert(entity, self.bodies.len() as u32);
+        self.bodies.push(entry);
+    }
 
-        // Teleport characters whose scene pose was edited elsewhere (gizmo, undo).
-        for entry in &mut self.characters {
-            let Some(dense) = scene.dense_of(entry.entity) else {
+    fn add_new_character(&mut self, scene: &Scene, entity: Entity) {
+        let Some(character) = scene.get::<scene::Character>(entity).ok().flatten().copied() else {
+            return;
+        };
+        let Some(dense) = scene.dense_of(entity) else {
+            return;
+        };
+        let world_matrix = scene.world_dense(dense);
+        let scale = scene::world_scale(world_matrix);
+        if !valid_scale(scale) {
+            return;
+        }
+        let feet = world_matrix.w_axis.truncate();
+        if !feet.is_finite() {
+            return;
+        }
+        let tuning = CharacterTuning::from(character);
+        let written = Pose {
+            translation: feet,
+            rotation: scene::Quat::IDENTITY,
+        };
+        let entry = SceneCharacter {
+            entity,
+            tuning,
+            state: CharacterState::new(feet),
+            previous: feet,
+            last_pose: written,
+            written,
+        };
+        self.upserts.push(describe_character(entity, tuning, feet));
+        self.character_lookup
+            .insert(entity, self.characters.len() as u32);
+        // The id field is not used by the facade; the backend owns the real controller id.
+        self.characters.push(entry);
+    }
+
+    fn sync_edits(&mut self, scene: &Scene) {
+        for index in 0..self.bodies.len() {
+            let entity = self.bodies[index].entity;
+            let Some(dense) = scene.dense_of(entity) else {
                 continue;
             };
             let world_matrix = scene.world_dense(dense);
             if !valid_scale(scene::world_scale(world_matrix)) {
                 continue;
             }
-            let pose = body::Pose::from_matrix(world_matrix);
-            if pose.close_enough(&entry.written) {
+            let pose = Pose::from_matrix(world_matrix);
+            if self.bodies[index].rigid.motion == MotionType::Kinematic {
+                if self.bodies[index].target != pose {
+                    self.bodies[index].target = pose;
+                    let descriptor = describe_body(&self.bodies[index], pose);
+                    self.upserts.push(descriptor);
+                }
                 continue;
             }
-            let _ = self.world.character_mut(entry.id).and_then(|mut character| {
-                character.set_position(shape::rvec3(pose.translation))
-            });
-            entry.state.position = pose.translation;
-            entry.previous = pose.translation;
-            entry.last_pose = pose;
-            entry.written = pose;
+            if pose.close_enough(&self.bodies[index].written) {
+                continue;
+            }
+            self.bodies[index].last_pose = pose;
+            self.bodies[index].previous_pose = pose;
+            self.bodies[index].written = pose;
+            let descriptor = describe_body(&self.bodies[index], pose);
+            self.upserts.push(descriptor);
         }
-    }
-
-    /// Runs one tick of every character controller in ascending entity order. Each character is
-    /// moved by the `CharacterVelocity` queued for it this tick, or stands still when none was
-    /// queued. The commands are not consumed here; [`Self::step`] drains the queue afterwards.
-    fn update_characters(&mut self) -> Result<(), Error> {
-        for entry in self.characters.iter_mut() {
-            let velocity = self
-                .body_commands
-                .iter()
-                .rev()
-                .find_map(|command| match command {
-                    BodyCommand::CharacterVelocity { entity, velocity } if *entity == entry.entity => {
-                        Some(*velocity)
-                    }
-                    _ => None,
-                })
-                .unwrap_or(Vec3::ZERO);
-            character::update(&mut self.world, entry, velocity)?;
+        for index in 0..self.characters.len() {
+            let entity = self.characters[index].entity;
+            let Some(dense) = scene.dense_of(entity) else {
+                continue;
+            };
+            let world_matrix = scene.world_dense(dense);
+            if !valid_scale(scene::world_scale(world_matrix)) {
+                continue;
+            }
+            let pose = Pose::from_matrix(world_matrix);
+            if pose.close_enough(&self.characters[index].written) {
+                continue;
+            }
+            self.characters[index].state.position = pose.translation;
+            self.characters[index].previous = pose.translation;
+            self.characters[index].last_pose = pose;
+            self.characters[index].written = pose;
+            let tuning = self.characters[index].tuning;
+            self.upserts
+                .push(describe_character(entity, tuning, pose.translation));
         }
-        Ok(())
     }
 
     /// Queues body changes for the next [`Self::step`]. The queue is applied there and emptied, so
     /// a frame with several ticks applies each command in the first of them.
-    ///
-    /// Commands stay in queue order. Non-finite values are dropped when applied, not here: the
-    /// caller is a script or the app, and a bad value must not stop the queue.
     pub fn queue_body_commands(&mut self, commands: &[BodyCommand]) {
         self.body_commands.extend_from_slice(commands);
     }
 
-    /// Applies queued body changes. Runs before the solver, so a velocity set here is integrated
-    /// in the same tick. Character velocities are read by [`Self::update_characters`] and skipped
-    /// here; the queue is emptied at the end.
-    fn apply_body_commands(&mut self) {
-        for command in self.body_commands.iter() {
-            let (entity, kind) = match *command {
-                BodyCommand::Impulse { entity, impulse } => (entity, Kind::Impulse(impulse)),
-                BodyCommand::ImpulseAt {
-                    entity,
-                    impulse,
-                    point,
-                } => (entity, Kind::ImpulseAt(impulse, point)),
-                BodyCommand::SetLinearVelocity { entity, velocity } => {
-                    (entity, Kind::LinearVelocity(velocity))
+    /// Runs one tick with no scene. The only entry point that changes simulation state without a
+    /// hook.
+    pub fn step(&mut self) -> Result<(), Error> {
+        self.run_step()
+    }
+
+    fn run_step(&mut self) -> Result<(), Error> {
+        self.command_scratch.clear();
+        for command in &self.body_commands {
+            self.command_scratch.push(raw_command(command));
+        }
+        let needed = self.bodies.len() + self.characters.len();
+        if self.step_poses.len() < needed {
+            self.step_poses.resize(needed, AnchorPhysicsPose::default());
+        }
+        let pose_capacity = self.step_poses.len().min(u32::MAX as usize) as u32;
+        let contact_capacity = self.step_contacts.len().min(u32::MAX as usize) as u32;
+        let command_count = self.command_scratch.len().min(u32::MAX as usize) as u32;
+        let mut pose_count = 0u32;
+        let mut contact_count = 0u32;
+        // SAFETY: backend state is live; all buffers are owned by self and sized to the capacities
+        // passed alongside them.
+        let status = unsafe {
+            (self.backend.ops.step)(
+                self.backend.state,
+                self.tick.0,
+                self.command_scratch.as_ptr(),
+                command_count,
+                self.step_poses.as_mut_ptr(),
+                pose_capacity,
+                &mut pose_count,
+                self.step_contacts.as_mut_ptr(),
+                contact_capacity,
+                &mut contact_count,
+            )
+        };
+        if status == OVERFLOW {
+            return Err(Error::Overflow("physics step output"));
+        }
+        if status != OK {
+            return Err(status_error(status, "step"));
+        }
+        let written_poses = pose_count.min(pose_capacity);
+        for pose in &self.step_poses[..written_poses as usize] {
+            let packed = (u64::from(pose.entity_generation) << 32) | u64::from(pose.entity_index);
+            let Some(entity) = Entity::unpacked(packed) else {
+                continue;
+            };
+            if pose.flags & POSE_CHARACTER != 0 {
+                if let Some(slot) = self.character_lookup.get(&entity).copied() {
+                    let entry = &mut self.characters[slot as usize];
+                    entry.state.position = Vec3::from_array(pose.position);
+                    entry.state.velocity = Vec3::from_array(pose.velocity);
+                    entry.state.on_ground = pose.grounded != 0;
+                    entry.previous = Vec3::from_array(pose.previous_position);
+                    entry.last_pose = Pose {
+                        translation: entry.state.position,
+                        rotation: scene::Quat::IDENTITY,
+                    };
                 }
-                BodyCommand::CharacterVelocity { .. } => continue,
-            };
-            let Some(slot) = self.lookup.get(&entity).copied() else {
-                continue;
-            };
-            let Some(entry) = self.bodies.get(slot as usize) else {
-                continue;
-            };
-            if entry.rigid.motion != scene::MotionType::Dynamic {
-                continue;
+            } else if let Some(slot) = self.lookup.get(&entity).copied() {
+                let entry = &mut self.bodies[slot as usize];
+                entry.previous_pose = Pose {
+                    translation: Vec3::from_array(pose.previous_position),
+                    rotation: scene::Quat::from_xyzw(
+                        pose.previous_rotation[0],
+                        pose.previous_rotation[1],
+                        pose.previous_rotation[2],
+                        pose.previous_rotation[3],
+                    ),
+                };
+                entry.last_pose = Pose {
+                    translation: Vec3::from_array(pose.position),
+                    rotation: scene::Quat::from_xyzw(
+                        pose.rotation[0],
+                        pose.rotation[1],
+                        pose.rotation[2],
+                        pose.rotation[3],
+                    ),
+                };
             }
-            let body = entry.body;
-            let Ok(mut body) = self.world.body_mut(body) else {
+        }
+        self.contacts.clear();
+        let written_contacts = contact_count.min(contact_capacity);
+        for contact in &self.step_contacts[..written_contacts as usize] {
+            let a = Entity::unpacked(
+                (u64::from(contact.a_generation) << 32) | u64::from(contact.a_index),
+            );
+            let b = Entity::unpacked(
+                (u64::from(contact.b_generation) << 32) | u64::from(contact.b_index),
+            );
+            let (Some(a), Some(b)) = (a, b) else {
                 continue;
             };
-            match kind {
-                Kind::Impulse(impulse) => {
-                    if impulse.is_finite() {
-                        let _ = body.add_impulse(shape::vec3(impulse));
-                    }
-                }
-                Kind::ImpulseAt(impulse, point) => {
-                    if impulse.is_finite() && point.is_finite() {
-                        let _ = body
-                            .add_impulse_at_point(shape::vec3(impulse), shape::rvec3(point));
-                    }
-                }
-                Kind::LinearVelocity(velocity) => {
-                    if velocity.is_finite() {
-                        let _ = body.set_linear_velocity(shape::vec3(velocity));
-                    }
-                }
-            }
+            self.contacts.push(scene::Contact {
+                a,
+                b,
+                began: contact.flags & CONTACT_BEGAN != 0,
+                sensor: contact.flags & CONTACT_SENSOR != 0,
+            });
+        }
+        if contact_count > contact_capacity {
+            self.body_commands.clear();
+            self.tick = self.tick.next();
+            return Err(Error::Overflow("physics contacts"));
+        }
+        self.body_commands.clear();
+        self.tick = self.tick.next();
+        Ok(())
+    }
+
+    /// Applies settings that can change at runtime. `worker_threads` is read when the world is
+    /// created, so changing it needs a restart.
+    pub fn apply_settings(&mut self, settings: &PhysicsSettings) -> Result<(), Error> {
+        let raw = raw_settings(settings, self.event_contacts);
+        // SAFETY: backend state is live; settings is a valid local.
+        let status = unsafe { (self.backend.ops.configure)(self.backend.state, &raw) };
+        if status == INVALID {
+            return Err(Error::Invalid("physics settings rejected"));
+        }
+        if status != OK {
+            return Err(status_error(status, "configure"));
+        }
+        self.driver.set_max_steps(settings.max_steps_per_frame.max(1));
+        self.settings = settings.clone();
+        Ok(())
+    }
+
+    pub fn set_gravity(&mut self, gravity: scene::Vec3) -> Result<(), Error> {
+        if !gravity.is_finite() {
+            return Err(Error::Invalid("gravity is not finite"));
+        }
+        let mut settings = self.settings.clone();
+        settings.gravity = gravity.to_array();
+        let raw = raw_settings(&settings, self.event_contacts);
+        // SAFETY: backend state is live; settings is a valid local.
+        let status = unsafe { (self.backend.ops.configure)(self.backend.state, &raw) };
+        if status == INVALID {
+            return Err(Error::Invalid("gravity rejected"));
+        }
+        if status != OK {
+            return Err(status_error(status, "configure"));
+        }
+        Ok(())
+    }
+
+    /// Chooses which events the world records; contacts only, by default. Exposed so a caller can
+    /// turn contacts off when nothing reads them, which also removes the backend's per-step event
+    /// batch allocations.
+    pub fn set_event_settings(&mut self, settings: oxijolt::EventSettings) {
+        self.event_contacts = settings.reports_contacts();
+        let raw = raw_settings(&self.settings, self.event_contacts);
+        // SAFETY: backend state is live; settings is a valid local.
+        let status = unsafe { (self.backend.ops.configure)(self.backend.state, &raw) };
+        if status != OK {
+            eprintln!("physics: event configure returned {status}");
         }
     }
 
@@ -614,15 +1063,6 @@ impl Physics {
     }
 
     /// [`Self::advance`] with a project hook, run inside every fixed tick before the world moves.
-    ///
-    /// `scene` is handed to the hook as a [`scene::TickAccess`]; physics writes body poses back
-    /// only after the last tick, so a hook that needs mid-tick state reads `physics` in
-    /// [`SimView`], not the scene's transforms. Structural changes a hook records in its command
-    /// buffer are applied at the end of its tick, and the world is synced before the step, so a
-    /// body spawned or despawned that tick collides accordingly.
-    ///
-    /// The queue [`Self::queue_body_commands`] fills applies in the first tick and then empties.
-    /// A character moves by the `CharacterVelocity` queued for it; with none, it stands still.
     pub fn advance_with(
         &mut self,
         dt: f32,
@@ -653,42 +1093,7 @@ impl Physics {
         Ok(steps)
     }
 
-    /// Advances the world by exactly one tick. The only entry point that changes simulation state.
-    pub fn step(&mut self) -> Result<(), Error> {
-        let _span = profile::span!("physics step", profile::COLOR_PHYSICS);
-        self.drive_kinematic();
-        self.update_characters()?;
-        self.apply_body_commands();
-        self.snapshot_previous();
-        let report = self.world.step(TICK_INTERVAL)?;
-        debug_assert!(report.is_complete(), "physics step dropped work");
-        self.drain_contacts();
-        self.body_commands.clear();
-        self.tick = self.tick.next();
-        Ok(())
-    }
-
-    /// Records the pose each body has before the step, which the next frame blends from. Reads
-    /// only dynamic bodies, so a static scene costs nothing here. Characters record their own
-    /// previous feet in [`character::update`], before they move.
-    fn snapshot_previous(&mut self) {
-        for entry in &mut self.bodies {
-            if entry.rigid.motion != scene::MotionType::Dynamic {
-                continue;
-            }
-            if let Ok(pose) = body::pose_of(&self.world, entry.body) {
-                entry.previous_pose = pose;
-            }
-        }
-    }
-
     /// [`Self::step`] with a project hook, run before kinematic bodies and characters move.
-    ///
-    /// The hook records structural changes in its command buffer, which is applied right after it
-    /// and before the world steps: the scene is updated, and synced when the structure changed, so
-    /// a body a hook spawned collides in this tick and one it despawned stops colliding. The
-    /// buffer is owned by `self` and reused across ticks, so a tick that records nothing allocates
-    /// nothing.
     pub fn step_with(
         &mut self,
         scene: &mut Scene,
@@ -705,8 +1110,6 @@ impl Physics {
         alpha: f32,
     ) -> Result<(), Error> {
         let _span = profile::span!("physics step", profile::COLOR_PHYSICS);
-        // Opens the epoch for this tick, so a frame-phase consumer that recorded the previous
-        // epoch sees everything a tick system writes from here on.
         scene.begin_epoch();
         let mut structural = std::mem::take(&mut self.structural);
         structural.clear();
@@ -731,16 +1134,7 @@ impl Physics {
         self.structural = structural;
         self.body_commands.append(&mut out);
         self.hook_commands = out;
-        self.drive_kinematic();
-        self.update_characters()?;
-        self.apply_body_commands();
-        self.snapshot_previous();
-        let report = self.world.step(TICK_INTERVAL)?;
-        debug_assert!(report.is_complete(), "physics step dropped work");
-        self.drain_contacts();
-        self.body_commands.clear();
-        self.tick = self.tick.next();
-        Ok(())
+        self.run_step()
     }
 
     /// The tick the next [`Self::step`] will simulate.
@@ -748,16 +1142,18 @@ impl Physics {
         self.tick
     }
 
+    /// Whether the backend steps the world; a disabled world runs no ticks.
+    pub fn is_enabled(&self) -> bool {
+        self.settings.enabled
+    }
+
     /// Pose of the character attached to `entity`: its feet and whether it stands on ground.
     pub fn character_pose(&self, entity: Entity) -> Option<CharacterPose> {
         let slot = *self.character_lookup.get(&entity)? as usize;
-        self.characters.get(slot).map(CharacterEntry::pose)
+        self.characters.get(slot).map(SceneCharacter::pose)
     }
 
     /// [`Self::character_pose`] with the feet blended toward the previous tick by `alpha`.
-    ///
-    /// A camera placed on the capsule uses this so it moves with the frame and not in 64 Hz steps;
-    /// the ground state is the tick's, since it has no continuous form.
     pub fn character_pose_interpolated(
         &self,
         entity: Entity,
@@ -766,7 +1162,9 @@ impl Physics {
         let slot = *self.character_lookup.get(&entity)? as usize;
         let entry = self.characters.get(slot)?;
         Some(CharacterPose {
-            position: character::blended_position(entry, alpha.clamp(0.0, 1.0)),
+            position: entry
+                .previous
+                .lerp(entry.state.position, alpha.clamp(0.0, 1.0)),
             on_ground: entry.state.on_ground,
         })
     }
@@ -777,38 +1175,20 @@ impl Physics {
         self.characters.get(slot).map(|entry| entry.state.velocity)
     }
 
-    /// Applies settings that can change at runtime. `worker_threads` is read when the world is
-    /// created, so changing it needs a restart.
-    pub fn apply_settings(&mut self, settings: &PhysicsSettings) -> Result<(), Error> {
-        self.set_gravity(scene::Vec3::from_array(settings.gravity))?;
-        self.driver.set_max_steps(settings.max_steps_per_frame.max(1));
-        self.settings = settings.clone();
-        Ok(())
-    }
-
     /// Writes dynamic body poses back into the scene. Requires valid world matrices.
-    ///
-    /// Every dynamic body is read, including sleeping ones: a body that fell asleep during the
-    /// last step is still owed its final pose, and `is_active` is false for it.
     pub fn write_back(&mut self, scene: &mut Scene) {
         self.write_back_interpolated(scene, 1.0);
     }
 
     /// [`Self::write_back`] with the poses blended toward the previous tick by `alpha` in `0..1`.
-    ///
-    /// A frame that runs no tick would otherwise show the same pose twice; a frame drawn between
-    /// ticks uses [`Self::interpolation_alpha`] so movement is continuous rather than stepping at
-    /// 64 Hz. `1.0` writes the tick's exact poses. The scene keeps the blended pose, and `sync`
-    /// recognises it as physics' own write rather than an editor edit.
     pub fn write_back_interpolated(&mut self, scene: &mut Scene, alpha: f32) {
         let _span = profile::span!("physics write", profile::COLOR_PHYSICS);
         let alpha = alpha.clamp(0.0, 1.0);
-        let world = &self.world;
         for entry in &mut self.bodies {
-            if entry.rigid.motion != scene::MotionType::Dynamic {
+            if entry.rigid.motion != MotionType::Dynamic {
                 continue;
             }
-            let pose = body::blended_pose(world, entry, alpha);
+            let pose = body::blended_pose(entry, alpha);
             if pose.close_enough(&entry.written) {
                 continue;
             }
@@ -823,19 +1203,19 @@ impl Physics {
             }
         }
         for entry in &mut self.characters {
-            let translation = character::blended_position(entry, alpha);
-            let rotation = scene::Quat::IDENTITY;
-            let written = body::Pose {
+            let translation = entry.previous.lerp(entry.state.position, alpha);
+            let written = Pose {
                 translation,
-                rotation,
+                rotation: scene::Quat::IDENTITY,
             };
             if written.close_enough(&entry.written) {
                 continue;
-            }            let Some(dense) = scene.dense_of(entry.entity) else {
+            }
+            let Some(dense) = scene.dense_of(entry.entity) else {
                 continue;
             };
             if scene
-                .set_world_pose_dense(dense, translation, rotation)
+                .set_world_pose_dense(dense, translation, scene::Quat::IDENTITY)
                 .is_ok()
             {
                 entry.written = written;
@@ -844,18 +1224,11 @@ impl Physics {
     }
 
     /// Weight of the coming tick for a frame drawn now, in `0..1`.
-    ///
-    /// Pass it to [`Self::write_back_interpolated`]; a loop that only writes whole ticks passes
-    /// `1.0` and does not need this.
     pub fn interpolation_alpha(&self) -> f32 {
         self.driver.fraction()
     }
 
     /// [`Self::interpolation_alpha`] as it will be once `dt` is advanced this frame.
-    ///
-    /// A frame places its camera before it steps physics, but the bodies are written after; both
-    /// need the same weight or the view and the world it moves through disagree by up to one
-    /// tick. This is a pure read: nothing is consumed or accumulated.
     pub fn interpolation_alpha_after(&self, dt: f32) -> f32 {
         self.driver.fraction_after(dt)
     }
@@ -866,14 +1239,13 @@ impl Physics {
         if self.driver.pending() {
             return true;
         }
-        self.bodies.iter().any(|entry| match entry.rigid.motion {
-            scene::MotionType::Dynamic => self
-                .world
-                .body(entry.body)
-                .is_ok_and(|body| body.is_active()),
-            scene::MotionType::Kinematic => !entry.target.close_enough(&entry.last_pose),
-            scene::MotionType::Static => false,
-        })
+        let mut stats = AnchorPhysicsStats {
+            struct_size: std::mem::size_of::<AnchorPhysicsStats>() as u32,
+            ..AnchorPhysicsStats::default()
+        };
+        // SAFETY: backend state is live; stats is a valid local out parameter.
+        let status = unsafe { (self.backend.ops.get_stats)(self.backend.state, &mut stats) };
+        status == OK && stats.active != 0
     }
 
     pub fn body_count(&self) -> usize {
@@ -890,15 +1262,7 @@ impl Physics {
         self.bodies.iter().map(|entry| entry.entity.index()).collect()
     }
 
-    /// Chooses which events the world records; contacts only, by default. Exposed so a caller can
-    /// turn contacts off when nothing reads them, which also removes the backend's per-step event
-    /// batch allocations.
-    pub fn set_event_settings(&mut self, settings: oxijolt::EventSettings) {
-        self.world.set_event_settings(settings);
-    }
-
-    pub fn set_gravity(&mut self, gravity: scene::Vec3) -> Result<(), Error> {
-        self.world.set_gravity(shape::vec3(gravity))?;
-        Ok(())
+    pub fn contacts(&self) -> &[scene::Contact] {
+        &self.contacts
     }
 }

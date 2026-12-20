@@ -1,0 +1,27 @@
+[package]
+name = "runtime"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+tracy = [
+    "asset/tracy",
+    "game/tracy",
+    "physics/tracy",
+    "profile/tracy",
+    "scene/tracy",
+]
+
+[dependencies]
+asset = { path = "../asset" }
+game = { path = "../game" }
+input = { path = "../input" }
+physics = { path = "../physics" }
+profile = { path = "../profile" }
+ron = "0.10"
+scene = { path = "../scene" }
+script = { path = "../script" }
+serde = { version = "1", features = ["derive"] }

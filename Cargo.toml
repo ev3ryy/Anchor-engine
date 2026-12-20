@@ -12,6 +12,7 @@ members = [
     "crates/physics",
     "crates/game",
     "crates/script",
+    "crates/runtime",
     "crates/anchor",
 ]
 resolver = "3"

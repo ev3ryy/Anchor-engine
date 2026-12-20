@@ -1746,3 +1746,193 @@ fn a_blended_pose_reads_back_as_physics_own_write() {
         "sync followed the blended pose back into the world: {after:?}"
     );
 }
+
+#[test]
+fn incremental_sync_applies_spawn_edit_and_despawn_deltas() {
+    let mut scene = Scene::new();
+    floor(&mut scene);
+    scene.update();
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    assert_eq!(physics.body_count(), 1);
+
+    scene.begin_epoch();
+    let cube = cube(&mut scene, Vec3::new(0.0, 5.0, 0.0));
+    scene.update();
+    physics.sync(&scene);
+    assert_eq!(physics.body_count(), 2);
+
+    scene.begin_epoch();
+    scene
+        .insert(
+            cube,
+            Collider {
+                shape: ColliderShape::Sphere { radius: 1.0 },
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+    scene.update();
+    physics.sync(&scene);
+    assert_eq!(physics.body_count(), 2);
+
+    scene.begin_epoch();
+    scene.despawn(cube).unwrap();
+    scene.update();
+    physics.sync(&scene);
+    assert_eq!(physics.body_count(), 1);
+}
+
+#[test]
+fn c_abi_service_steps_tags_contacts_and_queries_poses() {
+    use crate::abi::*;
+    use crate::service::{ANCHOR_PHYSICS_VTABLE as vt, allocate_root, free_root};
+
+    let root = allocate_root();
+    let config = AnchorPhysicsWorldConfig {
+        struct_size: std::mem::size_of::<AnchorPhysicsWorldConfig>() as u32,
+        enabled: 1,
+        worker_threads: 1,
+        event_contacts: 1,
+        gravity: [0.0, -9.81, 0.0],
+    };
+    let capacity = AnchorPhysicsCapacity {
+        struct_size: std::mem::size_of::<AnchorPhysicsCapacity>() as u32,
+        reserved: 0,
+        bodies: 16,
+        characters: 4,
+        contacts: 64,
+    };
+    let state = root.cast();
+    // SAFETY: root is a fresh provider root and the config/capacity structs are live locals.
+    assert_eq!(unsafe { (vt.open_world)(state, &config, &capacity) }, OK);
+
+    let floor_desc = AnchorPhysicsBody {
+        struct_size: std::mem::size_of::<AnchorPhysicsBody>() as u32,
+        flags: BODY_ALLOW_SLEEPING,
+        entity_index: 1,
+        entity_generation: 1,
+        motion: MOTION_STATIC,
+        layer: LAYER_WORLD,
+        position: [0.0, -0.5, 0.0],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        shape: AnchorPhysicsShape {
+            kind: SHAPE_BOX,
+            params: [20.0, 0.5, 20.0, 0.0],
+        },
+        shape_offset: [0.0; 3],
+        shape_rotation: [0.0, 0.0, 0.0, 1.0],
+        friction: 0.2,
+        restitution: 0.0,
+        linear_damping: 0.05,
+        angular_damping: 0.05,
+        gravity_factor: 1.0,
+        ..AnchorPhysicsBody::default()
+    };
+    let cube_desc = AnchorPhysicsBody {
+        entity_index: 2,
+        entity_generation: 1,
+        motion: MOTION_DYNAMIC,
+        layer: LAYER_PROP,
+        position: [0.0, 3.0, 0.0],
+        shape: AnchorPhysicsShape {
+            kind: SHAPE_BOX,
+            params: [0.5, 0.5, 0.5, 0.0],
+        },
+        ..floor_desc
+    };
+    let upserts = [floor_desc, cube_desc];
+    // SAFETY: root is open and the arrays are live locals.
+    assert_eq!(
+        unsafe {
+            (vt.apply_body_delta)(
+                state,
+                std::ptr::null(),
+                0,
+                upserts.as_ptr(),
+                upserts.len() as u32,
+            )
+        },
+        OK
+    );
+
+    let mut poses = [AnchorPhysicsPose::default(); 4];
+    let mut contacts = [AnchorPhysicsContact::default(); 64];
+    let mut pose_count = 0u32;
+    let mut contact_count = 0u32;
+    let mut saw_contact = false;
+    for tick in 0..240u64 {
+        // SAFETY: all output buffers are sized to the capacities passed.
+        let status = unsafe {
+            (vt.step)(
+                state,
+                tick,
+                std::ptr::null(),
+                0,
+                poses.as_mut_ptr(),
+                poses.len() as u32,
+                &mut pose_count,
+                contacts.as_mut_ptr(),
+                contacts.len() as u32,
+                &mut contact_count,
+            )
+        };
+        assert_eq!(status, OK);
+        assert_eq!(pose_count, 2);
+        for contact in &contacts[..contact_count as usize] {
+            assert_eq!(contact.tick, tick);
+            saw_contact = true;
+        }
+    }
+    assert!(saw_contact, "the falling cube must touch the floor");
+
+    let pose_request = [AnchorPhysicsQuery {
+        struct_size: std::mem::size_of::<AnchorPhysicsQuery>() as u32,
+        kind: QUERY_POSE,
+        entity_index: 2,
+        entity_generation: 1,
+        ..AnchorPhysicsQuery::default()
+    }];
+    let mut hit = [AnchorPhysicsHit::default(); 1];
+    let mut hit_count = 0u32;
+    // SAFETY: request and hit buffer are live locals sized for this call.
+    assert_eq!(
+        unsafe {
+            (vt.query_batch)(
+                state,
+                pose_request.as_ptr(),
+                1,
+                hit.as_mut_ptr(),
+                1,
+                &mut hit_count,
+            )
+        },
+        OK
+    );
+    assert_eq!(hit_count, 1);
+    assert_ne!(hit[0].flags & HIT_FOUND, 0);
+    assert!((0.4..0.6).contains(&hit[0].position[1]), "{:?}", hit[0].position);
+
+    let mut stats = AnchorPhysicsStats {
+        struct_size: std::mem::size_of::<AnchorPhysicsStats>() as u32,
+        ..AnchorPhysicsStats::default()
+    };
+    // SAFETY: stats is a live local out parameter.
+    assert_eq!(unsafe { (vt.get_stats)(state, &mut stats) }, OK);
+    assert_eq!(stats.bodies, 2);
+    assert_eq!(stats.tick, 240);
+
+    let removal = (1u64 << 32) | 2;
+    // SAFETY: root is open and removal is a live local.
+    assert_eq!(
+        unsafe { (vt.apply_body_delta)(state, &removal, 1, std::ptr::null(), 0) },
+        OK
+    );
+    // SAFETY: root is open and stats is writable.
+    assert_eq!(unsafe { (vt.get_stats)(state, &mut stats) }, OK);
+    assert_eq!(stats.bodies, 1);
+    // SAFETY: root is still open; close releases the backend before freeing the root.
+    assert_eq!(unsafe { (vt.close_world)(state) }, OK);
+    // SAFETY: root came from allocate_root and is closed.
+    unsafe { free_root(root) };
+}

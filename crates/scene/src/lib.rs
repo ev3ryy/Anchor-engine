@@ -814,6 +814,29 @@ impl Scene {
             .is_some_and(|stamp| stamp > since))
     }
 
+    /// Visits the entities whose `T` changed after `since`, in dense order, without taking a
+    /// mutable borrow of the scene.
+    pub fn for_each_changed<T: Component>(
+        &self,
+        since: u64,
+        mut f: impl FnMut(Entity, &T),
+    ) {
+        let Some(column) = self.column::<T>(T::id()) else {
+            return;
+        };
+        for index in 0..column.len() {
+            if column.changed_at_index(index).is_none_or(|stamp| stamp <= since) {
+                continue;
+            }
+            let Some(entity) = column.entity_at(index) else {
+                continue;
+            };
+            if let Some(value) = column.get(entity) {
+                f(entity, value);
+            }
+        }
+    }
+
     /// Iterates the entities whose `T` changed after `since`, in dense order.
     pub fn for_each_changed_mut<T: Component>(
         &mut self,

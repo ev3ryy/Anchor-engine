@@ -4,6 +4,7 @@
 #include <thread>
 
 #include "launcher.h"
+#include "anchor.h"
 extern "C" {
 #include "plugin/plugin.h"
 }

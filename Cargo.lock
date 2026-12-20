@@ -59,6 +59,7 @@ dependencies = [
  "physics",
  "profile",
  "render",
+ "runtime",
  "scene",
  "scene_macros",
  "script",
@@ -110,6 +111,7 @@ dependencies = [
  "render",
  "rfd",
  "ron",
+ "runtime",
  "scene",
  "script",
  "serde",
@@ -2950,6 +2952,21 @@ dependencies = [
  "serde",
  "serde_derive",
  "unicode-ident",
+]
+
+[[package]]
+name = "runtime"
+version = "0.1.0"
+dependencies = [
+ "asset",
+ "game",
+ "input",
+ "physics",
+ "profile",
+ "ron",
+ "scene",
+ "script",
+ "serde",
 ]
 
 [[package]]

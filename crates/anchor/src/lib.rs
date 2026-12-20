@@ -10,6 +10,7 @@ pub use input;
 pub use physics;
 pub use profile;
 pub use render;
+pub use runtime;
 pub use scene;
 pub use scene_macros;
 pub use script;

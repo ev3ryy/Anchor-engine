@@ -11,21 +11,21 @@ impl<P: game::Project> App<P> {
             return;
         };
         match scene_io::write(
-            &self.scene,
-            &self.scene_guid,
+            &self.core.scene,
+            &self.core.scene_guid,
             &path,
             &self.materials.files(),
             &self.meshes.files(),
-            &self.skyboxes,
+            &self.core.skyboxes,
             self.view.game,
-            self.loaded_document.as_ref(),
+            self.core.loaded_document.as_ref(),
         ) {
             Ok(warning) => {
                 self.file_status.set(match warning {
                     Some(warning) => format!("Saved {} ({warning})", path.display()),
                     None => format!("Saved {}", path.display()),
                 });
-                self.scene_path = Some(path);
+                self.core.scene_path = Some(path);
             }
             Err(err) => {
                 eprintln!("failed to save scene: {err}");
@@ -88,23 +88,12 @@ impl<P: game::Project> App<P> {
                 self.load_meshes(&wanted_meshes);
                 let assets = started.elapsed().saturating_sub(parsed);
                 let texture_count = self.recook_textures(&loaded.materials);
-                self.skyboxes = loaded.skyboxes;
-                self.scene = loaded.scene;
-                self.scene_guid = loaded.guid;
-                self.scene_path = Some(path.clone());
-                self.loaded_document = Some(loaded.document);
-                self.playback.reset();
-                self.game.set_script_root(&self.script_root(directory));
-                self.game.stop(&mut self.scene);
-                self.view.game = loaded.game_camera;
-                if let Some(physics) = self.physics.as_mut() {
-                    physics.clear();
-                }
+                let installed = self.core.install_loaded_scene(path.clone(), loaded);
+                self.view.game = installed.game_camera;
                 if let Some(editor) = self.editor.as_mut() {
                     editor.clear_selection();
                     editor.clear_history();
                 }
-                self.scene.update();
                 let elapsed = started.elapsed();
                 eprintln!(
                     "open {} in {elapsed:?} (parse {parsed:?}, assets {assets:?}, {texture_count} textures)",
@@ -126,19 +115,11 @@ impl<P: game::Project> App<P> {
         }
     }
 
-    /// Script folder for a scene: the project's, or `<scene folder>/scripts` without one.
-    fn script_root(&self, scene_directory: &Path) -> PathBuf {
-        match self.workspace.as_ref() {
-            Some(session) => session.scripts.clone(),
-            None => scene_directory.join(workspace::DEFAULT_SCRIPTS),
-        }
-    }
-
     /// Roots an asset path stored in a scene may resolve against: the scene's folder first, then
     /// the project's asset folder.
     fn asset_roots(&self, scene_directory: &Path) -> Vec<PathBuf> {
         let mut roots = vec![scene_directory.to_path_buf()];
-        if let Some(session) = self.workspace.as_ref() {
+        if let Some(session) = self.core.workspace.as_ref() {
             roots.push(session.assets.clone());
         }
         roots
@@ -340,13 +321,14 @@ impl<P: game::Project> App<P> {
             Ok(data) => {
                 self.meshes.insert_loaded(id, &path, data);
                 let material = self
+                    .core
                     .scene
                     .get::<scene::MeshRenderer>(entity)
                     .ok()
                     .flatten()
                     .map(|mesh| mesh.material)
                     .unwrap_or(scene::DEFAULT_MATERIAL);
-                let _ = self.scene.insert(
+                let _ = self.core.scene.insert(
                     entity,
                     scene::MeshRenderer {
                         model: scene::Model::Mesh(id),
@@ -355,7 +337,7 @@ impl<P: game::Project> App<P> {
                 );
                 self.file_status
                     .set(format!("Assigned {}", path.display()));
-                self.scene.update();
+                self.core.scene.update();
             }
             Err(err) => self.file_status.set(format!("mesh {}: {err}", id.canonical())),
         }
@@ -456,7 +438,7 @@ impl<P: game::Project> App<P> {
     }
 
     fn pick_save_path(&self, save_as: bool) -> Option<PathBuf> {
-        if !save_as && let Some(path) = self.scene_path.clone() {
+        if !save_as && let Some(path) = self.core.scene_path.clone() {
             return Some(path);
         }
         file_dialog(self.window.as_ref())
@@ -629,7 +611,7 @@ impl<P: game::Project> App<P> {
         }
         self.sync_engine_settings();
         let start_scene = project.start_scene.trim().to_string();
-        self.workspace = Some(workspace::Session {
+        self.core.workspace = Some(workspace::Session {
             project_path: project_path.clone(),
             editor_path,
             engine_path,
@@ -639,6 +621,7 @@ impl<P: game::Project> App<P> {
             persist_engine,
         });
         let opened = self
+            .core
             .workspace
             .as_ref()
             .map(|session| session.project_path.display().to_string())
@@ -655,7 +638,7 @@ impl<P: game::Project> App<P> {
     }
 
     pub(crate) fn persist_editor_settings(&mut self) {
-        let Some(session) = self.workspace.as_ref() else {
+        let Some(session) = self.core.workspace.as_ref() else {
             return;
         };
         if !session.persist_editor {
@@ -672,7 +655,7 @@ impl<P: game::Project> App<P> {
     }
 
     pub(crate) fn persist_engine_settings(&mut self) {
-        let Some(session) = self.workspace.as_ref() else {
+        let Some(session) = self.core.workspace.as_ref() else {
             return;
         };
         if !session.persist_engine {
@@ -690,7 +673,7 @@ impl<P: game::Project> App<P> {
 
     /// Writes the Game panel's gameplay settings back into `project.ron`, which owns them.
     pub(crate) fn persist_project_game_settings(&mut self) {
-        let Some(session) = self.workspace.as_ref() else {
+        let Some(session) = self.core.workspace.as_ref() else {
             return;
         };
         let path = session.project_path.clone();

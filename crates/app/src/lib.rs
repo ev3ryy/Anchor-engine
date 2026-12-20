@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use camera::Viewer;
-use playback::Playback;
+use runtime::{PlaybackState, Runtime};
 use window::winit::application::ApplicationHandler;
 use window::winit::event::{DeviceEvent, DeviceId, WindowEvent};
 use window::winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -89,31 +89,22 @@ impl Launch {
 }
 
 pub struct App<P: game::Project> {
-    project: P,
+    /// Scene, project layer, scripts, physics, input and fixed-tick accumulator shared with the
+    /// headless runtime.
+    core: Runtime<P>,
     editor: Option<editor::Editor>,
     render: Option<render::Context>,
     window: Option<Window>,
-    input: input::Input,
     view: Viewer,
-    scene: scene::Scene,
     default_material: scene::MaterialRef,
     error_material: scene::MaterialRef,
     materials: materials::MaterialTable,
     meshes: meshes::MeshTable,
     gpu: HashMap<scene::AssetId, materials::GpuSlot>,
-    skyboxes: HashMap<scene::AssetId, PathBuf>,
     skybox_gpu: Option<(scene::AssetId, render::TextureId)>,
     extract: scene::Extract,
-    physics: Option<physics::Physics>,
-    game: game::Game,
-    playback: Playback,
     last_frame: Option<std::time::Instant>,
     looking: bool,
-    scene_path: Option<PathBuf>,
-    /// The document the scene was last loaded from, for carrying unknown component text through
-    /// a save.
-    loaded_document: Option<asset::Document>,
-    scene_guid: String,
     /// Session and document notices: opened, saved, asset failures.
     file_status: Notice,
     /// Script prints, script failures, reloads and physics errors.
@@ -124,17 +115,8 @@ pub struct App<P: game::Project> {
     script_failures: Vec<(String, String)>,
     /// Script console history, oldest first; the Console tab shows it.
     console: Vec<String>,
-    workspace: Option<workspace::Session>,
     pending_workspace: Option<PathBuf>,
     mode: Mode,
-    /// Bridge calls scripts made last frame, drained by the project's next `update`.
-    calls: Vec<script::BridgeCall>,
-    /// Debug lines the project emitted this frame, drawn with the scripts' lines.
-    project_debug_lines: Vec<game::DebugLine>,
-    /// Set once `Project::init` ran for this window.
-    project_initialized: bool,
-    /// Deterministic project state read and written by the tick phase.
-    resources: game::Resources,
     baseline: Option<baseline::Recorder>,
 }
 
@@ -160,26 +142,8 @@ impl<P: game::Project> App<P> {
     /// Runs `Project::init` once, after the window and renderer exist and before the project's
     /// scene loads, so a project can register components or load data it owns.
     fn init_project(&mut self) {
-        if self.project_initialized {
-            return;
-        }
-        self.project_initialized = true;
-        let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
-        let mut ctx = game::Context {
-            scene: &mut self.scene,
-            physics: self.physics.as_mut(),
-            input: &self.input,
-            capture: game::Capture::default(),
-            game_mode: self.mode == Mode::Game,
-            scripts: &mut self.game,
-            resources: &mut self.resources,
-            calls: &[],
-            tick,
-            alpha: 1.0,
-            playing: false,
-        };
-        if let Err(err) = self.project.init(&mut ctx) {
-            self.file_status.set(err.to_string());
+        if let Err(err) = self.core.init_project() {
+            self.file_status.set(err);
         }
     }
 
@@ -195,8 +159,9 @@ impl<P: game::Project> App<P> {
             self.status_line.push_str(game);
         }
         self.script_failures.clear();
-        for (entity, error) in self.game.failed_scripts() {
+        for (entity, error) in self.core.game.failed_scripts() {
             let name = self
+                .core
                 .scene
                 .get::<scene::Name>(*entity)
                 .ok()
@@ -258,9 +223,9 @@ impl<P: game::Project> App<P> {
                 editor::EditorAction::ImportModel => self.import_model(),
                 editor::EditorAction::Save => self.save_scene(false),
                 editor::EditorAction::SaveAs => self.save_scene(true),
-                editor::EditorAction::Play => self.set_playback(editor::PlaybackState::Playing),
-                editor::EditorAction::Pause => self.set_playback(editor::PlaybackState::Paused),
-                editor::EditorAction::Stop => self.set_playback(editor::PlaybackState::Stopped),
+                editor::EditorAction::Play => self.set_playback(PlaybackState::Playing),
+                editor::EditorAction::Pause => self.set_playback(PlaybackState::Paused),
+                editor::EditorAction::Stop => self.set_playback(PlaybackState::Stopped),
                 editor::EditorAction::SetGameCamera(entity) => self.view.game = entity,
                 editor::EditorAction::AssignMaterial { path, .. } => {
                     if let Err(err) = self.materials.load(&path) {
@@ -268,7 +233,7 @@ impl<P: game::Project> App<P> {
                     }
                 }
                 editor::EditorAction::AssignSkybox { id, path } => {
-                    self.skyboxes.insert(id, path);
+                    self.core.skyboxes.insert(id, path);
                 }
                 editor::EditorAction::MaterialEdited {
                     path,
@@ -334,8 +299,8 @@ impl<P: game::Project> App<P> {
             .editor
             .as_ref()
             .map(|editor| editor.physics_settings().clone());
-        if let (Some(physics), Some(settings)) = (self.physics.as_mut(), physics_settings)
-            && let Err(err) = physics.apply_settings(&settings)
+        if let Some(settings) = physics_settings
+            && let Err(err) = self.core.apply_physics_settings(&settings)
         {
             eprintln!("failed to apply physics settings: {err}");
         }
@@ -344,7 +309,7 @@ impl<P: game::Project> App<P> {
             .as_ref()
             .map(|editor| editor.game_settings().clone());
         if let Some(settings) = game_settings
-            && let Err(err) = self.game.apply_settings(&settings)
+            && let Err(err) = self.core.game.apply_settings(&settings)
         {
             eprintln!("failed to apply game settings: {err}");
         }
@@ -354,9 +319,9 @@ impl<P: game::Project> App<P> {
     ///
     /// Play drops the undo history: Stop restores the snapshot taken at Play, so steps recorded
     /// during the session would no longer apply.
-    fn set_playback(&mut self, next: editor::PlaybackState) {
-        let entering = self.playback.state == editor::PlaybackState::Stopped
-            && next == editor::PlaybackState::Playing;
+    fn set_playback(&mut self, next: PlaybackState) {
+        let entering = self.core.playback.state == PlaybackState::Stopped
+            && next == PlaybackState::Playing;
         if entering
             && let Some(editor) = self.editor.as_mut()
         {
@@ -365,62 +330,18 @@ impl<P: game::Project> App<P> {
         if entering {
             self.console.clear();
         }
-        if next == editor::PlaybackState::Stopped && self.playback.state != next {
-            self.game.stop(&mut self.scene);
-            let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
-            let mut ctx = game::Context {
-                scene: &mut self.scene,
-                physics: self.physics.as_mut(),
-                input: &self.input,
-                capture: game::Capture::default(),
-                game_mode: self.mode == Mode::Game,
-                scripts: &mut self.game,
-                resources: &mut self.resources,
-                calls: &[],
-                tick,
-                alpha: 1.0,
-                playing: false,
-            };
-            self.project.stop(&mut ctx);
+        if let Some(status) = self
+            .core
+            .set_playback(next, game::Capture::default())
+        {
+            self.game_status.set(status);
         }
-        if self.playback.set(&mut self.scene, next) {
-            if let Some(physics) = self.physics.as_mut() {
-                physics.clear();
-                physics.sync(&self.scene);
-            }
-        }
-        if entering {
-            let api = self.project.bridge();
-            if let Err(err) =
-                self.game
-                    .start_with(&mut self.scene, self.physics.as_ref(), api)
-            {
-                self.game_status.set(err.to_string());
-            }
-            let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
-            let mut ctx = game::Context {
-                scene: &mut self.scene,
-                physics: self.physics.as_mut(),
-                input: &self.input,
-                capture: game::Capture::default(),
-                game_mode: self.mode == Mode::Game,
-                scripts: &mut self.game,
-                resources: &mut self.resources,
-                calls: &[],
-                tick,
-                alpha: 1.0,
-                playing: true,
-            };
-            self.project.play(&mut ctx);
-        }
-        self.game
-            .set_playing(next == editor::PlaybackState::Playing);
         self.request_redraw();
     }
 
     /// The directories the asset browser indexes, or `None` without a project.
     fn project_roots(&self) -> Option<editor::browser::Roots> {
-        let session = self.workspace.as_ref()?;
+        let session = self.core.workspace.as_ref()?;
         Some(editor::browser::Roots {
             project: session
                 .project_path
@@ -429,7 +350,7 @@ impl<P: game::Project> App<P> {
                 .to_path_buf(),
             assets: session.assets.clone(),
             scripts: session.scripts.clone(),
-            scene: self.scene_path.clone(),
+            scene: self.core.scene_path.clone(),
         })
     }
 
@@ -463,7 +384,7 @@ impl<P: game::Project> App<P> {
             self.release_skybox();
             return u32::MAX;
         };
-        let Some(path) = self.skyboxes.get(&id).cloned() else {
+        let Some(path) = self.core.skyboxes.get(&id).cloned() else {
             self.release_skybox();
             return u32::MAX;
         };
@@ -583,11 +504,11 @@ impl<P: game::Project> ApplicationHandler for App<P> {
         if let Some(path) = self.pending_workspace.take() {
             self.open_project_at(path);
         }
-        if self.mode == Mode::Game && self.workspace.is_none() {
+        if self.mode == Mode::Game && self.core.workspace.is_none() {
             self.file_status.set("game mode needs a project");
         }
         if self.mode == Mode::Game {
-            self.set_playback(editor::PlaybackState::Playing);
+            self.set_playback(PlaybackState::Playing);
             // Game mode has no dock to click back into, so the cursor is captured from the start:
             // mouse look only works while it cannot leave the window.
             self.grab_cursor(true);
@@ -624,64 +545,66 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 }
                 let _frame = profile::span!("frame", profile::COLOR_FRAME);
                 let baseline_start = self.baseline.as_ref().map(|_| std::time::Instant::now());
-                let mut ticks_this_frame = 0u32;
                 let now = std::time::Instant::now();
-                let dt = self
+                let dt_ns = self
                     .last_frame
-                    .map(|then| (now - then).as_secs_f32())
-                    .unwrap_or(0.0)
-                    .min(0.1);
+                    .map(|then| {
+                        (now - then)
+                            .as_nanos()
+                            .min(runtime::MAX_FRAME_DT_NS as u128) as u64
+                    })
+                    .unwrap_or(0);
+                let dt = dt_ns as f32 / 1_000_000_000.0;
                 self.last_frame = Some(now);
                 let keyboard_captured = self
                     .editor
                     .as_ref()
                     .is_some_and(|editor| editor.wants_keyboard());
                 if self.mode == Mode::Editor && !keyboard_captured {
-                    if self.input.key_pressed(input::Key::P) {
-                        let next = if self.playback.playing() {
-                            editor::PlaybackState::Paused
+                    if self.core.input.key_pressed(input::Key::P) {
+                        let next = if self.core.playback.playing() {
+                            PlaybackState::Paused
                         } else {
-                            editor::PlaybackState::Playing
+                            PlaybackState::Playing
                         };
                         self.set_playback(next);
-                    } else if self.input.key_pressed(input::Key::Escape) {
-                        self.set_playback(editor::PlaybackState::Stopped);
+                    } else if self.core.input.key_pressed(input::Key::Escape) {
+                        self.set_playback(PlaybackState::Stopped);
                     }
                 }
-                if self.mode == Mode::Game && self.input.key_pressed(input::Key::Escape) {
+                if self.mode == Mode::Game && self.core.input.key_pressed(input::Key::Escape) {
                     // Give the cursor back so the player can reach the desktop; clicking the
                     // window again recaptures it.
                     self.grab_cursor(false);
                 }
-                if self.playback.state == editor::PlaybackState::Stopped {
+                if self.core.playback.state == PlaybackState::Stopped {
                     let _span = profile::span!("camera", profile::COLOR_FRAME);
                     self.view
-                        .drive(&self.input, dt, self.looking, keyboard_captured);
+                        .drive(&self.core.input, dt, self.looking, keyboard_captured);
                 }
                 let extent = self
                     .window
                     .as_ref()
                     .map(|window| window.inner_size())
                     .unwrap_or_default();
-                self.game.take_console(&mut self.console);
+                self.core.game.take_console(&mut self.console);
                 self.refresh_status_line();
                 let views = material_bindings(&self.materials);
                 let asset_roots = self.project_roots();
                 let mut debug_lines: Vec<game::DebugLine> = Vec::new();
-                debug_lines.extend_from_slice(self.game.debug_lines());
-                debug_lines.extend_from_slice(&self.project_debug_lines);
+                debug_lines.extend_from_slice(self.core.game.debug_lines());
+                debug_lines.extend_from_slice(&self.core.project_debug_lines);
                 let actions = {
                     let _span = profile::span!("editor", profile::COLOR_FRAME);
                     let App {
                         editor,
                         view,
-                        scene,
                         window,
                         status_line,
                         script_failures,
                         console,
                         meshes,
-                        playback,
+                        core,
                         ..
                     } = self;
                     if let (Some(editor), Some(window)) = (editor.as_mut(), window.as_ref()) {
@@ -689,14 +612,14 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                             window,
                             editor::FrameView {
                                 camera: &view.free,
-                                scene,
+                                scene: &mut core.scene,
                                 default_material: DEFAULT,
                                 materials: &views,
                                 dt,
                                 extent: [extent.width, extent.height],
                                 status: status_line,
                                 meshes: meshes,
-                                playback: playback.state,
+                                playback: editor_playback(core.playback.state),
                                 game_camera: view.game,
                                 debug_lines: &debug_lines,
                                 failed_scripts: &script_failures,
@@ -725,129 +648,20 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     }
                 }
                 self.sync_engine_settings();
-                {
-                    let _span = profile::span!("scene", profile::COLOR_FRAME);
-                    self.scene.update();
-                }
-                {
-                    let _span = profile::span!("game", profile::COLOR_GAME);
-                    #[cfg(debug_assertions)]
-                    if self.playback.playing()
-                        && let Some(status) = self.game.poll_reload(&mut self.scene)
-                    {
-                        self.game_status.set(status);
-                    }
-                    self.calls = self.game.take_calls();
-                    self.project_debug_lines.clear();
-                    self.scene.begin_epoch();
-                    let capture = game::Capture {
-                        keyboard: keyboard_captured,
-                        pointer: self
-                            .editor
-                            .as_ref()
-                            .is_some_and(|editor| editor.egui_is_using_pointer()),
-                    };
-                    if self.playback.playing() {
-                        let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
-                        // The weight this frame's write-back will use, so a camera the project
-                        // places now matches the bodies physics writes after its update.
-                        let alpha = self
-                            .physics
-                            .as_ref()
-                            .map_or(1.0, |physics| physics.interpolation_alpha_after(dt));
-                        let mut ctx = game::Context {
-                            scene: &mut self.scene,
-                            physics: self.physics.as_mut(),
-                            input: &self.input,
-                            capture,
-                            game_mode: self.mode == Mode::Game,
-                            scripts: &mut self.game,
-                            resources: &mut self.resources,
-                            calls: &self.calls,
-                            tick,
-                            alpha,
-                            playing: true,
-                        };
-                        self.project.update(&mut ctx, dt);
-                        self.project
-                            .debug_draw(&mut self.project_debug_lines);
-                    }
-                    let api = self.project.bridge();
-                    if let Err(err) = self.game.update_with_bridge(
-                        &mut self.scene,
-                        self.physics.as_ref(),
-                        &self.input,
-                        capture,
-                        dt,
-                        api,
-                    ) {
-                        self.game_status.set(err.to_string());
-                    }
-                    if let Some(status) = self.game.take_status() {
-                        self.game_status.set(status);
-                    }
-                }
-                if let Some(physics) = self.physics.as_mut() {
-                    let _span = profile::span!("physics", profile::COLOR_PHYSICS);
-                    physics.sync(&self.scene);
-                    if self.playback.playing() {
-                        physics.queue_body_commands(self.game.body_commands());
-                        let mut hook = game::ProjectHook {
-                            project: &mut self.project,
-                            resources: &mut self.resources,
-                        };
-                        match physics.advance_with(dt, Some(&mut self.scene), Some(&mut hook)) {
-                            Ok(steps) => {
-                                ticks_this_frame = steps;
-                                // Every frame writes a pose, even one that ran no tick: the blend
-                                // toward the previous tick is what makes motion continuous
-                                // between 64 Hz steps instead of stepping with them.
-                                physics.write_back_interpolated(
-                                    &mut self.scene,
-                                    physics.interpolation_alpha(),
-                                );
-                                self.scene.update();
-                            }
-                            Err(err) => {
-                                // One report per frame at the boundary, never inside the tick loop.
-                                self.game_status.set(format!("Physics: {err}"));
-                            }
-                        }
-                    }
-                }
-                let playing = self.playback.state != editor::PlaybackState::Stopped;
-                // The project places its game camera from the poses this frame draws, which only
-                // exist after the step and its write-back.
-                if playing {
-                    let alpha = self
-                        .physics
+                let capture = game::Capture {
+                    keyboard: keyboard_captured,
+                    pointer: self
+                        .editor
                         .as_ref()
-                        .map_or(1.0, |physics| physics.interpolation_alpha());
-                    let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
-                    let capture = game::Capture {
-                        keyboard: keyboard_captured,
-                        pointer: self
-                            .editor
-                            .as_ref()
-                            .is_some_and(|editor| editor.egui_is_using_pointer()),
-                    };
-                    let mut ctx = game::Context {
-                        scene: &mut self.scene,
-                        physics: self.physics.as_mut(),
-                        input: &self.input,
-                        capture,
-                        game_mode: self.mode == Mode::Game,
-                        scripts: &mut self.game,
-                        resources: &mut self.resources,
-                        calls: &[],
-                        tick,
-                        alpha,
-                        playing: true,
-                    };
-                    self.project.post_physics(&mut ctx);
+                        .is_some_and(|editor| editor.egui_is_using_pointer()),
+                };
+                let report = self.core.simulate_frame(dt_ns, capture);
+                let ticks_this_frame = report.ticks;
+                for message in report.messages {
+                    self.game_status.set(message);
                 }
-                self.scene.update();
-                self.view.apply_game(&self.scene, playing);
+                let playing = self.core.playback.state != PlaybackState::Stopped;
+                self.view.apply_game(&self.core.scene, playing);
                 {
                     let _span = profile::span!("materials", profile::COLOR_FRAME);
                     self.sync_materials();
@@ -876,16 +690,16 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 }
                 {
                     let _span = profile::span!("extract", profile::COLOR_FRAME);
-                    self.scene.extract_into(&mut self.extract, |asset| {
+                    self.core.scene.extract_into(&mut self.extract, |asset| {
                         Some(refs.get(&asset).copied().unwrap_or(error_material))
                     });
                 }
                 profile::plot_frame_ms(f64::from(dt) * 1000.0);
-                profile::plot_entities(self.scene.len() as f64);
+                profile::plot_entities(self.core.scene.len() as f64);
                 profile::plot_draws(self.extract.draws.len() as f64);
                 profile::plot_lights(self.extract.lights.len() as f64);
                 profile::plot_physics_bodies(
-                    self.physics
+                    self.core.physics
                         .as_ref()
                         .map_or(0, |physics| physics.body_count()) as f64,
                 );
@@ -959,10 +773,10 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         failed = true;
                     }
                 }
-                let ctrl = self.input.key(input::Key::ControlLeft)
-                    || self.input.key(input::Key::ControlRight);
+                let ctrl = self.core.input.key(input::Key::ControlLeft)
+                    || self.core.input.key(input::Key::ControlRight);
                 let save_shortcut = ctrl
-                    && self.input.key_pressed(input::Key::S)
+                    && self.core.input.key_pressed(input::Key::S)
                     && !self
                         .editor
                         .as_ref()
@@ -971,7 +785,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     self.save_scene(false);
                     self.request_redraw();
                 }
-                self.input.end_frame();
+                self.core.input.end_frame();
                 let baseline_done = if let (Some(recorder), Some(start)) =
                     (self.baseline.as_mut(), baseline_start)
                 {
@@ -1003,16 +817,12 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     .as_ref()
                     .is_some_and(|render| render.streaming());
                 if repaint
-                    || self.input.any_down()
+                    || self.core.input.any_down()
                     || self.looking
                     || streaming
                     || self.baseline.is_some()
-                    || (self.playback.playing()
-                        && self
-                            .physics
-                            .as_ref()
-                            .is_some_and(|physics| physics.is_active()))
-                    || (self.playback.playing() && self.game.active())
+                    || (self.core.playback.playing() && self.core.is_active())
+                    || (self.core.playback.playing() && self.core.game.active())
                 {
                     let size = self
                         .window
@@ -1038,7 +848,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 let Some(key) = map::key(code) else {
                     return;
                 };
-                self.input
+                self.core.input
                     .set_key(key, event.state.is_pressed(), event.repeat);
                 self.request_redraw();
             }
@@ -1053,7 +863,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 }
                 if button == input::MouseButton::Right {
                     if pressed {
-                        let cursor = self.input.cursor();
+                        let cursor = self.core.input.cursor();
                         // Game mode has no viewport rectangle: the whole window looks.
                         self.looking = match (self.mode, self.editor.as_ref()) {
                             (Mode::Game, _) => true,
@@ -1066,35 +876,35 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         self.looking = false;
                     }
                 }
-                self.input.set_mouse_button(button, pressed);
+                self.core.input.set_mouse_button(button, pressed);
                 self.request_redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.input.set_cursor(position.x as f32, position.y as f32);
+                self.core.input.set_cursor(position.x as f32, position.y as f32);
                 self.request_redraw();
             }
             WindowEvent::CursorEntered { .. } => {
-                self.input.set_cursor_inside(true);
+                self.core.input.set_cursor_inside(true);
                 self.request_redraw();
             }
             WindowEvent::CursorLeft { .. } => {
-                self.input.set_cursor_inside(false);
+                self.core.input.set_cursor_inside(false);
                 self.request_redraw();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let (x, y) = map::scroll(delta);
-                let cursor = self.input.cursor();
+                let cursor = self.core.input.cursor();
                 if self
                     .editor
                     .as_ref()
                     .is_some_and(|editor| editor.pointer_in_viewport(cursor))
                 {
-                    self.input.add_scroll(x, y);
+                    self.core.input.add_scroll(x, y);
                 }
                 self.request_redraw();
             }
             WindowEvent::Focused(focused) => {
-                self.input.set_focused(focused);
+                self.core.input.set_focused(focused);
                 // Losing focus drops the grab; regaining it in game mode takes it back.
                 if self.mode == Mode::Game {
                     self.grab_cursor(focused);
@@ -1114,8 +924,8 @@ impl<P: game::Project> ApplicationHandler for App<P> {
         let DeviceEvent::MouseMotion { delta } = event else {
             return;
         };
-        if self.input.focused() && self.input.cursor_inside() {
-            self.input.add_mouse_delta(delta.0 as f32, delta.1 as f32);
+        if self.core.input.focused() && self.core.input.cursor_inside() {
+            self.core.input.add_mouse_delta(delta.0 as f32, delta.1 as f32);
             self.request_redraw();
         }
     }
@@ -1158,24 +968,13 @@ pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), window::w
     let mode = launch.mode;
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Wait);
-    let physics = match physics::Physics::new(&physics::PhysicsSettings::default()) {
-        Ok(physics) => Some(physics),
-        Err(err) => {
-            eprintln!("failed to initialize physics: {err}");
-            None
-        }
-    };
-    scene::with_registry_mut(|registry| project.register_components(registry));
-    let scene = scene::Scene::new();
-    let settings = project.settings();
+    let core = Runtime::new(project, mode == Mode::Game);
     event_loop.run_app(&mut App {
-        project,
+        core,
         editor: None,
         render: None,
         window: None,
-        input: input::Input::default(),
         view: Viewer::new(),
-        scene,
         default_material: scene::MaterialRef {
             index: 0,
             generation: 0,
@@ -1187,31 +986,27 @@ pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), window::w
         materials: materials::MaterialTable::default(),
         meshes: meshes::MeshTable::default(),
         gpu: HashMap::new(),
-        skyboxes: HashMap::new(),
         skybox_gpu: None,
         extract: scene::Extract::default(),
-        physics,
-        game: game::Game::new(&settings).expect("game host init"),
-        playback: Playback::new(),
         last_frame: None,
         looking: false,
-        scene_path: None,
-        loaded_document: None,
-        scene_guid: asset::new_guid(),
         file_status: Notice::default(),
         game_status: Notice::default(),
         status_line: String::new(),
         script_failures: Vec::new(),
         console: Vec::new(),
-        workspace: None,
         pending_workspace,
         mode,
-        calls: Vec::new(),
-        project_debug_lines: Vec::new(),
-        project_initialized: false,
-        resources: game::Resources::new(),
         baseline,
     })
+}
+
+fn editor_playback(state: PlaybackState) -> editor::PlaybackState {
+    match state {
+        PlaybackState::Stopped => editor::PlaybackState::Stopped,
+        PlaybackState::Playing => editor::PlaybackState::Playing,
+        PlaybackState::Paused => editor::PlaybackState::Paused,
+    }
 }
 
 fn material_bindings(table: &materials::MaterialTable) -> Vec<editor::MaterialBinding> {
@@ -1232,6 +1027,7 @@ fn sync_materials_of<P: game::Project>(app: &mut App<P>) {
         app.materials.sync(render, &mut app.gpu);
     }
     let ids: Vec<_> = app
+        .core
         .scene
         .iter::<scene::MeshRenderer>()
         .map(|(_, mesh)| mesh.material)

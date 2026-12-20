@@ -121,10 +121,11 @@ def build(core, out, static, test):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Build the phase-1 c-engine launcher")
+    parser = argparse.ArgumentParser(description="Build the c-engine launcher")
     parser.add_argument("--core", type=Path, default=ROOT.parent / "c-engine")
     parser.add_argument("--out", type=Path, default=ROOT / "target" / "launcher")
     parser.add_argument("--test", action="store_true", help="build and run dynamic and static ABI tests")
+    parser.add_argument("--headless", action="store_true", help="run the runtime plugin through the dynamic launcher")
     args = parser.parse_args()
     core = args.core.resolve()
     check_core(core)
@@ -136,6 +137,10 @@ def main():
         if args.test:
             run(sys.executable, Path(__file__).with_name("test.py"), exe, MODULE,
                 "static" if static else "dynamic")
+        if args.headless and not static:
+            run("cargo", "build", "-p", "runtime", "-p", "physics")
+            run(sys.executable, Path(__file__).with_name("headless.py"), "--launcher", exe,
+                "--runtime", ROOT / "target" / "debug" / ("runtime" + MODULE))
 
 
 if __name__ == "__main__":

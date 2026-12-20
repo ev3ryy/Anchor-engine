@@ -17,6 +17,8 @@ my-game/
   editor.ron  engine.ron # created on first open
 ```
 
+The editor's Assets tab indexes `scenes/`, `scripts/` and `assets/` and ignores `src/`, `target/`, `cooked/`, `project.ron`, `Cargo.toml`, `editor.ron` and `engine.ron`. Textures carry an `<name>.import.ron` import-settings file beside them and cook into `cooked/`; the tab edits both. See [`editor.md`](editor.md).
+
 `Cargo.toml` sits at the folder root because Cargo requires a package manifest at the package root; a nested `src/Cargo.toml` would make the project a second workspace inside itself.
 
 ## project.ron

@@ -1,3 +1,5 @@
+pub mod browser;
+pub mod shell;
 mod collider_wire;
 mod engine_settings;
 mod gizmo;
@@ -47,6 +49,8 @@ pub struct FrameView<'a> {
     pub failed_scripts: &'a [(String, String)],
     /// Console history, oldest first; `app` appends and the Console tab shows it.
     pub console: &'a mut Vec<String>,
+    /// Project roots the asset browser indexes; `None` without a project.
+    pub roots: Option<browser::Roots>,
 }
 
 /// Whether the simulation is running. `Paused` keeps the scene as it is and stops stepping.
@@ -88,6 +92,25 @@ pub enum EditorAction {
     OpenProject,
     ScaffoldProject,
     Status(String),
+    OpenAsset {
+        path: std::path::PathBuf,
+        kind: browser::AssetKind,
+    },
+    RecookTexture {
+        path: std::path::PathBuf,
+    },
+    AssignMesh {
+        entity: scene::Entity,
+        asset: scene::AssetId,
+        path: std::path::PathBuf,
+    },
+    ImportFiles {
+        paths: Vec<std::path::PathBuf>,
+        folder: std::path::PathBuf,
+    },
+    Reveal {
+        path: std::path::PathBuf,
+    },
 }
 
 #[derive(Debug)]
@@ -153,6 +176,10 @@ pub struct Editor {
     msaa_supported: vk::SampleCountFlags,
     device: render::ash::Device,
     pool: vk::CommandPool,
+    browser: browser::Browser,
+    roots: Option<browser::Roots>,
+    /// Filesystem work the browser asked for last frame; the app drains it.
+    browser_requests: Vec<browser::Request>,
 }
 
 impl Editor {
@@ -229,6 +256,9 @@ impl Editor {
             msaa_supported: render.supported_msaa(),
             device,
             pool,
+            browser: browser::Browser::default(),
+            roots: None,
+            browser_requests: Vec::new(),
         };
         if let Err(err) = editor.bind_scene(scene_view) {
             return Err(from_render(err));
@@ -239,6 +269,7 @@ impl Editor {
     pub fn apply_settings(&mut self, settings: EditorSettings) {
         let mut layout = settings.layout();
         panels::ensure_console(&mut layout);
+        panels::ensure_assets(&mut layout);
         self.dock = Some(layout);
     }
 
@@ -298,6 +329,10 @@ impl Editor {
         let mut viewport_rect = None;
         let mut viewport_px = self.viewport_pixels().unwrap_or([0, 0]);
         let mut actions = Vec::new();
+        let mut browser = std::mem::take(&mut self.browser);
+        if let Some(roots) = view.roots {
+            self.roots = Some(roots.clone());
+        }
         let scene = self.scene.as_ref().map(|scene| scene.id);
         let raw_input = self.winit.take_egui_input(window);
         let mut output = self.context.run_ui(raw_input, |ui| {
@@ -451,6 +486,8 @@ impl Editor {
                 game_camera: view.game_camera,
                 failed_scripts: view.failed_scripts,
                 console: view.console,
+                browser: &mut browser,
+                roots: self.roots.clone(),
             };
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
@@ -464,6 +501,9 @@ impl Editor {
         self.selection = selection;
         self.history = history;
         self.gizmo = gizmo;
+        self.browser = browser;
+        actions.extend(self.browser.take_actions());
+        self.browser_requests.extend(self.browser.take_requests());
         self.engine = engine;
         self.engine_open = engine_open;
         self.viewport_rect = viewport_rect;
@@ -485,6 +525,21 @@ impl Editor {
         self.winit
             .handle_platform_output(window, output.platform_output);
         actions
+    }
+
+    /// Renames, deletes and imports the asset browser queued while drawing this frame.
+    pub fn take_browser_requests(&mut self) -> Vec<browser::Request> {
+        std::mem::take(&mut self.browser_requests)
+    }
+
+    /// Drops cached thumbnails and a preview for a path the app renamed or deleted.
+    pub fn forget_asset(&mut self, path: &std::path::Path) {
+        self.browser.forget(path);
+    }
+
+    /// Schedules an index rebuild, for a folder an import just filled.
+    pub fn refresh_assets(&mut self) {
+        self.browser.refresh();
     }
 
     pub fn clear_selection(&mut self) {

@@ -288,6 +288,25 @@ impl<P: game::Project> App<P> {
                 editor::EditorAction::OpenProject => self.open_project(),
                 editor::EditorAction::ScaffoldProject => self.scaffold_project(),
                 editor::EditorAction::Status(message) => self.file_status.set(message),
+                editor::EditorAction::OpenAsset { path, kind } => {
+                    self.open_asset(path, kind);
+                }
+                editor::EditorAction::RecookTexture { path } => {
+                    self.recook_texture(&path);
+                }
+                editor::EditorAction::AssignMesh {
+                    entity,
+                    asset,
+                    path,
+                } => self.assign_mesh(entity, asset, path),
+                editor::EditorAction::ImportFiles { paths, folder } => {
+                    self.import_files(&paths, &folder);
+                }
+                editor::EditorAction::Reveal { path } => {
+                    if let Err(err) = editor::shell::reveal(&path) {
+                        self.file_status.set(err);
+                    }
+                }
             }
         }
     }
@@ -395,6 +414,21 @@ impl<P: game::Project> App<P> {
         self.game
             .set_playing(next == editor::PlaybackState::Playing);
         self.request_redraw();
+    }
+
+    /// The directories the asset browser indexes, or `None` without a project.
+    fn project_roots(&self) -> Option<editor::browser::Roots> {
+        let session = self.workspace.as_ref()?;
+        Some(editor::browser::Roots {
+            project: session
+                .project_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .to_path_buf(),
+            assets: session.assets.clone(),
+            scripts: session.scripts.clone(),
+            scene: self.scene_path.clone(),
+        })
     }
 
     fn sync_materials(&mut self) {
@@ -628,6 +662,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 self.game.take_console(&mut self.console);
                 self.refresh_status_line();
                 let views = material_bindings(&self.materials);
+                let asset_roots = self.project_roots();
                 let mut debug_lines: Vec<game::DebugLine> = Vec::new();
                 debug_lines.extend_from_slice(self.game.debug_lines());
                 debug_lines.extend_from_slice(&self.project_debug_lines);
@@ -662,6 +697,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                                 debug_lines: &debug_lines,
                                 failed_scripts: &script_failures,
                                 console,
+                                roots: asset_roots,
                             },
                         )
                     } else {
@@ -672,6 +708,15 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     let _span = profile::span!("actions", profile::COLOR_FRAME);
                     if !actions.is_empty() {
                         self.apply_actions(actions);
+                        self.request_redraw();
+                    }
+                    let requests = self
+                        .editor
+                        .as_mut()
+                        .map(|editor| editor.take_browser_requests())
+                        .unwrap_or_default();
+                    if !requests.is_empty() {
+                        self.apply_browser_requests(requests);
                         self.request_redraw();
                     }
                 }

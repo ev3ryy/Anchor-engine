@@ -48,6 +48,16 @@ impl Camera {
         }
     }
 
+    /// The unit direction the eye looks along.
+    pub fn forward(&self) -> glam::Vec3 {
+        let cos_pitch = self.pitch.cos();
+        glam::Vec3::new(
+            self.yaw.sin() * cos_pitch,
+            self.pitch.sin(),
+            -self.yaw.cos() * cos_pitch,
+        )
+    }
+
     pub fn position(&self) -> glam::Vec3 {
         self.position
     }

@@ -890,6 +890,8 @@ dependencies = [
  "egui_dock",
  "game",
  "glam 0.30.10",
+ "image",
+ "notify",
  "physics",
  "profile",
  "render",

@@ -4,10 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-tracy = ["profile/tracy", "app/tracy"]
+tracy = ["profile/tracy", "app/tracy", "asset/tracy"]
 
 [dependencies]
 app = { path = "../app" }
+asset = { path = "../asset" }
 game = { path = "../game" }
 input = { path = "../input" }
 physics = { path = "../physics" }

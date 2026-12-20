@@ -279,6 +279,7 @@ struct Headless {
     project: String,
     state_hash: bool,
     deterministic: bool,
+    asset_report: bool,
 }
 
 #[derive(Default)]
@@ -288,6 +289,7 @@ struct Options {
     max_ticks: Option<u64>,
     state_hash: bool,
     deterministic: bool,
+    asset_report: bool,
 }
 
 fn split_args(args: &str) -> Result<Vec<String>, String> {
@@ -340,6 +342,7 @@ fn parse_options(args: &str) -> Result<Options, String> {
             "--game" | "--editor" | "--headless" => {}
             "--state-hash" => options.state_hash = true,
             "--deterministic" => options.deterministic = true,
+            "--asset-report" => options.asset_report = true,
             "--project" => {
                 let path = tokens
                     .next()
@@ -547,6 +550,49 @@ unsafe fn bind_jobs(
     Ok(())
 }
 
+unsafe fn bind_asset(
+    context: &LauncherContext,
+) -> Result<Option<asset::runtime::AssetService>, Status> {
+    if context.services.is_null() || context.scope.is_null() {
+        return Err(INVALID);
+    }
+    // SAFETY: services and scope are borrowed from the live launch context for the session.
+    let resolver = unsafe { &*context.services };
+    let mut binding = 0u32;
+    // SAFETY: resolver and scope are live; binding is a writable out parameter.
+    let status = unsafe {
+        (resolver.find)(
+            context.scope,
+            LauncherString::from_bytes(b"asset"),
+            &mut binding,
+        )
+    };
+    if status == UNAVAILABLE {
+        return Ok(None);
+    }
+    if status != OK || binding == 0 {
+        return Err(if status == OK { INVALID } else { status });
+    }
+    let mut service = LauncherService {
+        ops: null(),
+        state: null_mut(),
+        scope: null_mut(),
+    };
+    // SAFETY: binding was returned by find for this scope; service is writable.
+    let status = unsafe { (resolver.resolve)(context.scope, binding, &mut service) };
+    if status != OK || service.ops.is_null() || service.state.is_null() {
+        return Err(if status == OK { INVALID } else { status });
+    }
+    // SAFETY: the provider root stays live while runtime is stopped before module unload.
+    match unsafe { asset::runtime::AssetService::open_service(service.ops, service.state) } {
+        Ok(service) => Ok(Some(service)),
+        Err(status) => {
+            eprintln!("runtime: asset service rejected");
+            Err(status)
+        }
+    }
+}
+
 unsafe extern "C" fn entry_start(
     opaque: *mut c_void,
     context: *const LauncherContext,
@@ -574,6 +620,10 @@ unsafe extern "C" fn entry_start(
             Ok(physics) => physics,
             Err(status) => return status,
         };
+        let external_asset = match unsafe { bind_asset(context) } {
+            Ok(asset) => asset,
+            Err(status) => return status,
+        };
         let args = match unsafe { context.args.as_bytes() } {
             Ok(bytes) => match std::str::from_utf8(bytes) {
                 Ok(text) => text.to_string(),
@@ -589,7 +639,8 @@ unsafe extern "C" fn entry_start(
             }
         };
         let project_path = options.project.as_deref().unwrap_or_else(|| std::path::Path::new(""));
-        let mut runtime = Runtime::new_with_physics(game::Empty, true, external_physics);
+        let mut runtime = Runtime::new_with_physics(game::Empty, true, external_physics)
+            .with_asset(external_asset);
         if let Err(message) = runtime.init_project() {
             eprintln!("runtime: project init failed: {message}");
             return ERROR;
@@ -615,6 +666,7 @@ unsafe extern "C" fn entry_start(
             project: activated.name,
             state_hash: options.state_hash,
             deterministic: options.deterministic,
+            asset_report: options.asset_report,
         });
         state.handle = Box::into_raw(handle);
         OK
@@ -750,6 +802,12 @@ unsafe extern "C" fn entry_stop(opaque: *mut c_void) {
             let handle = unsafe { Box::from_raw(state.handle) };
             if handle.state_hash {
                 println!("runtime state {:016x}", state_hash(&handle.runtime));
+            }
+            if handle.asset_report {
+                println!(
+                    "runtime assets: {} loaded, {} failed",
+                    handle.runtime.asset_ready, handle.runtime.asset_failed
+                );
             }
             drop(handle);
             state.handle = null_mut();
@@ -945,7 +1003,7 @@ static DESC: PluginDesc = PluginDesc {
     migrate: None,
 };
 
-#[unsafe(no_mangle)]
+#[unsafe(export_name = "plugin_get_desc_runtime")]
 pub extern "C" fn plugin_get_desc() -> *const PluginDesc {
     &DESC
 }

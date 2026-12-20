@@ -20,10 +20,13 @@ typedef struct Scope {
     OwnerId owner;
 } Scope;
 
+typedef LauncherStatus (*ModuleBindFn)(void* state, const LauncherContext* context);
+
 typedef struct LoadedModule {
     const PluginDesc* desc;
     Module* image;
     Scope scope;
+    ModuleBindFn bind;
 } LoadedModule;
 
 typedef struct Role {

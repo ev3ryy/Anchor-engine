@@ -138,7 +138,7 @@ def main():
             run(sys.executable, Path(__file__).with_name("test.py"), exe, MODULE,
                 "static" if static else "dynamic")
         if args.headless and not static:
-            run("cargo", "build", "-p", "runtime", "-p", "physics")
+            run("cargo", "build", "-p", "runtime", "-p", "physics", "-p", "asset")
             run(sys.executable, Path(__file__).with_name("headless.py"), "--launcher", exe,
                 "--runtime", ROOT / "target" / "debug" / ("runtime" + MODULE))
 

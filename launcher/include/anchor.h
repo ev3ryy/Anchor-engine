@@ -2,6 +2,7 @@
 #define ANCHOR_SCENE_ABI_H
 
 #include "launcher.h"
+#include "anchor_asset.h"
 #include "anchor_physics.h"
 
 #ifdef __cplusplus

@@ -1,77 +1,32 @@
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-
 use scene::{AssetId, MeshData};
 
-pub struct Entry {
-    pub path: PathBuf,
-    pub data: MeshData,
-    queued: bool,
+/// App-side handle over the file-backed mesh table; GPU upload stays with the renderer.
+#[derive(Default)]
+pub struct MeshTable(asset::runtime::MeshTable);
+
+impl std::ops::Deref for MeshTable {
+    type Target = asset::runtime::MeshTable;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
-#[derive(Default)]
-pub struct MeshTable {
-    entries: HashMap<AssetId, Entry>,
+impl std::ops::DerefMut for MeshTable {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl MeshTable {
-    pub fn get(&self, id: AssetId) -> Option<&MeshData> {
-        self.entries.get(&id).map(|entry| &entry.data)
-    }
-
-    pub fn files(&self) -> Vec<(AssetId, PathBuf)> {
-        self.entries
-            .iter()
-            .map(|(id, entry)| (*id, entry.path.clone()))
-            .collect()
-    }
-
-    pub fn path_matches(&self, id: AssetId, path: &Path) -> bool {
-        self.entries
-            .get(&id)
-            .is_some_and(|entry| entry.path == path)
-    }
-
-    pub fn retain(&mut self, keep: impl Fn(AssetId, &Entry) -> bool) -> Vec<AssetId> {
-        let drop: Vec<AssetId> = self
-            .entries
-            .iter()
-            .filter(|(id, entry)| !keep(**id, entry))
-            .map(|(id, _)| *id)
-            .collect();
-        for id in &drop {
-            self.entries.remove(id);
-        }
-        drop
-    }
-
-    pub fn insert_loaded(&mut self, id: AssetId, path: &Path, data: MeshData) {
-        if self.entries.contains_key(&id) {
-            return;
-        }
-        self.entries.insert(
-            id,
-            Entry {
-                path: path.to_path_buf(),
-                data,
-                queued: false,
-            },
-        );
-    }
-
     pub fn sync(&mut self, render: &mut render::Context) {
-        for (id, entry) in &mut self.entries {
-            if entry.queued {
-                continue;
-            }
-            render.queue_mesh(*id, &entry.data);
-            entry.queued = true;
-        }
+        self.0
+            .upload_pending(|id, data| render.queue_mesh(id, data));
     }
 }
 
 impl editor::MeshLookup for MeshTable {
     fn mesh(&self, id: AssetId) -> Option<&MeshData> {
-        self.get(id)
+        self.0.get(id)
     }
 }

@@ -582,6 +582,7 @@ mod tests {
 
     #[test]
     fn an_unknown_component_and_field_are_warnings() {
+        schema();
         crate::with_registry_mut(|registry| {
             registry.register::<Values>().unwrap();
         });

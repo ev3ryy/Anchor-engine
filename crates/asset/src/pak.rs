@@ -17,6 +17,8 @@ pub enum Kind {
     Scene = 1,
     Prefab = 2,
     Texture = 3,
+    Mesh = 4,
+    Material = 5,
 }
 
 impl Kind {
@@ -25,6 +27,8 @@ impl Kind {
             1 => Ok(Self::Scene),
             2 => Ok(Self::Prefab),
             3 => Ok(Self::Texture),
+            4 => Ok(Self::Mesh),
+            5 => Ok(Self::Material),
             _ => Err(Error::Pak("unknown asset kind")),
         }
     }
@@ -148,6 +152,48 @@ impl<'a> Pak<'a> {
     }
 
     pub fn get(&self, id: AssetId) -> Result<(Kind, &'a [u8]), Error> {
+        let (kind, offset, size) = self.locate(id)?;
+        let index = self
+            .toc
+            .binary_search_by_key(&id.0, |entry| entry.guid)
+            .map_err(|_| Error::Pak("missing asset"))?;
+        let payload = &self.bytes[offset..offset + size];
+        if fnv1a64(payload) != self.toc[index].checksum {
+            return Err(Error::Pak("checksum"));
+        }
+        Ok((kind, payload))
+    }
+
+    /// Returns every TOC entry in sorted guid order.
+    pub fn list(&self) -> Result<Vec<(AssetId, Kind)>, Error> {
+        self.toc
+            .iter()
+            .map(|entry| Ok((AssetId(entry.guid), Kind::from_u32(entry.kind)?)))
+            .collect()
+    }
+
+    /// Validates every payload offset and checksum once, before publishing a package.
+    pub fn validate(&self) -> Result<(), Error> {
+        for entry in &self.toc {
+            if entry.offset % ALIGN != 0 {
+                return Err(Error::Pak("payload offset is not aligned"));
+            }
+            let start = entry.offset as usize;
+            let end = start
+                .checked_add(entry.size as usize)
+                .ok_or(Error::Pak("payload end"))?;
+            if end > self.bytes.len() {
+                return Err(Error::Pak("truncated payload"));
+            }
+            if fnv1a64(&self.bytes[start..end]) != entry.checksum {
+                return Err(Error::Pak("checksum"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns kind, payload offset and payload length without copying or hashing payload.
+    pub fn locate(&self, id: AssetId) -> Result<(Kind, usize, usize), Error> {
         let index = self
             .toc
             .binary_search_by_key(&id.0, |entry| entry.guid)
@@ -163,11 +209,7 @@ impl<'a> Pak<'a> {
         if end > self.bytes.len() {
             return Err(Error::Pak("truncated payload"));
         }
-        let payload = &self.bytes[start..end];
-        if fnv1a64(payload) != entry.checksum {
-            return Err(Error::Pak("checksum"));
-        }
-        Ok((Kind::from_u32(entry.kind)?, payload))
+        Ok((Kind::from_u32(entry.kind)?, start, entry.size as usize))
     }
 }
 
@@ -189,6 +231,10 @@ impl PakFile {
 
     pub fn pak(&self) -> Result<Pak<'_>, Error> {
         Pak::parse(&self.map)
+    }
+
+    pub fn into_map(self) -> memmap2::Mmap {
+        self.map
     }
 }
 

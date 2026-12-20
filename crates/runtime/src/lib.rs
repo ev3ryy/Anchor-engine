@@ -8,7 +8,7 @@ pub mod workspace;
 pub use clock::{MAX_FRAME_DT_NS, TICK_HZ, TICK_INTERVAL_NS, TickClock};
 pub use playback::{Playback, PlaybackState};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use scene::AssetId;
@@ -55,6 +55,12 @@ pub struct Runtime<P: game::Project> {
     pub project_initialized: bool,
     pub game_mode: bool,
     pub clock: TickClock,
+    /// Scoped `anchor.asset/v1` provider when the launcher manifest binds the `asset` role.
+    pub asset: Option<asset::runtime::AssetService>,
+    pub asset_ready: u64,
+    pub asset_failed: u64,
+    asset_mounted: Vec<PathBuf>,
+    asset_pending: VecDeque<AssetId>,
 }
 
 impl<P: game::Project> Runtime<P> {
@@ -102,11 +108,21 @@ impl<P: game::Project> Runtime<P> {
             project_initialized: false,
             game_mode,
             clock: TickClock::new(physics::PhysicsSettings::default().max_steps_per_frame),
+            asset: None,
+            asset_ready: 0,
+            asset_failed: 0,
+            asset_mounted: Vec::new(),
+            asset_pending: VecDeque::new(),
         }
     }
 
     pub fn game_mode(mut self, game_mode: bool) -> Self {
         self.game_mode = game_mode;
+        self
+    }
+
+    pub fn with_asset(mut self, asset: Option<asset::runtime::AssetService>) -> Self {
+        self.asset = asset;
         self
     }
 
@@ -191,7 +207,86 @@ impl<P: game::Project> Runtime<P> {
 
     pub fn open_scene_at(&mut self, path: PathBuf) -> Result<InstalledScene, String> {
         let loaded = scene_io::read(&path)?;
-        Ok(self.install_loaded_scene(path, loaded))
+        let mut ids = Vec::new();
+        for guid in loaded.materials.keys().chain(loaded.meshes.keys()) {
+            if let Some(id) = AssetId::parse(guid)
+                && !ids.contains(&id)
+            {
+                ids.push(id);
+            }
+        }
+        for id in loaded.skyboxes.keys() {
+            if !ids.contains(id) {
+                ids.push(*id);
+            }
+        }
+        let directory = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let installed = self.install_loaded_scene(path, loaded);
+        if self.asset.is_some() {
+            self.mount_asset_root(directory);
+            if let Some(assets) = self.workspace.as_ref().map(|session| session.assets.clone()) {
+                self.mount_asset_root(assets);
+            }
+            for id in ids {
+                self.asset_pending.push_back(id);
+            }
+        }
+        Ok(installed)
+    }
+
+    fn mount_asset_root(&mut self, root: PathBuf) {
+        if !root.is_dir() {
+            return;
+        }
+        let canonical = asset::absolute_path(&root);
+        if self.asset_mounted.iter().any(|existing| *existing == canonical) {
+            return;
+        }
+        let Some(service) = self.asset.as_ref() else {
+            return;
+        };
+        if service.mount(&root).is_ok() {
+            self.asset_mounted.push(canonical);
+        }
+    }
+
+    /// Submits queued asset ids without blocking and collects ready generations on the frame
+    /// boundary. A full background queue leaves the remaining ids for the next frame.
+    pub fn pump_assets(&mut self) {
+        let Some(service) = self.asset.as_ref() else {
+            return;
+        };
+        while let Some(id) = self.asset_pending.front().copied() {
+            match service.request_one(id) {
+                asset::abi::OK => {
+                    self.asset_pending.pop_front();
+                }
+                asset::abi::QUEUE_FULL | asset::abi::UNAVAILABLE => break,
+                _ => {
+                    self.asset_pending.pop_front();
+                }
+            }
+        }
+        let mut ready = [asset::AnchorAssetReady::default(); 32];
+        loop {
+            let (status, count) = service.poll_ready(&mut ready);
+            if status != asset::abi::OK && status != asset::abi::OVERFLOW {
+                break;
+            }
+            for item in &ready[..count as usize] {
+                if item.status == asset::abi::OK {
+                    self.asset_ready = self.asset_ready.saturating_add(1);
+                } else {
+                    self.asset_failed = self.asset_failed.saturating_add(1);
+                }
+            }
+            if count == 0 {
+                break;
+            }
+        }
     }
 
     /// Loads a `project.ron`, applies its gameplay settings, starts its scene and remembers the
@@ -409,6 +504,7 @@ impl<P: game::Project> Runtime<P> {
             self.project.post_physics(&mut ctx);
         }
         self.scene.update();
+        self.pump_assets();
         report
     }
 
@@ -423,5 +519,16 @@ impl<P: game::Project> Runtime<P> {
                 .physics
                 .as_ref()
                 .is_some_and(physics::Physics::is_active)
+    }
+}
+
+impl<P: game::Project> Drop for Runtime<P> {
+    fn drop(&mut self) {
+        let Some(service) = self.asset.as_ref() else {
+            return;
+        };
+        for root in self.asset_mounted.drain(..) {
+            let _ = service.unmount(&root);
+        }
     }
 }

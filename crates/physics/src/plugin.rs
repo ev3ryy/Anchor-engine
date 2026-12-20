@@ -135,7 +135,7 @@ static DESC: PluginDesc = PluginDesc {
     migrate: None,
 };
 
-#[unsafe(no_mangle)]
+#[unsafe(export_name = "plugin_get_desc_physics")]
 pub extern "C" fn plugin_get_desc() -> *const PluginDesc {
     &DESC
 }

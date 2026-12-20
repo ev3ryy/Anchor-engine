@@ -48,7 +48,7 @@ impl<P: game::Project> App<P> {
         else {
             return;
         };
-        match asset::import_model(&source, &output) {
+        match asset::tools::import_model(&source, &output) {
             Ok(report) => {
                 let warnings = report.warnings.join("; ");
                 self.open_scene_at(report.scene);
@@ -75,7 +75,10 @@ impl<P: game::Project> App<P> {
         let _frame = profile::frame!("open scene");
         profile::message(&path.display().to_string());
         let started = std::time::Instant::now();
-        match scene_io::read(&path) {
+        let read = asset::tools::cook_scene_skyboxes(&path)
+            .map_err(|err| err.to_string())
+            .and_then(|()| scene_io::read(&path));
+        match read {
             Ok(loaded) => {
                 let parsed = started.elapsed();
                 let skipped = loaded.warnings.len();
@@ -252,7 +255,7 @@ impl<P: game::Project> App<P> {
             .filter(|source| {
                 let _fiber = profile::enter_fiber();
                 let _span = profile::span!("cook", profile::COLOR_ASSET);
-                asset::ensure_cooked(source)
+                asset::tools::ensure_cooked(source)
                     .map(|cooked| cooked.rebuilt)
                     .unwrap_or(false)
             })
@@ -280,7 +283,7 @@ impl<P: game::Project> App<P> {
         let Some(folder) = source.parent().map(Path::to_path_buf) else {
             return;
         };
-        match asset::import_model(source, &folder) {
+        match asset::tools::import_model(source, &folder) {
             Ok(report) => {
                 self.open_scene_at(report.scene);
                 if let Some(editor) = self.editor.as_mut() {
@@ -297,7 +300,7 @@ impl<P: game::Project> App<P> {
     /// Re-cooks one texture and refreshes every material that names it.
     pub(crate) fn recook_texture(&mut self, path: &Path) {
         let _span = profile::span!("recook", profile::COLOR_ASSET);
-        match asset::ensure_cooked(path) {
+        match asset::tools::ensure_cooked(path) {
             Ok(cooked) => {
                 if let Some(editor) = self.editor.as_mut() {
                     editor.forget_asset(path);
@@ -366,7 +369,7 @@ impl<P: game::Project> App<P> {
                     if editor::browser::AssetKind::from_path(source)
                         .is_some_and(|kind| kind.texture_usage().is_some())
                     {
-                        if let Err(err) = asset::prepare_texture(
+                        if let Err(err) = asset::tools::prepare_texture(
                             &destination,
                             editor::browser::AssetKind::from_path(source)
                                 .and_then(|kind| kind.texture_usage())

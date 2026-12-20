@@ -5,9 +5,31 @@ mod gltf;
 mod material;
 mod mesh;
 mod pak;
+mod plugin_abi;
 mod resolve;
+mod service;
+mod store;
+mod table;
 mod texture;
 
+pub mod abi;
+mod plugin;
+pub mod tools;
+
+/// Runtime asset index, generations, leases and file-backed tables.
+pub mod runtime {
+    pub use crate::service::AssetService;
+    pub use crate::store::{AssetStore, locate_cooked_texture};
+    pub use crate::table::{
+        MaterialEntry, MaterialTable, MaterialView, MeshEntry, MeshTable,
+    };
+}
+
+pub use abi::{
+    AnchorAsset, AnchorAssetChange, AnchorAssetId, AnchorAssetMount, AnchorAssetReady,
+    AnchorAssetRequest, AnchorAssetTaskResult, AnchorAssetTools, AnchorAssetView,
+};
+pub use service::AssetService as ServiceClient;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -52,6 +74,8 @@ pub enum Error {
     Mesh(String),
     Import(String),
     Script(String),
+    /// A loose asset directory or package index could not be read.
+    Index(String),
     /// A cooked scene was written against another schema version; the document must be migrated.
     SchemaVersion(String),
 }
@@ -77,6 +101,7 @@ impl std::fmt::Display for Error {
             Self::Mesh(message) => write!(f, "mesh: {message}"),
             Self::Import(message) => write!(f, "import: {message}"),
             Self::Script(message) => write!(f, "script: {message}"),
+            Self::Index(message) => write!(f, "asset index: {message}"),
             Self::SchemaVersion(message) => write!(f, "cooked scene: {message}; migrate the scene document"),
         }
     }

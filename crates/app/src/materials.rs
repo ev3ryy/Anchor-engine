@@ -1,26 +1,9 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use scene::AssetId;
 
-#[derive(Clone, Debug)]
-pub struct Entry {
-    pub path: PathBuf,
-    pub document: asset::Material,
-    pub error: Option<String>,
-    pub gpu_dirty: bool,
-    pub albedo_dirty: bool,
-    pub normal_dirty: bool,
-    pub orm_dirty: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct View {
-    pub id: AssetId,
-    pub path: PathBuf,
-    pub document: asset::Material,
-    pub error: Option<String>,
-}
+pub use asset::runtime::MaterialTable;
 
 pub struct GpuSlot {
     pub id: render::MaterialId,
@@ -32,257 +15,23 @@ pub struct GpuSlot {
     pub orm_tex: render::TextureId,
 }
 
-#[derive(Default)]
-pub struct MaterialTable {
-    entries: HashMap<AssetId, Entry>,
-    reads: u32,
-    status: Option<String>,
-}
-
-impl MaterialTable {
-    #[cfg(test)]
-    pub fn reads(&self) -> u32 {
-        self.reads
-    }
-
-    pub fn get(&self, id: AssetId) -> Option<&Entry> {
-        self.entries.get(&id)
-    }
-
-    pub fn views(&self) -> Vec<View> {
-        let mut views: Vec<_> = self
-            .entries
-            .iter()
-            .map(|(id, entry)| View {
-                id: *id,
-                path: entry.path.clone(),
-                document: entry.document.clone(),
-                error: entry.error.clone(),
-            })
-            .collect();
-        views.sort_by_key(|view| view.id);
-        views
-    }
-
-    pub fn files(&self) -> Vec<(AssetId, PathBuf)> {
-        self.entries
-            .iter()
-            .filter(|(_, entry)| entry.error.is_none() && !entry.path.as_os_str().is_empty())
-            .map(|(id, entry)| (*id, entry.path.clone()))
-            .collect()
-    }
-
-    pub fn take_status(&mut self) -> Option<String> {
-        self.status.take()
-    }
-
-    pub fn note(&mut self, message: impl Into<String>) {
-        let message = message.into();
-        if self.status.is_none() {
-            self.status = Some(message);
-        }
-    }
-
-    pub fn texture_sources(&self) -> Vec<PathBuf> {
-        let mut paths = Vec::new();
-        for entry in self.entries.values() {
-            if entry.error.is_some() || entry.path.as_os_str().is_empty() {
-                continue;
+pub fn sync(
+    table: &mut MaterialTable,
+    render: &mut render::Context,
+    gpu: &mut HashMap<AssetId, GpuSlot>,
+) {
+    for id in table.dirty_ids() {
+        if let Err(err) = upload(table, render, gpu, id) {
+            table.note(err.clone());
+            if let Some(entry) = table.get_mut(id) {
+                entry.error = Some(err);
+                entry.gpu_dirty = false;
+                entry.albedo_dirty = false;
+                entry.normal_dirty = false;
+                entry.orm_dirty = false;
             }
-            let directory = entry.path.parent().unwrap_or_else(|| Path::new("."));
-            for relative in [
-                &entry.document.albedo,
-                &entry.document.normal,
-                &entry.document.orm,
-            ] {
-                let Some(relative) = relative else {
-                    continue;
-                };
-                paths.push(asset::resolve_stored(relative, directory));
-            }
+            release_slot(render, gpu.remove(&id));
         }
-        paths
-    }
-
-    pub fn path_matches(&self, id: AssetId, path: &Path) -> bool {
-        self.entries
-            .get(&id)
-            .is_some_and(|entry| entry.path == asset::absolute_path(path))
-    }
-
-    pub fn retain(&mut self, keep: impl Fn(AssetId, &Entry) -> bool) -> Vec<AssetId> {
-        let drop: Vec<AssetId> = self
-            .entries
-            .iter()
-            .filter(|(id, entry)| !keep(**id, entry))
-            .map(|(id, _)| *id)
-            .collect();
-        for id in &drop {
-            self.entries.remove(id);
-        }
-        drop
-    }
-
-    pub fn insert_loaded_doc(&mut self, id: AssetId, path: &Path, document: asset::Material) {
-        self.reads += 1;
-        self.insert_loaded(id, path, document);
-    }
-
-    pub fn insert_failed(&mut self, id: AssetId, path: &Path, message: String) {
-        self.note(message.clone());
-        self.fail(id, path, message);
-    }
-
-    /// Reads the file. A later [`load_if_absent`] for the same id does not.
-    pub fn load(&mut self, path: &Path) -> Result<AssetId, String> {
-        self.reads += 1;
-        let document = asset::load_material(path).map_err(|err| err.to_string())?;
-        let id = AssetId::parse(&document.guid)
-            .ok_or_else(|| format!("asset guid: {}", document.guid))?;
-        self.insert_loaded(id, path, document);
-        Ok(id)
-    }
-
-    #[cfg(test)]
-    fn load_as(&mut self, id: AssetId, path: &Path) -> Result<(), String> {
-        if self.entries.contains_key(&id) {
-            return Ok(());
-        }
-        self.reads += 1;
-        match asset::load_material(path) {
-            Ok(document) => {
-                self.insert_loaded(id, path, document);
-                Ok(())
-            }
-            Err(err) => {
-                self.fail(id, path, err.to_string());
-                Err(err.to_string())
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub fn load_if_absent(&mut self, id: AssetId, path: &Path) -> Result<(), String> {
-        self.load_as(id, path)
-    }
-
-    pub fn edit(
-        &mut self,
-        path: &Path,
-        document: &asset::Material,
-        write_disk: bool,
-    ) -> Result<AssetId, String> {
-        let id = AssetId::parse(&document.guid)
-            .ok_or_else(|| format!("asset guid: {}", document.guid))?;
-        if write_disk {
-            asset::save_material(path, document).map_err(|err| err.to_string())?;
-        }
-        let (albedo_changed, normal_changed, orm_changed) = self
-            .entries
-            .get(&id)
-            .map(|entry| {
-                (
-                    entry.document.albedo != document.albedo,
-                    entry.document.normal != document.normal,
-                    entry.document.orm != document.orm,
-                )
-            })
-            .unwrap_or((true, true, true));
-        let path = asset::absolute_path(path);
-        match self.entries.get_mut(&id) {
-            Some(entry) => {
-                entry.path = path;
-                entry.document = document.clone();
-                entry.error = None;
-                entry.gpu_dirty = true;
-                entry.albedo_dirty |= albedo_changed;
-                entry.normal_dirty |= normal_changed;
-                entry.orm_dirty |= orm_changed;
-            }
-            None => {
-                self.entries.insert(
-                    id,
-                    Entry {
-                        path,
-                        document: document.clone(),
-                        error: None,
-                        gpu_dirty: true,
-                        albedo_dirty: true,
-                        normal_dirty: true,
-                        orm_dirty: true,
-                    },
-                );
-            }
-        }
-        Ok(id)
-    }
-
-    pub fn mark_missing(&mut self, id: AssetId) {
-        if self.entries.contains_key(&id) {
-            return;
-        }
-        self.fail(
-            id,
-            Path::new(""),
-            format!("missing path {}", id.canonical()),
-        );
-    }
-
-    pub fn sync(&mut self, render: &mut render::Context, gpu: &mut HashMap<AssetId, GpuSlot>) {
-        let dirty: Vec<AssetId> = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.gpu_dirty && entry.error.is_none())
-            .map(|(id, _)| *id)
-            .collect();
-        for id in dirty {
-            if let Err(err) = upload(self, render, gpu, id) {
-                self.note(err.clone());
-                if let Some(entry) = self.entries.get_mut(&id) {
-                    entry.error = Some(err);
-                    entry.gpu_dirty = false;
-                    entry.albedo_dirty = false;
-                    entry.normal_dirty = false;
-                    entry.orm_dirty = false;
-                }
-                release_slot(render, gpu.remove(&id));
-            }
-        }
-    }
-
-    fn insert_loaded(&mut self, id: AssetId, path: &Path, document: asset::Material) {
-        self.entries.insert(
-            id,
-            Entry {
-                path: asset::absolute_path(path),
-                document,
-                error: None,
-                gpu_dirty: true,
-                albedo_dirty: true,
-                normal_dirty: true,
-                orm_dirty: true,
-            },
-        );
-    }
-
-    fn fail(&mut self, id: AssetId, path: &Path, message: String) {
-        self.note(message.clone());
-        self.entries.insert(
-            id,
-            Entry {
-                path: if path.as_os_str().is_empty() {
-                    PathBuf::new()
-                } else {
-                    asset::absolute_path(path)
-                },
-                document: asset::Material::white(id.canonical()),
-                error: Some(message),
-                gpu_dirty: false,
-                albedo_dirty: false,
-                normal_dirty: false,
-                orm_dirty: false,
-            },
-        );
     }
 }
 
@@ -297,10 +46,9 @@ fn upload(
     gpu: &mut HashMap<AssetId, GpuSlot>,
     id: AssetId,
 ) -> Result<(), String> {
-    let entry = table
-        .entries
-        .get(&id)
-        .ok_or_else(|| format!("missing path {}", id.canonical()))?;
+    let Some(entry) = table.get(id) else {
+        return Err(format!("missing path {}", id.canonical()));
+    };
     let document = entry.document.clone();
     let mat_path = entry.path.clone();
     let albedo_dirty = entry.albedo_dirty;
@@ -396,7 +144,7 @@ fn upload(
             orm_tex: orm.texture,
         },
     );
-    if let Some(entry) = table.entries.get_mut(&id) {
+    if let Some(entry) = table.get_mut(id) {
         entry.gpu_dirty = false;
         entry.albedo_dirty = false;
         entry.normal_dirty = false;
@@ -454,7 +202,7 @@ fn resolve_map(
     }
     let directory = mat_path.parent().unwrap_or_else(|| Path::new("."));
     let source = asset::resolve_stored(relative, directory);
-    let cooked = match asset::ensure_cooked(&source) {
+    let cooked = match asset::tools::ensure_cooked(&source) {
         Ok(cooked) => cooked,
         Err(err) => return Err(err.to_string()),
     };
@@ -537,25 +285,4 @@ fn release_slot(render: &mut render::Context, slot: Option<GpuSlot>) {
         let _ = render.release_texture(asset);
     }
     let _ = render.free_material(slot.id);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn second_ensure_does_not_read_the_file() {
-        let directory =
-            std::env::temp_dir().join(format!("engine-mat-cache-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("white.mat.ron");
-        let material = asset::Material::white(asset::new_guid());
-        asset::save_material(&path, &material).unwrap();
-        let mut table = MaterialTable::default();
-        let id = table.load(&path).unwrap();
-        assert_eq!(table.reads(), 1);
-        table.load_if_absent(id, &path).unwrap();
-        assert_eq!(table.reads(), 1);
-        let _ = std::fs::remove_dir_all(&directory);
-    }
 }

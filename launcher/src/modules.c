@@ -52,12 +52,32 @@ static b32 load_one(Host* host, u32 index, Str manifest_path) {
     module->desc = launcher_static_desc(spec->name);
 #else
     module->image = open_image(manifest_path, spec->path);
-    void* symbol = platform_dll_symbol(module->image, "plugin_get_desc");
+    char symbol_name[PLUGIN_NAME_MAX + 24];
+    snprintf(symbol_name, sizeof symbol_name, "plugin_get_desc_%s", spec->name);
+    void* symbol = platform_dll_symbol(module->image, symbol_name);
+    if (!symbol) {
+        /* Known providers keep their unmangled names unique in the rlib graph; a renamed module
+           manifest still finds the descriptor here. */
+        static const char* const known[] = {
+            "plugin_get_desc_asset", "plugin_get_desc_runtime", "plugin_get_desc_physics",
+        };
+        for (usize i = 0; !symbol && i < ARRAY_COUNT(known); ++i) {
+            symbol = platform_dll_symbol(module->image, known[i]);
+        }
+    }
+    if (!symbol) symbol = platform_dll_symbol(module->image, "plugin_get_desc");
     if (symbol) {
         DescCall call = {0};
         STATIC_ASSERT(sizeof call.get_desc == sizeof symbol, "descriptor pointer ABI");
         memcpy(&call.get_desc, &symbol, sizeof symbol);
         if (seh_call(call_desc, &call) > 0) module->desc = call.desc;
+    }
+    snprintf(symbol_name, sizeof symbol_name, "plugin_launcher_bind_%s", spec->name);
+    void* bind_symbol = platform_dll_symbol(module->image, symbol_name);
+    if (!bind_symbol) bind_symbol = platform_dll_symbol(module->image, "plugin_launcher_bind");
+    if (bind_symbol) {
+        STATIC_ASSERT(sizeof module->bind == sizeof bind_symbol, "bind pointer ABI");
+        memcpy(&module->bind, &bind_symbol, sizeof bind_symbol);
     }
 #endif
     /* The launcher owns the image so it can inspect the same descriptor that the core validates. */
@@ -200,6 +220,25 @@ b32 modules_publish(Host* host) {
                 fprintf(stderr, "launcher: incomplete platform service\n");
                 return 0;
             }
+        }
+    }
+    /* Providers that want the jobs/resolver bindings receive their own scope once the manifest
+       graph is valid; the entry service gets the same context in start(). */
+    for (u32 i = 0; i < host->manifest.module_count; ++i) {
+        LoadedModule* module = &host->modules[i];
+        if (!module->bind) continue;
+        const LauncherContext context = {
+            .struct_size = sizeof context,
+            .args = {host->manifest.args.ptr, host->manifest.args.len},
+            .initial_window = NULL,
+            .services = &launcher_resolver,
+            .scope = &module->scope,
+        };
+        LauncherStatus status = module->bind(plugin_state(module->scope.plugin), &context);
+        if (status != LAUNCHER_OK) {
+            fprintf(stderr, "launcher: %s launcher bind failed (status %d)\n",
+                    plugin_name(module->scope.plugin), status);
+            return 0;
         }
     }
     return 1;

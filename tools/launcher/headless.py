@@ -20,24 +20,31 @@ def main():
     parser.add_argument("--launcher", type=Path, default=ROOT / "target" / "launcher" / "dynamic" / ("launcher" + EXE))
     parser.add_argument("--runtime", type=Path, default=ROOT / "target" / "debug" / ("runtime" + MODULE))
     parser.add_argument("--physics", type=Path, default=ROOT / "target" / "debug" / ("physics" + MODULE))
+    parser.add_argument("--asset", type=Path, default=ROOT / "target" / "debug" / ("asset" + MODULE))
     parser.add_argument("--out", type=Path, default=ROOT / "target" / "launcher" / "headless")
     args = parser.parse_args()
 
     launcher = args.launcher.resolve()
     runtime_dll = args.runtime.resolve()
     physics_dll = args.physics.resolve()
+    asset_dll = args.asset.resolve()
     if not launcher.is_file():
         run(sys.executable, ROOT / "tools" / "launcher" / "build.py")
-    if not runtime_dll.is_file() or not physics_dll.is_file():
-        run("cargo", "build", "-p", "runtime", "-p", "physics")
+    if not runtime_dll.is_file() or not physics_dll.is_file() or not asset_dll.is_file():
+        run("cargo", "build", "-p", "runtime", "-p", "physics", "-p", "asset")
 
     out = args.out.resolve()
     if out.exists():
         shutil.rmtree(out)
-    (out / "scenes").mkdir(parents=True)
+    (out / "scenes" / "materials").mkdir(parents=True)
     (out / "scripts").mkdir()
     shutil.copy2(runtime_dll, out / ("runtime" + MODULE))
     shutil.copy2(physics_dll, out / ("physics" + MODULE))
+    shutil.copy2(asset_dll, out / ("asset" + MODULE))
+    (out / "scenes" / "materials" / "white.mat.ron").write_text(
+        """(guid: "99999999-9999-4999-8999-999999999999", color: (1.0, 1.0, 1.0, 1.0))""",
+        encoding="utf-8",
+    )
     (out / "project.ron").write_text(
         """(version: 1, name: "headless-smoke", start_scene: "scenes/main.ron",
             scripts: "scripts", assets: "assets",
@@ -50,6 +57,9 @@ def main():
     (out / "scenes" / "main.ron").write_text(
         """(
     guid: "00000000-0000-4000-8000-000000000777",
+    materials: {
+        "99999999-9999-4999-8999-999999999999": "materials/white.mat.ron",
+    },
     nodes: [
         (id: 0, name: Some("Ground"),
          transform: (translation: (0.0, -0.5, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (10.0, 1.0, 10.0)),
@@ -140,11 +150,14 @@ args --game --project "{project}" --ticks 30 --deterministic --state-hash
         f"""launcher 1
 module runtime runtime{MODULE}
 module physics physics{MODULE}
+module asset asset{MODULE}
 require session launcher.entry 1 runtime
 require scene anchor.scene 1 runtime
 require physics anchor.physics 1 physics
+require asset anchor.asset 1 asset
 entry session
 platform headless
+background 1
 args --game --project "{project}" --ticks 30 --deterministic --state-hash
 """
     )
@@ -155,6 +168,34 @@ args --game --project "{project}" --ticks 30 --deterministic --state-hash
     assert "runtime state " in rust_replay.stdout, rust_details
     assert rust_replay.stdout == dll_replay.stdout, (
         f"Rust adapter and physics DLL replays differ:\n{rust_replay.stdout}\n{dll_replay.stdout}"
+    )
+
+    asset_replay = run_manifest(
+        f"""launcher 1
+module runtime runtime{MODULE}
+module physics physics{MODULE}
+module asset asset{MODULE}
+require session launcher.entry 1 runtime
+require scene anchor.scene 1 runtime
+require physics anchor.physics 1 physics
+require asset anchor.asset 1 asset
+entry session
+platform headless
+background 1
+args --game --project "{project}" --ticks 30 --deterministic --state-hash --asset-report
+"""
+    )
+    asset_details = (
+        f"headless asset replay: exit {asset_replay.returncode}\n"
+        f"{asset_replay.stdout}{asset_replay.stderr}"
+    )
+    assert asset_replay.returncode == 0, asset_details
+    assert "allocation balance" not in asset_replay.stderr, asset_details
+    assert "runtime: " not in asset_replay.stderr, asset_details
+    assert "runtime assets: 1 loaded, 0 failed" in asset_replay.stdout, asset_details
+    state_line = dll_replay.stdout.strip()
+    assert state_line in asset_replay.stdout.splitlines(), (
+        f"asset replay changed the simulation state:\n{asset_replay.stdout}\n{dll_replay.stdout}"
     )
 
     manifest.write_text(

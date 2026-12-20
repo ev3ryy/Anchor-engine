@@ -273,7 +273,8 @@ fn skybox_assets(
             continue;
         }
         let absolute = asset::resolve_stored(&reference, directory);
-        let cooked = asset::ensure_cooked(&absolute).map_err(|err| err.to_string())?;
+        let cooked = asset::runtime::locate_cooked_texture(&absolute)
+            .map_err(|err| err.to_string())?;
         assets
             .insert_material(&reference, &cooked.id.canonical())
             .map_err(|err| err.to_string())?;

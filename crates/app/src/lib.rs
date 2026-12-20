@@ -399,7 +399,7 @@ impl<P: game::Project> App<P> {
             return u32::MAX;
         };
         if self.skybox_gpu.is_none() {
-            let cooked = match asset::ensure_cooked(&path) {
+            let cooked = match asset::tools::ensure_cooked(&path) {
                 Ok(cooked) => cooked,
                 Err(err) => {
                     self.file_status.set(err.to_string());
@@ -1024,7 +1024,7 @@ fn material_bindings(table: &materials::MaterialTable) -> Vec<editor::MaterialBi
 
 fn sync_materials_of<P: game::Project>(app: &mut App<P>) {
     if let Some(render) = app.render.as_mut() {
-        app.materials.sync(render, &mut app.gpu);
+        materials::sync(&mut app.materials, render, &mut app.gpu);
     }
     let ids: Vec<_> = app
         .core

@@ -1182,6 +1182,31 @@ impl AssetService {
         (status, count)
     }
 
+    /// Acquires a generation without tying the lease to a Rust borrow, for consumers that hold
+    /// borrowed bytes across an FFI call and release them on the completion barrier.
+    pub fn acquire_raw(
+        &self,
+        id: AssetId,
+        generation: u64,
+    ) -> Result<(u64, *const u8, usize), Status> {
+        let raw = AnchorAssetId { bytes: id.0 };
+        let mut view = AnchorAssetView::default();
+        // SAFETY: id and view are borrowed for the call.
+        let status = unsafe {
+            (self.table().acquire_blob)(self.state, &raw, generation, &mut view)
+        };
+        if status != OK {
+            return Err(status);
+        }
+        Ok((view.lease, view.data, view.len as usize))
+    }
+
+    pub fn release_raw(&self, lease: u64) -> Result<(), Status> {
+        // SAFETY: lease was returned by acquire_raw on this live service.
+        let status = unsafe { (self.table().release_blob)(self.state, lease) };
+        if status == OK { Ok(()) } else { Err(status) }
+    }
+
     pub fn acquire(&self, id: AssetId, generation: u64) -> Result<BlobLease<'_>, Status> {
         let raw = AnchorAssetId { bytes: id.0 };
         let mut view = AnchorAssetView::default();

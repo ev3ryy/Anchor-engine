@@ -5,6 +5,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::ptr::{self, null, null_mut};
 
+use crate::client::{WindowInfo, WindowRequest};
+use crate::frame_packet::FramePrepMode;
 use crate::{InputEvent, Runtime, ingest_batch, scene_io};
 
 const ABI_VERSION: u32 = 1;
@@ -17,6 +19,7 @@ const FRAME_NEXT: u32 = 0;
 const FRAME_EXIT: u32 = 2;
 
 const WINDOW_FOCUSED: u32 = 1;
+const WINDOW_COMMAND_CURSOR: u32 = 3;
 
 type Status = i32;
 
@@ -149,6 +152,24 @@ struct LauncherEntry {
 }
 
 #[repr(C)]
+struct LauncherWindowCommand {
+    struct_size: u32,
+    kind: u32,
+    title: LauncherString,
+    a: u32,
+    b: u32,
+}
+
+#[repr(C)]
+struct LauncherPlatformVtable {
+    abi: LauncherAbi,
+    open: *const c_void,
+    run: *const c_void,
+    command: unsafe extern "C" fn(*mut c_void, *const LauncherWindowCommand) -> Status,
+    close: *const c_void,
+}
+
+#[repr(C)]
 struct AnchorRay {
     struct_size: u32,
     reserved: u32,
@@ -256,6 +277,8 @@ const _: () = {
     assert!(size_of::<AnchorSceneVtable>() == 64);
     assert!(size_of::<AnchorRay>() == 36);
     assert!(size_of::<AnchorRayHit>() == 16);
+    assert!(size_of::<LauncherWindowCommand>() == 32);
+    assert!(size_of::<LauncherPlatformVtable>() == 40);
     assert!(size_of::<PluginState>() == 40);
 };
 
@@ -280,6 +303,55 @@ struct Headless {
     state_hash: bool,
     deterministic: bool,
     asset_report: bool,
+    render_report: bool,
+    resolver: *const LauncherResolver,
+    scope: *mut c_void,
+    platform_binding: u32,
+    input_dropped_reported: bool,
+}
+
+impl Headless {
+    fn send_window_request(&mut self) {
+        let request = self.runtime.take_window_request();
+        let Some(request) = request else {
+            return;
+        };
+        if self.platform_binding == 0 || self.resolver.is_null() || self.scope.is_null() {
+            return;
+        }
+        // SAFETY: resolver and scope are borrowed for the whole session.
+        let resolver = unsafe { &*self.resolver };
+        let binding = self.platform_binding;
+        let mut service = LauncherService {
+            ops: null(),
+            state: null_mut(),
+            scope: null_mut(),
+        };
+        // SAFETY: binding and service are valid for this call.
+        let status = unsafe { (resolver.resolve)(self.scope, binding, &mut service) };
+        if status != OK || service.ops.is_null() || service.state.is_null() {
+            return;
+        }
+        // SAFETY: every launcher.platform table begins with LauncherAbi and has the v1 layout.
+        let abi = unsafe { &*service.ops.cast::<LauncherAbi>() };
+        if abi.version != ABI_VERSION || abi.struct_size < size_of::<LauncherPlatformVtable>() as u32
+        {
+            return;
+        }
+        let platform = unsafe { &*service.ops.cast::<LauncherPlatformVtable>() };
+        let (visible, locked) = match request {
+            WindowRequest::Cursor { visible, locked } => (visible, locked),
+        };
+        let command = LauncherWindowCommand {
+            struct_size: size_of::<LauncherWindowCommand>() as u32,
+            kind: WINDOW_COMMAND_CURSOR,
+            title: LauncherString::from_bytes(&[]),
+            a: u32::from(visible),
+            b: u32::from(locked),
+        };
+        // SAFETY: service.state and command are valid for the call.
+        let _ = unsafe { (platform.command)(service.state, &command) };
+    }
 }
 
 #[derive(Default)]
@@ -290,6 +362,8 @@ struct Options {
     state_hash: bool,
     deterministic: bool,
     asset_report: bool,
+    render_report: bool,
+    frame_prep: FramePrepMode,
 }
 
 fn split_args(args: &str) -> Result<Vec<String>, String> {
@@ -343,6 +417,18 @@ fn parse_options(args: &str) -> Result<Options, String> {
             "--state-hash" => options.state_hash = true,
             "--deterministic" => options.deterministic = true,
             "--asset-report" => options.asset_report = true,
+            "--render-report" => options.render_report = true,
+            "--frame-prep" => {
+                let value = tokens
+                    .next()
+                    .ok_or_else(|| "--frame-prep requires auto, serial or jobs".to_string())?;
+                options.frame_prep = match value.as_str() {
+                    "auto" => FramePrepMode::Auto,
+                    "serial" => FramePrepMode::Serial,
+                    "jobs" => FramePrepMode::Jobs,
+                    _ => return Err(format!("invalid --frame-prep value '{value}'")),
+                };
+            }
             "--project" => {
                 let path = tokens
                     .next()
@@ -511,6 +597,63 @@ fn state_hash(runtime: &Runtime<game::Empty>) -> u64 {
     hash
 }
 
+unsafe fn find_role(
+    context: &LauncherContext,
+    role: &[u8],
+) -> Result<Option<u32>, Status> {
+    if context.services.is_null() || context.scope.is_null() {
+        return Err(INVALID);
+    }
+    // SAFETY: services and scope are borrowed from the live launch context for the session.
+    let resolver = unsafe { &*context.services };
+    let mut binding = 0u32;
+    // SAFETY: resolver and scope are live; binding is a writable out parameter.
+    let status = unsafe {
+        (resolver.find)(
+            context.scope,
+            LauncherString::from_bytes(role),
+            &mut binding,
+        )
+    };
+    match status {
+        OK if binding != 0 => Ok(Some(binding)),
+        OK => Err(INVALID),
+        UNAVAILABLE => Ok(None),
+        other => Err(other),
+    }
+}
+
+unsafe fn bind_render(
+    context: &LauncherContext,
+) -> Result<Option<render::runtime::RenderService>, Status> {
+    let Some(binding) = (unsafe { find_role(context, b"render") })? else {
+        return Ok(None);
+    };
+    if context.services.is_null() || context.scope.is_null() {
+        return Err(INVALID);
+    }
+    // SAFETY: services and scope are borrowed from the live launch context for the session.
+    let resolver = unsafe { &*context.services };
+    let mut service = LauncherService {
+        ops: null(),
+        state: null_mut(),
+        scope: null_mut(),
+    };
+    // SAFETY: binding was returned by find for this scope; service is writable.
+    let status = unsafe { (resolver.resolve)(context.scope, binding, &mut service) };
+    if status != OK || service.ops.is_null() || service.state.is_null() {
+        return Err(if status == OK { INVALID } else { status });
+    }
+    // SAFETY: the provider root stays live while runtime is stopped before module unload.
+    match unsafe { render::runtime::RenderService::open_service(service.ops, service.state) } {
+        Ok(service) => Ok(Some(service)),
+        Err(status) => {
+            eprintln!("runtime: render service rejected");
+            Err(status)
+        }
+    }
+}
+
 unsafe fn bind_jobs(
     state: &mut PluginState,
     context: &LauncherContext,
@@ -624,6 +767,30 @@ unsafe extern "C" fn entry_start(
             Ok(asset) => asset,
             Err(status) => return status,
         };
+        let external_render = match unsafe { bind_render(context) } {
+            Ok(render) => render,
+            Err(status) => return status,
+        };
+        let jobs_service = if state.jobs_binding != 0 {
+            Some(unsafe {
+                crate::jobs::JobsService::new(
+                    context.services.cast(),
+                    context.scope,
+                    state.jobs_binding,
+                )
+            })
+        } else {
+            None
+        };
+        let platform_binding = match unsafe { find_role(context, b"window") } {
+            Ok(binding) => binding,
+            Err(status) => return status,
+        }
+        .or_else(|| match unsafe { find_role(context, b"platform") } {
+            Ok(binding) => binding,
+            Err(_) => None,
+        })
+        .unwrap_or(0);
         let args = match unsafe { context.args.as_bytes() } {
             Ok(bytes) => match std::str::from_utf8(bytes) {
                 Ok(text) => text.to_string(),
@@ -640,7 +807,36 @@ unsafe extern "C" fn entry_start(
         };
         let project_path = options.project.as_deref().unwrap_or_else(|| std::path::Path::new(""));
         let mut runtime = Runtime::new_with_physics(game::Empty, true, external_physics)
-            .with_asset(external_asset);
+            .with_asset(external_asset)
+            .with_render(external_render)
+            .with_jobs(jobs_service);
+        runtime.set_frame_prep_mode(options.frame_prep);
+        if runtime.render.is_some() && !context.initial_window.is_null() {
+            // SAFETY: the launcher borrows the initial window state for start.
+            let window = unsafe { &*context.initial_window };
+            if window.struct_size < size_of::<LauncherWindow>() as u32 {
+                return INVALID;
+            }
+            if window.surface_kind != 0 {
+                let surface = render::AnchorRenderSurface {
+                    struct_size: size_of::<render::AnchorRenderSurface>() as u32,
+                    kind: window.surface_kind,
+                    width_px: window.width_px,
+                    height_px: window.height_px,
+                    dpi: window.dpi,
+                    reserved: 0,
+                    generation: window.generation,
+                    window: window.window,
+                    instance: window.instance,
+                };
+                if let Err(message) =
+                    runtime.open_render(&surface, &render::RenderSettings::default())
+                {
+                    eprintln!("runtime: {message}");
+                    return ERROR;
+                }
+            }
+        }
         if let Err(message) = runtime.init_project() {
             eprintln!("runtime: project init failed: {message}");
             return ERROR;
@@ -656,6 +852,9 @@ unsafe extern "C" fn entry_start(
             eprintln!("runtime: failed to start scripts: {message}");
             return ERROR;
         }
+        runtime.request_cursor_grab();
+        let resolver = state.resolver;
+        let scope = state.scope;
         let handle = Box::new(Headless {
             runtime,
             max_frames: options.max_frames,
@@ -667,6 +866,11 @@ unsafe extern "C" fn entry_start(
             state_hash: options.state_hash,
             deterministic: options.deterministic,
             asset_report: options.asset_report,
+            render_report: options.render_report,
+            resolver,
+            scope,
+            platform_binding,
+            input_dropped_reported: false,
         });
         state.handle = Box::into_raw(handle);
         OK
@@ -717,15 +921,31 @@ unsafe extern "C" fn entry_frame(
         handle.last_now_ns = Some(input.now_ns);
 
         let mut focused = None;
+        let mut window_info = WindowInfo::default();
+        let mut closed = false;
         if !input.window.is_null() {
             // SAFETY: the platform borrows the live window state for the frame.
             let window = unsafe { &*input.window };
             if window.struct_size < size_of::<LauncherWindow>() as u32 {
                 return INVALID;
             }
+            window_info = WindowInfo {
+                surface_kind: window.surface_kind,
+                width_px: window.width_px,
+                height_px: window.height_px,
+                dpi: window.dpi,
+                flags: window.flags,
+                generation: window.generation,
+            };
+            closed = window_info.closed();
             if window.surface_kind != 0 {
                 focused = Some(window.flags & WINDOW_FOCUSED != 0);
             }
+        }
+        if closed {
+            out.action = FRAME_EXIT;
+            out.exit_code = 0;
+            return OK;
         }
         let mut events = Vec::new();
         let mut dropped = 0u64;
@@ -757,11 +977,25 @@ unsafe extern "C" fn entry_frame(
             dropped = packet.dropped;
         }
         let stats = ingest_batch(&mut handle.runtime.input, &events, dropped, focused);
-        let _ = stats;
+        if stats.dropped > 0 && !handle.input_dropped_reported {
+            eprintln!("runtime: input queue dropped {} event(s)", stats.dropped);
+            handle.input_dropped_reported = true;
+        }
+        if window_info.has_surface() {
+            handle.runtime.game_input(focused.unwrap_or(false));
+            handle.send_window_request();
+        }
         let report = handle
             .runtime
             .simulate_frame(dt_ns, game::Capture::default());
         handle.runtime.end_input_frame();
+        if window_info.has_surface() {
+            if let Err(message) = handle.runtime.render_frame(&window_info) {
+                eprintln!("runtime: {message}");
+                return ERROR;
+            }
+            handle.send_window_request();
+        }
         handle.frames = handle.frames.saturating_add(1);
         handle.ticks = handle.ticks.saturating_add(u64::from(report.ticks));
         for message in report.messages {
@@ -807,6 +1041,23 @@ unsafe extern "C" fn entry_stop(opaque: *mut c_void) {
                 println!(
                     "runtime assets: {} loaded, {} failed",
                     handle.runtime.asset_ready, handle.runtime.asset_failed
+                );
+            }
+            if handle.render_report
+                && let Some(report) = handle.runtime.render_report()
+            {
+                println!(
+                    "runtime render: frames {} draws {} batches {} streaming {} textures {} meshes {} materials {} prep_jobs {} prep_serial {} queued {}",
+                    report.frames,
+                    report.draws,
+                    report.batches,
+                    report.streaming,
+                    report.textures,
+                    report.meshes,
+                    report.materials,
+                    report.prep_jobs_frames,
+                    report.prep_serial_frames,
+                    report.queued_completions,
                 );
             }
             drop(handle);

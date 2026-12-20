@@ -55,6 +55,7 @@ enum {
 enum {
     LAUNCHER_WINDOW_FOCUSED = 1u,
     LAUNCHER_WINDOW_MINIMIZED = 2u,
+    LAUNCHER_WINDOW_CLOSED = 4u,
 };
 
 typedef struct LauncherWindow {

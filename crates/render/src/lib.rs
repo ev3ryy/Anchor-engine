@@ -1,5 +1,9 @@
 mod bindless;
 mod camera;
+pub mod abi;
+mod plugin;
+mod plugin_abi;
+mod service;
 mod commands;
 mod culling;
 mod depth;
@@ -28,6 +32,19 @@ mod viewport;
 
 pub use camera::Camera;
 pub use material::{MaterialDesc, MaterialId, mip_bias_quarters, with_mip_bias};
+pub use abi::{
+    AnchorAssetId, AnchorRender, AnchorRenderCamera, AnchorRenderCaps, AnchorRenderDebugLine,
+    AnchorRenderDraw, AnchorRenderEnvironment, AnchorRenderExtent, AnchorRenderFrame,
+    AnchorRenderLight, AnchorRenderMaterial, AnchorRenderMesh, AnchorRenderResourceResult,
+    AnchorRenderResources, AnchorRenderResult, AnchorRenderSettings, AnchorRenderStats,
+    AnchorRenderSurface, AnchorRenderTexture, AnchorRenderUiClipRect, AnchorRenderUiImageDelta,
+    AnchorRenderUiPacket, AnchorRenderUiVertex,
+};
+
+/// Scoped `anchor.render/v1` provider and client facade.
+pub mod runtime {
+    pub use crate::service::RenderService;
+}
 pub use settings::{MsaaSamples, RenderSettings, TonemapMode, effective_msaa};
 pub use texture::{
     ImageLevel, PlannedCopy, SamplerId, TextureClass, TextureFormat, TextureId, level_extent,
@@ -216,6 +233,7 @@ pub struct Context {
     draw_order: Vec<usize>,
     draw_batches: Vec<instances::Batch>,
     draw_list: instances::DrawList,
+    last_batches: usize,
     outline: Outline,
     frame_time: frame_time::FrameTimer,
     last_wait_ms: f32,
@@ -348,6 +366,7 @@ impl Context {
             draw_order: Vec::new(),
             draw_batches: Vec::new(),
             draw_list: instances::DrawList::new(),
+            last_batches: 0,
             outline: Outline::default(),
             frame_time,
             last_wait_ms: 0.0,
@@ -485,6 +504,42 @@ impl Context {
         let queue = self.device.graphics.handle;
         self.textures
             .reload(&mut self.bindless, &self.commands, queue, id, ktx2)
+    }
+
+    /// Uploads cooked KTX2 bytes already loaded by the asset service.
+    pub fn upload_texture(
+        &mut self,
+        id: scene::AssetId,
+        class: TextureClass,
+        ktx2: &[u8],
+    ) -> Result<TextureId, Error> {
+        let queue = self.device.graphics.handle;
+        self.textures.upload_bytes(
+            &mut self.bindless,
+            &self.commands,
+            queue,
+            id,
+            class,
+            ktx2,
+        )
+    }
+
+    pub fn set_outline(&mut self, outline: Outline) {
+        self.outline = outline;
+    }
+
+    pub fn last_batch_count(&self) -> u32 {
+        self.last_batches as u32
+    }
+
+    pub fn max_texture_size(&self) -> u32 {
+        unsafe {
+            self.instance
+                .instance
+                .get_physical_device_properties(self.device.physical_device)
+                .limits
+                .max_image_dimension2_d
+        }
     }
 
     pub fn free_texture(&mut self, id: TextureId) -> Result<(), Error> {
@@ -983,6 +1038,7 @@ impl Context {
             }
         };
 
+        self.last_batches = self.draw_list.batches.len();
         profile::plot_batches(self.draw_list.batches.len() as f64);
         profile::plot_textures_resident(self.textures.resident_count() as f64);
         profile::plot_textures_inflight(f64::from(self.textures.inflight_count()));

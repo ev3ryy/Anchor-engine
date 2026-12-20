@@ -60,6 +60,7 @@ static b32 load_one(Host* host, u32 index, Str manifest_path) {
            manifest still finds the descriptor here. */
         static const char* const known[] = {
             "plugin_get_desc_asset", "plugin_get_desc_runtime", "plugin_get_desc_physics",
+            "plugin_get_desc_render", "plugin_get_desc_window",
         };
         for (usize i = 0; !symbol && i < ARRAY_COUNT(known); ++i) {
             symbol = platform_dll_symbol(module->image, known[i]);

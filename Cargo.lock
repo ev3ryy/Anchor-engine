@@ -2964,6 +2964,7 @@ dependencies = [
  "input",
  "physics",
  "profile",
+ "render",
  "ron",
  "scene",
  "script",

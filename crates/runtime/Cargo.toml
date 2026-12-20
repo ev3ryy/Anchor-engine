@@ -21,6 +21,7 @@ game = { path = "../game" }
 input = { path = "../input" }
 physics = { path = "../physics" }
 profile = { path = "../profile" }
+render = { path = "../render" }
 ron = "0.10"
 scene = { path = "../scene" }
 script = { path = "../script" }

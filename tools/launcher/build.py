@@ -66,6 +66,16 @@ def build(core, out, static, test):
         objects.append(obj)
 
     build_fixtures = static or test
+    if not static:
+        window_plugin = LAUNCHER / "plugins" / "window" / "window.c"
+        shared = ["-shared", "-DPLUGIN_BUILD"]
+        if not WINDOWS:
+            shared += ["-fPIC", "-fvisibility=hidden"]
+        window_link = ["-fuse-ld=lld", "-Wl,/nodefaultlib:libcmt,/nodefaultlib:libcpmt,/defaultlib:msvcrt",
+                       "-Wl,/defaultlib:user32", "-Wl,/defaultlib:gdi32"] if WINDOWS else ["-pthread", "-ldl"]
+        run(clang, *flags, *cflags, *shared, window_plugin, *window_link,
+            "-o", out / ("window" + MODULE))
+
     if build_fixtures:
         fixtures = LAUNCHER / "tests"
         modules = [
@@ -126,6 +136,7 @@ def main():
     parser.add_argument("--out", type=Path, default=ROOT / "target" / "launcher")
     parser.add_argument("--test", action="store_true", help="build and run dynamic and static ABI tests")
     parser.add_argument("--headless", action="store_true", help="run the runtime plugin through the dynamic launcher")
+    parser.add_argument("--game", action="store_true", help="run the windowed game client through the dynamic launcher")
     args = parser.parse_args()
     core = args.core.resolve()
     check_core(core)
@@ -141,6 +152,9 @@ def main():
             run("cargo", "build", "-p", "runtime", "-p", "physics", "-p", "asset")
             run(sys.executable, Path(__file__).with_name("headless.py"), "--launcher", exe,
                 "--runtime", ROOT / "target" / "debug" / ("runtime" + MODULE))
+        if args.game and not static:
+            run("cargo", "build", "-p", "runtime", "-p", "physics", "-p", "asset", "-p", "render")
+            run(sys.executable, Path(__file__).with_name("game.py"), "--launcher", exe)
 
 
 if __name__ == "__main__":

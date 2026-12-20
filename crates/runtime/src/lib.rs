@@ -1,5 +1,9 @@
+pub mod client;
 pub mod clock;
+pub mod engine_settings;
+pub mod frame_packet;
 pub mod input;
+pub mod jobs;
 pub mod playback;
 mod plugin;
 pub mod scene_io;
@@ -61,6 +65,12 @@ pub struct Runtime<P: game::Project> {
     pub asset_failed: u64,
     asset_mounted: Vec<PathBuf>,
     asset_pending: VecDeque<AssetId>,
+    /// Scoped `anchor.render/v1` provider when the manifest binds the `render` role.
+    pub render: Option<render::runtime::RenderService>,
+    pub client: Option<client::ClientState>,
+    pub jobs: Option<jobs::JobsService>,
+    pub frame_prep_mode: frame_packet::FramePrepMode,
+    pub pending_window: Option<client::WindowRequest>,
 }
 
 impl<P: game::Project> Runtime<P> {
@@ -113,6 +123,11 @@ impl<P: game::Project> Runtime<P> {
             asset_failed: 0,
             asset_mounted: Vec::new(),
             asset_pending: VecDeque::new(),
+            render: None,
+            client: None,
+            jobs: None,
+            frame_prep_mode: frame_packet::FramePrepMode::Auto,
+            pending_window: None,
         }
     }
 
@@ -224,7 +239,10 @@ impl<P: game::Project> Runtime<P> {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
+        let materials = loaded.materials.clone();
+        let skyboxes = loaded.skyboxes.clone();
         let installed = self.install_loaded_scene(path, loaded);
+        self.begin_scene_client(&directory, &materials, &skyboxes);
         if self.asset.is_some() {
             self.mount_asset_root(directory);
             if let Some(assets) = self.workspace.as_ref().map(|session| session.assets.clone()) {
@@ -256,37 +274,46 @@ impl<P: game::Project> Runtime<P> {
     /// Submits queued asset ids without blocking and collects ready generations on the frame
     /// boundary. A full background queue leaves the remaining ids for the next frame.
     pub fn pump_assets(&mut self) {
-        let Some(service) = self.asset.as_ref() else {
-            return;
-        };
-        while let Some(id) = self.asset_pending.front().copied() {
-            match service.request_one(id) {
-                asset::abi::OK => {
-                    self.asset_pending.pop_front();
+        let mut ready_items = Vec::new();
+        if let Some(service) = self.asset.as_ref() {
+            while let Some(id) = self.asset_pending.front().copied() {
+                match service.request_one(id) {
+                    asset::abi::OK => {
+                        self.asset_pending.pop_front();
+                    }
+                    asset::abi::QUEUE_FULL | asset::abi::UNAVAILABLE => break,
+                    _ => {
+                        self.asset_pending.pop_front();
+                    }
                 }
-                asset::abi::QUEUE_FULL | asset::abi::UNAVAILABLE => break,
-                _ => {
-                    self.asset_pending.pop_front();
+            }
+            let mut ready = [asset::AnchorAssetReady::default(); 32];
+            loop {
+                let (status, count) = service.poll_ready(&mut ready);
+                if status != asset::abi::OK && status != asset::abi::OVERFLOW {
+                    break;
+                }
+                ready_items.extend_from_slice(&ready[..count as usize]);
+                if count == 0 {
+                    break;
                 }
             }
         }
-        let mut ready = [asset::AnchorAssetReady::default(); 32];
-        loop {
-            let (status, count) = service.poll_ready(&mut ready);
-            if status != asset::abi::OK && status != asset::abi::OVERFLOW {
-                break;
-            }
-            for item in &ready[..count as usize] {
-                if item.status == asset::abi::OK {
-                    self.asset_ready = self.asset_ready.saturating_add(1);
-                } else {
-                    self.asset_failed = self.asset_failed.saturating_add(1);
+        for item in ready_items {
+            if item.status == asset::abi::OK {
+                self.asset_ready = self.asset_ready.saturating_add(1);
+                if self.render.is_some() {
+                    self.handle_ready_asset(
+                        AssetId(item.id.bytes),
+                        item.kind,
+                        item.generation,
+                    );
                 }
-            }
-            if count == 0 {
-                break;
+            } else {
+                self.asset_failed = self.asset_failed.saturating_add(1);
             }
         }
+        self.poll_render_completions();
     }
 
     /// Loads a `project.ron`, applies its gameplay settings, starts its scene and remembers the
@@ -295,15 +322,31 @@ impl<P: game::Project> Runtime<P> {
     pub fn open_project_file(&mut self, path: &Path) -> Result<ActivatedProject, String> {
         let path = workspace::locate(path).unwrap_or_else(|| path.to_path_buf());
         let project = workspace::load(&path)?;
+        let editor_path = workspace::editor_path(&path, &project.editor);
+        let engine_path = workspace::engine_path(&path, &project.engine);
+        let scripts = workspace::resolve_path(&path, &project.scripts);
+        let assets = workspace::resolve_path(&path, &project.assets);
+        if engine_path.is_file() {
+            match engine_settings::load(&engine_path) {
+                Ok(settings) => {
+                    if let Some(physics) = settings.physics.as_ref() {
+                        let _ = self.apply_physics_settings(physics);
+                    }
+                    if let Some(game) = settings.game.as_ref() {
+                        let _ = self.game.apply_settings(game);
+                    }
+                    if let Some(render) = settings.render.as_ref() {
+                        self.configure_render(render);
+                    }
+                }
+                Err(err) => eprintln!("runtime: engine settings ignored: {err}"),
+            }
+        }
         if let Some(settings) = project.game.as_ref() {
             self.game
                 .apply_settings(settings)
                 .map_err(|err| err.to_string())?;
         }
-        let editor_path = workspace::editor_path(&path, &project.editor);
-        let engine_path = workspace::engine_path(&path, &project.engine);
-        let scripts = workspace::resolve_path(&path, &project.scripts);
-        let assets = workspace::resolve_path(&path, &project.assets);
         let session = workspace::Session {
             project_path: path.clone(),
             editor_path,
@@ -524,6 +567,7 @@ impl<P: game::Project> Runtime<P> {
 
 impl<P: game::Project> Drop for Runtime<P> {
     fn drop(&mut self) {
+        self.release_client_resources();
         let Some(service) = self.asset.as_ref() else {
             return;
         };

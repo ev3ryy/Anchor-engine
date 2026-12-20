@@ -66,6 +66,24 @@ fn worker_count() -> usize {
 
 impl TextureCache {
     pub fn new() -> Self {
+        Self {
+            residents: HashMap::new(),
+            requests: None,
+            ready: None,
+            workers: Vec::new(),
+            queued: VecDeque::new(),
+            peeked: None,
+            in_flight: 0,
+            token: 0,
+        }
+    }
+
+    /// Path-based requests lazily start the legacy file loader. The `anchor.render/v1` path feeds
+    /// cooked bytes from the asset service and never starts these threads.
+    fn ensure_workers(&mut self) -> Result<(), Error> {
+        if self.requests.is_some() {
+            return Ok(());
+        }
         let workers_n = worker_count();
         let (requests_tx, requests_rx) = mpsc::sync_channel(workers_n);
         let (ready_tx, ready_rx) = mpsc::sync_channel(workers_n);
@@ -82,16 +100,13 @@ impl TextureCache {
             }
         }
         drop(ready_tx);
-        Self {
-            residents: HashMap::new(),
-            requests: Some(requests_tx),
-            ready: Some(ready_rx),
-            workers,
-            queued: VecDeque::new(),
-            peeked: None,
-            in_flight: 0,
-            token: 0,
+        if workers.is_empty() {
+            return Err(Error::TextureLoad("texture loader unavailable".into()));
         }
+        self.requests = Some(requests_tx);
+        self.ready = Some(ready_rx);
+        self.workers = workers;
+        Ok(())
     }
 
     pub fn busy(&self) -> bool {
@@ -117,6 +132,7 @@ impl TextureCache {
             resident.refs = resident.refs.saturating_add(1);
             return Ok(resident.id);
         }
+        self.ensure_workers()?;
         let texture = bindless.reserve_texture(class)?;
         self.token = self.token.wrapping_add(1);
         let token = self.token;
@@ -155,6 +171,51 @@ impl TextureCache {
         self.residents.remove(&id);
         self.queued.retain(|job| job.id != id);
         bindless.free_texture(texture)
+    }
+
+    /// Uploads cooked KTX2 bytes supplied by the caller. Unlike [`Self::request`], no file read
+    /// or worker thread is involved: the asset service already loaded the blob.
+    pub fn upload_bytes(
+        &mut self,
+        bindless: &mut Bindless,
+        commands: &CommandBundle,
+        queue: ash::vk::Queue,
+        id: AssetId,
+        class: TextureClass,
+        bytes: &[u8],
+    ) -> Result<TextureId, Error> {
+        let image = asset::parse_ktx2(bytes).map_err(|err| Error::TextureLoad(err.to_string()))?;
+        let texture = if let Some(resident) = self.residents.get_mut(&id) {
+            self.token = self.token.wrapping_add(1);
+            resident.token = self.token;
+            resident.id
+        } else {
+            let texture = bindless.reserve_texture(class)?;
+            self.token = self.token.wrapping_add(1);
+            self.residents.insert(
+                id,
+                Resident {
+                    id: texture,
+                    refs: 1,
+                    token: self.token,
+                },
+            );
+            texture
+        };
+        match stage(bindless, texture, &image) {
+            Ok(Staged::Overflow) => {
+                return Err(Error::TextureLoad(
+                    "texture does not fit the staging budget".into(),
+                ));
+            }
+            Ok(Staged::Fit | Staged::Oversized) => {}
+            Err(err) => {
+                let _ = bindless.show_error(texture);
+                return Err(err);
+            }
+        }
+        submit_pending(bindless, commands, queue)?;
+        Ok(texture)
     }
 
     pub fn reload(
@@ -196,7 +257,7 @@ impl TextureCache {
     /// Push queued requests even when no decoded texture is ready.
     pub fn pump(&mut self, bindless: &mut Bindless) -> Result<(), Error> {
         let Some(tx) = self.requests.as_ref() else {
-            return Err(Error::TextureLoad("texture loader stopped".into()));
+            return Ok(());
         };
         while let Some(job) = self.queued.front() {
             let message = Job::Load {

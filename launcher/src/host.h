@@ -87,6 +87,7 @@ void host_jobs_drain(Host* host, ThreadCtx* ctx);
 
 #ifdef HOST_PLUGINS_STATIC
 const PluginDesc* launcher_static_desc(const char* name);
+ModuleBindFn launcher_static_bind(const char* name);
 #endif
 
 #endif

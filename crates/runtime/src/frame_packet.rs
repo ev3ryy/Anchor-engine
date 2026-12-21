@@ -12,14 +12,7 @@ use render::{
 use scene::{AssetId, MaterialRef, Model};
 
 use crate::jobs::{ChunkFn, JobsService};
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum FramePrepMode {
-    #[default]
-    Auto,
-    Serial,
-    Jobs,
-}
+use crate::prep::FramePrepMode;
 
 pub struct PackDrawContext {
     pub source: *const scene::Draw,

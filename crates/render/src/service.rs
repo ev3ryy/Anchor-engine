@@ -4,6 +4,7 @@ use std::mem::size_of;
 use std::ptr;
 
 use crate::abi::*;
+use crate::ui::{UiOverlay, overlay_clear};
 use crate::{
     Camera, Context, MaterialDesc, MaterialId, RenderSettings, RenderTarget, SamplerId,
     TextureClass, TextureId,
@@ -23,6 +24,7 @@ pub struct RenderBackend {
 }
 
 struct RenderSession {
+    ui: Option<UiOverlay>,
     context: Context,
     default_material: MaterialId,
     error_material: MaterialId,
@@ -123,12 +125,21 @@ impl RenderBackend {
                 return ERROR;
             }
         };
+        let dpi = if surface.dpi == 0 { 96 } else { surface.dpi };
+        let ui = match UiOverlay::new(&context, dpi) {
+            Ok(ui) => Some(ui),
+            Err(err) => {
+                eprintln!("render: UI overlay unavailable: {err}");
+                None
+            }
+        };
         self.settings = settings;
         self.textures.clear();
         self.meshes.clear();
         self.materials.clear();
         self.completions.clear();
         self.session = Some(RenderSession {
+            ui,
             context,
             default_material,
             error_material,
@@ -558,10 +569,52 @@ impl RenderBackend {
             color: frame.outline_color,
             width: frame.outline_width,
         };
+        let ui_packet = if ui.is_null() {
+            None
+        } else {
+            // SAFETY: the caller borrows an optional UI packet for this call; its header was
+            // validated above.
+            Some(unsafe { &*ui })
+        };
         let result = {
             let some_session = self.session.as_mut().expect("session");
-            some_session.context.set_outline(outline);
-            some_session.context.draw(
+            let RenderSession {
+                ui: ui_overlay,
+                context,
+                ..
+            } = some_session;
+            context.set_outline(outline);
+            if let RenderTarget::Viewport([width, height]) = target
+                && ui_overlay.is_some()
+            {
+                match context.scene_target(width.max(1), height.max(1)) {
+                    Ok(view) => {
+                        if let Some(overlay) = ui_overlay.as_mut()
+                            && let Err(err) = overlay.ensure_viewport(view)
+                        {
+                            eprintln!("render: UI viewport texture failed: {err}");
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("render: scene viewport failed: {err}");
+                    }
+                }
+            }
+            if let Some(overlay) = ui_overlay.as_mut() {
+                let submitted = match ui_packet {
+                    Some(packet) => overlay.submit_packet(packet),
+                    None => {
+                        overlay.clear_packet();
+                        Ok(())
+                    }
+                };
+                if let Err(err) = submitted {
+                    eprintln!("render: UI packet rejected: {err}");
+                }
+            }
+            let ui_cell = std::cell::RefCell::new(ui_overlay.as_mut());
+            let is_viewport = matches!(target, RenderTarget::Viewport(_));
+            context.draw(
                 &camera,
                 &draws,
                 &selection,
@@ -569,8 +622,23 @@ impl RenderBackend {
                 environment,
                 skybox,
                 target,
-                |_queue| Ok(()),
-                |_overlay| Ok(()),
+                |queue| {
+                    let mut guard = ui_cell.borrow_mut();
+                    if let Some(overlay) = guard.as_deref_mut() {
+                        overlay.prepare(queue)?;
+                    }
+                    Ok(())
+                },
+                |overlay| {
+                    let mut guard = ui_cell.borrow_mut();
+                    if let Some(ui) = guard.as_deref_mut() {
+                        ui.paint(overlay)
+                    } else if is_viewport {
+                        overlay_clear(overlay)
+                    } else {
+                        Ok(())
+                    }
+                },
             )
         };
         let status = match result {

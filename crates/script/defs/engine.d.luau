@@ -23,6 +23,7 @@ export type Entity = {
 
 export type MeshDescriptor = {
     primitive: Primitive?,
+    mesh: string?,
     material: string?,
 }
 
@@ -84,6 +85,7 @@ export type SpawnDescriptor = {
 
 export type MeshInfo = {
     primitive: Primitive?,
+    mesh: string?,
     material: string?,
 }
 

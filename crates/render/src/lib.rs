@@ -27,6 +27,7 @@ mod sync;
 mod texture;
 mod texture_cache;
 mod tracy_gpu;
+mod ui;
 mod gpu_mem;
 mod viewport;
 

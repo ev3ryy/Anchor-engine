@@ -83,6 +83,7 @@ enum {
     LAUNCHER_INPUT_TEXT = 10,
     LAUNCHER_INPUT_IME_PREEDIT = 11,
     LAUNCHER_INPUT_DROP_PATH = 12,
+    LAUNCHER_INPUT_POINTER_MOVE = 13,
 };
 
 /* Kinds 1..9 use c-engine InputEvent v1 codes and values. For text events,

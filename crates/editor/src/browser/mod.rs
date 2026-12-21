@@ -194,6 +194,25 @@ impl Browser {
         bindings: &[MaterialBinding],
         window: &window::winit::window::Window,
     ) {
+        self.show_inner(ui, roots, bindings, Some(window));
+    }
+
+    pub(crate) fn show_embedded(
+        &mut self,
+        ui: &mut egui::Ui,
+        roots: Option<&Roots>,
+        bindings: &[MaterialBinding],
+    ) {
+        self.show_inner(ui, roots, bindings, None);
+    }
+
+    fn show_inner(
+        &mut self,
+        ui: &mut egui::Ui,
+        roots: Option<&Roots>,
+        bindings: &[MaterialBinding],
+        window: Option<&window::winit::window::Window>,
+    ) {
         self.apply_roots(roots);
         let Some(roots) = self.roots.clone() else {
             ui.centered_and_justified(|ui| {

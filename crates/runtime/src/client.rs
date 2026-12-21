@@ -13,45 +13,10 @@ use render::{
 };
 use scene::{AssetId, Entity, MaterialRef};
 
-use crate::frame_packet::{self, FramePrepMode};
+use crate::frame_packet;
+use crate::prep::FramePrepMode;
+use crate::window::{WindowInfo, WindowRequest};
 use crate::Runtime;
-
-pub const WINDOW_FOCUSED: u32 = 1;
-pub const WINDOW_MINIMIZED: u32 = 2;
-pub const WINDOW_CLOSED: u32 = 4;
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct WindowInfo {
-    pub surface_kind: u32,
-    pub width_px: u32,
-    pub height_px: u32,
-    pub dpi: u32,
-    pub flags: u32,
-    pub generation: u64,
-}
-
-impl WindowInfo {
-    pub fn focused(self) -> bool {
-        self.flags & WINDOW_FOCUSED != 0
-    }
-
-    pub fn minimized(self) -> bool {
-        self.flags & WINDOW_MINIMIZED != 0 || self.width_px == 0 || self.height_px == 0
-    }
-
-    pub fn closed(self) -> bool {
-        self.flags & WINDOW_CLOSED != 0
-    }
-
-    pub fn has_surface(self) -> bool {
-        self.surface_kind != 0
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum WindowRequest {
-    Cursor { visible: bool, locked: bool },
-}
 
 struct SubmittedLease {
     kind: u32,
@@ -272,11 +237,6 @@ impl<P: game::Project> Runtime<P> {
         self
     }
 
-    pub fn with_jobs(mut self, jobs: Option<crate::jobs::JobsService>) -> Self {
-        self.jobs = jobs;
-        self
-    }
-
     pub fn set_frame_prep_mode(&mut self, mode: FramePrepMode) {
         if let Some(client) = self.client.as_mut() {
             client.set_prep_mode(mode);
@@ -361,6 +321,19 @@ impl<P: game::Project> Runtime<P> {
 
     /// Converts the extracted scene into the render packet and draws one frame.
     pub fn render_frame(&mut self, window: &WindowInfo) -> Result<(), String> {
+        self.render_frame_packet(window, ptr::null(), None, None, &[])
+    }
+
+    /// Draws one frame with an optional editor UI packet, offscreen viewport target, camera
+    /// override and selected entities.
+    pub fn render_frame_packet(
+        &mut self,
+        window: &WindowInfo,
+        ui: *const render::AnchorRenderUiPacket,
+        viewport: Option<[u32; 2]>,
+        camera_override: Option<render::Camera>,
+        selection_entities: &[scene::Entity],
+    ) -> Result<(), String> {
         let Runtime {
             render,
             client,
@@ -403,8 +376,11 @@ impl<P: game::Project> Runtime<P> {
         if window.minimized() {
             return Ok(());
         }
-        let active = playback.state != crate::PlaybackState::Stopped;
-        client.update_camera(scene, *game_camera, active);
+        if let Some(camera) = camera_override {
+            client.camera = camera;
+        } else if playback.state != crate::PlaybackState::Stopped {
+            client.update_camera(scene, *game_camera, true);
+        }
         client.extract_scene(scene);
         let jobs_used = frame_packet::pack_draws(
             &client.extract.draws,
@@ -425,13 +401,21 @@ impl<P: game::Project> Runtime<P> {
         lines.extend_from_slice(game.debug_lines());
         lines.extend_from_slice(project_debug_lines);
         frame_packet::pack_debug_lines(lines, &mut client.debug_lines);
+        let selection: Vec<u64> = selection_entities
+            .iter()
+            .map(|entity| entity.packed())
+            .collect();
 
         let camera = &client.camera;
         let frame = AnchorRenderFrame {
             struct_size: std::mem::size_of::<AnchorRenderFrame>() as u32,
-            target: render::abi::TARGET_SWAPCHAIN,
-            viewport_width: 0,
-            viewport_height: 0,
+            target: if viewport.is_some() {
+                render::abi::TARGET_VIEWPORT
+            } else {
+                render::abi::TARGET_SWAPCHAIN
+            },
+            viewport_width: viewport.map_or(0, |size| size[0]),
+            viewport_height: viewport.map_or(0, |size| size[1]),
             camera: AnchorRenderCamera {
                 struct_size: std::mem::size_of::<AnchorRenderCamera>() as u32,
                 reserved: 0,
@@ -449,8 +433,12 @@ impl<P: game::Project> Runtime<P> {
             light_count: client.lights.len() as u32,
             reserved1: 0,
             environment: &client.environment,
-            selection: ptr::null(),
-            selection_count: 0,
+            selection: if selection.is_empty() {
+                ptr::null()
+            } else {
+                selection.as_ptr()
+            },
+            selection_count: selection.len() as u32,
             reserved2: 0,
             debug_lines: client.debug_lines.as_ptr(),
             debug_line_count: client.debug_lines.len() as u32,
@@ -466,7 +454,7 @@ impl<P: game::Project> Runtime<P> {
             ..Default::default()
         };
         service
-            .draw_frame(&frame, ptr::null(), &mut result)
+            .draw_frame(&frame, ui, &mut result)
             .map_err(|status| format!("render draw failed (status {status})"))?;
         client.frames = client.frames.saturating_add(1);
         if result.status == render::abi::DRAW_OUT_OF_DATE {

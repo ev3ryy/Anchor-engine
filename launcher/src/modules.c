@@ -50,6 +50,7 @@ static b32 load_one(Host* host, u32 index, Str manifest_path) {
 #ifdef HOST_PLUGINS_STATIC
     (void)manifest_path;
     module->desc = launcher_static_desc(spec->name);
+    module->bind = launcher_static_bind(spec->name);
 #else
     module->image = open_image(manifest_path, spec->path);
     char symbol_name[PLUGIN_NAME_MAX + 24];
@@ -60,7 +61,8 @@ static b32 load_one(Host* host, u32 index, Str manifest_path) {
            manifest still finds the descriptor here. */
         static const char* const known[] = {
             "plugin_get_desc_asset", "plugin_get_desc_runtime", "plugin_get_desc_physics",
-            "plugin_get_desc_render", "plugin_get_desc_window",
+            "plugin_get_desc_render", "plugin_get_desc_editor", "plugin_get_desc_winit",
+            "plugin_get_desc_window",
         };
         for (usize i = 0; !symbol && i < ARRAY_COUNT(known); ++i) {
             symbol = platform_dll_symbol(module->image, known[i]);

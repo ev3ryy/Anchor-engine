@@ -1,5 +1,7 @@
 pub use winit;
 
+mod plugin;
+
 use winit::error::OsError;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{CursorGrabMode, Window};

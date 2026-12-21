@@ -469,8 +469,13 @@ impl UserData for WorldView<'_> {
                 return Ok(Value::Nil);
             };
             let table = lua.create_table()?;
-            if let scene::Model::Primitive(primitive) = mesh.model {
-                table.set("primitive", primitive_name(primitive))?;
+            match mesh.model {
+                scene::Model::Primitive(primitive) => {
+                    table.set("primitive", primitive_name(primitive))?;
+                }
+                scene::Model::Mesh(id) => {
+                    table.set("mesh", id.canonical())?;
+                }
             }
             if mesh.material != scene::DEFAULT_MATERIAL {
                 table.set("material", mesh.material.canonical())?;
@@ -1179,6 +1184,17 @@ fn read_mesh(table: &Table) -> mlua::Result<MeshDescriptor> {
         ),
         None => None,
     };
+    let mesh = match table.get::<Option<String>>("mesh")? {
+        Some(text) => Some(scene::AssetId::parse(&text).ok_or_else(|| {
+            mlua::Error::runtime(format!("mesh: invalid mesh id: {text}"))
+        })?),
+        None => None,
+    };
+    if primitive.is_some() && mesh.is_some() {
+        return Err(mlua::Error::runtime(
+            "mesh: specify either primitive or mesh, not both",
+        ));
+    }
     let material = match table.get::<Option<String>>("material")? {
         Some(text) => Some(scene::AssetId::parse(&text).ok_or_else(|| {
             mlua::Error::runtime(format!("mesh: invalid material id: {text}"))
@@ -1187,6 +1203,7 @@ fn read_mesh(table: &Table) -> mlua::Result<MeshDescriptor> {
     };
     Ok(MeshDescriptor {
         primitive,
+        mesh,
         material,
     })
 }

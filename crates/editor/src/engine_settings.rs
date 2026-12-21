@@ -48,6 +48,13 @@ impl EngineSettings {
     }
 }
 
+pub(crate) fn all_samples() -> vk::SampleCountFlags {
+    vk::SampleCountFlags::TYPE_1
+        | vk::SampleCountFlags::TYPE_2
+        | vk::SampleCountFlags::TYPE_4
+        | vk::SampleCountFlags::TYPE_8
+}
+
 pub fn load_engine_settings(path: &Path) -> Result<EngineSettings, EngineSettingsError> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,

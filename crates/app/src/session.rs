@@ -10,6 +10,10 @@ impl<P: game::Project> App<P> {
         let Some(path) = self.pick_save_path(save_as) else {
             return;
         };
+        self.save_scene_to(path);
+    }
+
+    pub(crate) fn save_scene_to(&mut self, path: PathBuf) {
         match scene_io::write(
             &self.core.scene,
             &self.core.scene_guid,
@@ -48,7 +52,11 @@ impl<P: game::Project> App<P> {
         else {
             return;
         };
-        match asset::tools::import_model(&source, &output) {
+        self.import_model_at(&source, &output);
+    }
+
+    pub(crate) fn import_model_at(&mut self, source: &Path, output: &Path) {
+        match asset::tools::import_model(source, output) {
             Ok(report) => {
                 let warnings = report.warnings.join("; ");
                 self.open_scene_at(report.scene);

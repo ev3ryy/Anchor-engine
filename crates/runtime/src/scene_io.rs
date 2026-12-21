@@ -29,7 +29,14 @@ pub fn read(path: &Path) -> Result<Loaded, String> {
     let materials = document.materials.clone();
     let meshes = document.meshes.clone();
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
-    let (assets, skyboxes) = skybox_assets(&document, directory)?;
+    let (mut assets, skyboxes) = skybox_assets(&document, directory)?;
+    for (guid, stored) in document.materials.iter().chain(document.meshes.iter()) {
+        if AssetId::parse(stored).is_none() {
+            assets
+                .insert_material(stored.as_str(), guid)
+                .map_err(|err| err.to_string())?;
+        }
+    }
     let (scene, game_camera, warnings) = match cooked_scene(path, &document, &assets) {
         Some(cooked) => cooked,
         None => {

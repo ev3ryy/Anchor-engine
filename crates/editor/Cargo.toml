@@ -3,6 +3,9 @@ name = "editor"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+crate-type = ["rlib", "cdylib"]
+
 [features]
 tracy = ["profile/tracy", "render/tracy"]
 
@@ -21,6 +24,7 @@ asset = { path = "../asset" }
 game = { path = "../game" }
 render = { path = "../render" }
 physics = { path = "../physics" }
+runtime = { path = "../runtime" }
 rfd = "0.15"
 scene = { path = "../scene" }
 window = { path = "../window" }

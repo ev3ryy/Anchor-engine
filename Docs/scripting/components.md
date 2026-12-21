@@ -44,9 +44,10 @@ A component that a script adds through `set_component` is created on the first w
 | Field | Type | Default |
 |---|---|---|
 | `primitive` | `Primitive?` | `cube` |
+| `mesh` | `string?` | none |
 | `material` | `string?` | the editor's default material |
 
-`material` is a material GUID from the scene. Omitting it uses the built-in grey material.
+`material` is a material GUID from the scene. Omitting it uses the built-in grey material. `mesh` is an imported mesh GUID (`MSH1` asset) and replaces `primitive`; naming both raises a Lua error. Omitting both keeps the current model.
 
 ### MeshInfo
 
@@ -55,6 +56,7 @@ Read from `world:mesh`.
 | Field | Type |
 |---|---|
 | `primitive` | `Primitive?` (absent for imported meshes) |
+| `mesh` | `string?` (absent for primitive meshes) |
 | `material` | `string?` (absent for the default material) |
 
 ## LightDescriptor

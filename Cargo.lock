@@ -68,6 +68,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "anchor-plugins"
+version = "0.1.0"
+dependencies = [
+ "asset",
+ "editor",
+ "physics",
+ "render",
+ "runtime",
+ "window",
+]
+
+[[package]]
 name = "android-activity"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -900,6 +912,7 @@ dependencies = [
  "render",
  "rfd",
  "ron",
+ "runtime",
  "scene",
  "serde",
  "transform-gizmo-egui",
@@ -2909,6 +2922,8 @@ dependencies = [
  "ash",
  "ash-window",
  "asset",
+ "egui",
+ "egui-ash-renderer",
  "glam 0.30.10",
  "notify",
  "profile",
@@ -4005,6 +4020,7 @@ dependencies = [
 name = "window"
 version = "0.1.0"
 dependencies = [
+ "raw-window-handle",
  "winit",
 ]
 

@@ -493,6 +493,7 @@ impl Component for MeshRenderer {
         FieldSchema::new("model", FieldKind::Enum).variants(&[
             "cube", "sphere", "cylinder", "capsule", "plane", "cone", "wedge",
         ]),
+        FieldSchema::new("mesh", FieldKind::AssetId).optional(),
         FieldSchema::new("material", FieldKind::AssetId),
     ];
 
@@ -503,7 +504,14 @@ impl Component for MeshRenderer {
 
     fn get_field(&self, field: &'static FieldSchema) -> Option<FieldValue> {
         match field.name {
-            "model" => Some(FieldValue::Enum(model_kind(self.model))),
+            "model" => match self.model {
+                Model::Primitive(primitive) => Some(FieldValue::Enum(primitive.kind())),
+                Model::Mesh(_) => None,
+            },
+            "mesh" => match self.model {
+                Model::Mesh(id) => Some(some(FieldValue::AssetId(id))),
+                Model::Primitive(_) => None,
+            },
             "material" => Some(FieldValue::AssetId(self.material)),
             _ => None,
         }
@@ -516,6 +524,12 @@ impl Component for MeshRenderer {
     ) -> Result<(), FieldValueError> {
         match field.name {
             "model" => self.model = model_of_value(value).ok_or(FieldValueError::Kind)?,
+            "mesh" => {
+                self.model = match unwrap_optional(value) {
+                    Some(inner) => Model::Mesh(asset_id_of_value(inner).ok_or(FieldValueError::Kind)?),
+                    None => Model::Primitive(Primitive::Cube),
+                };
+            }
             "material" => self.material = asset_id_of_value(value).ok_or(FieldValueError::Kind)?,
             _ => return Err(FieldValueError::UnknownField),
         }
@@ -523,12 +537,18 @@ impl Component for MeshRenderer {
     }
 }
 
-fn model_kind(model: Model) -> u32 {
-    match model {
-        Model::Primitive(primitive) => primitive.kind(),
-        Model::Mesh(_) => u32::MAX,
+fn unwrap_optional(value: &FieldValue) -> Option<&FieldValue> {
+    match value {
+        FieldValue::Option(inner) => inner.as_deref(),
+        other => Some(other),
     }
 }
+
+fn some(value: FieldValue) -> FieldValue {
+    FieldValue::Option(Some(Box::new(value)))
+}
+
+
 
 fn model_of_value(value: &FieldValue) -> Option<Model> {
     let FieldValue::Enum(kind) = value else {
@@ -594,9 +614,13 @@ impl Component for Light {
         value: &FieldValue,
     ) -> Result<(), FieldValueError> {
         let current = *self;
-        let FieldValue::Enum(current_kind) = self.get_field(field).unwrap_or(FieldValue::Enum(0))
-        else {
+        let Some(value) = unwrap_optional(value) else {
             return Err(FieldValueError::Kind);
+        };
+        let current_kind = match self {
+            Light::Directional { .. } => 0,
+            Light::Point { .. } => 1,
+            Light::Spot { .. } => 2,
         };
         let mut kind = current_kind;
         let (mut color, mut intensity, mut range, mut inner, mut outer) = match current {
@@ -651,6 +675,11 @@ impl Component for Collider {
     const FIELDS: &'static [FieldSchema] = &[
         FieldSchema::new("shape", FieldKind::Enum)
             .variants(&["box", "sphere", "capsule", "cylinder", "plane"]),
+        FieldSchema::new("half_extent", FieldKind::Vec3).optional(),
+        FieldSchema::new("radius", FieldKind::F32).optional(),
+        FieldSchema::new("half_height", FieldKind::F32).optional(),
+        FieldSchema::new("normal", FieldKind::Vec3).optional(),
+        FieldSchema::new("constant", FieldKind::F32).optional(),
         FieldSchema::new("offset", FieldKind::Vec3),
         FieldSchema::new("rotation", FieldKind::Quat),
         FieldSchema::new("sensor", FieldKind::Bool),
@@ -665,6 +694,31 @@ impl Component for Collider {
     fn get_field(&self, field: &'static FieldSchema) -> Option<FieldValue> {
         Some(match field.name {
             "shape" => FieldValue::Enum(collider_shape_kind(self.shape)),
+            "half_extent" => match self.shape {
+                ColliderShape::Box { half_extent } => some(FieldValue::Vec3(half_extent)),
+                _ => return None,
+            },
+            "radius" => match self.shape {
+                ColliderShape::Sphere { radius }
+                | ColliderShape::Capsule { radius, .. }
+                | ColliderShape::Cylinder { radius, .. } => some(FieldValue::F32(radius)),
+                _ => return None,
+            },
+            "half_height" => match self.shape {
+                ColliderShape::Capsule { half_height, .. }
+                | ColliderShape::Cylinder { half_height, .. } => {
+                    some(FieldValue::F32(half_height))
+                }
+                _ => return None,
+            },
+            "normal" => match self.shape {
+                ColliderShape::Plane { normal, .. } => some(FieldValue::Vec3(normal)),
+                _ => return None,
+            },
+            "constant" => match self.shape {
+                ColliderShape::Plane { constant, .. } => some(FieldValue::F32(constant)),
+                _ => return None,
+            },
             "offset" => FieldValue::Vec3(self.offset),
             "rotation" => FieldValue::Quat(self.rotation),
             "sensor" => FieldValue::Bool(self.sensor),
@@ -678,8 +732,62 @@ impl Component for Collider {
         field: &'static FieldSchema,
         value: &FieldValue,
     ) -> Result<(), FieldValueError> {
+        let value = unwrap_optional(value).ok_or(FieldValueError::Kind)?;
         match field.name {
-            "shape" => self.shape = collider_shape_of_value(value).ok_or(FieldValueError::Kind)?,
+            "shape" => {
+                let next = collider_shape_of_value(value).ok_or(FieldValueError::Kind)?;
+                self.shape = switch_collider_shape(self.shape, next);
+            }
+            "half_extent" => {
+                let half_extent = vec3_of_value(value).ok_or(FieldValueError::Kind)?;
+                self.shape = match self.shape {
+                    ColliderShape::Box { .. } => ColliderShape::Box { half_extent },
+                    _ => return Err(FieldValueError::Kind),
+                };
+            }
+            "radius" => {
+                let radius = f32_of_value(value)?;
+                self.shape = match self.shape {
+                    ColliderShape::Sphere { .. } => ColliderShape::Sphere { radius },
+                    ColliderShape::Capsule { half_height, .. } => ColliderShape::Capsule {
+                        half_height,
+                        radius,
+                    },
+                    ColliderShape::Cylinder { half_height, .. } => ColliderShape::Cylinder {
+                        half_height,
+                        radius,
+                    },
+                    _ => return Err(FieldValueError::Kind),
+                };
+            }
+            "half_height" => {
+                let half_height = f32_of_value(value)?;
+                self.shape = match self.shape {
+                    ColliderShape::Capsule { radius, .. } => ColliderShape::Capsule {
+                        half_height,
+                        radius,
+                    },
+                    ColliderShape::Cylinder { radius, .. } => ColliderShape::Cylinder {
+                        half_height,
+                        radius,
+                    },
+                    _ => return Err(FieldValueError::Kind),
+                };
+            }
+            "normal" => {
+                let normal = vec3_of_value(value).ok_or(FieldValueError::Kind)?;
+                self.shape = match self.shape {
+                    ColliderShape::Plane { constant, .. } => ColliderShape::Plane { normal, constant },
+                    _ => return Err(FieldValueError::Kind),
+                };
+            }
+            "constant" => {
+                let constant = f32_of_value(value)?;
+                self.shape = match self.shape {
+                    ColliderShape::Plane { normal, .. } => ColliderShape::Plane { normal, constant },
+                    _ => return Err(FieldValueError::Kind),
+                };
+            }
             "offset" => self.offset = vec3_of_value(value).ok_or(FieldValueError::Kind)?,
             "rotation" => {
                 let FieldValue::Quat(rotation) = value else {
@@ -697,6 +805,62 @@ impl Component for Collider {
             _ => return Err(FieldValueError::UnknownField),
         }
         Ok(())
+    }
+}
+
+fn switch_collider_shape(current: ColliderShape, next: ColliderShape) -> ColliderShape {
+    if collider_shape_kind(current) == collider_shape_kind(next) {
+        return current;
+    }
+    match next {
+        ColliderShape::Box { .. } => ColliderShape::Box {
+            half_extent: match current {
+                ColliderShape::Box { half_extent } => half_extent,
+                ColliderShape::Sphere { radius }
+                | ColliderShape::Capsule { radius, .. }
+                | ColliderShape::Cylinder { radius, .. } => Vec3::splat(radius),
+                ColliderShape::Plane { .. } => Vec3::splat(0.5),
+            },
+        },
+        ColliderShape::Sphere { .. } => ColliderShape::Sphere {
+            radius: match current {
+                ColliderShape::Box { half_extent } => {
+                    half_extent.x.max(half_extent.y).max(half_extent.z)
+                }
+                ColliderShape::Sphere { radius }
+                | ColliderShape::Capsule { radius, .. }
+                | ColliderShape::Cylinder { radius, .. } => radius,
+                ColliderShape::Plane { .. } => 0.5,
+            },
+        },
+        ColliderShape::Capsule { .. } | ColliderShape::Cylinder { .. } => {
+            let (half_height, radius) = match current {
+                ColliderShape::Capsule {
+                    half_height,
+                    radius,
+                }
+                | ColliderShape::Cylinder {
+                    half_height,
+                    radius,
+                } => (half_height, radius),
+                ColliderShape::Sphere { radius } => (0.5, radius),
+                _ => (0.5, 0.5),
+            };
+            match next {
+                ColliderShape::Capsule { .. } => ColliderShape::Capsule {
+                    half_height,
+                    radius,
+                },
+                _ => ColliderShape::Cylinder {
+                    half_height,
+                    radius,
+                },
+            }
+        }
+        ColliderShape::Plane { .. } => ColliderShape::Plane {
+            normal: Vec3::Y,
+            constant: 0.0,
+        },
     }
 }
 

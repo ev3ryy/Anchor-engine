@@ -274,6 +274,23 @@ impl<P: game::Project> App<P> {
                         self.file_status.set(err);
                     }
                 }
+                editor::EditorAction::RefreshAssets => {
+                    if let Some(editor) = self.editor.as_mut() {
+                        editor.refresh_assets();
+                    }
+                }
+                editor::EditorAction::OpenProjectFile(path) => self.open_project_at(path),
+                editor::EditorAction::OpenSceneFile(path) => self.open_scene_at(path),
+                editor::EditorAction::SaveSceneAsFile(path) => self.save_scene_to(path),
+                editor::EditorAction::ImportModelAt { source, output } => {
+                    self.import_model_at(&source, &output)
+                }
+                editor::EditorAction::EngineSettings(settings) => {
+                    if let Some(editor) = self.editor.as_mut() {
+                        editor.apply_engine_settings(settings);
+                    }
+                    self.sync_engine_settings();
+                }
             }
         }
     }

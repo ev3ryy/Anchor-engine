@@ -7,6 +7,8 @@ edition = "2024"
 crate-type = ["rlib", "cdylib"]
 
 [features]
+default = ["render"]
+render = ["dep:render"]
 tracy = [
     "asset/tracy",
     "game/tracy",
@@ -21,7 +23,7 @@ game = { path = "../game" }
 input = { path = "../input" }
 physics = { path = "../physics" }
 profile = { path = "../profile" }
-render = { path = "../render" }
+render = { path = "../render", optional = true }
 ron = "0.10"
 scene = { path = "../scene" }
 script = { path = "../script" }

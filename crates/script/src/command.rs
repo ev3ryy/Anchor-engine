@@ -36,6 +36,8 @@ pub struct SpawnDescriptor {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MeshDescriptor {
     pub primitive: Option<Primitive>,
+    /// Imported mesh (`MSH1` asset); mutually exclusive with `primitive`.
+    pub mesh: Option<AssetId>,
     /// `None` resolves to [`scene::DEFAULT_MATERIAL`] on apply.
     pub material: Option<AssetId>,
 }

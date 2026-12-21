@@ -16,3 +16,8 @@ const PluginDesc* launcher_static_desc(const char* name) {
     if (strcmp(name, "mixed-entry") == 0) return launcher_test_rust_desc();
     return NULL;
 }
+
+ModuleBindFn launcher_static_bind(const char* name) {
+    (void)name;
+    return NULL;
+}

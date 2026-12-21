@@ -4,6 +4,9 @@ import shutil
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from graph import PROFILES, manifest_text
+
 
 ROOT = Path(__file__).resolve().parents[2]
 WINDOWS = sys.platform == "win32"
@@ -32,6 +35,7 @@ def main():
         default=ROOT / "target" / "launcher" / "dynamic" / ("window" + MODULE),
     )
     parser.add_argument("--out", type=Path, default=ROOT / "target" / "launcher" / "game")
+    parser.add_argument("--release", action="store_true", help="run a static release launcher")
     args = parser.parse_args()
 
     launcher = args.launcher.resolve()
@@ -42,18 +46,20 @@ def main():
         "render": args.render.resolve(),
         "window": args.window.resolve(),
     }
-    if not launcher.is_file() or not modules["window"].is_file():
-        run(sys.executable, ROOT / "tools" / "launcher" / "build.py")
-    if not all(path.is_file() for path in modules.values()):
-        run("cargo", "build", "-p", "runtime", "-p", "physics", "-p", "asset", "-p", "render")
+    if not args.release:
+        if not launcher.is_file() or not modules["window"].is_file():
+            run(sys.executable, ROOT / "tools" / "launcher" / "build.py")
+        if not all(path.is_file() for path in modules.values()):
+            run("cargo", "build", "-p", "runtime", "-p", "physics", "-p", "asset", "-p", "render")
 
     out = args.out.resolve()
     if out.exists():
         shutil.rmtree(out)
     (out / "scenes" / "materials").mkdir(parents=True)
     (out / "scripts").mkdir()
-    for name, path in modules.items():
-        shutil.copy2(path, out / (name + MODULE))
+    if not args.release:
+        for name, path in modules.items():
+            shutil.copy2(path, out / (name + MODULE))
 
     write(
         out / "scenes" / "materials" / "white.mat.ron",
@@ -128,23 +134,12 @@ def main():
     def run_manifest(mode: str, frames: int = 12, extra: str = ""):
         write(
             manifest,
-            f"""launcher 1
-module runtime runtime{MODULE}
-module physics physics{MODULE}
-module asset asset{MODULE}
-module render render{MODULE}
-module window window{MODULE}
-require session launcher.entry 1 runtime
-require scene anchor.scene 1 runtime
-require physics anchor.physics 1 physics
-require asset anchor.asset 1 asset
-require render anchor.render 1 render
-require window launcher.platform 1 window
-entry session
-platform window
-background 1
-args --game --project "{project}" --frames {frames} --deterministic --frame-prep {mode} --render-report {extra}
-""",
+            manifest_text(
+                PROFILES["game"],
+                f'--game --project "{project}" --frames {frames} --deterministic '
+                f'--frame-prep {mode} --render-report {extra}',
+                MODULE,
+            ),
         )
         result = subprocess.run(
             [str(launcher), str(manifest)],

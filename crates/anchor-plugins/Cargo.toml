@@ -1,0 +1,22 @@
+[package]
+name = "anchor-plugins"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "anchor_plugins"
+crate-type = ["staticlib"]
+
+[features]
+default = []
+headless = ["dep:asset", "dep:physics", "dep:runtime"]
+game = ["headless", "runtime/render", "dep:render"]
+editor = ["game", "dep:editor", "dep:window"]
+
+[dependencies]
+asset = { path = "../asset", optional = true }
+editor = { path = "../editor", optional = true }
+physics = { path = "../physics", optional = true }
+render = { path = "../render", optional = true }
+runtime = { path = "../runtime", optional = true, default-features = false }
+window = { path = "../window", optional = true }

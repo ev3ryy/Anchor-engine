@@ -1,12 +1,20 @@
+#[cfg(feature = "render")]
 pub mod client;
 pub mod clock;
+pub mod edit;
+pub mod editor_abi;
 pub mod engine_settings;
+#[cfg(feature = "render")]
 pub mod frame_packet;
 pub mod input;
 pub mod jobs;
 pub mod playback;
 mod plugin;
+pub mod prep;
+pub mod scene_abi;
 pub mod scene_io;
+pub mod shell;
+pub mod window;
 pub mod workspace;
 
 pub use clock::{MAX_FRAME_DT_NS, TICK_HZ, TICK_INTERVAL_NS, TickClock};
@@ -66,11 +74,20 @@ pub struct Runtime<P: game::Project> {
     asset_mounted: Vec<PathBuf>,
     asset_pending: VecDeque<AssetId>,
     /// Scoped `anchor.render/v1` provider when the manifest binds the `render` role.
+    #[cfg(feature = "render")]
     pub render: Option<render::runtime::RenderService>,
+    #[cfg(feature = "render")]
     pub client: Option<client::ClientState>,
     pub jobs: Option<jobs::JobsService>,
-    pub frame_prep_mode: frame_packet::FramePrepMode,
-    pub pending_window: Option<client::WindowRequest>,
+    #[cfg(feature = "render")]
+    pub frame_prep_mode: crate::prep::FramePrepMode,
+    #[cfg(feature = "render")]
+    pub pending_window: Option<crate::window::WindowRequest>,
+    pub edit_state: edit::EditState,
+    pub material_paths: HashMap<AssetId, PathBuf>,
+    pub mesh_paths: HashMap<AssetId, PathBuf>,
+    pub mesh_cache: HashMap<AssetId, scene::MeshData>,
+    pub asset_generations: HashMap<AssetId, u64>,
 }
 
 impl<P: game::Project> Runtime<P> {
@@ -123,11 +140,20 @@ impl<P: game::Project> Runtime<P> {
             asset_failed: 0,
             asset_mounted: Vec::new(),
             asset_pending: VecDeque::new(),
+            #[cfg(feature = "render")]
             render: None,
+            #[cfg(feature = "render")]
             client: None,
             jobs: None,
-            frame_prep_mode: frame_packet::FramePrepMode::Auto,
+            #[cfg(feature = "render")]
+            frame_prep_mode: crate::prep::FramePrepMode::Auto,
+            #[cfg(feature = "render")]
             pending_window: None,
+            edit_state: edit::EditState::new(),
+            material_paths: HashMap::new(),
+            mesh_paths: HashMap::new(),
+            mesh_cache: HashMap::new(),
+            asset_generations: HashMap::new(),
         }
     }
 
@@ -138,6 +164,11 @@ impl<P: game::Project> Runtime<P> {
 
     pub fn with_asset(mut self, asset: Option<asset::runtime::AssetService>) -> Self {
         self.asset = asset;
+        self
+    }
+
+    pub fn with_jobs(mut self, jobs: Option<jobs::JobsService>) -> Self {
+        self.jobs = jobs;
         self
     }
 
@@ -215,6 +246,8 @@ impl<P: game::Project> Runtime<P> {
         }
         self.clock.reset();
         self.scene.update();
+        self.mesh_cache.clear();
+        self.reset_scene_revision_world();
         InstalledScene {
             game_camera: self.game_camera,
         }
@@ -239,9 +272,31 @@ impl<P: game::Project> Runtime<P> {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
+        let mut material_paths = HashMap::new();
+        let mut mesh_paths = HashMap::new();
+        let mut roots = vec![directory.clone()];
+        if let Some(session) = self.workspace.as_ref() {
+            roots.push(session.assets.clone());
+        }
+        let roots_ref: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+        for (guid, stored) in &loaded.materials {
+            if let Some(id) = AssetId::parse(guid) {
+                material_paths.insert(id, asset::resolve_stored_in(stored, &roots_ref));
+            }
+        }
+        for (guid, stored) in &loaded.meshes {
+            if let Some(id) = AssetId::parse(guid) {
+                mesh_paths.insert(id, asset::resolve_stored_in(stored, &roots_ref));
+            }
+        }
+        self.material_paths = material_paths;
+        self.mesh_paths = mesh_paths;
+        #[cfg(feature = "render")]
         let materials = loaded.materials.clone();
+        #[cfg(feature = "render")]
         let skyboxes = loaded.skyboxes.clone();
         let installed = self.install_loaded_scene(path, loaded);
+        #[cfg(feature = "render")]
         self.begin_scene_client(&directory, &materials, &skyboxes);
         if self.asset.is_some() {
             self.mount_asset_root(directory);
@@ -302,17 +357,20 @@ impl<P: game::Project> Runtime<P> {
         for item in ready_items {
             if item.status == asset::abi::OK {
                 self.asset_ready = self.asset_ready.saturating_add(1);
+                let id = AssetId(item.id.bytes);
+                let previous = self.asset_generations.insert(id, item.generation);
+                if previous != Some(item.generation) {
+                    self.mesh_cache.remove(&id);
+                }
+                #[cfg(feature = "render")]
                 if self.render.is_some() {
-                    self.handle_ready_asset(
-                        AssetId(item.id.bytes),
-                        item.kind,
-                        item.generation,
-                    );
+                    self.handle_ready_asset(id, item.kind, item.generation);
                 }
             } else {
                 self.asset_failed = self.asset_failed.saturating_add(1);
             }
         }
+        #[cfg(feature = "render")]
         self.poll_render_completions();
     }
 
@@ -335,6 +393,7 @@ impl<P: game::Project> Runtime<P> {
                     if let Some(game) = settings.game.as_ref() {
                         let _ = self.game.apply_settings(game);
                     }
+                    #[cfg(feature = "render")]
                     if let Some(render) = settings.render.as_ref() {
                         self.configure_render(render);
                     }
@@ -377,6 +436,8 @@ impl<P: game::Project> Runtime<P> {
     ) -> Option<String> {
         let entering =
             self.playback.state == PlaybackState::Stopped && next == PlaybackState::Playing;
+        let stopping =
+            self.playback.state != PlaybackState::Stopped && next == PlaybackState::Stopped;
         let mut status = None;
         if next == PlaybackState::Stopped && self.playback.state != next {
             self.game.stop(&mut self.scene);
@@ -428,6 +489,10 @@ impl<P: game::Project> Runtime<P> {
             self.project.play(&mut ctx);
         }
         self.game.set_playing(next == PlaybackState::Playing);
+        if stopping {
+            self.scene.update();
+            self.reset_scene_revision_world();
+        }
         status
     }
 
@@ -547,6 +612,9 @@ impl<P: game::Project> Runtime<P> {
             self.project.post_physics(&mut ctx);
         }
         self.scene.update();
+        if self.playback.state != PlaybackState::Stopped {
+            self.remember_scene_change();
+        }
         self.pump_assets();
         report
     }
@@ -567,6 +635,7 @@ impl<P: game::Project> Runtime<P> {
 
 impl<P: game::Project> Drop for Runtime<P> {
     fn drop(&mut self) {
+        #[cfg(feature = "render")]
         self.release_client_resources();
         let Some(service) = self.asset.as_ref() else {
             return;

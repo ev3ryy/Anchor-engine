@@ -668,5 +668,5 @@ static PluginDesc DESC = {
     .shutdown = plugin_shutdown,
 };
 
-PLUGIN_EXPORT PluginDesc* plugin_get_desc_window(void);
-PLUGIN_EXPORT PluginDesc* plugin_get_desc_window(void) { return &DESC; }
+PLUGIN_EXPORT const PluginDesc* plugin_get_desc_window(void);
+PLUGIN_EXPORT const PluginDesc* plugin_get_desc_window(void) { return &DESC; }

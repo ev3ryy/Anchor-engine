@@ -62,7 +62,7 @@ impl Pane {
         catalog: &Catalog,
         thumbs: &mut Cache,
         actions: &mut Vec<EditorAction>,
-        window: &window::winit::window::Window,
+        window: Option<&window::winit::window::Window>,
     ) {
         let stamp = std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
         if self.path.as_deref() != Some(path) || self.stamp != stamp {
@@ -236,7 +236,7 @@ impl Pane {
         catalog: &Catalog,
         thumbs: &mut Cache,
         actions: &mut Vec<EditorAction>,
-        window: &window::winit::window::Window,
+        window: Option<&window::winit::window::Window>,
     ) {
         if self.material.is_none() {
             match asset::load_material(path) {

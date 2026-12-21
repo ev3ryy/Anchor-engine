@@ -1,11 +1,16 @@
+pub mod abi;
 pub mod browser;
+pub mod scaffold;
+pub mod session;
 pub mod shell;
+mod ui_packet;
 mod collider_wire;
 mod engine_settings;
 mod gizmo;
 mod history;
 mod panels;
 mod pick;
+mod plugin;
 mod scene_texture;
 mod selection;
 mod settings;
@@ -111,6 +116,15 @@ pub enum EditorAction {
     Reveal {
         path: std::path::PathBuf,
     },
+    RefreshAssets,
+    OpenProjectFile(std::path::PathBuf),
+    OpenSceneFile(std::path::PathBuf),
+    SaveSceneAsFile(std::path::PathBuf),
+    ImportModelAt {
+        source: std::path::PathBuf,
+        output: std::path::PathBuf,
+    },
+    EngineSettings(EngineSettings),
 }
 
 #[derive(Debug)]

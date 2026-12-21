@@ -1609,3 +1609,85 @@ return M
         .unwrap();
     host.update_instance(&instance, &scene, &queries, frame(0.0)).unwrap();
 }
+
+#[test]
+fn mesh_asset_and_collider_size_fields_roundtrip_through_lua() {
+    let root = temp_root("mesh-asset");
+    write(
+        &root,
+        "m.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local info = world:mesh(me)
+    if info == nil or info.mesh ~= "33333333-3333-4333-8333-333333333333" then
+        error("mesh info missing")
+    end
+    local fields = world:get_component(me, "collider")
+    if fields == nil or fields.half_extent == nil then error("collider fields missing") end
+    me:set_mesh({ mesh = "44444444-4444-4444-8444-444444444444", material = "99999999-9999-4999-8999-999999999999" })
+    me:set_collider({ shape = "capsule", radius = 0.75, half_height = 1.25 })
+    me:set_component("collider", { half_extent = vector.create(0.25, 0.5, 0.75) })
+end
+return M
+"#,
+    );
+    let (mut scene, entity) = named_scene("Root");
+    let mesh_id = scene::AssetId::parse("33333333-3333-4333-8333-333333333333").unwrap();
+    scene
+        .insert(
+            entity,
+            scene::MeshRenderer {
+                model: scene::Model::Mesh(mesh_id),
+                material: scene::DEFAULT_MATERIAL,
+            },
+        )
+        .unwrap();
+    scene.insert(entity, scene::Collider::default()).unwrap();
+    scene.update();
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "m.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
+    let commands = drain(&host);
+    assert_eq!(commands.len(), 3);
+    match &commands[0] {
+        Command::SetMesh { value, .. } => {
+            assert!(value.primitive.is_none());
+            assert_eq!(
+                value.mesh,
+                scene::AssetId::parse("44444444-4444-4444-8444-444444444444")
+            );
+        }
+        other => panic!("expected SetMesh, got {other:?}"),
+    }
+    match &commands[1] {
+        Command::SetCollider { value, .. } => match value.shape {
+            Some(scene::ColliderShape::Capsule {
+                half_height,
+                radius,
+            }) => {
+                assert_eq!(half_height, 1.25);
+                assert_eq!(radius, 0.75);
+            }
+            ref other => panic!("expected capsule, got {other:?}"),
+        },
+        other => panic!("expected SetCollider, got {other:?}"),
+    }
+    match &commands[2] {
+        Command::SetComponent { fields, .. } => {
+            let (_, value) = fields
+                .iter()
+                .find(|(field, _)| field.name == "half_extent")
+                .expect("half_extent field");
+            assert_eq!(
+                value,
+                &scene::FieldValue::Option(Some(Box::new(scene::FieldValue::Vec3(Vec3::new(
+                    0.25, 0.5, 0.75
+                )))))
+            );
+        }
+        other => panic!("expected SetComponent, got {other:?}"),
+    }
+}

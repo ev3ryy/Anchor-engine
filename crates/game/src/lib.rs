@@ -871,9 +871,10 @@ fn merge_mesh(
         model: scene::Model::Primitive(scene::Primitive::Cube),
         material: scene::DEFAULT_MATERIAL,
     });
-    let model = match value.primitive {
-        Some(primitive) => scene::Model::Primitive(primitive),
-        None => current.model,
+    let model = match (value.primitive, value.mesh) {
+        (Some(primitive), _) => scene::Model::Primitive(primitive),
+        (None, Some(mesh)) => scene::Model::Mesh(mesh),
+        (None, None) => current.model,
     };
     scene::MeshRenderer {
         model,

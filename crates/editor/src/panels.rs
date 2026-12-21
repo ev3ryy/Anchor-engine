@@ -1057,7 +1057,7 @@ fn edit_component(
         ),
         scene::ComponentId::Light => edit_light(ui, history, world, selection, materials, entity),
         scene::ComponentId::Environment => edit_environment(
-            ui, history, world, selection, materials, entity, actions, window,
+            ui, history, world, selection, materials, entity, actions, Some(window),
         ),
         scene::ComponentId::Collider => {
             edit_collider(ui, history, world, selection, materials, entity)
@@ -1809,7 +1809,7 @@ fn edit_material(
         catalog,
         thumbs,
         actions,
-        window,
+        Some(window),
     );
     if draft.changed {
         history.record(world, selection, materials, Some(Gesture::Drag(id)));
@@ -1843,7 +1843,7 @@ pub(crate) fn material_body(
     catalog: &crate::browser::Catalog,
     thumbs: &mut crate::browser::thumbs::Cache,
     actions: &mut Vec<EditorAction>,
-    window: &Window,
+    window: Option<&Window>,
 ) {
     let before = draft.document.clone();
     ui.horizontal(|ui| {
@@ -1940,7 +1940,7 @@ fn map_row(
     thumbs: &mut crate::browser::thumbs::Cache,
     catalog: &crate::browser::Catalog,
     actions: &mut Vec<EditorAction>,
-    window: &Window,
+    window: Option<&Window>,
     usage: asset::TextureUsage,
     field: MapField,
 ) {
@@ -2017,8 +2017,11 @@ fn map_thumbnail(
     }
 }
 
-fn image_dialog(window: &Window, usage: asset::TextureUsage) -> rfd::FileDialog {
-    let dialog = rfd::FileDialog::new().set_parent(window);
+fn image_dialog(window: Option<&Window>, usage: asset::TextureUsage) -> rfd::FileDialog {
+    let dialog = match window {
+        Some(window) => rfd::FileDialog::new().set_parent(window),
+        None => rfd::FileDialog::new(),
+    };
     if usage == asset::TextureUsage::Hdri {
         dialog.add_filter("HDRI", &["hdr", "exr"])
     } else {
@@ -2026,10 +2029,12 @@ fn image_dialog(window: &Window, usage: asset::TextureUsage) -> rfd::FileDialog 
     }
 }
 
-fn hdri_dialog(window: &Window) -> rfd::FileDialog {
-    rfd::FileDialog::new()
-        .set_parent(window)
-        .add_filter("HDRI", &["hdr", "exr"])
+fn hdri_dialog(window: Option<&Window>) -> rfd::FileDialog {
+    let dialog = match window {
+        Some(window) => rfd::FileDialog::new().set_parent(window),
+        None => rfd::FileDialog::new(),
+    };
+    dialog.add_filter("HDRI", &["hdr", "exr"])
 }
 
 fn assign_material(
@@ -2314,7 +2319,7 @@ fn edit_environment(
     materials: &[MaterialBinding],
     entity: scene::Entity,
     actions: &mut Vec<EditorAction>,
-    window: &Window,
+    window: Option<&Window>,
 ) {
     let Some(environment) = world
         .get::<scene::Environment>(entity)

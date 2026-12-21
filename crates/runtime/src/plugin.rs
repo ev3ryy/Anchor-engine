@@ -2,11 +2,29 @@
 
 use std::ffi::{c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{self, null, null_mut};
 
-use crate::client::{WindowInfo, WindowRequest};
-use crate::frame_packet::FramePrepMode;
+use crate::edit::{EditCommand, EditError};
+use crate::editor_abi::{
+    self, ACTION_ASSIGN_MATERIAL, ACTION_ASSIGN_SKYBOX, ACTION_ENGINE_SETTINGS, ACTION_IMPORT_FILES,
+    ACTION_MATERIAL_EDITED, ACTION_OPEN_ASSET, ACTION_OPEN_PROJECT, ACTION_OPEN_SCENE, ACTION_PAUSE,
+    ACTION_PLAY, ACTION_IMPORT_MODEL, ACTION_RECOOK_TEXTURE, ACTION_REFRESH_ASSETS, ACTION_RESTORE_MATERIALS,
+    ACTION_REVEAL, ACTION_SAVE_SCENE, ACTION_SAVE_SCENE_AS, ACTION_STATUS, ACTION_STOP,
+    AnchorEditor, AnchorEditorAction, AnchorEditorAsset, AnchorEditorAssetView, AnchorEditorConfig,
+    AnchorEditorDiagnostics, AnchorEditorFailure, AnchorEditorFrame, AnchorEditorReport,
+    AnchorEditorResult, AnchorEditorInput as EditorInputPacket, AnchorRenderDebugLine,
+    LauncherInput as EditorLauncherInput, LauncherInputEvent as EditorInputEvent,
+    LauncherString as EditorString,
+};
+use crate::prep::FramePrepMode;
+use crate::window::WindowInfo;
+#[cfg(feature = "render")]
+use crate::window::WindowRequest;
+use crate::scene_abi::{
+    AnchorSceneChanges, AnchorSceneEdit, AnchorSceneEditResult, AnchorSceneSnapshot, SceneArena,
+    decode_value, text,
+};
 use crate::{InputEvent, Runtime, ingest_batch, scene_io};
 
 const ABI_VERSION: u32 = 1;
@@ -19,6 +37,7 @@ const FRAME_NEXT: u32 = 0;
 const FRAME_EXIT: u32 = 2;
 
 const WINDOW_FOCUSED: u32 = 1;
+#[cfg(feature = "render")]
 const WINDOW_COMMAND_CURSOR: u32 = 3;
 
 type Status = i32;
@@ -308,9 +327,80 @@ struct Headless {
     scope: *mut c_void,
     platform_binding: u32,
     input_dropped_reported: bool,
+    scene_arena: SceneArena,
+    edit_created: Vec<u64>,
+    editor_binding: u32,
+    editor_mode: bool,
+    editor_opened: bool,
+    editor_scratch: EditorScratch,
+}
+
+struct ScratchStrings {
+    boxes: Vec<Box<[u8]>>,
+}
+
+impl ScratchStrings {
+    fn new() -> Self {
+        Self { boxes: Vec::new() }
+    }
+
+    fn clear(&mut self) {
+        self.boxes.clear();
+    }
+
+    fn put(&mut self, bytes: &[u8]) -> EditorString {
+        if bytes.is_empty() {
+            return EditorString {
+                data: ptr::null(),
+                len: 0,
+            };
+        }
+        let boxed: Box<[u8]> = bytes.to_vec().into_boxed_slice();
+        let data = boxed.as_ptr();
+        let len = boxed.len() as u64;
+        self.boxes.push(boxed);
+        EditorString { data, len }
+    }
+
+    fn put_str(&mut self, text: &str) -> EditorString {
+        self.put(text.as_bytes())
+    }
+}
+
+struct EditorScratch {
+    strings: ScratchStrings,
+    assets: Vec<AnchorEditorAsset>,
+    failures: Vec<AnchorEditorFailure>,
+    console_strings: Vec<EditorString>,
+    console_history: Vec<String>,
+    debug_lines: Vec<AnchorRenderDebugLine>,
+    input_events: Vec<EditorInputEvent>,
+    results: Vec<AnchorEditorResult>,
+    created: Vec<u64>,
+    status: String,
+    reload_editor: bool,
+}
+
+impl EditorScratch {
+    fn new() -> Self {
+        Self {
+            strings: ScratchStrings::new(),
+            assets: Vec::new(),
+            failures: Vec::new(),
+            console_strings: Vec::new(),
+            console_history: Vec::new(),
+            debug_lines: Vec::new(),
+            input_events: Vec::new(),
+            results: Vec::new(),
+            created: Vec::new(),
+            status: String::new(),
+            reload_editor: false,
+        }
+    }
 }
 
 impl Headless {
+    #[cfg(feature = "render")]
     fn send_window_request(&mut self) {
         let request = self.runtime.take_window_request();
         let Some(request) = request else {
@@ -364,6 +454,8 @@ struct Options {
     asset_report: bool,
     render_report: bool,
     frame_prep: FramePrepMode,
+    game: bool,
+    editor: bool,
 }
 
 fn split_args(args: &str) -> Result<Vec<String>, String> {
@@ -413,7 +505,9 @@ fn parse_options(args: &str) -> Result<Options, String> {
     let mut tokens = tokens.iter();
     while let Some(token) = tokens.next() {
         match token.as_str() {
-            "--game" | "--editor" | "--headless" => {}
+            "--game" => options.game = true,
+            "--editor" => options.editor = true,
+            "--headless" => {}
             "--state-hash" => options.state_hash = true,
             "--deterministic" => options.deterministic = true,
             "--asset-report" => options.asset_report = true,
@@ -623,6 +717,7 @@ unsafe fn find_role(
     }
 }
 
+#[cfg(feature = "render")]
 unsafe fn bind_render(
     context: &LauncherContext,
 ) -> Result<Option<render::runtime::RenderService>, Status> {
@@ -736,6 +831,867 @@ unsafe fn bind_asset(
     }
 }
 
+unsafe fn resolve_editor(
+    resolver: *const LauncherResolver,
+    scope: *mut c_void,
+    binding: u32,
+) -> Result<(*const AnchorEditor, *mut c_void), Status> {
+    if resolver.is_null() || scope.is_null() || binding == 0 {
+        return Err(UNAVAILABLE);
+    }
+    // SAFETY: resolver and scope are borrowed from the live launch context.
+    let resolver_ref = unsafe { &*resolver };
+    let mut service = LauncherService {
+        ops: null(),
+        state: null_mut(),
+        scope: null_mut(),
+    };
+    // SAFETY: binding was returned by find for this scope; service is writable.
+    let status = unsafe { (resolver_ref.resolve)(scope, binding, &mut service) };
+    if status != OK || service.ops.is_null() || service.state.is_null() {
+        return Err(if status == OK { INVALID } else { status });
+    }
+    // SAFETY: provider table begins with LauncherAbi and stays live for the session.
+    let abi = unsafe { &*service.ops.cast::<LauncherAbi>() };
+    if abi.version != ABI_VERSION
+        || abi.struct_size < std::mem::size_of::<AnchorEditor>() as u32
+    {
+        return Err(INVALID);
+    }
+    let table = service.ops.cast::<AnchorEditor>();
+    // SAFETY: table is an immutable provider vtable.
+    let table_ref = unsafe { &*table };
+    if table_ref.struct_size != std::mem::size_of::<AnchorEditor>() as u32
+        || table_ref.version != ABI_VERSION
+    {
+        return Err(INVALID);
+    }
+    Ok((table, service.state))
+}
+
+unsafe fn open_editor_service(
+    resolver: *const LauncherResolver,
+    scope: *mut c_void,
+    binding: u32,
+    runtime: &Runtime<game::Empty>,
+) -> Result<(), Status> {
+    let (table, state) = unsafe { resolve_editor(resolver, scope, binding) }?;
+    let mut strings = Vec::<Box<[u8]>>::new();
+    let mut put = |bytes: &[u8]| -> EditorString {
+        let boxed: Box<[u8]> = bytes.to_vec().into_boxed_slice();
+        let data = boxed.as_ptr();
+        let len = boxed.len() as u64;
+        strings.push(boxed);
+        EditorString { data, len }
+    };
+    let mut config = AnchorEditorConfig::default();
+    if let Some(session) = runtime.workspace.as_ref() {
+        config.has_project = 1;
+        if let Some(parent) = session.project_path.parent() {
+            config.project_root = put(parent.to_string_lossy().as_bytes());
+        }
+        config.assets_root = put(session.assets.to_string_lossy().as_bytes());
+        config.scripts_root = put(session.scripts.to_string_lossy().as_bytes());
+        config.editor_settings_path = put(session.editor_path.to_string_lossy().as_bytes());
+        config.engine_settings_path = put(session.engine_path.to_string_lossy().as_bytes());
+        config.project_file = put(session.project_path.to_string_lossy().as_bytes());
+    }
+    if let Some(scene) = runtime.scene_path.as_ref() {
+        config.scene_path = put(scene.to_string_lossy().as_bytes());
+    }
+    // SAFETY: table/state are live and config borrows strings through this call.
+    let status = unsafe { ((*table).open)(state, &config) };
+    if status == OK { Ok(()) } else { Err(status) }
+}
+
+unsafe fn action_text(ptr: *const u8, len: u64) -> Result<String, ()> {
+    // SAFETY: action strings are borrowed for this call.
+    let bytes = unsafe { text(ptr, len) }?;
+    Ok(bytes.to_string())
+}
+
+fn save_current_scene(runtime: &mut Runtime<game::Empty>, path: &std::path::Path) -> Status {
+    let materials: Vec<_> = runtime
+        .material_paths
+        .iter()
+        .map(|(id, path)| (*id, path.clone()))
+        .collect();
+    let meshes: Vec<_> = runtime
+        .mesh_paths
+        .iter()
+        .map(|(id, path)| (*id, path.clone()))
+        .collect();
+    match scene_io::write(
+        &runtime.scene,
+        &runtime.scene_guid,
+        path,
+        &materials,
+        &meshes,
+        &runtime.skyboxes,
+        runtime.game_camera,
+        runtime.loaded_document.as_ref(),
+    ) {
+        Ok(_) => OK,
+        Err(err) => {
+            eprintln!("runtime: save scene failed: {err}");
+            ERROR
+        }
+    }
+}
+
+fn request_asset(runtime: &mut Runtime<game::Empty>, id: scene::AssetId) {
+    if runtime.asset.is_some() && !runtime.asset_pending.contains(&id) {
+        runtime.asset_pending.push_back(id);
+    }
+}
+
+fn perform_editor_action(
+    runtime: &mut Runtime<game::Empty>,
+    scratch: &mut EditorScratch,
+    action: &AnchorEditorAction,
+) -> Status {
+    let path = if action.path_len == 0 {
+        None
+    } else {
+        // SAFETY: action strings are borrowed for this call.
+        match unsafe { action_text(action.path, action.path_len) } {
+            Ok(text) => Some(PathBuf::from(text)),
+            Err(()) => return INVALID,
+        }
+    };
+    let text = if action.text_len == 0 {
+        None
+    } else {
+        // SAFETY: action strings are borrowed for this call.
+        match unsafe { action_text(action.text, action.text_len) } {
+            Ok(text) => Some(text),
+            Err(()) => return INVALID,
+        }
+    };
+    match action.kind {
+        ACTION_PLAY => match runtime.set_playback(crate::PlaybackState::Playing, game::Capture::default()) {
+            None => OK,
+            Some(message) => {
+                scratch.status = message;
+                ERROR
+            }
+        },
+        ACTION_PAUSE => {
+            runtime.set_playback(crate::PlaybackState::Paused, game::Capture::default());
+            OK
+        }
+        ACTION_STOP => {
+            runtime.set_playback(crate::PlaybackState::Stopped, game::Capture::default());
+            OK
+        }
+        ACTION_SAVE_SCENE | ACTION_SAVE_SCENE_AS => {
+            let Some(target) = path.or_else(|| runtime.scene_path.clone()) else {
+                return INVALID;
+            };
+            let status = save_current_scene(runtime, &target);
+            if status == OK && action.kind == ACTION_SAVE_SCENE_AS {
+                runtime.scene_path = Some(target);
+            }
+            status
+        }
+        ACTION_OPEN_SCENE => {
+            let Some(path) = path else {
+                return INVALID;
+            };
+            match runtime.open_scene_at(path) {
+                Ok(_) => OK,
+                Err(err) => {
+                    scratch.status = err;
+                    ERROR
+                }
+            }
+        }
+        ACTION_OPEN_PROJECT => {
+            let Some(path) = path else {
+                return INVALID;
+            };
+            match runtime.open_project_file(&path) {
+                Ok(_) => {
+                    scratch.reload_editor = true;
+                    OK
+                }
+                Err(err) => {
+                    scratch.status = err;
+                    ERROR
+                }
+            }
+        }
+        ACTION_IMPORT_MODEL => {
+            let Some(source) = path else {
+                return INVALID;
+            };
+            let output = text
+                .map(PathBuf::from)
+                .or_else(|| source.parent().map(Path::to_path_buf))
+                .unwrap_or_else(|| PathBuf::from("."));
+            match asset::tools::import_model(&source, &output) {
+                Ok(report) => {
+                    if !report.warnings.is_empty() {
+                        scratch.status = report.warnings.join("; ");
+                    }
+                    match runtime.open_scene_at(report.scene) {
+                        Ok(_) => OK,
+                        Err(err) => {
+                            scratch.status = err;
+                            ERROR
+                        }
+                    }
+                }
+                Err(err) => {
+                    scratch.status = err.to_string();
+                    ERROR
+                }
+            }
+        }
+        ACTION_OPEN_ASSET => {
+            let Some(path) = path else {
+                return INVALID;
+            };
+            match action.asset.bytes[0] {
+                1 => match runtime.open_scene_at(path) {
+                    Ok(_) => OK,
+                    Err(err) => {
+                        scratch.status = err;
+                        ERROR
+                    }
+                },
+                7 => {
+                    let Some(folder) = path.parent().map(Path::to_path_buf) else {
+                        return INVALID;
+                    };
+                    match asset::tools::import_model(&path, &folder) {
+                        Ok(report) => match runtime.open_scene_at(report.scene) {
+                            Ok(_) => OK,
+                            Err(err) => {
+                                scratch.status = err;
+                                ERROR
+                            }
+                        },
+                        Err(err) => {
+                            scratch.status = err.to_string();
+                            ERROR
+                        }
+                    }
+                }
+                6 => match crate::shell::open(&path) {
+                    Ok(()) => OK,
+                    Err(err) => {
+                        scratch.status = err;
+                        ERROR
+                    }
+                },
+                _ => OK,
+            }
+        }
+        ACTION_ASSIGN_MATERIAL => {
+            let Some(path) = path else {
+                return INVALID;
+            };
+            match asset::load_material(&path) {
+                Ok(document) => {
+                    let Some(id) = scene::AssetId::parse(&document.guid) else {
+                        return INVALID;
+                    };
+                    runtime.material_paths.insert(id, path);
+                    request_asset(runtime, id);
+                    if action.entity != 0
+                        && let Some(entity) = scene::Entity::unpacked(action.entity)
+                    {
+                        let revision = runtime.edit_state.revision;
+                        if let Err(err) = runtime.apply_edit_commands(
+                            revision,
+                            &[EditCommand::SetField {
+                                entity,
+                                component: "mesh".to_string(),
+                                field: "material".to_string(),
+                                value: scene::FieldValue::AssetId(id),
+                            }],
+                        ) {
+                            scratch.status = err.to_string();
+                            return ERROR;
+                        }
+                    }
+                    OK
+                }
+                Err(err) => {
+                    scratch.status = err.to_string();
+                    ERROR
+                }
+            }
+        }
+        ACTION_ASSIGN_SKYBOX => {
+            let Some(path) = path else {
+                return INVALID;
+            };
+            let id = scene::AssetId(action.asset.bytes);
+            runtime.skyboxes.insert(id, path);
+            request_asset(runtime, id);
+            OK
+        }
+        ACTION_MATERIAL_EDITED | ACTION_RESTORE_MATERIALS => {
+            let Some(path) = path else {
+                return INVALID;
+            };
+            let Some(text) = text else {
+                return INVALID;
+            };
+            match asset::parse_material(&text) {
+                Ok(document) => {
+                    if action.kind == ACTION_RESTORE_MATERIALS
+                        || action.flags & editor_abi::ACTION_FLAG_WRITE_DISK != 0
+                    {
+                        if let Err(err) = asset::save_material(&path, &document) {
+                            scratch.status = err.to_string();
+                            return ERROR;
+                        }
+                    }
+                    if let Some(id) = scene::AssetId::parse(&document.guid) {
+                        runtime.material_paths.insert(id, path);
+                        request_asset(runtime, id);
+                    }
+                    OK
+                }
+                Err(err) => {
+                    scratch.status = err.to_string();
+                    ERROR
+                }
+            }
+        }
+        ACTION_RECOOK_TEXTURE => {
+            let Some(path) = path else {
+                return INVALID;
+            };
+            match asset::tools::ensure_cooked(&path) {
+                Ok(_) => OK,
+                Err(err) => {
+                    scratch.status = err.to_string();
+                    ERROR
+                }
+            }
+        }
+        ACTION_IMPORT_FILES => {
+            let (Some(source), Some(folder)) = (path, text) else {
+                return INVALID;
+            };
+            let folder = PathBuf::from(folder);
+            let Some(name) = source.file_name() else {
+                return INVALID;
+            };
+            if source.is_dir() {
+                return INVALID;
+            }
+            if let Err(err) = std::fs::create_dir_all(&folder) {
+                scratch.status = err.to_string();
+                return ERROR;
+            }
+            let destination = folder.join(name);
+            if let Err(err) = std::fs::copy(&source, &destination) {
+                scratch.status = err.to_string();
+                return ERROR;
+            }
+            let extension = source
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.to_ascii_lowercase());
+            let usage = match extension.as_deref() {
+                Some("png") | Some("jpg") | Some("jpeg") | Some("tga") => {
+                    Some(asset::TextureUsage::Color)
+                }
+                Some("hdr") | Some("exr") => Some(asset::TextureUsage::Hdri),
+                _ => None,
+            };
+            if let Some(usage) = usage
+                && let Err(err) = asset::tools::prepare_texture(&destination, usage)
+            {
+                scratch.status = err.to_string();
+                return ERROR;
+            }
+            OK
+        }
+        ACTION_ENGINE_SETTINGS => {
+            let Some(text) = text else {
+                return INVALID;
+            };
+            match crate::engine_settings::parse(&text) {
+                Ok(settings) => {
+                    #[cfg(feature = "render")]
+                    if let Some(render) = settings.render.as_ref() {
+                        runtime.configure_render(render);
+                    }
+                    if let Some(physics) = settings.physics.as_ref()
+                        && let Err(err) = runtime.apply_physics_settings(physics)
+                    {
+                        scratch.status = err.to_string();
+                        return ERROR;
+                    }
+                    if let Some(game) = settings.game.as_ref()
+                        && let Err(err) = runtime.game.apply_settings(game)
+                    {
+                        scratch.status = err.to_string();
+                        return ERROR;
+                    }
+                    OK
+                }
+                Err(err) => {
+                    scratch.status = err;
+                    ERROR
+                }
+            }
+        }
+        ACTION_REVEAL => {
+            let Some(path) = path else {
+                return INVALID;
+            };
+            match crate::shell::reveal(&path) {
+                Ok(()) => OK,
+                Err(err) => {
+                    scratch.status = err;
+                    ERROR
+                }
+            }
+        }
+        ACTION_STATUS => {
+            if let Some(message) = text {
+                scratch.status = message;
+            }
+            OK
+        }
+        ACTION_REFRESH_ASSETS => OK,
+        _ => UNAVAILABLE,
+    }
+}
+
+struct EditorRenderPacket {
+    #[cfg(feature = "render")]
+    ui: render::AnchorRenderUiPacket,
+    #[cfg(feature = "render")]
+    camera: render::Camera,
+    #[cfg(feature = "render")]
+    viewport: Option<[u32; 2]>,
+    selection: Vec<scene::Entity>,
+    capture: game::Capture,
+}
+
+unsafe fn run_editor_frame(
+    handle: &mut Headless,
+    window: &WindowInfo,
+    now_ns: u64,
+    frame_index: u64,
+    dt_ns: u64,
+    events: &[InputEvent],
+    text: &str,
+    focused: bool,
+) -> Result<EditorRenderPacket, Status> {
+    let resolver = handle.resolver;
+    let scope = handle.scope;
+    let binding = handle.editor_binding;
+    if handle.editor_scratch.reload_editor {
+        handle.editor_scratch.reload_editor = false;
+        if let Ok((table, editor_state)) = unsafe { resolve_editor(resolver, scope, binding) } {
+            let _ = unsafe { ((*table).close)(editor_state) };
+        }
+        unsafe { open_editor_service(resolver, scope, binding, &handle.runtime)? };
+    }
+    let (table, editor_state) = unsafe { resolve_editor(resolver, scope, binding) }?;
+    handle.runtime.pump_assets();
+    let model = handle.runtime.scene_model();
+    let snapshot = handle.scene_arena.fill_snapshot(&model);
+    let scratch = &mut handle.editor_scratch;
+    scratch.strings.clear();
+    scratch.assets.clear();
+    scratch.failures.clear();
+    scratch.console_strings.clear();
+    scratch.debug_lines.clear();
+    scratch.input_events.clear();
+    scratch.results.clear();
+    scratch.created.clear();
+
+    let mut material_ids: Vec<_> = handle.runtime.material_paths.keys().copied().collect();
+    material_ids.sort();
+    for id in material_ids {
+        let Some(path) = handle.runtime.material_paths.get(&id).cloned() else {
+            continue;
+        };
+        let path = scratch.strings.put(path.to_string_lossy().as_bytes());
+        let generation = handle.runtime.asset_generations.get(&id).copied().unwrap_or(0);
+        scratch.assets.push(AnchorEditorAsset {
+            struct_size: std::mem::size_of::<AnchorEditorAsset>() as u32,
+            kind: asset::abi::KIND_MATERIAL,
+            id: asset::AnchorAssetId { bytes: id.0 },
+            generation,
+            path,
+            error: EditorString {
+                data: ptr::null(),
+                len: 0,
+            },
+        });
+    }
+    let material_count = scratch.assets.len();
+    let mut mesh_ids: Vec<_> = handle.runtime.mesh_paths.keys().copied().collect();
+    mesh_ids.sort();
+    for id in mesh_ids {
+        let Some(path) = handle.runtime.mesh_paths.get(&id).cloned() else {
+            continue;
+        };
+        let path = scratch.strings.put(path.to_string_lossy().as_bytes());
+        let generation = handle.runtime.asset_generations.get(&id).copied().unwrap_or(0);
+        scratch.assets.push(AnchorEditorAsset {
+            struct_size: std::mem::size_of::<AnchorEditorAsset>() as u32,
+            kind: asset::abi::KIND_MESH,
+            id: asset::AnchorAssetId { bytes: id.0 },
+            generation,
+            path,
+            error: EditorString {
+                data: ptr::null(),
+                len: 0,
+            },
+        });
+    }
+    let mesh_count = scratch.assets.len() - material_count;
+    let assets_ptr = scratch.assets.as_ptr();
+    let asset_view = AnchorEditorAssetView {
+        struct_size: std::mem::size_of::<AnchorEditorAssetView>() as u32,
+        reserved: 0,
+        materials: if material_count == 0 {
+            ptr::null()
+        } else {
+            assets_ptr
+        },
+        material_count: material_count as u32,
+        reserved0: 0,
+        meshes: if mesh_count == 0 {
+            ptr::null()
+        } else {
+            assets_ptr.wrapping_add(material_count)
+        },
+        mesh_count: mesh_count as u32,
+        reserved1: 0,
+    };
+
+    handle
+        .runtime
+        .game
+        .take_console(&mut scratch.console_history);
+    if scratch.console_history.len() > 2000 {
+        let excess = scratch.console_history.len() - 2000;
+        scratch.console_history.drain(..excess);
+    }
+    let mut console_strings = Vec::with_capacity(scratch.console_history.len());
+    for line in &scratch.console_history {
+        let bytes = line.as_bytes();
+        let ptr = if bytes.is_empty() {
+            ptr::null()
+        } else {
+            bytes.as_ptr()
+        };
+        console_strings.push(EditorString {
+            data: ptr,
+            len: bytes.len() as u64,
+        });
+    }
+    let failed = handle.runtime.game.failed_scripts();
+    for (entity, error) in failed {
+        let name = handle
+            .runtime
+            .scene
+            .get::<scene::Name>(*entity)
+            .ok()
+            .flatten()
+            .map(|name| name.as_str().to_string())
+            .unwrap_or_else(|| format!("entity {}", entity.index()));
+        let name = scratch.strings.put_str(&name);
+        let error = scratch.strings.put_str(&error);
+        scratch.failures.push(AnchorEditorFailure { name, error });
+    }
+    let mut debug: Vec<AnchorRenderDebugLine> = Vec::new();
+    for (a, b, color) in handle
+        .runtime
+        .game
+        .debug_lines()
+        .iter()
+        .chain(handle.runtime.project_debug_lines.iter())
+    {
+        debug.push(AnchorRenderDebugLine {
+            a: a.to_array(),
+            b: b.to_array(),
+            color: *color,
+        });
+    }
+    scratch.debug_lines = debug;
+    let status_bytes = scratch.status.clone();
+    let status = scratch.strings.put_str(&status_bytes);
+    let playback = match handle.runtime.playback.state {
+        crate::PlaybackState::Stopped => 0,
+        crate::PlaybackState::Playing => 1,
+        crate::PlaybackState::Paused => 2,
+    };
+    let diagnostics = AnchorEditorDiagnostics {
+        struct_size: std::mem::size_of::<AnchorEditorDiagnostics>() as u32,
+        playback,
+        game_camera: handle.runtime.game_camera.map_or(0, |entity| entity.packed()),
+        debug_lines: if scratch.debug_lines.is_empty() {
+            ptr::null()
+        } else {
+            scratch.debug_lines.as_ptr()
+        },
+        debug_line_count: scratch.debug_lines.len() as u32,
+        reserved0: 0,
+        failed_scripts: if scratch.failures.is_empty() {
+            ptr::null()
+        } else {
+            scratch.failures.as_ptr()
+        },
+        failed_script_count: scratch.failures.len() as u32,
+        reserved1: 0,
+        console: if console_strings.is_empty() {
+            ptr::null()
+        } else {
+            console_strings.as_ptr()
+        },
+        console_count: console_strings.len() as u32,
+        reserved2: 0,
+        status,
+    };
+    for event in events {
+        scratch.input_events.push(EditorInputEvent {
+            kind: event.kind,
+            device: event.device,
+            code: event.code,
+            a: event.a,
+            b: event.b,
+        });
+    }
+    let text_bytes = text.as_bytes();
+    let launcher_input = EditorLauncherInput {
+        struct_size: std::mem::size_of::<EditorLauncherInput>() as u32,
+        count: scratch.input_events.len() as u32,
+        events: if scratch.input_events.is_empty() {
+            ptr::null()
+        } else {
+            scratch.input_events.as_ptr()
+        },
+        dropped: 0,
+        text: EditorString {
+            data: if text_bytes.is_empty() {
+                ptr::null()
+            } else {
+                text_bytes.as_ptr()
+            },
+            len: text_bytes.len() as u64,
+        },
+    };
+    let width_px = if window.width_px == 0 { 1280 } else { window.width_px };
+    let height_px = if window.height_px == 0 { 720 } else { window.height_px };
+    let dpi = if window.dpi == 0 { 96 } else { window.dpi };
+    let input_packet = EditorInputPacket {
+        struct_size: std::mem::size_of::<EditorInputPacket>() as u32,
+        reserved: 0,
+        now_ns,
+        frame_index,
+        dt: dt_ns as f32 / 1_000_000_000.0,
+        window_width_px: width_px,
+        window_height_px: height_px,
+        dpi,
+        flags: u32::from(focused),
+        input: &launcher_input,
+    };
+    let mut editor_frame: AnchorEditorFrame = unsafe { std::mem::zeroed() };
+    editor_frame.struct_size = std::mem::size_of::<AnchorEditorFrame>() as u32;
+    // SAFETY: all pointers are valid through this call and the provider is loaded.
+    let status_code = unsafe {
+        ((*table).begin_frame)(
+            editor_state,
+            &input_packet,
+            &snapshot,
+            &asset_view,
+            &diagnostics,
+            &mut editor_frame,
+        )
+    };
+    if status_code != OK {
+        return Err(if status_code == OK { ERROR } else { status_code });
+    }
+    if editor_frame.edit_count != 0 {
+        if editor_frame.edits.is_null()
+            || editor_frame.edit_count as u64 > u32::MAX as u64
+        {
+            return Err(INVALID);
+        }
+        let raw = unsafe {
+            std::slice::from_raw_parts(editor_frame.edits, editor_frame.edit_count as usize)
+        };
+        let mut decoded = Vec::with_capacity(raw.len());
+        for edit in raw {
+            match unsafe { decode_edit(edit) } {
+                Ok(command) => decoded.push(command),
+                Err(()) => return Err(INVALID),
+            }
+        }
+        match handle.runtime.apply_edit_commands(editor_frame.revision, &decoded) {
+            Ok(outcome) => {
+                scratch.created.clear();
+                scratch
+                    .created
+                    .extend(outcome.created.iter().map(|entity| entity.packed()));
+                let mut result = AnchorEditorResult {
+                    struct_size: std::mem::size_of::<AnchorEditorResult>() as u32,
+                    ..unsafe { std::mem::zeroed() }
+                };
+                result.action_kind = 0;
+                result.status = OK;
+                result.changed = u32::from(outcome.changed);
+                result.revision = outcome.revision;
+                result.world = outcome.world;
+                result.undo_token = outcome.undo_token;
+                result.created = if scratch.created.is_empty() {
+                    ptr::null()
+                } else {
+                    scratch.created.as_ptr()
+                };
+                result.created_count = scratch.created.len() as u32;
+                scratch.results.push(result);
+            }
+            Err(err) => {
+                let status = match err {
+                    EditError::Playing => ERROR,
+                    _ => INVALID,
+                };
+                let mut result = AnchorEditorResult {
+                    struct_size: std::mem::size_of::<AnchorEditorResult>() as u32,
+                    ..unsafe { std::mem::zeroed() }
+                };
+                result.action_kind = 0;
+                result.status = status;
+                result.revision = handle.runtime.edit_state.revision;
+                result.world = handle.runtime.edit_state.world;
+                scratch.results.push(result);
+            }
+        }
+    }
+    if editor_frame.action_count != 0 && !editor_frame.actions.is_null() {
+        let actions =
+            unsafe { std::slice::from_raw_parts(editor_frame.actions, editor_frame.action_count as usize) }
+                .to_vec();
+        for (index, action) in actions.iter().enumerate() {
+            let status = perform_editor_action(&mut handle.runtime, scratch, action);
+            let mut result = AnchorEditorResult {
+                struct_size: std::mem::size_of::<AnchorEditorResult>() as u32,
+                ..unsafe { std::mem::zeroed() }
+            };
+            result.action_index = index as u64;
+            result.action_kind = action.kind;
+            result.status = status;
+            result.revision = handle.runtime.edit_state.revision;
+            result.world = handle.runtime.edit_state.world;
+            scratch.results.push(result);
+        }
+    }
+    let mut pick_id = 0u64;
+    let mut pick_entity = 0u64;
+    let mut pick_distance = 0.0f32;
+    let mut pick_hit = 0u32;
+    if editor_frame.pick_requested != 0 && handle.runtime.edit_state.world == editor_frame.world {
+        pick_id = editor_frame.pick_id;
+        let origin = scene::Vec3::from_array(editor_frame.pick_origin);
+        let direction = scene::Vec3::from_array(editor_frame.pick_direction);
+        if let Some((entity, distance)) =
+            handle
+                .runtime
+                .pick_ray(origin, direction, editor_frame.pick_max_distance)
+        {
+            pick_entity = entity.packed();
+            pick_distance = distance;
+            pick_hit = 1;
+        }
+    }
+    let report = AnchorEditorReport {
+        struct_size: std::mem::size_of::<AnchorEditorReport>() as u32,
+        flags: 0,
+        revision: handle.runtime.edit_state.revision,
+        world: handle.runtime.edit_state.world,
+        results: if scratch.results.is_empty() {
+            ptr::null()
+        } else {
+            scratch.results.as_ptr()
+        },
+        result_count: scratch.results.len() as u32,
+        reserved: 0,
+        pick_id,
+        pick_entity,
+        pick_distance,
+        pick_hit,
+    };
+    // SAFETY: provider is live and the report borrows scratch buffers for this call.
+    let status_code = unsafe { ((*table).report_results)(editor_state, &report) };
+    if status_code != OK {
+        return Err(if status_code == OK { ERROR } else { status_code });
+    }
+    let mut selection = Vec::new();
+    if editor_frame.selection_count != 0 {
+        if editor_frame.selection.is_null() {
+            return Err(INVALID);
+        }
+        if handle.runtime.edit_state.world == editor_frame.world {
+            let raw = unsafe {
+                std::slice::from_raw_parts(
+                    editor_frame.selection,
+                    editor_frame.selection_count as usize,
+                )
+            };
+            for packed in raw {
+                if let Some(entity) = scene::Entity::unpacked(*packed) {
+                    selection.push(entity);
+                }
+            }
+        }
+    }
+    #[cfg(feature = "render")]
+    let camera = {
+        let mut camera = render::Camera::new();
+        camera.set_pose(
+            scene::Vec3::from_array(editor_frame.camera.position),
+            editor_frame.camera.yaw,
+            editor_frame.camera.pitch,
+        );
+        camera.set_lens(
+            editor_frame.camera.fov_y,
+            editor_frame.camera.near,
+            editor_frame.camera.far,
+        );
+        camera
+    };
+    #[cfg(feature = "render")]
+    let viewport = if editor_frame.flags & editor_abi::FLAG_VIEWPORT_VALID != 0
+        && editor_frame.viewport_width_px > 0
+        && editor_frame.viewport_height_px > 0
+    {
+        Some([
+            editor_frame.viewport_width_px,
+            editor_frame.viewport_height_px,
+        ])
+    } else {
+        Some([1, 1])
+    };
+    Ok(EditorRenderPacket {
+        #[cfg(feature = "render")]
+        ui: editor_frame.ui,
+        #[cfg(feature = "render")]
+        camera,
+        #[cfg(feature = "render")]
+        viewport,
+        selection,
+        capture: game::Capture {
+            keyboard: editor_frame.flags & editor_abi::FLAG_WANTS_KEYBOARD != 0,
+            pointer: editor_frame.flags & editor_abi::FLAG_WANTS_POINTER != 0,
+        },
+    })
+}
+
 unsafe extern "C" fn entry_start(
     opaque: *mut c_void,
     context: *const LauncherContext,
@@ -767,6 +1723,7 @@ unsafe extern "C" fn entry_start(
             Ok(asset) => asset,
             Err(status) => return status,
         };
+        #[cfg(feature = "render")]
         let external_render = match unsafe { bind_render(context) } {
             Ok(render) => render,
             Err(status) => return status,
@@ -791,6 +1748,10 @@ unsafe extern "C" fn entry_start(
             Err(_) => None,
         })
         .unwrap_or(0);
+        let editor_binding = match unsafe { find_role(context, b"editor") } {
+            Ok(binding) => binding.unwrap_or(0),
+            Err(status) => return status,
+        };
         let args = match unsafe { context.args.as_bytes() } {
             Ok(bytes) => match std::str::from_utf8(bytes) {
                 Ok(text) => text.to_string(),
@@ -805,35 +1766,43 @@ unsafe extern "C" fn entry_start(
                 return ERROR;
             }
         };
+        let editor_mode = options.editor || (editor_binding != 0 && !options.game);
+        if editor_mode && editor_binding == 0 {
+            eprintln!("runtime: editor mode requires an editor service");
+            return ERROR;
+        }
         let project_path = options.project.as_deref().unwrap_or_else(|| std::path::Path::new(""));
-        let mut runtime = Runtime::new_with_physics(game::Empty, true, external_physics)
+        let mut runtime = Runtime::new_with_physics(game::Empty, !editor_mode, external_physics)
             .with_asset(external_asset)
-            .with_render(external_render)
             .with_jobs(jobs_service);
-        runtime.set_frame_prep_mode(options.frame_prep);
-        if runtime.render.is_some() && !context.initial_window.is_null() {
-            // SAFETY: the launcher borrows the initial window state for start.
-            let window = unsafe { &*context.initial_window };
-            if window.struct_size < size_of::<LauncherWindow>() as u32 {
-                return INVALID;
-            }
-            if window.surface_kind != 0 {
-                let surface = render::AnchorRenderSurface {
-                    struct_size: size_of::<render::AnchorRenderSurface>() as u32,
-                    kind: window.surface_kind,
-                    width_px: window.width_px,
-                    height_px: window.height_px,
-                    dpi: window.dpi,
-                    reserved: 0,
-                    generation: window.generation,
-                    window: window.window,
-                    instance: window.instance,
-                };
-                if let Err(message) =
-                    runtime.open_render(&surface, &render::RenderSettings::default())
-                {
-                    eprintln!("runtime: {message}");
-                    return ERROR;
+        #[cfg(feature = "render")]
+        {
+            runtime = runtime.with_render(external_render);
+            runtime.set_frame_prep_mode(options.frame_prep);
+            if runtime.render.is_some() && !context.initial_window.is_null() {
+                // SAFETY: the launcher borrows the initial window state for start.
+                let window = unsafe { &*context.initial_window };
+                if window.struct_size < size_of::<LauncherWindow>() as u32 {
+                    return INVALID;
+                }
+                if window.surface_kind != 0 {
+                    let surface = render::AnchorRenderSurface {
+                        struct_size: size_of::<render::AnchorRenderSurface>() as u32,
+                        kind: window.surface_kind,
+                        width_px: window.width_px,
+                        height_px: window.height_px,
+                        dpi: window.dpi,
+                        reserved: 0,
+                        generation: window.generation,
+                        window: window.window,
+                        instance: window.instance,
+                    };
+                    if let Err(message) =
+                        runtime.open_render(&surface, &render::RenderSettings::default())
+                    {
+                        eprintln!("runtime: {message}");
+                        return ERROR;
+                    }
                 }
             }
         }
@@ -848,11 +1817,21 @@ unsafe extern "C" fn entry_start(
                 return ERROR;
             }
         };
-        if let Some(message) = runtime.set_playback(crate::PlaybackState::Playing, game::Capture::default()) {
+        if editor_mode {
+            if let Err(status) = unsafe { open_editor_service(context.services, context.scope, editor_binding, &runtime) } {
+                eprintln!("runtime: editor open failed (status {status})");
+                return ERROR;
+            }
+        } else if let Some(message) =
+            runtime.set_playback(crate::PlaybackState::Playing, game::Capture::default())
+        {
             eprintln!("runtime: failed to start scripts: {message}");
             return ERROR;
         }
-        runtime.request_cursor_grab();
+        #[cfg(feature = "render")]
+        if !editor_mode {
+            runtime.request_cursor_grab();
+        }
         let resolver = state.resolver;
         let scope = state.scope;
         let handle = Box::new(Headless {
@@ -871,6 +1850,12 @@ unsafe extern "C" fn entry_start(
             scope,
             platform_binding,
             input_dropped_reported: false,
+            scene_arena: SceneArena::new(),
+            edit_created: Vec::new(),
+            editor_binding,
+            editor_mode,
+            editor_opened: editor_mode,
+            editor_scratch: EditorScratch::new(),
         });
         state.handle = Box::into_raw(handle);
         OK
@@ -949,6 +1934,7 @@ unsafe extern "C" fn entry_frame(
         }
         let mut events = Vec::new();
         let mut dropped = 0u64;
+        let mut input_text = String::new();
         if !input.input.is_null() {
             // SAFETY: the launcher borrows the input packet for the frame.
             let packet = unsafe { &*input.input };
@@ -957,6 +1943,20 @@ unsafe extern "C" fn entry_frame(
             }
             if packet.count != 0 && packet.events.is_null() {
                 return INVALID;
+            }
+            if packet.text.len != 0 && packet.text.data.is_null() {
+                return INVALID;
+            }
+            if packet.text.len != 0 {
+                // SAFETY: text bytes borrowed for this call.
+                let bytes: Vec<u8> = unsafe {
+                    std::slice::from_raw_parts(packet.text.data, packet.text.len as usize)
+                }
+                .to_vec();
+                match String::from_utf8(bytes) {
+                    Ok(text) => input_text = text,
+                    Err(_) => return INVALID,
+                }
             }
             // SAFETY: count events were provided by the platform for this frame.
             let raw = if packet.count == 0 {
@@ -981,16 +1981,51 @@ unsafe extern "C" fn entry_frame(
             eprintln!("runtime: input queue dropped {} event(s)", stats.dropped);
             handle.input_dropped_reported = true;
         }
-        if window_info.has_surface() {
+        #[cfg(feature = "render")]
+        if window_info.has_surface() && !handle.editor_mode {
             handle.runtime.game_input(focused.unwrap_or(false));
             handle.send_window_request();
         }
-        let report = handle
-            .runtime
-            .simulate_frame(dt_ns, game::Capture::default());
+        let mut capture = game::Capture::default();
+        let mut editor_packet = None;
+        if handle.editor_mode {
+            match unsafe {
+                run_editor_frame(
+                    handle,
+                    &window_info,
+                    input.now_ns,
+                    input.frame_index,
+                    dt_ns,
+                    &events,
+                    &input_text,
+                    focused.unwrap_or(true),
+                )
+            } {
+                Ok(packet) => {
+                    capture = packet.capture;
+                    editor_packet = Some(packet);
+                }
+                Err(status) => return status,
+            }
+        }
+        let report = handle.runtime.simulate_frame(dt_ns, capture);
         handle.runtime.end_input_frame();
+        #[cfg(feature = "render")]
         if window_info.has_surface() {
-            if let Err(message) = handle.runtime.render_frame(&window_info) {
+            let render_result = if let Some(packet) = editor_packet.as_ref() {
+                let camera = (handle.runtime.playback.state == crate::PlaybackState::Stopped)
+                    .then_some(packet.camera);
+                handle.runtime.render_frame_packet(
+                    &window_info,
+                    &packet.ui as *const render::AnchorRenderUiPacket,
+                    packet.viewport,
+                    camera,
+                    &packet.selection,
+                )
+            } else {
+                handle.runtime.render_frame(&window_info)
+            };
+            if let Err(message) = render_result {
                 eprintln!("runtime: {message}");
                 return ERROR;
             }
@@ -1034,6 +2069,14 @@ unsafe extern "C" fn entry_stop(opaque: *mut c_void) {
         if !state.handle.is_null() {
             // SAFETY: handle was allocated with Box::into_raw in start and is cleared here.
             let handle = unsafe { Box::from_raw(state.handle) };
+            if handle.editor_mode
+                && handle.editor_opened
+                && let Ok((table, editor_state)) =
+                    unsafe { resolve_editor(handle.resolver, handle.scope, handle.editor_binding) }
+            {
+                // SAFETY: provider stays loaded until modules_unload after entry stop.
+                let _ = unsafe { ((*table).close)(editor_state) };
+            }
             if handle.state_hash {
                 println!("runtime state {:016x}", state_hash(&handle.runtime));
             }
@@ -1043,6 +2086,7 @@ unsafe extern "C" fn entry_stop(opaque: *mut c_void) {
                     handle.runtime.asset_ready, handle.runtime.asset_failed
                 );
             }
+            #[cfg(feature = "render")]
             if handle.render_report
                 && let Some(report) = handle.runtime.render_report()
             {
@@ -1103,12 +2147,22 @@ unsafe extern "C" fn scene_save(opaque: *mut c_void, target: LauncherString) -> 
         return INVALID;
     };
     let runtime = &handle.runtime;
+    let materials: Vec<_> = runtime
+        .material_paths
+        .iter()
+        .map(|(id, path)| (*id, path.clone()))
+        .collect();
+    let meshes: Vec<_> = runtime
+        .mesh_paths
+        .iter()
+        .map(|(id, path)| (*id, path.clone()))
+        .collect();
     match scene_io::write(
         &runtime.scene,
         &runtime.scene_guid,
         &path,
-        &[],
-        &[],
+        &materials,
+        &meshes,
         &runtime.skyboxes,
         runtime.game_camera,
         runtime.loaded_document.as_ref(),
@@ -1121,35 +2175,253 @@ unsafe extern "C" fn scene_save(opaque: *mut c_void, target: LauncherString) -> 
     }
 }
 
-// temp hack: editor snapshot/change/edit/pick operations are wired to the runtime API in phase 6.
 unsafe extern "C" fn scene_read_snapshot(
-    _: *mut c_void,
-    _: *const c_void,
-    _: *mut c_void,
+    opaque: *mut c_void,
+    request: *const c_void,
+    out: *mut c_void,
 ) -> Status {
-    UNAVAILABLE
+    if out.is_null() {
+        return INVALID;
+    }
+    if !request.is_null() {
+        // SAFETY: request is an optional caller-owned struct whose first field is struct_size.
+        let size = unsafe { *(request.cast::<u32>()) };
+        if size < 4 {
+            return INVALID;
+        }
+    }
+    let Ok(handle) = handle_from(opaque) else {
+        return UNAVAILABLE;
+    };
+    let Headless {
+        runtime,
+        scene_arena,
+        ..
+    } = handle;
+    let model = runtime.scene_model();
+    let snapshot = scene_arena.fill_snapshot(&model);
+    // SAFETY: out is caller-writable and layout matches AnchorSceneSnapshot.
+    unsafe { *out.cast::<AnchorSceneSnapshot>() = snapshot };
+    OK
 }
 
-unsafe extern "C" fn scene_read_changes(_: *mut c_void, _: u64, _: *mut c_void) -> Status {
-    UNAVAILABLE
+unsafe extern "C" fn scene_read_changes(
+    opaque: *mut c_void,
+    since_revision: u64,
+    out: *mut c_void,
+) -> Status {
+    if out.is_null() {
+        return INVALID;
+    }
+    let Ok(handle) = handle_from(opaque) else {
+        return UNAVAILABLE;
+    };
+    let Headless {
+        runtime,
+        scene_arena,
+        ..
+    } = handle;
+    let changes = runtime.scene_changes(since_revision);
+    let packet = scene_arena.fill_changes(&changes);
+    // SAFETY: out is caller-writable and layout matches AnchorSceneChanges.
+    unsafe { *out.cast::<AnchorSceneChanges>() = packet };
+    OK
+}
+
+unsafe fn decode_edit(edit: &AnchorSceneEdit) -> Result<EditCommand, ()> {
+    if edit.struct_size < std::mem::size_of::<AnchorSceneEdit>() as u32 {
+        return Err(());
+    }
+    let entity = || {
+        scene::Entity::unpacked(edit.entity).ok_or(())
+    };
+    Ok(match edit.kind {
+        crate::scene_abi::EDIT_SPAWN => EditCommand::Spawn {
+            parent: if edit.flags & crate::scene_abi::EDIT_HAS_PARENT != 0 {
+                Some(scene::Entity::unpacked(edit.parent).ok_or(())?)
+            } else {
+                None
+            },
+            name: if edit.component_len == 0 {
+                None
+            } else {
+                // SAFETY: component string is borrowed for this call.
+                Some(unsafe { text(edit.component, edit.component_len) }?.to_string())
+            },
+            translation: scene::Vec3::from_array(edit.translation),
+            rotation: scene::Quat::from_xyzw(
+                edit.rotation[0],
+                edit.rotation[1],
+                edit.rotation[2],
+                edit.rotation[3],
+            ),
+            scale: scene::Vec3::from_array(edit.scale),
+        },
+        crate::scene_abi::EDIT_DESPAWN => EditCommand::Despawn { entity: entity()? },
+        crate::scene_abi::EDIT_DUPLICATE => EditCommand::Duplicate { entity: entity()? },
+        crate::scene_abi::EDIT_SET_PARENT => EditCommand::SetParent {
+            entity: entity()?,
+            parent: if edit.flags & crate::scene_abi::EDIT_HAS_PARENT != 0 {
+                Some(scene::Entity::unpacked(edit.parent).ok_or(())?)
+            } else {
+                None
+            },
+        },
+        crate::scene_abi::EDIT_SET_TRANSFORM => EditCommand::SetTransform {
+            entity: entity()?,
+            translation: scene::Vec3::from_array(edit.translation),
+            rotation: scene::Quat::from_xyzw(
+                edit.rotation[0],
+                edit.rotation[1],
+                edit.rotation[2],
+                edit.rotation[3],
+            ),
+            scale: scene::Vec3::from_array(edit.scale),
+        },
+        crate::scene_abi::EDIT_SET_NAME => EditCommand::SetName {
+            entity: entity()?,
+            // SAFETY: component borrows its bytes for this call.
+            name: unsafe { text(edit.component, edit.component_len) }?.to_string(),
+        },
+        crate::scene_abi::EDIT_SET_FIELD => EditCommand::SetField {
+            entity: entity()?,
+            // SAFETY: strings are borrowed for this call.
+            component: unsafe { text(edit.component, edit.component_len) }?.to_string(),
+            // SAFETY: same borrow rules.
+            field: unsafe { text(edit.field, edit.field_len) }?.to_string(),
+            value: decode_value(&edit.value)?,
+        },
+        crate::scene_abi::EDIT_ADD_COMPONENT => EditCommand::AddComponent {
+            entity: entity()?,
+            // SAFETY: string is borrowed for this call.
+            component: unsafe { text(edit.component, edit.component_len) }?.to_string(),
+        },
+        crate::scene_abi::EDIT_REMOVE_COMPONENT => EditCommand::RemoveComponent {
+            entity: entity()?,
+            // SAFETY: string is borrowed for this call.
+            component: unsafe { text(edit.component, edit.component_len) }?.to_string(),
+        },
+        crate::scene_abi::EDIT_SET_GAME_CAMERA => EditCommand::SetGameCamera {
+            entity: if edit.entity == 0 {
+                None
+            } else {
+                Some(scene::Entity::unpacked(edit.entity).ok_or(())?)
+            },
+        },
+        crate::scene_abi::EDIT_RESTORE_SNAPSHOT => EditCommand::RestoreSnapshot {
+            token: edit.entity,
+        },
+        _ => return Err(()),
+    })
 }
 
 unsafe extern "C" fn scene_apply_edits(
-    _: *mut c_void,
-    _: u64,
-    _: *const c_void,
-    _: u64,
-    _: *mut c_void,
+    opaque: *mut c_void,
+    expected_revision: u64,
+    commands: *const c_void,
+    len: u64,
+    out_result: *mut c_void,
 ) -> Status {
-    UNAVAILABLE
+    if out_result.is_null() || (len != 0 && commands.is_null()) {
+        return INVALID;
+    }
+    let Ok(handle) = handle_from(opaque) else {
+        return UNAVAILABLE;
+    };
+    let Headless {
+        runtime,
+        edit_created,
+        ..
+    } = handle;
+    let mut decoded = Vec::new();
+    if len != 0 {
+        if len > u32::MAX as u64 {
+            return INVALID;
+        }
+        // SAFETY: the caller supplied len descriptors for this call.
+        let raw = unsafe { std::slice::from_raw_parts(commands.cast::<AnchorSceneEdit>(), len as usize) };
+        decoded.reserve(raw.len());
+        for edit in raw {
+            // SAFETY: each descriptor is decoded only for this call.
+            match unsafe { decode_edit(edit) } {
+                Ok(command) => decoded.push(command),
+                Err(()) => return INVALID,
+            }
+        }
+    }
+    let mut result = AnchorSceneEditResult::default();
+    match runtime.apply_edit_commands(expected_revision, &decoded) {
+        Ok(outcome) => {
+            edit_created.clear();
+            edit_created.extend(outcome.created.iter().map(|entity| entity.packed()));
+            result.status = OK;
+            result.changed = u32::from(outcome.changed);
+            result.revision = outcome.revision;
+            result.world = outcome.world;
+            result.undo_token = outcome.undo_token;
+            result.created = if edit_created.is_empty() {
+                null()
+            } else {
+                edit_created.as_ptr()
+            };
+            result.created_count = edit_created.len() as u32;
+        }
+        Err(err) => {
+            result.status = match err {
+                EditError::Playing => ERROR,
+                _ => INVALID,
+            };
+            result.revision = runtime.edit_state.revision;
+            result.world = runtime.edit_state.world;
+            result.changed = 0;
+            // SAFETY: out_result is writable.
+            unsafe { *out_result.cast::<AnchorSceneEditResult>() = result };
+            if let EditError::Playing = err {
+                eprintln!("runtime: {err}");
+            }
+            return result.status;
+        }
+    }
+    // SAFETY: out_result is caller-writable and layout matches AnchorSceneEditResult.
+    unsafe { *out_result.cast::<AnchorSceneEditResult>() = result };
+    OK
 }
 
 unsafe extern "C" fn scene_pick_ray(
-    _: *mut c_void,
-    _: *const AnchorRay,
-    _: *mut AnchorRayHit,
+    opaque: *mut c_void,
+    ray: *const AnchorRay,
+    out_hit: *mut AnchorRayHit,
 ) -> Status {
-    UNAVAILABLE
+    if ray.is_null() || out_hit.is_null() {
+        return INVALID;
+    }
+    // SAFETY: ray and out_hit are borrowed/writable for this call.
+    let ray = unsafe { &*ray };
+    if ray.struct_size < std::mem::size_of::<AnchorRay>() as u32 {
+        return INVALID;
+    }
+    let origin = scene::Vec3::new(ray.origin[0], ray.origin[1], ray.origin[2]);
+    let direction = scene::Vec3::new(ray.direction[0], ray.direction[1], ray.direction[2]);
+    let Ok(handle) = handle_from(opaque) else {
+        return UNAVAILABLE;
+    };
+    let hit = handle
+        .runtime
+        .pick_ray(origin, direction, ray.max_distance);
+    let mut out = AnchorRayHit {
+        struct_size: std::mem::size_of::<AnchorRayHit>() as u32,
+        entity_index: 0,
+        entity_generation: 0,
+        distance: 0.0,
+    };
+    if let Some((entity, distance)) = hit {
+        out.entity_index = entity.index();
+        out.entity_generation = (entity.packed() >> 32) as u32;
+        out.distance = distance;
+    }
+    // SAFETY: out_hit is caller-writable.
+    unsafe { *out_hit = out };
+    OK
 }
 
 unsafe extern "C" fn scene_set_playback(opaque: *mut c_void, mode: u32) -> Status {

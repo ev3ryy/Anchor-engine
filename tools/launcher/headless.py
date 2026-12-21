@@ -22,25 +22,28 @@ def main():
     parser.add_argument("--physics", type=Path, default=ROOT / "target" / "debug" / ("physics" + MODULE))
     parser.add_argument("--asset", type=Path, default=ROOT / "target" / "debug" / ("asset" + MODULE))
     parser.add_argument("--out", type=Path, default=ROOT / "target" / "launcher" / "headless")
+    parser.add_argument("--release", action="store_true", help="run a static release launcher")
     args = parser.parse_args()
 
     launcher = args.launcher.resolve()
     runtime_dll = args.runtime.resolve()
     physics_dll = args.physics.resolve()
     asset_dll = args.asset.resolve()
-    if not launcher.is_file():
-        run(sys.executable, ROOT / "tools" / "launcher" / "build.py")
-    if not runtime_dll.is_file() or not physics_dll.is_file() or not asset_dll.is_file():
-        run("cargo", "build", "-p", "runtime", "-p", "physics", "-p", "asset")
+    if not args.release:
+        if not launcher.is_file():
+            run(sys.executable, ROOT / "tools" / "launcher" / "build.py")
+        if not runtime_dll.is_file() or not physics_dll.is_file() or not asset_dll.is_file():
+            run("cargo", "build", "-p", "runtime", "-p", "physics", "-p", "asset")
 
     out = args.out.resolve()
     if out.exists():
         shutil.rmtree(out)
     (out / "scenes" / "materials").mkdir(parents=True)
     (out / "scripts").mkdir()
-    shutil.copy2(runtime_dll, out / ("runtime" + MODULE))
-    shutil.copy2(physics_dll, out / ("physics" + MODULE))
-    shutil.copy2(asset_dll, out / ("asset" + MODULE))
+    if not args.release:
+        shutil.copy2(runtime_dll, out / ("runtime" + MODULE))
+        shutil.copy2(physics_dll, out / ("physics" + MODULE))
+        shutil.copy2(asset_dll, out / ("asset" + MODULE))
     (out / "scenes" / "materials" / "white.mat.ron").write_text(
         """(guid: "99999999-9999-4999-8999-999999999999", color: (1.0, 1.0, 1.0, 1.0))""",
         encoding="utf-8",

@@ -6,9 +6,11 @@ pub mod editor_abi;
 pub mod engine_settings;
 #[cfg(feature = "render")]
 pub mod frame_packet;
+pub mod diagnostics;
 pub mod input;
 pub mod jobs;
 pub mod playback;
+pub mod replay;
 mod plugin;
 pub mod prep;
 pub mod scene_abi;
@@ -66,6 +68,8 @@ pub struct Runtime<P: game::Project> {
     pub game_camera: Option<scene::Entity>,
     pub project_initialized: bool,
     pub game_mode: bool,
+    /// Frames simulated by this runtime; incremented at the start of each `simulate_frame`.
+    pub frame: u64,
     pub clock: TickClock,
     /// Scoped `anchor.asset/v1` provider when the launcher manifest binds the `asset` role.
     pub asset: Option<asset::runtime::AssetService>,
@@ -135,6 +139,7 @@ impl<P: game::Project> Runtime<P> {
             game_camera: None,
             project_initialized: false,
             game_mode,
+            frame: 0,
             clock: TickClock::new(physics::PhysicsSettings::default().max_steps_per_frame),
             asset: None,
             asset_ready: 0,
@@ -504,8 +509,24 @@ impl<P: game::Project> Runtime<P> {
     /// Runs one frame of the simulation phase: project update, scripts and their commands,
     /// whole fixed ticks on the runtime accumulator, interpolated write-back and `post_physics`.
     pub fn simulate_frame(&mut self, dt_ns: u64, capture: game::Capture) -> FrameReport {
+        self.simulate_frame_limited(dt_ns, capture, None, |_, _| {})
+    }
+
+    /// [`Self::simulate_frame`] with an optional tick cap and a callback sampled on every fixed
+    /// tick boundary after the tick has been simulated, before interpolated write-back.
+    pub fn simulate_frame_limited<F>(
+        &mut self,
+        dt_ns: u64,
+        capture: game::Capture,
+        tick_limit: Option<u64>,
+        mut on_tick: F,
+    ) -> FrameReport
+    where
+        F: FnMut(&Runtime<P>, u64),
+    {
         let dt_ns = dt_ns.min(MAX_FRAME_DT_NS);
         let dt = (dt_ns as f64 / 1_000_000_000.0) as f32;
+        self.frame = self.frame.saturating_add(1);
         let mut report = FrameReport::default();
         {
             let _span = profile::span!("scene", profile::COLOR_FRAME);
@@ -561,20 +582,45 @@ impl<P: game::Project> Runtime<P> {
             }
         }
         let mut physics_ok = true;
-        if let Some(physics) = self.physics.as_mut() {
+        if self.physics.is_some() {
             let _span = profile::span!("physics", profile::COLOR_PHYSICS);
-            physics.sync(&self.scene);
-            if self.playback.playing() && physics.is_enabled() {
-                physics.queue_body_commands(self.game.body_commands());
+            let playing = self.playback.playing();
+            let enabled = self
+                .physics
+                .as_ref()
+                .is_some_and(physics::Physics::is_enabled);
+            if let Some(physics) = self.physics.as_mut() {
+                physics.sync(&self.scene);
+            }
+            if playing && enabled {
+                if let Some(physics) = self.physics.as_mut() {
+                    physics.queue_body_commands(self.game.body_commands());
+                }
                 self.clock.accumulate(dt_ns);
-                while report.ticks < self.clock.max_steps() && self.clock.consume() {
+                while report.ticks < self.clock.max_steps()
+                    && tick_limit.is_none_or(|limit| u64::from(report.ticks) < limit)
+                    && self.clock.consume()
+                {
                     let alpha = self.clock.fraction();
-                    let mut hook = game::ProjectHook {
-                        project: &mut self.project,
-                        resources: &mut self.resources,
+                    let step_result = {
+                        let Some(physics) = self.physics.as_mut() else {
+                            break;
+                        };
+                        let mut hook = game::ProjectHook {
+                            project: &mut self.project,
+                            resources: &mut self.resources,
+                        };
+                        physics.step_with_alpha(&mut self.scene, &mut hook, alpha)
                     };
-                    match physics.step_with_alpha(&mut self.scene, &mut hook, alpha) {
-                        Ok(()) => report.ticks += 1,
+                    match step_result {
+                        Ok(()) => {
+                            report.ticks += 1;
+                            let completed_tick = self
+                                .physics
+                                .as_ref()
+                                .map_or(0, |physics| physics.tick().0.saturating_sub(1));
+                            on_tick(&*self, completed_tick);
+                        }
                         Err(err) => {
                             report.messages.push(format!("Physics: {err}"));
                             physics_ok = false;
@@ -586,12 +632,15 @@ impl<P: game::Project> Runtime<P> {
                     self.clock.drop_backlog();
                 }
             }
-            if self.playback.playing() && physics_ok {
-                // Every playing frame writes a pose, even one that ran no tick: the blend toward
-                // the previous tick keeps motion continuous between 64 Hz steps.
-                physics.write_back_interpolated(&mut self.scene, self.clock.fraction());
-                self.scene.update();
-            }
+        }
+        if let Some(physics) = self.physics.as_mut()
+            && self.playback.playing()
+            && physics_ok
+        {
+            // Every playing frame writes a pose, even one that ran no tick: the blend toward
+            // the previous tick keeps motion continuous between 64 Hz steps.
+            physics.write_back_interpolated(&mut self.scene, self.clock.fraction());
+            self.scene.update();
         }
         let playing = self.playback.state != PlaybackState::Stopped;
         if playing {

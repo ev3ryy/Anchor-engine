@@ -452,6 +452,57 @@ impl ScriptHost {
         .map_err(Error::from)
     }
 
+    /// Canonical diagnostics for the Lua host's supported state: the global module, every
+    /// instance state table (sorted by entity packed handle) and resolved spawn tokens.
+    /// Unsupported values are tagged and reported in the returned reason list instead of being
+    /// skipped silently. Not scriptable: this inspects VM internals from Rust.
+    pub fn write_state(&self, instances: &HashMap<Entity, Instance>, out: &mut Vec<u8>) -> Vec<String> {
+        let mut reasons = Vec::new();
+        push_u32(out, 1);
+        match self.global.as_ref() {
+            Some(table) => {
+                out.push(1);
+                let mut active = Vec::new();
+                encode_table(table, out, &mut active, 0, &mut reasons);
+            }
+            None => out.push(0),
+        }
+        let mut list: Vec<(u64, &Instance)> = instances
+            .iter()
+            .map(|(entity, instance)| (entity.packed(), instance))
+            .collect();
+        list.sort_unstable_by_key(|(packed, _)| *packed);
+        push_u64(out, list.len() as u64);
+        for (packed, instance) in list {
+            push_u64(out, packed);
+            match self.lua.registry_value::<Table>(&instance.state) {
+                Ok(table) => {
+                    let mut active = Vec::new();
+                    encode_table(&table, out, &mut active, 0, &mut reasons);
+                }
+                Err(_) => {
+                    out.push(LUA_UNSUPPORTED);
+                    reasons.push("lua instance state table is unreadable".to_string());
+                }
+            }
+        }
+        push_u64(out, self.tokens.get());
+        let resolved = self.resolved.borrow();
+        let mut entries: Vec<(u64, u64)> = resolved
+            .iter()
+            .map(|(token, entity)| (*token, entity.packed()))
+            .collect();
+        entries.sort_unstable();
+        push_u64(out, entries.len() as u64);
+        for (token, entity) in entries {
+            push_u64(out, token);
+            push_u64(out, entity);
+        }
+        reasons.sort();
+        reasons.dedup();
+        reasons
+    }
+
     fn module_index(&mut self, module: &str) -> Result<usize, Error> {
         if let Some(index) = self.modules.iter().position(|entry| entry.path == module) {
             return Ok(index);
@@ -466,6 +517,123 @@ impl ScriptHost {
         });
         Ok(self.modules.len() - 1)
     }
+}
+
+const LUA_TABLE: u8 = 7;
+const LUA_FUNCTION: u8 = 8;
+const LUA_CYCLE: u8 = 9;
+const LUA_UNSUPPORTED: u8 = 10;
+
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn encode_lua_value(
+    value: &mlua::Value,
+    out: &mut Vec<u8>,
+    active: &mut Vec<*const std::ffi::c_void>,
+    depth: usize,
+    reasons: &mut Vec<String>,
+) {
+    match value {
+        mlua::Value::Nil => out.push(0),
+        mlua::Value::Boolean(false) => out.push(1),
+        mlua::Value::Boolean(true) => out.push(2),
+        mlua::Value::Integer(inner) => {
+            out.push(3);
+            push_u64(out, *inner as u64);
+        }
+        mlua::Value::Number(inner) => {
+            out.push(4);
+            push_u64(out, (*inner as f64).to_bits());
+        }
+        mlua::Value::String(inner) => {
+            out.push(6);
+            let bytes = inner.as_bytes();
+            push_u64(out, bytes.len() as u64);
+            out.extend_from_slice(&bytes);
+        }
+        mlua::Value::Table(table) => encode_table(table, out, active, depth, reasons),
+        mlua::Value::Function(function) => {
+            let info = function.info();
+            if info.num_upvalues != 0 {
+                out.push(LUA_UNSUPPORTED);
+                reasons.push("lua function with upvalues is not covered".to_string());
+            } else {
+                out.push(LUA_FUNCTION);
+                push_u64(out, info.what.as_bytes().len() as u64);
+                out.extend_from_slice(info.what.as_bytes());
+                match info.line_defined {
+                    Some(line) => {
+                        out.push(1);
+                        push_u64(out, line as u64);
+                    }
+                    None => out.push(0),
+                }
+                push_u64(out, u64::from(info.num_params));
+                push_u64(out, u64::from(info.is_vararg));
+            }
+        }
+        mlua::Value::Vector(vector) => {
+            out.push(5);
+            for component in [vector.x(), vector.y(), vector.z()] {
+                push_u32(out, component.to_bits());
+            }
+        }
+        other => {
+            out.push(LUA_UNSUPPORTED);
+            let kind = other.type_name();
+            push_u64(out, kind.len() as u64);
+            out.extend_from_slice(kind.as_bytes());
+            reasons.push(format!("lua {kind} value is not covered"));
+        }
+    }
+}
+
+fn encode_table(
+    table: &Table,
+    out: &mut Vec<u8>,
+    active: &mut Vec<*const std::ffi::c_void>,
+    depth: usize,
+    reasons: &mut Vec<String>,
+) {
+    let pointer = table.to_pointer();
+    if active.contains(&pointer) {
+        out.push(LUA_CYCLE);
+        return;
+    }
+    if depth >= 64 {
+        out.push(LUA_UNSUPPORTED);
+        reasons.push("lua table nesting exceeds 64 levels".to_string());
+        return;
+    }
+    out.push(LUA_TABLE);
+    active.push(pointer);
+    let pairs: Vec<(mlua::Value, mlua::Value)> = table
+        .pairs::<mlua::Value, mlua::Value>()
+        .filter_map(Result::ok)
+        .collect();
+    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(pairs.len());
+    for (key, value) in pairs {
+        let mut key_bytes = Vec::new();
+        encode_lua_value(&key, &mut key_bytes, active, depth + 1, reasons);
+        let mut value_bytes = Vec::new();
+        encode_lua_value(&value, &mut value_bytes, active, depth + 1, reasons);
+        entries.push((key_bytes, value_bytes));
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    push_u64(out, entries.len() as u64);
+    for (key, value) in entries {
+        push_u64(out, key.len() as u64);
+        out.extend_from_slice(&key);
+        push_u64(out, value.len() as u64);
+        out.extend_from_slice(&value);
+    }
+    active.pop();
 }
 
 /// Replaces the base library's `print`, which writes to stdout where the editor never shows it.

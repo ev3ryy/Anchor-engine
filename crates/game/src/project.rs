@@ -5,6 +5,37 @@ use crate::{Game, GameSettings, TickContext};
 /// One debug line a project draws for the current frame, in world space.
 pub type DebugLine = (scene::Vec3, scene::Vec3, [f32; 4]);
 
+/// When a diagnostics snapshot is taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiagnosticsPhase {
+    /// On the fixed-tick boundary after a tick.
+    Tick,
+    /// On the frame boundary after `post_physics`.
+    Frame,
+}
+
+/// What a project's diagnostics hook produced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateCoverage {
+    /// The project has no simulation state beyond the scene and physics.
+    NotApplicable,
+    /// The hook appended canonical bytes to the output buffer.
+    Covered,
+}
+
+/// Project-owned state handed to [`Project::write_diagnostics`].
+///
+/// Diagnostics are read-only and run only when a hash/report is requested, never inside the
+/// fixed-tick hot path. `scene` already contains every registered component; the hook exists for
+/// project fields, `resources` and bridge state the ECS cannot see.
+pub struct DiagnosticsContext<'a> {
+    pub phase: DiagnosticsPhase,
+    pub frame: u64,
+    pub tick: u64,
+    pub scene: &'a scene::Scene,
+    pub resources: &'a crate::Resources,
+}
+
 /// Everything a project may touch during one frame of the engine loop.
 ///
 /// The engine owns the scene, the physics world and the script host; a project reads the scene and
@@ -100,6 +131,20 @@ pub trait Project: Sized + 'static {
         let _ = out;
     }
 
+    /// Appends canonical bytes for project-owned simulation state to `out`.
+    ///
+    /// Diagnostics/acceptance only: this is Rust-side and deliberately not exposed to Luau.
+    /// Returning `Err(reason)` marks the hash report incomplete instead of silently hashing an
+    /// empty section; `NotApplicable` is for content-only projects such as [`Empty`]. The default
+    /// is `Err` so a new project cannot claim complete coverage without implementing the hook.
+    fn write_diagnostics(
+        &self,
+        _ctx: &DiagnosticsContext<'_>,
+        _out: &mut Vec<u8>,
+    ) -> Result<StateCoverage, &'static str> {
+        Err("project state diagnostics hook not implemented")
+    }
+
     /// Fixed-tick gameplay: runs at 64 Hz, before the world advances, with its writes applied in
     /// the same tick. This is the only place deterministic logic belongs; `update` is per frame.
     ///
@@ -138,7 +183,15 @@ impl From<crate::Error> for Error {
 /// The engine without a project: an editor that can open a scene and play its scripts.
 pub struct Empty;
 
-impl Project for Empty {}
+impl Project for Empty {
+    fn write_diagnostics(
+        &self,
+        _ctx: &DiagnosticsContext<'_>,
+        _out: &mut Vec<u8>,
+    ) -> Result<StateCoverage, &'static str> {
+        Ok(StateCoverage::NotApplicable)
+    }
+}
 
 /// Adapts a [`Project`] to [`physics::TickHook`], so `app` can hand it to `physics.advance_with`
 /// without `physics` knowing about projects.

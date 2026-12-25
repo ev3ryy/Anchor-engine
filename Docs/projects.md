@@ -58,6 +58,7 @@ Every field except `name`, `version` and `editor` has a default, so a minimal fi
 cargo run -- --project path/to/my-game        # editor, project loaded
 cargo run -- --game --project path/to/my-game # game, no editor UI
 cargo run -- path/to/my-game                  # bare path is the project
+cargo run -- --replay path/to/replay.ron      # headless deterministic replay
 ```
 
 A folder argument resolves to its `project.ron`. Without a project the binary is the engine's scene editor, and scripts resolve under `<scene folder>/scripts`.
@@ -102,6 +103,7 @@ The engine never invokes Cargo. `rust.package` and `rust.bin` in `project.ron` a
 | `tick` | once per 64 Hz tick, before the world advances | Deterministic gameplay: movement, weapons, damage, timers. Receives a `TickContext`. |
 | `bridge` | every frame | The `GameApi` exposed to Luau as `game`. |
 | `debug_draw` | every frame | Debug lines. |
+| `write_diagnostics` | on hash/report request only | Canonical bytes for project-owned state; see [`replay.md`](replay.md). Not scriptable. |
 
 ### Frame order
 

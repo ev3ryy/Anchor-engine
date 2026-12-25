@@ -59,6 +59,8 @@ use scene::DEFAULT_MATERIAL as DEFAULT;
 pub struct Launch {
     /// Project file or folder passed on the command line.
     pub project: Option<PathBuf>,
+    /// Deterministic replay file; runs the headless old-host simulation core without a window.
+    pub replay: Option<PathBuf>,
     pub mode: Mode,
 }
 
@@ -80,6 +82,7 @@ impl Launch {
             match arg.to_str() {
                 Some("--game") => launch.mode = Mode::Game,
                 Some("--project") => launch.project = args.next().map(PathBuf::from),
+                Some("--replay") => launch.replay = args.next().map(PathBuf::from),
                 Some(text) if text.starts_with('-') => {}
                 _ => launch.project = Some(PathBuf::from(arg)),
             }
@@ -983,7 +986,31 @@ impl<P: game::Project> ApplicationHandler for App<P> {
     }
 }
 
+fn run_replay<P: game::Project>(project: P, path: &std::path::Path) -> Result<(), String> {
+    let mut session = runtime::replay::ReplaySession::load(path)?;
+    let mut core = Runtime::new(project, true);
+    core.init_project()?;
+    core.open_project_file(session.project_path())?;
+    session.prepare(&mut core)?;
+    while !session.is_done() {
+        let output = session.run_frame(&mut core)?;
+        let done = output.done;
+        output.emit();
+        if done {
+            break;
+        }
+    }
+    Ok(())
+}
+
 pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), window::winit::error::EventLoopError> {
+    if let Some(replay) = launch.replay.clone() {
+        if let Err(message) = run_replay(project, &replay) {
+            eprintln!("runtime: replay: {message}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let started = std::time::Instant::now();
     let baseline = baseline::Recorder::from_env(started);
     let _ = rayon::ThreadPoolBuilder::new()

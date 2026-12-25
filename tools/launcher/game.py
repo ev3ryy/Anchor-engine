@@ -162,8 +162,8 @@ def main():
     assert "runtime assets: 1 loaded, 0 failed" in jobs.stdout
     assert "prep_serial 12" in serial.stdout, serial.stdout
     assert "prep_jobs 12" in jobs.stdout, jobs.stdout
-    serial_hash = next(line for line in serial.stdout.splitlines() if line.startswith("runtime state "))
-    jobs_hash = next(line for line in jobs.stdout.splitlines() if line.startswith("runtime state "))
+    serial_hash = next(line for line in serial.stdout.splitlines() if line.startswith("runtime hash "))
+    jobs_hash = next(line for line in jobs.stdout.splitlines() if line.startswith("runtime hash "))
     assert serial_hash == jobs_hash, f"serial and jobs differed:\n{serial.stdout}\n{jobs.stdout}"
     serial_render = next(line for line in serial.stdout.splitlines() if line.startswith("runtime render:"))
     jobs_render = next(line for line in jobs.stdout.splitlines() if line.startswith("runtime render:"))

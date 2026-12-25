@@ -170,7 +170,8 @@ args --game --project "{project}" --ticks 30 --deterministic --state-hash
     assert dll_replay.returncode == 0, dll_details
     assert "allocation balance" not in dll_replay.stderr, dll_details
     assert "runtime:" not in dll_replay.stderr, dll_details
-    assert "runtime state " in rust_replay.stdout, rust_details
+    # Smoke regression fixture only; replay.py checks hash coverage, framing and repeatability.
+    assert "runtime hash " in rust_replay.stdout, rust_details
     assert rust_replay.stdout == dll_replay.stdout, (
         f"Rust adapter and physics DLL replays differ:\n{rust_replay.stdout}\n{dll_replay.stdout}"
     )
@@ -198,7 +199,9 @@ args --game --project "{project}" --ticks 30 --deterministic --state-hash --asse
     assert "allocation balance" not in asset_replay.stderr, asset_details
     assert "runtime: " not in asset_replay.stderr, asset_details
     assert "runtime assets: 1 loaded, 0 failed" in asset_replay.stdout, asset_details
-    state_line = dll_replay.stdout.strip()
+    state_line = next(
+        line for line in dll_replay.stdout.splitlines() if line.startswith("runtime hash ")
+    )
     assert state_line in asset_replay.stdout.splitlines(), (
         f"asset replay changed the simulation state:\n{asset_replay.stdout}\n{dll_replay.stdout}"
     )

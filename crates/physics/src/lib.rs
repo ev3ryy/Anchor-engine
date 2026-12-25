@@ -226,6 +226,91 @@ impl SceneCharacter {
     }
 }
 
+/// One exported body pose and velocity for diagnostics. Solver-internal state is not included.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BodySnapshot {
+    pub entity: Entity,
+    pub motion: MotionType,
+    pub last_pose: Pose,
+    pub previous_pose: Pose,
+    pub target: Pose,
+    /// Backend linear velocity; `None` when the facade cannot read one.
+    pub velocity: Option<Vec3>,
+}
+
+/// One exported character pose and velocity for diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CharacterSnapshot {
+    pub entity: Entity,
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub previous: Vec3,
+    pub on_ground: bool,
+}
+
+/// Read-only physics state exported through the facade at a diagnostics point.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhysicsSnapshot {
+    pub tick: u64,
+    pub enabled: bool,
+    pub gravity: [f32; 3],
+    pub bodies: Vec<BodySnapshot>,
+    pub characters: Vec<CharacterSnapshot>,
+    pub contacts: Vec<scene::Contact>,
+    pub queued_commands: Vec<BodyCommand>,
+}
+
+impl Physics {
+    /// Snapshot of the exported physics state at a tick/frame boundary. Contacts are sorted by
+    /// `(a, b, began, sensor)`; bodies and characters by packed entity handle. Queued commands
+    /// keep application order.
+    pub fn snapshot_state(&self) -> PhysicsSnapshot {
+        let mut bodies: Vec<BodySnapshot> = self
+            .bodies
+            .iter()
+            .map(|entry| BodySnapshot {
+                entity: entry.entity,
+                motion: entry.rigid.motion,
+                last_pose: entry.last_pose,
+                previous_pose: entry.previous_pose,
+                target: entry.target,
+                velocity: self.linear_velocity(entry.entity),
+            })
+            .collect();
+        bodies.sort_unstable_by_key(|body| body.entity.packed());
+        let mut characters: Vec<CharacterSnapshot> = self
+            .characters
+            .iter()
+            .map(|entry| CharacterSnapshot {
+                entity: entry.entity,
+                position: entry.state.position,
+                velocity: entry.state.velocity,
+                previous: entry.previous,
+                on_ground: entry.state.on_ground,
+            })
+            .collect();
+        characters.sort_unstable_by_key(|character| character.entity.packed());
+        let mut contacts = self.contacts.clone();
+        contacts.sort_unstable_by_key(|contact| {
+            (
+                contact.a.packed(),
+                contact.b.packed(),
+                contact.began,
+                contact.sensor,
+            )
+        });
+        PhysicsSnapshot {
+            tick: self.tick.0,
+            enabled: self.settings.enabled,
+            gravity: self.settings.gravity,
+            bodies,
+            characters,
+            contacts,
+            queued_commands: self.body_commands.clone(),
+        }
+    }
+}
+
 /// Owns one physics world behind the scoped backend contract and mirrors scene physics components
 /// into it as deltas. The crate itself links no scene state into the backend: the same vtable is
 /// implemented by the in-process Rust adapter and the `physics` plugin.

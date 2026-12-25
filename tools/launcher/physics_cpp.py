@@ -229,7 +229,7 @@ def main():
         assert result.returncode == 0, details
         assert "allocation balance" not in result.stderr, details
         assert "runtime:" not in result.stderr, details
-        state = [line for line in result.stdout.splitlines() if line.startswith("runtime state ")]
+        state = [line for line in result.stdout.splitlines() if line.startswith("runtime hash ")]
         assert state, details
         print(f"{name}: {state[0]}", flush=True)
         return state[0]
@@ -237,6 +237,7 @@ def main():
     adapter = run_case("rust-adapter", None, None)
     plugin = run_case("rust-plugin", "physics", "physics")
     cpp = run_case("cpp-plugin", "physics_cpp", "physics_cpp")
+    # Smoke parity regression fixture; replay.py owns repeatability coverage.
     assert adapter == plugin == cpp, f"replay mismatch: {adapter} {plugin} {cpp}"
     print("physics_cpp: parity replay passed", flush=True)
 

@@ -321,6 +321,7 @@ struct Headless {
     project: String,
     state_hash: bool,
     deterministic: bool,
+    replay: Option<crate::replay::ReplaySession>,
     asset_report: bool,
     render_report: bool,
     resolver: *const LauncherResolver,
@@ -455,6 +456,7 @@ impl Headless {
 #[derive(Default)]
 struct Options {
     project: Option<PathBuf>,
+    replay: Option<PathBuf>,
     max_frames: Option<u64>,
     max_ticks: Option<u64>,
     state_hash: bool,
@@ -537,6 +539,12 @@ fn parse_options(args: &str) -> Result<Options, String> {
                     .ok_or_else(|| "--project requires a path".to_string())?;
                 options.project = Some(PathBuf::from(path));
             }
+            "--replay" => {
+                let path = tokens
+                    .next()
+                    .ok_or_else(|| "--replay requires a replay file".to_string())?;
+                options.replay = Some(PathBuf::from(path));
+            }
             "--frames" | "--max-frames" | "--headless-frames" => {
                 let value = tokens
                     .next()
@@ -567,7 +575,7 @@ fn parse_options(args: &str) -> Result<Options, String> {
             other => return Err(format!("unknown argument '{other}'")),
         }
     }
-    if options.project.is_none() {
+    if options.project.is_none() && options.replay.is_none() {
         return Err("a project path is required".to_string());
     }
     if options.max_frames.is_none()
@@ -645,58 +653,6 @@ unsafe fn bind_physics(
             Err(ERROR)
         }
     }
-}
-
-fn absorb(hash: &mut u64, bytes: &[u8]) {
-    for byte in bytes {
-        *hash ^= u64::from(*byte);
-        *hash = hash.wrapping_mul(0x100_0000_01b3);
-    }
-}
-
-fn state_hash(runtime: &Runtime<game::Empty>) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for entity in runtime.scene.live_entities() {
-        absorb(&mut hash, &entity.packed().to_le_bytes());
-        if let Ok(local) = runtime.scene.local(entity) {
-            for value in [
-                local.translation.x,
-                local.translation.y,
-                local.translation.z,
-                local.rotation.x,
-                local.rotation.y,
-                local.rotation.z,
-                local.rotation.w,
-                local.scale.x,
-                local.scale.y,
-                local.scale.z,
-            ] {
-                absorb(&mut hash, &value.to_bits().to_le_bytes());
-            }
-        }
-    }
-    if let Some(physics) = runtime.physics.as_ref() {
-        absorb(&mut hash, &(physics.body_count() as u64).to_le_bytes());
-        absorb(&mut hash, &(physics.character_count() as u64).to_le_bytes());
-        for (entity, _) in runtime.scene.iter::<scene::Character>() {
-            if let Some(pose) = physics.character_pose(entity) {
-                for value in [
-                    pose.position.x,
-                    pose.position.y,
-                    pose.position.z,
-                    f32::from(pose.on_ground),
-                ] {
-                    absorb(&mut hash, &value.to_bits().to_le_bytes());
-                }
-            }
-        }
-        for contact in physics.contacts() {
-            absorb(&mut hash, &contact.a.packed().to_le_bytes());
-            absorb(&mut hash, &contact.b.packed().to_le_bytes());
-            absorb(&mut hash, &[u8::from(contact.began), u8::from(contact.sensor)]);
-        }
-    }
-    hash
 }
 
 unsafe fn find_role(
@@ -1777,12 +1733,34 @@ unsafe extern "C" fn entry_start(
                 return ERROR;
             }
         };
-        let editor_mode = options.editor || (editor_binding != 0 && !options.game);
+        if options.editor && options.replay.is_some() {
+            eprintln!("runtime: --editor cannot be combined with --replay");
+            return ERROR;
+        }
+        let mut replay_session = match options.replay.as_deref() {
+            Some(path) => match crate::replay::ReplaySession::load(path) {
+                Ok(session) => Some(session),
+                Err(message) => {
+                    eprintln!("runtime: replay: {message}");
+                    return ERROR;
+                }
+            },
+            None => None,
+        };
+        let editor_mode = replay_session.is_none()
+            && (options.editor || (editor_binding != 0 && !options.game));
         if editor_mode && editor_binding == 0 {
             eprintln!("runtime: editor mode requires an editor service");
             return ERROR;
         }
-        let project_path = options.project.as_deref().unwrap_or_else(|| std::path::Path::new(""));
+        let project_path = match replay_session.as_ref() {
+            Some(session) => session.project_path().to_path_buf(),
+            None => options
+                .project
+                .clone()
+                .unwrap_or_else(|| std::path::PathBuf::from("")),
+        };
+        let project_path = project_path.as_path();
         let mut runtime = Runtime::new_with_physics(game::Empty, !editor_mode, external_physics)
             .with_asset(external_asset)
             .with_jobs(jobs_service);
@@ -1828,7 +1806,12 @@ unsafe extern "C" fn entry_start(
                 return ERROR;
             }
         };
-        if editor_mode {
+        if let Some(session) = replay_session.as_mut() {
+            if let Err(message) = session.prepare(&mut runtime) {
+                eprintln!("runtime: replay: {message}");
+                return ERROR;
+            }
+        } else if editor_mode {
             if let Err(status) = unsafe { open_editor_service(context.services, context.scope, editor_binding, &runtime) } {
                 eprintln!("runtime: editor open failed (status {status})");
                 return ERROR;
@@ -1840,7 +1823,7 @@ unsafe extern "C" fn entry_start(
             return ERROR;
         }
         #[cfg(feature = "render")]
-        if !editor_mode {
+        if !editor_mode && replay_session.is_none() {
             runtime.request_cursor_grab();
         }
         let resolver = state.resolver;
@@ -1855,6 +1838,7 @@ unsafe extern "C" fn entry_start(
             project: activated.name,
             state_hash: options.state_hash,
             deterministic: options.deterministic,
+            replay: replay_session,
             asset_report: options.asset_report,
             render_report: options.render_report,
             resolver,
@@ -1909,6 +1893,27 @@ unsafe extern "C" fn entry_frame(
             Ok(handle) => handle,
             Err(status) => return status,
         };
+        if handle.replay.is_some() {
+            let done = match handle.replay.as_mut() {
+                Some(session) if !session.is_done() => match session.run_frame(&mut handle.runtime) {
+                    Ok(output) => {
+                        let done = output.done;
+                        output.emit();
+                        done
+                    }
+                    Err(message) => {
+                        eprintln!("runtime: replay: {message}");
+                        return ERROR;
+                    }
+                },
+                _ => true,
+            };
+            if done {
+                out.action = FRAME_EXIT;
+                out.exit_code = 0;
+            }
+            return OK;
+        }
         let dt_ns = if handle.deterministic {
             crate::TICK_INTERVAL_NS / 16
         } else {
@@ -2096,8 +2101,9 @@ unsafe extern "C" fn entry_stop(opaque: *mut c_void) {
                 // SAFETY: provider stays loaded until modules_unload after entry stop.
                 let _ = unsafe { ((*table).close)(editor_state) };
             }
-            if handle.state_hash {
-                println!("runtime state {:016x}", state_hash(&handle.runtime));
+            if handle.state_hash && handle.replay.is_none() {
+                let report = crate::diagnostics::frame_state_hash(&handle.runtime);
+                println!("{}", report.line());
             }
             if handle.asset_report {
                 println!(

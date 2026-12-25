@@ -140,12 +140,12 @@ def main():
         return result
 
     headless = run_manifest("headless", 3)
-    assert "runtime state " in headless.stdout, headless.stdout
+    assert "runtime hash " in headless.stdout, headless.stdout
     assert "runtime render: frames 0" not in headless.stdout
 
     windowed = run_manifest("window", 4)
     assert "runtime render: frames 4" in windowed.stdout, windowed.stdout
-    assert "runtime state " in windowed.stdout, windowed.stdout
+    assert "runtime hash " in windowed.stdout, windowed.stdout
     # The editor persists settings on close.
     assert (out / "editor.ron").is_file(), "editor.ron was not saved"
     assert (out / "engine.ron").is_file(), "engine.ron was not saved"

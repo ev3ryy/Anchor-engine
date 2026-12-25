@@ -15,9 +15,19 @@ use script::{
     ScriptHost, Target,
 };
 
-pub use project::{Context, DebugLine, Empty, Project, ProjectHook};
+pub use project::{
+    Context, DebugLine, DiagnosticsContext, DiagnosticsPhase, Empty, Project, ProjectHook,
+    StateCoverage,
+};
 pub use resources::{Resources, Rng};
 pub use schedule::{Schedule, SystemContext, TickContext};
+
+/// Incomplete Lua diagnostics reasons returned by [`Game::write_lua_diagnostics`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LuaDiagnostics {
+    pub active: bool,
+    pub incomplete: Vec<String>,
+}
 
 /// [`script::Query`] over the current physics state.
 ///
@@ -258,6 +268,16 @@ impl Game {
         {
             self.watcher = start_watcher(&self.script_root);
         }
+    }
+
+    /// Enables or disables the debug hot-reload watcher; deterministic replay disables it so
+    /// external file changes cannot enter a recorded run.
+    pub fn set_hot_reload(&mut self, enabled: bool) {
+        #[cfg(debug_assertions)]
+        if !enabled {
+            self.watcher = None;
+        }
+        let _ = enabled;
     }
 
     pub fn set_playing(&mut self, playing: bool) {
@@ -622,6 +642,22 @@ impl Game {
     /// Entities whose script failed and were skipped this session.
     pub fn failed_scripts(&self) -> &HashMap<Entity, String> {
         &self.failed
+    }
+
+    /// Canonical bytes for the Lua host's supported state (global module, instance tables and
+    /// resolved spawn tokens). Unsupported values are encoded with a marker and listed in
+    /// `incomplete`; when no script host is active `active` is false and nothing is appended.
+    ///
+    /// Diagnostics/acceptance only, not scriptable: it walks VM internals from Rust.
+    pub fn write_lua_diagnostics(&self, out: &mut Vec<u8>) -> LuaDiagnostics {
+        let Some(host) = self.host.as_ref() else {
+            return LuaDiagnostics::default();
+        };
+        let incomplete = host.write_state(&self.instances, out);
+        LuaDiagnostics {
+            active: true,
+            incomplete,
+        }
     }
 }
 

@@ -157,18 +157,18 @@ pub(crate) fn fill_draw_list(
     mut resolve: impl FnMut(scene::MaterialRef) -> Option<u32>,
     mut index_count: impl FnMut(Model) -> u32,
     list: &mut DrawList,
+    survivors: &mut Vec<u32>,
 ) {
     list.clear();
-    let mut survivors = Vec::new();
     collect_slots(
         bounds,
         |bounds| culling::intersects_frustum(bounds, camera),
-        &mut survivors,
+        survivors,
     );
     list.ranges.push(append_runs(
         draws,
         order,
-        &survivors,
+        survivors,
         &mut resolve,
         &mut index_count,
         &mut list.batches,
@@ -182,12 +182,12 @@ pub(crate) fn fill_draw_list(
         collect_slots(
             bounds,
             |bounds| culling::visible_to_layer(bounds, layer),
-            &mut survivors,
+            survivors,
         );
         list.ranges.push(append_runs(
             draws,
             order,
-            &survivors,
+            survivors,
             &mut resolve,
             &mut index_count,
             &mut list.batches,
@@ -574,6 +574,7 @@ mod tests {
             sphere: Some((glam::Vec3::new(100.0, 0.0, 0.0), 1.0)),
         };
         let mut list = super::DrawList::new();
+        let mut survivors = Vec::new();
         super::fill_draw_list(
             &draws,
             &order,
@@ -583,6 +584,7 @@ mod tests {
             |material| Some(material.index),
             counts,
             &mut list,
+            &mut survivors,
         );
         assert_eq!(list.ranges.len(), 3);
         assert!(

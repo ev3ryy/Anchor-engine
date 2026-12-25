@@ -7,6 +7,8 @@ edition = "2024"
 crate-type = ["rlib", "cdylib"]
 
 [features]
+default = ["plugin"]
+plugin = []
 tracy = ["profile/tracy"]
 
 [dependencies]

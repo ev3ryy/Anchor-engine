@@ -9,14 +9,18 @@ crate-type = ["staticlib"]
 
 [features]
 default = []
-headless = ["dep:asset", "dep:physics", "dep:runtime"]
+base = ["dep:asset", "dep:physics", "dep:runtime"]
+headless = ["base", "physics/plugin"]
+headless-cpp = ["base"]
 game = ["headless", "runtime/render", "dep:render"]
+game-cpp = ["headless-cpp", "runtime/render", "dep:render"]
 editor = ["game", "dep:editor", "dep:window"]
+editor-cpp = ["game-cpp", "dep:editor", "dep:window"]
 
 [dependencies]
 asset = { path = "../asset", optional = true }
 editor = { path = "../editor", optional = true }
-physics = { path = "../physics", optional = true }
+physics = { path = "../physics", optional = true, default-features = false }
 render = { path = "../render", optional = true }
 runtime = { path = "../runtime", optional = true, default-features = false }
 window = { path = "../window", optional = true }

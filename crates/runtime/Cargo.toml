@@ -21,7 +21,7 @@ tracy = [
 asset = { path = "../asset" }
 game = { path = "../game" }
 input = { path = "../input" }
-physics = { path = "../physics" }
+physics = { path = "../physics", default-features = false }
 profile = { path = "../profile" }
 render = { path = "../render", optional = true }
 ron = "0.10"

@@ -18,6 +18,9 @@ pub struct RenderBackend {
     meshes: HashMap<scene::AssetId, u64>,
     materials: HashMap<scene::AssetId, MaterialEntry>,
     completions: VecDeque<AnchorRenderResourceResult>,
+    draws: Vec<scene::Draw>,
+    lights: Vec<scene::ExtractedLight>,
+    selection: Vec<scene::Entity>,
     frames: u32,
     last_draws: u32,
     last_batches: u32,
@@ -207,6 +210,9 @@ impl RenderBackend {
         self.meshes.clear();
         self.materials.clear();
         self.completions.clear();
+        self.draws.clear();
+        self.lights.clear();
+        self.selection.clear();
         OK
     }
 
@@ -449,7 +455,8 @@ impl RenderBackend {
             index: error_id.index,
             generation: error_id.generation,
         };
-        let mut draws = Vec::with_capacity(frame.draw_count as usize);
+        self.draws.clear();
+        self.draws.reserve(frame.draw_count as usize);
         for index in 0..frame.draw_count as usize {
             // SAFETY: the caller supplied draw_count descriptors for this call.
             let draw = unsafe { &*frame.draws.add(index) };
@@ -479,14 +486,15 @@ impl RenderBackend {
             };
             let entity =
                 scene::Entity::unpacked(draw.entity).unwrap_or_else(|| scene::Entity::from_saved(0));
-            draws.push(scene::Draw {
+            self.draws.push(scene::Draw {
                 entity,
                 world: glam::Mat4::from_cols_array(&draw.world),
                 model,
                 material,
             });
         }
-        let mut lights = Vec::with_capacity(frame.light_count as usize);
+        self.lights.clear();
+        self.lights.reserve(frame.light_count as usize);
         for index in 0..frame.light_count as usize {
             // SAFETY: the caller supplied light_count descriptors for this call.
             let light = unsafe { &*frame.lights.add(index) };
@@ -495,7 +503,7 @@ impl RenderBackend {
             }
             let entity = scene::Entity::unpacked(light.entity)
                 .unwrap_or_else(|| scene::Entity::from_saved(0));
-            lights.push(scene::ExtractedLight {
+            self.lights.push(scene::ExtractedLight {
                 entity,
                 position: scene::Vec3::from_array(light.position),
                 direction: scene::Vec3::from_array(light.direction),
@@ -537,12 +545,13 @@ impl RenderBackend {
                 });
             }
         }
-        let mut selection = Vec::with_capacity(frame.selection_count as usize);
+        self.selection.clear();
+        self.selection.reserve(frame.selection_count as usize);
         for index in 0..frame.selection_count as usize {
             // SAFETY: the caller supplied selection_count packed entities.
             let packed = unsafe { *frame.selection.add(index) };
             if let Some(entity) = scene::Entity::unpacked(packed) {
-                selection.push(entity);
+                self.selection.push(entity);
             }
         }
 
@@ -616,9 +625,9 @@ impl RenderBackend {
             let is_viewport = matches!(target, RenderTarget::Viewport(_));
             context.draw(
                 &camera,
-                &draws,
-                &selection,
-                &lights,
+                &self.draws,
+                &self.selection,
+                &self.lights,
                 environment,
                 skybox,
                 target,
@@ -652,7 +661,7 @@ impl RenderBackend {
         let session = self.session.as_ref().expect("session");
         let batches = session.context.last_batch_count();
         let gpu_ms = session.context.last_gpu_ms();
-        let draw_count = draws.len() as u32;
+        let draw_count = self.draws.len() as u32;
         self.frames = self.frames.saturating_add(1);
         self.last_draws = draw_count;
         self.last_batches = batches;

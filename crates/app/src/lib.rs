@@ -103,6 +103,7 @@ pub struct App<P: game::Project> {
     gpu: HashMap<scene::AssetId, materials::GpuSlot>,
     skybox_gpu: Option<(scene::AssetId, render::TextureId)>,
     extract: scene::Extract,
+    refs: HashMap<scene::AssetId, scene::MaterialRef>,
     last_frame: Option<std::time::Instant>,
     looking: bool,
     /// Session and document notices: opened, saved, asset failures.
@@ -401,17 +402,19 @@ impl<P: game::Project> App<P> {
             self.release_skybox();
             return u32::MAX;
         };
+        if let Some((resident, texture)) = self.skybox_gpu {
+            if resident == id {
+                let Some(render) = self.render.as_ref() else {
+                    return u32::MAX;
+                };
+                return render.texture_index(texture).unwrap_or(u32::MAX);
+            }
+            self.release_skybox();
+        }
         let Some(path) = self.core.skyboxes.get(&id).cloned() else {
             self.release_skybox();
             return u32::MAX;
         };
-        if self
-            .skybox_gpu
-            .as_ref()
-            .is_some_and(|(resident, _)| *resident != id)
-        {
-            self.release_skybox();
-        }
         let Some(render) = self.render.as_mut() else {
             return u32::MAX;
         };
@@ -606,11 +609,22 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     .unwrap_or_default();
                 self.core.game.take_console(&mut self.console);
                 self.refresh_status_line();
-                let views = material_bindings(&self.materials);
-                let asset_roots = self.project_roots();
+                let have_editor = self.editor.is_some();
+                let views = if have_editor {
+                    material_bindings(&self.materials)
+                } else {
+                    Vec::new()
+                };
+                let asset_roots = if have_editor {
+                    self.project_roots()
+                } else {
+                    None
+                };
                 let mut debug_lines: Vec<game::DebugLine> = Vec::new();
-                debug_lines.extend_from_slice(self.core.game.debug_lines());
-                debug_lines.extend_from_slice(&self.core.project_debug_lines);
+                if have_editor {
+                    debug_lines.extend_from_slice(self.core.game.debug_lines());
+                    debug_lines.extend_from_slice(&self.core.project_debug_lines);
+                }
                 let actions = {
                     let _span = profile::span!("editor", profile::COLOR_FRAME);
                     let App {
@@ -688,15 +702,15 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     self.sync_meshes();
                 }
                 let error_material = self.error_material;
-                let mut refs = HashMap::new();
-                refs.insert(DEFAULT, self.default_material);
+                self.refs.clear();
+                self.refs.insert(DEFAULT, self.default_material);
                 for (id, slot) in &self.gpu {
                     if self
                         .materials
                         .get(*id)
                         .is_some_and(|entry| entry.error.is_none())
                     {
-                        refs.insert(
+                        self.refs.insert(
                             *id,
                             scene::MaterialRef {
                                 index: slot.id.index,
@@ -707,6 +721,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 }
                 {
                     let _span = profile::span!("extract", profile::COLOR_FRAME);
+                    let refs = &self.refs;
                     self.core.scene.extract_into(&mut self.extract, |asset| {
                         Some(refs.get(&asset).copied().unwrap_or(error_material))
                     });
@@ -1005,6 +1020,7 @@ pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), window::w
         gpu: HashMap::new(),
         skybox_gpu: None,
         extract: scene::Extract::default(),
+        refs: HashMap::new(),
         last_frame: None,
         looking: false,
         file_status: Notice::default(),
@@ -1040,21 +1056,23 @@ fn material_bindings(table: &materials::MaterialTable) -> Vec<editor::MaterialBi
 }
 
 fn sync_materials_of<P: game::Project>(app: &mut App<P>) {
-    if let Some(render) = app.render.as_mut() {
-        materials::sync(&mut app.materials, render, &mut app.gpu);
+    let App {
+        render,
+        materials,
+        gpu,
+        core,
+        file_status,
+        ..
+    } = app;
+    if let Some(render) = render.as_mut() {
+        materials::sync(materials, render, gpu);
     }
-    let ids: Vec<_> = app
-        .core
-        .scene
-        .iter::<scene::MeshRenderer>()
-        .map(|(_, mesh)| mesh.material)
-        .collect();
-    for id in ids {
-        if id != DEFAULT {
-            app.materials.mark_missing(id);
+    for (_, mesh) in core.scene.iter::<scene::MeshRenderer>() {
+        if mesh.material != DEFAULT {
+            materials.mark_missing(mesh.material);
         }
     }
-    if let Some(status) = app.materials.take_status() {
-        app.file_status.set(status);
+    if let Some(status) = materials.take_status() {
+        file_status.set(status);
     }
 }

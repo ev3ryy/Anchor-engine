@@ -5,6 +5,7 @@ mod character;
 mod cmd;
 mod driver;
 mod hook;
+#[cfg(feature = "plugin")]
 mod plugin;
 mod query;
 mod service;

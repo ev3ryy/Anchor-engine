@@ -6,15 +6,15 @@
 //! selected by the profile graph.
 #![allow(unused_imports)]
 
-#[cfg(feature = "headless")]
+#[cfg(feature = "base")]
 pub use asset as _;
-#[cfg(feature = "editor")]
+#[cfg(any(feature = "editor", feature = "editor-cpp"))]
 pub use editor as _;
 #[cfg(feature = "headless")]
 pub use physics as _;
-#[cfg(feature = "game")]
+#[cfg(any(feature = "game", feature = "game-cpp"))]
 pub use render as _;
-#[cfg(feature = "headless")]
+#[cfg(feature = "base")]
 pub use runtime as _;
-#[cfg(feature = "editor")]
+#[cfg(any(feature = "editor", feature = "editor-cpp"))]
 pub use window as _;

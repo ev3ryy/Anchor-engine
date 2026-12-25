@@ -73,6 +73,7 @@ pub struct Runtime<P: game::Project> {
     pub asset_failed: u64,
     asset_mounted: Vec<PathBuf>,
     asset_pending: VecDeque<AssetId>,
+    asset_ready_items: Vec<asset::AnchorAssetReady>,
     /// Scoped `anchor.render/v1` provider when the manifest binds the `render` role.
     #[cfg(feature = "render")]
     pub render: Option<render::runtime::RenderService>,
@@ -140,6 +141,7 @@ impl<P: game::Project> Runtime<P> {
             asset_failed: 0,
             asset_mounted: Vec::new(),
             asset_pending: VecDeque::new(),
+            asset_ready_items: Vec::new(),
             #[cfg(feature = "render")]
             render: None,
             #[cfg(feature = "render")]
@@ -329,7 +331,7 @@ impl<P: game::Project> Runtime<P> {
     /// Submits queued asset ids without blocking and collects ready generations on the frame
     /// boundary. A full background queue leaves the remaining ids for the next frame.
     pub fn pump_assets(&mut self) {
-        let mut ready_items = Vec::new();
+        self.asset_ready_items.clear();
         if let Some(service) = self.asset.as_ref() {
             while let Some(id) = self.asset_pending.front().copied() {
                 match service.request_one(id) {
@@ -348,13 +350,15 @@ impl<P: game::Project> Runtime<P> {
                 if status != asset::abi::OK && status != asset::abi::OVERFLOW {
                     break;
                 }
-                ready_items.extend_from_slice(&ready[..count as usize]);
+                self.asset_ready_items
+                    .extend_from_slice(&ready[..count as usize]);
                 if count == 0 {
                     break;
                 }
             }
         }
-        for item in ready_items {
+        for index in 0..self.asset_ready_items.len() {
+            let item = self.asset_ready_items[index];
             if item.status == asset::abi::OK {
                 self.asset_ready = self.asset_ready.saturating_add(1);
                 let id = AssetId(item.id.bytes);
@@ -370,6 +374,7 @@ impl<P: game::Project> Runtime<P> {
                 self.asset_failed = self.asset_failed.saturating_add(1);
             }
         }
+        self.asset_ready_items.clear();
         #[cfg(feature = "render")]
         self.poll_render_completions();
     }
@@ -514,7 +519,7 @@ impl<P: game::Project> Runtime<P> {
             {
                 report.messages.push(status);
             }
-            self.calls = self.game.take_calls();
+            self.game.drain_calls_into(&mut self.calls);
             self.project_debug_lines.clear();
             self.scene.begin_epoch();
             if self.playback.playing() {

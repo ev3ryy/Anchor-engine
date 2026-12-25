@@ -234,6 +234,11 @@ pub struct Context {
     draw_order: Vec<usize>,
     draw_batches: Vec<instances::Batch>,
     draw_list: instances::DrawList,
+    frame_bounds: Vec<culling::Bounds>,
+    frame_survivors: Vec<u32>,
+    frame_meshes: Vec<primitive::DrawMesh>,
+    frame_cutout: Vec<bool>,
+    frame_records: Vec<frame::InstanceData>,
     last_batches: usize,
     outline: Outline,
     frame_time: frame_time::FrameTimer,
@@ -367,6 +372,11 @@ impl Context {
             draw_order: Vec::new(),
             draw_batches: Vec::new(),
             draw_list: instances::DrawList::new(),
+            frame_bounds: Vec::new(),
+            frame_survivors: Vec::new(),
+            frame_meshes: Vec::new(),
+            frame_cutout: Vec::new(),
+            frame_records: Vec::new(),
             last_batches: 0,
             outline: Outline::default(),
             frame_time,
@@ -782,9 +792,11 @@ impl Context {
             view_position: [position.x, position.y, position.z, 1.0],
         };
         let mut draw_list = std::mem::take(&mut self.draw_list);
+        let mut bounds = std::mem::take(&mut self.frame_bounds);
+        let mut survivors = std::mem::take(&mut self.frame_survivors);
         if draws_scene {
             let _span = profile::span!("cull", profile::COLOR_RENDER);
-            let bounds = instance_bounds(draws, &self.draw_order, &self.meshes);
+            instance_bounds(draws, &self.draw_order, &self.meshes, &mut bounds);
             let layers = shadow_layer_culls(&prepared);
             let index_counts = self.primitives.index_counts();
             instances::fill_draw_list(
@@ -806,32 +818,40 @@ impl Context {
                     scene::Model::Mesh(id) => self.meshes.index_count(id).unwrap_or(0),
                 },
                 &mut draw_list,
+                &mut survivors,
             );
         } else {
             draw_list.clear();
         }
-        let (meshes, descriptor_set, material_buffers, cutout) = {
+        self.frame_bounds = bounds;
+        self.frame_survivors = survivors;
+        let mut meshes = std::mem::take(&mut self.frame_meshes);
+        let mut cutout = std::mem::take(&mut self.frame_cutout);
+        let mut records = std::mem::take(&mut self.frame_records);
+        let (descriptor_set, material_buffers) = {
             let _span = profile::span!("instances", profile::COLOR_RENDER);
             let primitives = self.primitives.draw_meshes(&self.device.device);
-            let mut meshes = Vec::with_capacity(draw_list.batches.len());
+            meshes.clear();
             for batch in &draw_list.batches {
                 let model = draws[self.draw_order[batch.begin as usize]].model;
-                meshes.push(match model {
+                let mesh = match model {
                     scene::Model::Primitive(primitive) => primitives[primitive.kind() as usize],
                     scene::Model::Mesh(id) => self
                         .meshes
                         .draw_mesh(&self.device.device, id)
                         .expect("a planned mesh is resident"),
-                });
+                };
+                meshes.push(mesh);
             }
             let descriptor_set = self.bindless.descriptor_set();
             let material_buffers = self.bindless.host_buffers();
-            let cutout: Vec<bool> = draw_list
-                .batches
-                .iter()
-                .map(|batch| self.bindless.material_cutout(batch.material_index))
-                .collect();
-            let mut records = vec![
+            cutout.clear();
+            for batch in &draw_list.batches {
+                cutout.push(self.bindless.material_cutout(batch.material_index));
+            }
+            records.clear();
+            records.resize(
+                self.draw_order.len(),
                 frame::InstanceData {
                     vertex_address: 0,
                     index_address: 0,
@@ -839,9 +859,8 @@ impl Context {
                     index_offset: 0,
                     selected: 0,
                     pad0: 0,
-                };
-                self.draw_order.len()
-            ];
+                },
+            );
             for (slot, &draw_index) in self.draw_order.iter().enumerate() {
                 let draw = &draws[draw_index];
                 let mesh = match draw.model {
@@ -878,13 +897,9 @@ impl Context {
                 );
                 self.frame.write_instances(&records);
             }
-            (
-                meshes,
-                descriptor_set,
-                material_buffers,
-                cutout,
-            )
+            (descriptor_set, material_buffers)
         };
+        self.frame_records = records;
         let drawn = if scene.is_some() {
             Some(FrameShaders {
                 cull: self.shaders.compute("cull")?,
@@ -982,6 +997,8 @@ impl Context {
             })
         };
         self.draw_list = draw_list;
+        self.frame_meshes = meshes;
+        self.frame_cutout = cutout;
         if recorded.is_ok() {
             self.bindless.finish_upload_deferred()?;
             if let Some(upload) = upload {
@@ -1252,22 +1269,15 @@ fn record_geometry_visibility(
     if meshes.is_empty() {
         return;
     }
-    let mut buffers = Vec::with_capacity(meshes.len() * 2);
-    for mesh in meshes.iter().filter(|mesh| mesh.host) {
-        if !buffers.contains(&mesh.vertex) {
-            buffers.push(mesh.vertex);
+    let mut buffers = [vk::Buffer::null(); 32];
+    let mut barriers = [vk::BufferMemoryBarrier2::default(); 32];
+    let mut count = 0usize;
+    let flush = |buffers: &[vk::Buffer], barriers: &mut [vk::BufferMemoryBarrier2]| {
+        if buffers.is_empty() {
+            return;
         }
-        if !buffers.contains(&mesh.index) {
-            buffers.push(mesh.index);
-        }
-    }
-    if buffers.is_empty() {
-        return;
-    }
-    let barriers: Vec<_> = buffers
-        .iter()
-        .map(|buffer| {
-            vk::BufferMemoryBarrier2::default()
+        for (barrier, buffer) in barriers.iter_mut().zip(buffers.iter()) {
+            *barrier = vk::BufferMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::HOST)
                 .src_access_mask(vk::AccessFlags2::HOST_WRITE)
                 .dst_stage_mask(
@@ -1283,37 +1293,52 @@ fn record_geometry_visibility(
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .buffer(*buffer)
                 .offset(0)
-                .size(vk::WHOLE_SIZE)
-        })
-        .collect();
-    let dependency = vk::DependencyInfo::default().buffer_memory_barriers(&barriers);
-    unsafe { device.cmd_pipeline_barrier2(command_buffer, &dependency) };
+                .size(vk::WHOLE_SIZE);
+        }
+        let dependency =
+            vk::DependencyInfo::default().buffer_memory_barriers(&barriers[..buffers.len()]);
+        unsafe { device.cmd_pipeline_barrier2(command_buffer, &dependency) };
+    };
+    for mesh in meshes.iter().filter(|mesh| mesh.host) {
+        let mut push = |buffer: vk::Buffer| {
+            if buffers[..count].contains(&buffer) {
+                return;
+            }
+            if count == buffers.len() {
+                flush(&buffers[..count], &mut barriers);
+                count = 0;
+            }
+            buffers[count] = buffer;
+            count += 1;
+        };
+        push(mesh.vertex);
+        push(mesh.index);
+    }
+    flush(&buffers[..count], &mut barriers);
 }
 
-fn record_material_visibility(
+fn record_material_visibility<const N: usize>(
     device: &ash::Device,
     command_buffer: vk::CommandBuffer,
-    buffers: &[vk::Buffer],
+    buffers: &[vk::Buffer; N],
 ) {
-    let barriers: Vec<_> = buffers
-        .iter()
-        .map(|buffer| {
-            vk::BufferMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::HOST)
-                .src_access_mask(vk::AccessFlags2::HOST_WRITE)
-                .dst_stage_mask(
-                    vk::PipelineStageFlags2::VERTEX_SHADER
-                        | vk::PipelineStageFlags2::FRAGMENT_SHADER
-                        | vk::PipelineStageFlags2::COMPUTE_SHADER,
-                )
-                .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .buffer(*buffer)
-                .offset(0)
-                .size(vk::WHOLE_SIZE)
-        })
-        .collect();
+    let mut barriers = [vk::BufferMemoryBarrier2::default(); N];
+    for (barrier, buffer) in barriers.iter_mut().zip(buffers.iter()) {
+        *barrier = vk::BufferMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::HOST)
+            .src_access_mask(vk::AccessFlags2::HOST_WRITE)
+            .dst_stage_mask(
+                vk::PipelineStageFlags2::VERTEX_SHADER
+                    | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags2::COMPUTE_SHADER,
+            )
+            .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(*buffer)
+            .offset(0)
+            .size(vk::WHOLE_SIZE);
+    }
     let dependency = vk::DependencyInfo::default().buffer_memory_barriers(&barriers);
     unsafe { device.cmd_pipeline_barrier2(command_buffer, &dependency) };
 }
@@ -1322,20 +1347,18 @@ fn instance_bounds(
     draws: &[scene::Draw],
     order: &[usize],
     meshes: &meshes::MeshCache,
-) -> Vec<culling::Bounds> {
-    order
-        .iter()
-        .map(|&index| {
-            let draw = &draws[index];
-            let local = match draw.model {
-                scene::Model::Primitive(primitive) => primitive::bounds(primitive),
-                scene::Model::Mesh(id) => {
-                    meshes.bounds(id).unwrap_or_else(culling::Bounds::infinite)
-                }
-            };
-            culling::transform_bounds(local, draw.world)
-        })
-        .collect()
+    out: &mut Vec<culling::Bounds>,
+) {
+    out.clear();
+    out.reserve(order.len());
+    for &index in order {
+        let draw = &draws[index];
+        let local = match draw.model {
+            scene::Model::Primitive(primitive) => primitive::bounds(primitive),
+            scene::Model::Mesh(id) => meshes.bounds(id).unwrap_or_else(culling::Bounds::infinite),
+        };
+        out.push(culling::transform_bounds(local, draw.world));
+    }
 }
 
 fn shadow_layer_culls(
@@ -1586,9 +1609,7 @@ fn record_passes(
     gpu: &mut tracy_gpu::GpuProfiler,
 ) -> Result<(), Error> {
     record_geometry_visibility(device, command_buffer, meshes);
-    let mut host = Vec::new();
-    host.push(targets.frame_buffer());
-    host.push(targets.instance_buffer());
+    let host = [targets.frame_buffer(), targets.instance_buffer()];
     record_material_visibility(device, command_buffer, &host);
     let mut shadows = profile::gpu_zone!(gpu, device, command_buffer, "shadows");
     record_shadows(
@@ -1657,29 +1678,14 @@ fn record_shadows(
     meshes: &[primitive::DrawMesh],
     frame: &mut material::FramePush,
 ) {
-    let (csm_image, csm_layers, csm_layout) = {
-        let (image, layers, layout) = targets.csm_target();
-        (image, layers.to_vec(), layout)
-    };
-    let (spot_image, spot_layers, spot_layout) = {
-        let (image, layers, layout) = targets.spot_target();
-        (image, layers.to_vec(), layout)
-    };
-    let (point_image, point_layers, point_layout) = {
-        let (image, layers, layout) = targets.point_target();
-        (image, layers.to_vec(), layout)
-    };
-    let to_depth = |image, layout| {
+    let (csm_image, csm_layers, csm_layout) = targets.csm_target();
+    let (spot_image, spot_layers, spot_layout) = targets.spot_target();
+    let (point_image, point_layers, point_layout) = targets.point_target();
+    let to_depth = |image, layers: u32, layout| {
         let (stage, access) = depth_source(layout);
         image_barrier(
             image,
-            depth_range_layers(if image == point_image {
-                point_layers.len() as u32
-            } else if image == spot_image {
-                spot_layers.len() as u32
-            } else {
-                csm_layers.len() as u32
-            }),
+            depth_range_layers(layers),
             stage,
             access,
             vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
@@ -1694,33 +1700,39 @@ fn record_shadows(
         device,
         command_buffer,
         &[
-            to_depth(csm_image, csm_layout),
-            to_depth(spot_image, spot_layout),
-            to_depth(point_image, point_layout),
+            to_depth(csm_image, csm_layers.len() as u32, csm_layout),
+            to_depth(spot_image, spot_layers.len() as u32, spot_layout),
+            to_depth(point_image, point_layers.len() as u32, point_layout),
         ],
     );
-    let mut jobs = Vec::new();
+    let mut csm_jobs = [None; lighting::CASCADE_COUNT];
+    let mut spot_jobs = [None; lighting::SPOT_CAPACITY];
+    let mut point_jobs = [None; lighting::POINT_CAPACITY * 6];
     for light in prepared.lights.iter().take(prepared.count as usize) {
         if light.shadow_index < 0 {
             continue;
         }
-        let index = light.shadow_index as u32;
+        let index = light.shadow_index as usize;
         match light.light_type {
             material::LIGHT_DIRECTIONAL => {
-                for cascade in 0..lighting::CASCADE_COUNT as u32 {
-                    jobs.push((0u8, cascade, cascade));
+                for (cascade, job) in csm_jobs.iter_mut().enumerate() {
+                    *job = Some(cascade as u32);
                 }
             }
-            material::LIGHT_SPOT => jobs.push((1, index, lighting::CASCADE_COUNT as u32 + index)),
+            material::LIGHT_SPOT => {
+                if let Some(job) = spot_jobs.get_mut(index) {
+                    *job = Some(lighting::CASCADE_COUNT as u32 + index as u32);
+                }
+            }
             material::LIGHT_POINT => {
-                for face in 0..6 {
-                    jobs.push((
-                        2,
-                        index * 6 + face,
-                        (lighting::CASCADE_COUNT + lighting::SPOT_CAPACITY) as u32
-                            + index * 6
-                            + face,
-                    ));
+                if index < lighting::POINT_CAPACITY {
+                    for face in 0..6 {
+                        let local = index * 6 + face;
+                        point_jobs[local] = Some(
+                            (lighting::CASCADE_COUNT + lighting::SPOT_CAPACITY) as u32
+                                + local as u32,
+                        );
+                    }
                 }
             }
             _ => {}
@@ -1779,17 +1791,11 @@ fn record_shadows(
         unsafe { device.cmd_end_rendering(command_buffer) };
     };
     for (layer, view) in csm_layers.iter().enumerate() {
-        let matrix = jobs
-            .iter()
-            .find(|job| job.0 == 0 && job.1 == layer as u32)
-            .map(|job| job.2);
+        let matrix = csm_jobs.get(layer).copied().flatten();
         draw_layer(*view, lighting::CSM_SIZE as u32, matrix, layer);
     }
     for (layer, view) in spot_layers.iter().enumerate() {
-        let matrix = jobs
-            .iter()
-            .find(|job| job.0 == 1 && job.1 == layer as u32)
-            .map(|job| job.2);
+        let matrix = spot_jobs.get(layer).copied().flatten();
         draw_layer(
             *view,
             lighting::SPOT_SIZE as u32,
@@ -1798,10 +1804,7 @@ fn record_shadows(
         );
     }
     for (layer, view) in point_layers.iter().enumerate() {
-        let matrix = jobs
-            .iter()
-            .find(|job| job.0 == 2 && job.1 == layer as u32)
-            .map(|job| job.2);
+        let matrix = point_jobs.get(layer).copied().flatten();
         draw_layer(
             *view,
             lighting::POINT_SIZE as u32,

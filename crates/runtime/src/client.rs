@@ -38,6 +38,7 @@ pub struct ClientState {
     draws: Vec<AnchorRenderDraw>,
     lights: Vec<AnchorRenderLight>,
     debug_lines: Vec<render::AnchorRenderDebugLine>,
+    packed_selection: Vec<u64>,
     environment: AnchorRenderEnvironment,
     frame_index: u64,
     width: u32,
@@ -74,6 +75,7 @@ impl ClientState {
             draws: Vec::new(),
             lights: Vec::new(),
             debug_lines: Vec::new(),
+            packed_selection: Vec::new(),
             environment,
             frame_index: 0,
             width: 0,
@@ -396,15 +398,17 @@ impl<P: game::Project> Runtime<P> {
         }
         frame_packet::pack_lights(&client.extract.lights, &mut client.lights);
         frame_packet::pack_environment(client.extract.environment, &mut client.environment);
-        let mut lines: Vec<(scene::Vec3, scene::Vec3, [f32; 4])> =
-            Vec::with_capacity(game.debug_lines().len() + project_debug_lines.len());
-        lines.extend_from_slice(game.debug_lines());
-        lines.extend_from_slice(project_debug_lines);
-        frame_packet::pack_debug_lines(lines, &mut client.debug_lines);
-        let selection: Vec<u64> = selection_entities
-            .iter()
-            .map(|entity| entity.packed())
-            .collect();
+        frame_packet::pack_debug_lines(
+            game.debug_lines()
+                .iter()
+                .chain(project_debug_lines.iter())
+                .copied(),
+            &mut client.debug_lines,
+        );
+        client.packed_selection.clear();
+        client
+            .packed_selection
+            .extend(selection_entities.iter().map(|entity| entity.packed()));
 
         let camera = &client.camera;
         let frame = AnchorRenderFrame {
@@ -433,12 +437,12 @@ impl<P: game::Project> Runtime<P> {
             light_count: client.lights.len() as u32,
             reserved1: 0,
             environment: &client.environment,
-            selection: if selection.is_empty() {
+            selection: if client.packed_selection.is_empty() {
                 ptr::null()
             } else {
-                selection.as_ptr()
+                client.packed_selection.as_ptr()
             },
-            selection_count: selection.len() as u32,
+            selection_count: client.packed_selection.len() as u32,
             reserved2: 0,
             debug_lines: client.debug_lines.as_ptr(),
             debug_line_count: client.debug_lines.len() as u32,
@@ -520,7 +524,8 @@ impl<P: game::Project> Runtime<P> {
             // SAFETY: the lease keeps the generation alive until the completion is collected.
             unsafe { std::slice::from_raw_parts(data, len) }
         };
-        let mut new_textures: Vec<(AssetId, u32)> = Vec::new();
+        let mut new_textures = [(AssetId([0; 16]), 0u32); 3];
+        let mut new_texture_count = 0usize;
         let submit = match kind {
             asset::abi::KIND_MESH => {
                 let packet = AnchorRenderMesh {
@@ -625,7 +630,10 @@ impl<P: game::Project> Runtime<P> {
                     };
                     resolved[index] = cooked.id;
                     texture_mask |= 1 << index;
-                    new_textures.push((cooked.id, class));
+                    if new_texture_count < new_textures.len() {
+                        new_textures[new_texture_count] = (cooked.id, class);
+                        new_texture_count += 1;
+                    }
                 }
                 let packet = AnchorRenderMaterial {
                     struct_size: std::mem::size_of::<AnchorRenderMaterial>() as u32,
@@ -689,11 +697,11 @@ impl<P: game::Project> Runtime<P> {
             }
         };
         let _ = submit;
-        if !new_textures.is_empty() {
+        if new_texture_count != 0 {
             let Some(client) = self.client.as_mut() else {
                 return;
             };
-            for (texture_id, class) in new_textures {
+            for &(texture_id, class) in &new_textures[..new_texture_count] {
                 client.texture_classes.entry(texture_id).or_insert(class);
                 if client.requested_textures.insert(texture_id) {
                     self.asset_pending.push_back(texture_id);
@@ -749,30 +757,24 @@ impl<P: game::Project> Runtime<P> {
             return;
         };
         let mut buffer = [AnchorRenderResourceResult::default(); 32];
-        let mut completed = Vec::new();
         loop {
             let Ok(count) = service.poll_completions(&mut buffer) else {
                 break;
             };
             for item in &buffer[..count as usize] {
-                completed.push((
-                    item.kind,
-                    AssetId(item.id.bytes),
-                    item.generation,
-                    item.status,
-                ));
+                let lease = self.client.as_mut().and_then(|client| {
+                    client.release_for_completion(
+                        item.kind,
+                        AssetId(item.id.bytes),
+                        item.generation,
+                    )
+                });
+                if let Some(lease) = lease {
+                    let _ = self.release_lease(lease);
+                }
             }
             if count < buffer.len() as u32 {
                 break;
-            }
-        }
-        for (kind, id, generation, _status) in completed {
-            let lease = self
-                .client
-                .as_mut()
-                .and_then(|client| client.release_for_completion(kind, id, generation));
-            if let Some(lease) = lease {
-                let _ = self.release_lease(lease);
             }
         }
     }

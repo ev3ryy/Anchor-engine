@@ -20,7 +20,7 @@ profile = { path = "../profile" }
 editor = { path = "../editor" }
 game = { path = "../game" }
 input = { path = "../input" }
-physics = { path = "../physics" }
+physics = { path = "../physics", default-features = false }
 rayon = "1.10"
 render = { path = "../render" }
 rfd = "0.15"

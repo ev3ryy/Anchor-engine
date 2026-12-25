@@ -40,6 +40,13 @@ class Profile:
 MODULES = {
     "runtime": Module("runtime", "rust", "plugin_get_desc_runtime"),
     "physics": Module("physics", "rust", "plugin_get_desc_physics"),
+    "physics_cpp": Module(
+        "physics_cpp",
+        "c++",
+        "plugin_get_desc_physics_cpp",
+        source="launcher/plugins/physics/physics_cpp.cpp",
+        archive="physics_cpp",
+    ),
     "asset": Module(
         "asset",
         "rust",
@@ -71,6 +78,7 @@ MODULES = {
 SESSION = Role("session", "launcher.entry", 1, "runtime")
 SCENE = Role("scene", "anchor.scene", 1, "runtime")
 PHYSICS = Role("physics", "anchor.physics", 1, "physics")
+PHYSICS_CPP = Role("physics", "anchor.physics", 1, "physics_cpp")
 ASSET = Role("asset", "anchor.asset", 1, "asset")
 RENDER = Role("render", "anchor.render", 1, "render")
 EDITOR = Role("editor", "anchor.editor", 1, "editor")
@@ -90,7 +98,27 @@ def _profile(name, module_names, roles, platform, background, features, crates):
     )
 
 
-PROFILES = {
+def _with_cpp_physics(name, base):
+    modules = tuple(
+        MODULES["physics_cpp"] if module.name == "physics" else module
+        for module in base.modules
+    )
+    roles = tuple(
+        PHYSICS_CPP if role.role == "physics" else role for role in base.roles
+    )
+    features = tuple(feature + "-cpp" for feature in base.features)
+    return Profile(
+        name=name,
+        modules=modules,
+        roles=roles,
+        platform=base.platform,
+        background=base.background,
+        features=features,
+        crates=base.crates,
+    )
+
+
+_RUST_PROFILES = {
     "headless": _profile(
         "headless",
         ("runtime", "physics", "asset"),
@@ -119,6 +147,12 @@ PROFILES = {
         ("runtime", "physics", "asset", "render", "editor", "window"),
     ),
 }
+PROFILES = {
+    name: _with_cpp_physics(name, profile)
+    for name, profile in _RUST_PROFILES.items()
+}
+for name, profile in _RUST_PROFILES.items():
+    PROFILES[name + "-rust"] = profile
 
 
 def manifest_text(profile: Profile, args: str, module_suffix: str = "", *,

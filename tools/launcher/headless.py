@@ -23,7 +23,9 @@ def main():
     parser.add_argument("--asset", type=Path, default=ROOT / "target" / "debug" / ("asset" + MODULE))
     parser.add_argument("--out", type=Path, default=ROOT / "target" / "launcher" / "headless")
     parser.add_argument("--release", action="store_true", help="run a static release launcher")
+    parser.add_argument("--physics-module", default=None)
     args = parser.parse_args()
+    physics_module = args.physics_module or ("physics_cpp" if args.release else "physics")
 
     launcher = args.launcher.resolve()
     runtime_dll = args.runtime.resolve()
@@ -152,11 +154,11 @@ args --game --project "{project}" --ticks 30 --deterministic --state-hash
     dll_replay = run_manifest(
         f"""launcher 1
 module runtime runtime{MODULE}
-module physics physics{MODULE}
+module {physics_module} {physics_module}{MODULE}
 module asset asset{MODULE}
 require session launcher.entry 1 runtime
 require scene anchor.scene 1 runtime
-require physics anchor.physics 1 physics
+require physics anchor.physics 1 {physics_module}
 require asset anchor.asset 1 asset
 entry session
 platform headless
@@ -176,11 +178,11 @@ args --game --project "{project}" --ticks 30 --deterministic --state-hash
     asset_replay = run_manifest(
         f"""launcher 1
 module runtime runtime{MODULE}
-module physics physics{MODULE}
+module {physics_module} {physics_module}{MODULE}
 module asset asset{MODULE}
 require session launcher.entry 1 runtime
 require scene anchor.scene 1 runtime
-require physics anchor.physics 1 physics
+require physics anchor.physics 1 {physics_module}
 require asset anchor.asset 1 asset
 entry session
 platform headless

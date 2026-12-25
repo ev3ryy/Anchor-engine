@@ -32,14 +32,14 @@ def main():
     launcher = args.launcher.resolve()
     modules = {
         "runtime": ROOT / "target" / "debug" / ("runtime" + MODULE),
-        "physics": ROOT / "target" / "debug" / ("physics" + MODULE),
+        "physics_cpp": ROOT / "target" / "launcher" / "dynamic" / ("physics_cpp" + MODULE),
         "asset": ROOT / "target" / "debug" / ("asset" + MODULE),
         "render": ROOT / "target" / "debug" / ("render" + MODULE),
         "editor": ROOT / "target" / "debug" / ("editor" + MODULE),
         "winit": ROOT / "target" / "debug" / ("window" + MODULE),
     }
     if not args.release:
-        if not launcher.is_file():
+        if not launcher.is_file() or not modules["physics_cpp"].is_file():
             run(sys.executable, ROOT / "tools" / "launcher" / "build.py")
         if not all(path.is_file() for path in modules.values()):
             run("cargo", "build", "-p", "runtime", "-p", "physics", "-p", "asset",
@@ -112,14 +112,16 @@ def main():
 
     def run_manifest(platform: str, frames: int, extra: str = ""):
         windowed = platform == "window"
+        profile = PROFILES["editor"]
+        writable_modules = [module.name for module in profile.modules if module.name != "winit"]
         write(
             manifest,
             manifest_text(
-                PROFILES["editor"],
+                profile,
                 f'--editor --project "{project}" --frames {frames} --deterministic '
                 f'--state-hash --render-report {extra}',
                 MODULE,
-                module_names=None if windowed else ["runtime", "physics", "asset", "render", "editor"],
+                module_names=None if windowed else writable_modules,
                 role_names=None if windowed else ["session", "scene", "physics", "asset", "render", "editor"],
                 platform="window" if windowed else "headless",
             ),

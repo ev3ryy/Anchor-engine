@@ -118,6 +118,51 @@ def cargo_target_dir():
     return path if path.is_absolute() else (ROOT / path)
 
 
+def oxijolt_prebuilt(profile="release"):
+    build_root = cargo_target_dir() / profile / "build"
+    if not build_root.is_dir():
+        return None
+    for crate_dir in sorted(build_root.iterdir()):
+        if not crate_dir.is_dir() or not crate_dir.name.startswith("oxijolt-sys"):
+            continue
+        for hash_dir in sorted(crate_dir.iterdir()):
+            prebuilt_root = hash_dir / "out" / "prebuilt"
+            if not prebuilt_root.is_dir():
+                continue
+            for directory in sorted(prebuilt_root.iterdir()):
+                if not directory.is_dir():
+                    continue
+                if not (directory / "include" / "joltc.h").is_file():
+                    continue
+                if (directory / "lib" / "joltc.lib").is_file() or (
+                    directory / "lib" / "libjoltc.a"
+                ).is_file():
+                    return directory
+    return None
+
+
+def ensure_oxijolt_prebuilt(profile="debug"):
+    prebuilt = oxijolt_prebuilt(profile)
+    if prebuilt is None:
+        command = ["cargo", "build", "-p", "physics", "--lib"]
+        if profile == "release":
+            command.append("--release")
+        run(*command)
+        prebuilt = oxijolt_prebuilt(profile)
+    if prebuilt is None:
+        raise SystemExit(f"launcher: cannot locate oxijolt-sys prebuilt libraries for {profile}")
+    return prebuilt
+
+
+def jolt_libraries(prebuilt):
+    libraries = []
+    if WINDOWS:
+        libraries += [str(prebuilt / "lib" / "joltc.lib"), str(prebuilt / "lib" / "Jolt.lib")]
+    else:
+        libraries += [str(prebuilt / "lib" / "libjoltc.a"), str(prebuilt / "lib" / "libJolt.a")]
+    return libraries
+
+
 def cargo_link_search_dirs():
     root = cargo_target_dir() / "release" / "build"
     directories = []
@@ -157,10 +202,10 @@ def compile_core(core, out, static):
     return flags, objects
 
 
-def build_cpp_archive(out, flags, name, source, defines=()):
+def build_cpp_archive(out, flags, name, source, defines=(), include=()):
     compiler = clang_tool("clang++")
     obj = out / (name + ".o")
-    run(compiler, *flags, "-std=c++20", *defines, "-DPLUGIN_STATIC", "-c", source, "-o", obj)
+    run(compiler, *flags, "-std=c++20", *defines, *include, "-DPLUGIN_STATIC", "-c", source, "-o", obj)
     archive = out / (name + LIB_SUFFIX)
     if archive.exists():
         archive.unlink()
@@ -209,8 +254,9 @@ def build_profile_static(core, out_root, profile_name):
         source = ROOT / module.source
         obj = out / (module.name + "_static.o")
         if module.kind == "c++":
+            prebuilt = ensure_oxijolt_prebuilt("release")
             run(clang_tool("clang++"), *flags, "-std=c++20", "-DPLUGIN_STATIC",
-                "-c", source, "-o", obj)
+                "-I", prebuilt / "include", "-c", source, "-o", obj)
         else:
             run(clang_tool("clang"), *flags, *CFLAGS, "-DPLUGIN_STATIC", "-c", source, "-o", obj)
         archive = out / ((module.archive or module.name) + LIB_SUFFIX)
@@ -221,6 +267,8 @@ def build_profile_static(core, out_root, profile_name):
 
     link = base_link(True)
     add_rust_native_libs(link, libraries)
+    if any(module.kind == "c++" for module in profile.modules):
+        link += jolt_libraries(ensure_oxijolt_prebuilt("release"))
     if WINDOWS:
         link += ["-Wl,/defaultlib:synchronization,/defaultlib:user32,/MANIFEST:EMBED",
                  "-Wl,/MANIFESTINPUT:" + str(core / "platform" / "win32" / "engine.manifest")]
@@ -283,6 +331,21 @@ def verify_profile_boundary(out, exe, profile):
         )
 
 
+def build_physics_cpp_dynamic(core, out, flags):
+    prebuilt = ensure_oxijolt_prebuilt("debug")
+    compiler = clang_tool("clang++")
+    source = LAUNCHER / "plugins" / "physics" / "physics_cpp.cpp"
+    obj = out / "physics_cpp.o"
+    run(compiler, *flags, "-std=c++20", "-O2", "-DPLUGIN_BUILD",
+        "-I", prebuilt / "include", "-c", source, "-o", obj)
+    link = base_link(False)
+    if WINDOWS:
+        link += ["-Wl,/defaultlib:synchronization", "-Wl,/defaultlib:user32"]
+    link += ["-shared", "-fuse-ld=lld"] if WINDOWS else ["-shared"]
+    run(compiler, "--target=" + TARGET, obj, *jolt_libraries(prebuilt), *link,
+        "-o", out / ("physics_cpp" + MODULE))
+
+
 def build(core, out, static, test):
     clang = clang_tool("clang")
     clangxx = clang_tool("clang++") if test or static else None
@@ -304,6 +367,7 @@ def build(core, out, static, test):
                        "-Wl,/defaultlib:user32", "-Wl,/defaultlib:gdi32"] if WINDOWS else ["-pthread", "-ldl"]
         run(clang, *flags, *CFLAGS, *shared, window_plugin, *window_link,
             "-o", out / ("window" + MODULE))
+        build_physics_cpp_dynamic(core, out, flags)
 
     if build_fixtures:
         fixtures = LAUNCHER / "tests"
@@ -443,6 +507,8 @@ def main():
             run("cargo", "build", "-p", "runtime", "-p", "physics", "-p", "asset")
             run(sys.executable, Path(__file__).with_name("headless.py"), "--launcher", exe,
                 "--runtime", ROOT / "target" / "debug" / ("runtime" + MODULE))
+            run(sys.executable, Path(__file__).with_name("physics_cpp.py"), "--launcher", exe,
+                "--physics-cpp", out / ("physics_cpp" + MODULE))
         if args.game and not static:
             run("cargo", "build", "-p", "runtime", "-p", "physics", "-p", "asset", "-p", "render")
             run(sys.executable, Path(__file__).with_name("game.py"), "--launcher", exe)

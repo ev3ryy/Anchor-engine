@@ -203,6 +203,9 @@ pub struct Game {
     instances: HashMap<Entity, script::Instance>,
     failed: HashMap<Entity, String>,
     emitted: Vec<Command>,
+    wanted: Vec<Entity>,
+    stale_entities: Vec<Entity>,
+    poses: Vec<Command>,
     /// Spawn tokens resolved this session. A handle a script keeps across frames keeps pointing at
     /// the same entity; a token reused by a later `Game::start` is replaced there.
     resolved: Vec<(u64, Entity)>,
@@ -226,6 +229,9 @@ impl Game {
             instances: HashMap::new(),
             failed: HashMap::new(),
             emitted: Vec::new(),
+            wanted: Vec::new(),
+            stale_entities: Vec::new(),
+            poses: Vec::new(),
             resolved: Vec::new(),
             calls: Vec::new(),
             status: None,
@@ -326,11 +332,13 @@ impl Game {
         let mut out = Vec::new();
         host.drain_commands(&mut out);
         let mut lines = Vec::new();
+        let mut poses = Vec::new();
         apply(
             &mut out,
             &mut self.resolved,
             scene,
             &mut lines,
+            &mut poses,
             &mut self.body_commands,
             &mut self.status,
             &host,
@@ -427,36 +435,52 @@ impl Game {
         self.debug_lines.clear();
         self.body_commands.clear();
 
-        let wanted = bound_scripts(scene);
-        let stale: Vec<Entity> = self
-            .instances
-            .keys()
-            .copied()
-            .filter(|entity| !wanted.iter().any(|(other, _)| other == entity))
-            .collect();
+        self.wanted.clear();
+        for (entity, script) in scene.iter::<scene::Script>() {
+            if !script.module.trim().is_empty() {
+                self.wanted.push(entity);
+            }
+        }
+        self.wanted.sort_unstable_by_key(|entity| entity.index());
+        self.stale_entities.clear();
+        for entity in self.instances.keys() {
+            if !self.wanted.contains(entity) {
+                self.stale_entities.push(*entity);
+            }
+        }
         if let Some(host) = self.host.as_mut() {
-            for entity in stale {
+            for index in 0..self.stale_entities.len() {
+                let entity = self.stale_entities[index];
                 if let Some(instance) = self.instances.remove(&entity) {
                     host.drop_instance(instance);
                 }
             }
         }
 
-        for (entity, module) in &wanted {
-            if self.failed.contains_key(entity) {
+        for position in 0..self.wanted.len() {
+            let entity = self.wanted[position];
+            if self.failed.contains_key(&entity) {
                 continue;
             }
+            let module = scene
+                .get::<scene::Script>(entity)
+                .ok()
+                .flatten()
+                .map(|script| script.module.as_str());
+            let Some(module) = module else {
+                continue;
+            };
             let mut fresh = None;
-            if !self.instances.contains_key(entity) {
+            if !self.instances.contains_key(&entity) {
                 let Some(host) = self.host.as_mut() else {
                     return Ok(());
                 };
-                match host.start_instance(scene, query, *entity, module, frame) {
+                match host.start_instance(scene, query, entity, module, frame) {
                     Ok(instance) => {
                         fresh = Some(instance);
                     }
                     Err(err) => {
-                        self.failed.insert(*entity, err.to_string());
+                        self.failed.insert(entity, err.to_string());
                         continue;
                     }
                 }
@@ -465,15 +489,15 @@ impl Game {
                 return Ok(());
             };
             if let Some(instance) = fresh {
-                self.instances.insert(*entity, instance);
+                self.instances.insert(entity, instance);
             }
-            let instance = self.instances.get(entity);
+            let instance = self.instances.get(&entity);
             let Some(instance) = instance else {
                 continue;
             };
             if let Err(err) = host.update_instance(instance, scene, query, frame) {
                 host.note_failure(&err);
-                self.failed.insert(*entity, err.to_string());
+                self.failed.insert(entity, err.to_string());
             }
         }
 
@@ -495,6 +519,7 @@ impl Game {
                 &mut self.resolved,
                 scene,
                 &mut self.debug_lines,
+                &mut self.poses,
                 &mut self.body_commands,
                 &mut self.status,
                 host,
@@ -547,6 +572,12 @@ impl Game {
     /// its own `update`.
     pub fn take_calls(&mut self) -> Vec<script::BridgeCall> {
         std::mem::take(&mut self.calls)
+    }
+
+    /// Moves calls made this frame into `out`, keeping both buffers' capacity for the next frame.
+    pub fn drain_calls_into(&mut self, out: &mut Vec<script::BridgeCall>) {
+        out.clear();
+        out.append(&mut self.calls);
     }
 
     /// Body writes scripts requested this frame, in emission order. `app` hands them to
@@ -616,17 +647,18 @@ fn apply(
     resolved: &mut Vec<(u64, Entity)>,
     scene: &mut Scene,
     lines: &mut Vec<(scene::Vec3, scene::Vec3, [f32; 4])>,
+    poses: &mut Vec<Command>,
     body_commands: &mut Vec<physics::BodyCommand>,
     status: &mut Option<String>,
     host: &script::ScriptHost,
 ) {
     let mut structural = false;
-    let mut poses = Vec::new();
+    poses.clear();
     for command in commands.drain(..) {
         match command {
             Command::DebugLine { a, b, color } => lines.push((a, b, color)),
             Command::SetPosition { .. } | Command::SetRotation { .. } | Command::SetScale { .. } => {
-                poses.push(command)
+                poses.push(command);
             }
             Command::ApplyImpulse { .. }
             | Command::ApplyImpulseAt { .. }
@@ -646,7 +678,7 @@ fn apply(
         scene.update();
     }
     let mut moved = false;
-    for command in poses {
+    for command in poses.drain(..) {
         if apply_pose(command, resolved, scene) {
             moved = true;
         }

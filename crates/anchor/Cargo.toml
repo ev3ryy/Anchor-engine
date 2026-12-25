@@ -11,7 +11,7 @@ app = { path = "../app" }
 asset = { path = "../asset" }
 game = { path = "../game" }
 input = { path = "../input" }
-physics = { path = "../physics" }
+physics = { path = "../physics", default-features = false }
 profile = { path = "../profile" }
 render = { path = "../render" }
 runtime = { path = "../runtime" }

@@ -26,7 +26,7 @@ def main():
     parser = argparse.ArgumentParser(description="Run the windowed game client through the C11 launcher")
     parser.add_argument("--launcher", type=Path, default=ROOT / "target" / "launcher" / "dynamic" / ("launcher" + EXE))
     parser.add_argument("--runtime", type=Path, default=ROOT / "target" / "debug" / ("runtime" + MODULE))
-    parser.add_argument("--physics", type=Path, default=ROOT / "target" / "debug" / ("physics" + MODULE))
+    parser.add_argument("--physics-cpp", type=Path, default=ROOT / "target" / "launcher" / "dynamic" / ("physics_cpp" + MODULE))
     parser.add_argument("--asset", type=Path, default=ROOT / "target" / "debug" / ("asset" + MODULE))
     parser.add_argument("--render", type=Path, default=ROOT / "target" / "debug" / ("render" + MODULE))
     parser.add_argument(
@@ -41,13 +41,13 @@ def main():
     launcher = args.launcher.resolve()
     modules = {
         "runtime": args.runtime.resolve(),
-        "physics": args.physics.resolve(),
+        "physics_cpp": args.physics_cpp.resolve(),
         "asset": args.asset.resolve(),
         "render": args.render.resolve(),
         "window": args.window.resolve(),
     }
     if not args.release:
-        if not launcher.is_file() or not modules["window"].is_file():
+        if not launcher.is_file() or not modules["window"].is_file() or not modules["physics_cpp"].is_file():
             run(sys.executable, ROOT / "tools" / "launcher" / "build.py")
         if not all(path.is_file() for path in modules.values()):
             run("cargo", "build", "-p", "runtime", "-p", "physics", "-p", "asset", "-p", "render")

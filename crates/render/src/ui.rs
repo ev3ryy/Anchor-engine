@@ -36,7 +36,9 @@ pub struct UiOverlay {
     pool: vk::CommandPool,
     viewport: Option<ViewportTexture>,
     primitives: Vec<ClippedPrimitive>,
+    mesh_pool: Vec<egui::Mesh>,
     pending_set: Vec<(TextureId, ImageDelta)>,
+    pending_work: Vec<(TextureId, ImageDelta)>,
     pending_free: Vec<TextureId>,
     free_ready: Vec<TextureId>,
     pixels_per_point: f32,
@@ -82,15 +84,25 @@ impl UiOverlay {
             pool,
             viewport: None,
             primitives: Vec::new(),
+            mesh_pool: Vec::new(),
             pending_set: Vec::new(),
+            pending_work: Vec::new(),
             pending_free: Vec::new(),
             free_ready: Vec::new(),
             pixels_per_point: (dpi.max(48) as f32 / 96.0).clamp(0.5, 4.0),
         })
     }
 
+    fn release_primitives(&mut self) {
+        for primitive in self.primitives.drain(..) {
+            if let Primitive::Mesh(mesh) = primitive.primitive {
+                self.mesh_pool.push(mesh);
+            }
+        }
+    }
+
     pub fn clear_packet(&mut self) {
-        self.primitives.clear();
+        self.release_primitives();
         self.pending_set.clear();
         self.pending_free.clear();
     }
@@ -169,7 +181,7 @@ impl UiOverlay {
     }
 
     pub fn submit_packet(&mut self, packet: &AnchorRenderUiPacket) -> Result<(), Error> {
-        self.primitives.clear();
+        self.release_primitives();
         self.pending_set.clear();
         self.pending_free.clear();
         let Some(renderer) = self.renderer.as_mut() else {
@@ -211,6 +223,7 @@ impl UiOverlay {
             unsafe { std::slice::from_raw_parts(packet.rects, packet.rect_count as usize) }
         };
         let mut index_cursor = 0usize;
+        let mut primitive_count = 0usize;
         for (rect_index, rect) in rects.iter().enumerate() {
             let count = if rect.reserved != 0 {
                 rect.reserved as usize
@@ -234,32 +247,65 @@ impl UiOverlay {
             if max_index >= vertices.len() || min_index > max_index {
                 continue;
             }
-            let mut mesh_vertices = Vec::with_capacity(max_index + 1 - min_index);
-            for vertex in &vertices[min_index..=max_index] {
-                mesh_vertices.push(Vertex {
-                    pos: Pos2::new(vertex.position[0], vertex.position[1]),
-                    uv: Pos2::new(vertex.uv[0], vertex.uv[1]),
-                    color: Color32::from_rgba_premultiplied(
-                        channel(vertex.color[0]),
-                        channel(vertex.color[1]),
-                        channel(vertex.color[2]),
-                        channel(vertex.color[3]),
-                    ),
-                });
-            }
-            let local_indices: Vec<u32> = slice.iter().map(|index| *index - min_index as u32).collect();
+            let clip_rect = Rect::from_min_max(
+                Pos2::new(rect.min[0], rect.min[1]),
+                Pos2::new(rect.max[0], rect.max[1]),
+            );
             let texture_id = logical_texture(rect.texture_id, viewport_texture);
-            self.primitives.push(ClippedPrimitive {
-                clip_rect: Rect::from_min_max(
-                    Pos2::new(rect.min[0], rect.min[1]),
-                    Pos2::new(rect.max[0], rect.max[1]),
-                ),
-                primitive: Primitive::Mesh(egui::Mesh {
-                    indices: local_indices,
-                    vertices: mesh_vertices,
-                    texture_id,
-                }),
+            let fill = |mesh: &mut egui::Mesh| {
+                mesh.vertices.clear();
+                mesh.indices.clear();
+                mesh.texture_id = texture_id;
+                for vertex in &vertices[min_index..=max_index] {
+                    mesh.vertices.push(Vertex {
+                        pos: Pos2::new(vertex.position[0], vertex.position[1]),
+                        uv: Pos2::new(vertex.uv[0], vertex.uv[1]),
+                        color: Color32::from_rgba_premultiplied(
+                            channel(vertex.color[0]),
+                            channel(vertex.color[1]),
+                            channel(vertex.color[2]),
+                            channel(vertex.color[3]),
+                        ),
+                    });
+                }
+                for index in slice {
+                    mesh.indices.push(*index - min_index as u32);
+                }
+            };
+            if let Some(existing) = self.primitives.get_mut(primitive_count) {
+                existing.clip_rect = clip_rect;
+                if let Primitive::Mesh(mesh) = &mut existing.primitive {
+                    fill(mesh);
+                } else {
+                    let mut mesh = egui::Mesh {
+                        indices: Vec::new(),
+                        vertices: Vec::new(),
+                        texture_id,
+                    };
+                    fill(&mut mesh);
+                    existing.primitive = Primitive::Mesh(mesh);
+                }
+                primitive_count += 1;
+                continue;
+            }
+            let mut mesh = self.mesh_pool.pop().unwrap_or_else(|| egui::Mesh {
+                indices: Vec::new(),
+                vertices: Vec::new(),
+                texture_id,
             });
+            fill(&mut mesh);
+            self.primitives.push(ClippedPrimitive {
+                clip_rect,
+                primitive: Primitive::Mesh(mesh),
+            });
+            primitive_count += 1;
+        }
+        if primitive_count < self.primitives.len() {
+            for extra in self.primitives.drain(primitive_count..) {
+                if let Primitive::Mesh(mesh) = extra.primitive {
+                    self.mesh_pool.push(mesh);
+                }
+            }
         }
         if packet.image_delta_count != 0 {
             let deltas = unsafe {
@@ -337,15 +383,25 @@ impl UiOverlay {
                 renderer.free_texture(id).map_err(overlay_error)?;
                 self.free_ready.remove(0);
             }
-            let pending = std::mem::take(&mut self.pending_set);
-            let mut rest = pending.into_iter();
-            while let Some((id, delta)) = rest.next() {
-                if let Err(err) = renderer.set_texture(queue, self.pool, id, &delta) {
-                    self.pending_set.push((id, delta));
-                    self.pending_set.extend(rest);
-                    return Err(overlay_error(err));
+            self.pending_work.clear();
+            std::mem::swap(&mut self.pending_set, &mut self.pending_work);
+            let mut processed = 0usize;
+            let mut failure = None;
+            while processed < self.pending_work.len() {
+                let (id, delta) = &self.pending_work[processed];
+                match renderer.set_texture(queue, self.pool, *id, delta) {
+                    Ok(()) => processed += 1,
+                    Err(err) => {
+                        failure = Some(err);
+                        break;
+                    }
                 }
             }
+            if let Some(err) = failure {
+                self.pending_set.extend(self.pending_work.drain(processed..));
+                return Err(overlay_error(err));
+            }
+            self.pending_work.clear();
             self.free_ready.append(&mut self.pending_free);
         }
         Ok(())

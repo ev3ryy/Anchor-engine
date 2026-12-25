@@ -23,7 +23,7 @@ transform-gizmo-egui = "0.11"
 asset = { path = "../asset" }
 game = { path = "../game" }
 render = { path = "../render" }
-physics = { path = "../physics" }
+physics = { path = "../physics", default-features = false }
 runtime = { path = "../runtime" }
 rfd = "0.15"
 scene = { path = "../scene" }

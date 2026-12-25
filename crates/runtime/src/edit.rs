@@ -712,7 +712,11 @@ impl<P: game::Project> Runtime<P> {
 
     pub(crate) fn remember_scene_change(&mut self) {
         self.edit_state.revision = self.edit_state.revision.saturating_add(1).max(1);
-        self.remember_scene_revision();
+        // A playing frame mutates the scene every frame. Keeping a full model snapshot per
+        // frame costs one model build and one history copy for every entity; a caller that wants
+        // the playing state reads a fresh snapshot instead. Old stopped-edit revisions are no
+        // longer reachable once the world moves, so drop them as well.
+        self.edit_state.history.clear();
     }
 
     /// Closest mesh hit under a world-space ray, using primitive CPU geometry and the asset

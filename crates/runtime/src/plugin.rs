@@ -333,6 +333,8 @@ struct Headless {
     editor_mode: bool,
     editor_opened: bool,
     editor_scratch: EditorScratch,
+    input_events: Vec<InputEvent>,
+    input_text: String,
 }
 
 struct ScratchStrings {
@@ -377,6 +379,9 @@ struct EditorScratch {
     input_events: Vec<EditorInputEvent>,
     results: Vec<AnchorEditorResult>,
     created: Vec<u64>,
+    material_ids: Vec<scene::AssetId>,
+    mesh_ids: Vec<scene::AssetId>,
+    selection: Vec<scene::Entity>,
     status: String,
     reload_editor: bool,
 }
@@ -393,6 +398,9 @@ impl EditorScratch {
             input_events: Vec::new(),
             results: Vec::new(),
             created: Vec::new(),
+            material_ids: Vec::new(),
+            mesh_ids: Vec::new(),
+            selection: Vec::new(),
             status: String::new(),
             reload_editor: false,
         }
@@ -1273,7 +1281,6 @@ struct EditorRenderPacket {
     camera: render::Camera,
     #[cfg(feature = "render")]
     viewport: Option<[u32; 2]>,
-    selection: Vec<scene::Entity>,
     capture: game::Capture,
 }
 
@@ -1310,11 +1317,14 @@ unsafe fn run_editor_frame(
     scratch.input_events.clear();
     scratch.results.clear();
     scratch.created.clear();
-
-    let mut material_ids: Vec<_> = handle.runtime.material_paths.keys().copied().collect();
-    material_ids.sort();
-    for id in material_ids {
-        let Some(path) = handle.runtime.material_paths.get(&id).cloned() else {
+    scratch.material_ids.clear();
+    scratch
+        .material_ids
+        .extend(handle.runtime.material_paths.keys().copied());
+    scratch.material_ids.sort();
+    for index in 0..scratch.material_ids.len() {
+        let id = scratch.material_ids[index];
+        let Some(path) = handle.runtime.material_paths.get(&id) else {
             continue;
         };
         let path = scratch.strings.put(path.to_string_lossy().as_bytes());
@@ -1332,10 +1342,14 @@ unsafe fn run_editor_frame(
         });
     }
     let material_count = scratch.assets.len();
-    let mut mesh_ids: Vec<_> = handle.runtime.mesh_paths.keys().copied().collect();
-    mesh_ids.sort();
-    for id in mesh_ids {
-        let Some(path) = handle.runtime.mesh_paths.get(&id).cloned() else {
+    scratch.mesh_ids.clear();
+    scratch
+        .mesh_ids
+        .extend(handle.runtime.mesh_paths.keys().copied());
+    scratch.mesh_ids.sort();
+    for index in 0..scratch.mesh_ids.len() {
+        let id = scratch.mesh_ids[index];
+        let Some(path) = handle.runtime.mesh_paths.get(&id) else {
             continue;
         };
         let path = scratch.strings.put(path.to_string_lossy().as_bytes());
@@ -1381,22 +1395,22 @@ unsafe fn run_editor_frame(
         let excess = scratch.console_history.len() - 2000;
         scratch.console_history.drain(..excess);
     }
-    let mut console_strings = Vec::with_capacity(scratch.console_history.len());
-    for line in &scratch.console_history {
-        let bytes = line.as_bytes();
-        let ptr = if bytes.is_empty() {
+    scratch.console_strings.clear();
+    for index in 0..scratch.console_history.len() {
+        let bytes = scratch.console_history[index].as_bytes();
+        let data = if bytes.is_empty() {
             ptr::null()
         } else {
             bytes.as_ptr()
         };
-        console_strings.push(EditorString {
-            data: ptr,
+        scratch.console_strings.push(EditorString {
+            data,
             len: bytes.len() as u64,
         });
     }
     let failed = handle.runtime.game.failed_scripts();
     for (entity, error) in failed {
-        let name = handle
+        let name_text = handle
             .runtime
             .scene
             .get::<scene::Name>(*entity)
@@ -1404,11 +1418,11 @@ unsafe fn run_editor_frame(
             .flatten()
             .map(|name| name.as_str().to_string())
             .unwrap_or_else(|| format!("entity {}", entity.index()));
-        let name = scratch.strings.put_str(&name);
-        let error = scratch.strings.put_str(&error);
+        let name = scratch.strings.put_str(&name_text);
+        let error = scratch.strings.put_str(error);
         scratch.failures.push(AnchorEditorFailure { name, error });
     }
-    let mut debug: Vec<AnchorRenderDebugLine> = Vec::new();
+    scratch.debug_lines.clear();
     for (a, b, color) in handle
         .runtime
         .game
@@ -1416,15 +1430,13 @@ unsafe fn run_editor_frame(
         .iter()
         .chain(handle.runtime.project_debug_lines.iter())
     {
-        debug.push(AnchorRenderDebugLine {
+        scratch.debug_lines.push(AnchorRenderDebugLine {
             a: a.to_array(),
             b: b.to_array(),
             color: *color,
         });
     }
-    scratch.debug_lines = debug;
-    let status_bytes = scratch.status.clone();
-    let status = scratch.strings.put_str(&status_bytes);
+    let status = scratch.strings.put_str(&scratch.status);
     let playback = match handle.runtime.playback.state {
         crate::PlaybackState::Stopped => 0,
         crate::PlaybackState::Playing => 1,
@@ -1448,12 +1460,12 @@ unsafe fn run_editor_frame(
         },
         failed_script_count: scratch.failures.len() as u32,
         reserved1: 0,
-        console: if console_strings.is_empty() {
+        console: if scratch.console_strings.is_empty() {
             ptr::null()
         } else {
-            console_strings.as_ptr()
+            scratch.console_strings.as_ptr()
         },
-        console_count: console_strings.len() as u32,
+        console_count: scratch.console_strings.len() as u32,
         reserved2: 0,
         status,
     };
@@ -1631,7 +1643,7 @@ unsafe fn run_editor_frame(
     if status_code != OK {
         return Err(if status_code == OK { ERROR } else { status_code });
     }
-    let mut selection = Vec::new();
+    scratch.selection.clear();
     if editor_frame.selection_count != 0 {
         if editor_frame.selection.is_null() {
             return Err(INVALID);
@@ -1645,7 +1657,7 @@ unsafe fn run_editor_frame(
             };
             for packed in raw {
                 if let Some(entity) = scene::Entity::unpacked(*packed) {
-                    selection.push(entity);
+                    scratch.selection.push(entity);
                 }
             }
         }
@@ -1684,7 +1696,6 @@ unsafe fn run_editor_frame(
         camera,
         #[cfg(feature = "render")]
         viewport,
-        selection,
         capture: game::Capture {
             keyboard: editor_frame.flags & editor_abi::FLAG_WANTS_KEYBOARD != 0,
             pointer: editor_frame.flags & editor_abi::FLAG_WANTS_POINTER != 0,
@@ -1856,6 +1867,8 @@ unsafe extern "C" fn entry_start(
             editor_mode,
             editor_opened: editor_mode,
             editor_scratch: EditorScratch::new(),
+            input_events: Vec::new(),
+            input_text: String::new(),
         });
         state.handle = Box::into_raw(handle);
         OK
@@ -1932,125 +1945,131 @@ unsafe extern "C" fn entry_frame(
             out.exit_code = 0;
             return OK;
         }
-        let mut events = Vec::new();
-        let mut dropped = 0u64;
-        let mut input_text = String::new();
-        if !input.input.is_null() {
-            // SAFETY: the launcher borrows the input packet for the frame.
-            let packet = unsafe { &*input.input };
-            if packet.struct_size < size_of::<LauncherInput>() as u32 {
-                return INVALID;
-            }
-            if packet.count != 0 && packet.events.is_null() {
-                return INVALID;
-            }
-            if packet.text.len != 0 && packet.text.data.is_null() {
-                return INVALID;
-            }
-            if packet.text.len != 0 {
-                // SAFETY: text bytes borrowed for this call.
-                let bytes: Vec<u8> = unsafe {
-                    std::slice::from_raw_parts(packet.text.data, packet.text.len as usize)
+        let mut events = std::mem::take(&mut handle.input_events);
+        let mut input_text = std::mem::take(&mut handle.input_text);
+        events.clear();
+        input_text.clear();
+        let status = (|| -> Status {
+            let mut dropped = 0u64;
+            if !input.input.is_null() {
+                // SAFETY: the launcher borrows the input packet for the frame.
+                let packet = unsafe { &*input.input };
+                if packet.struct_size < size_of::<LauncherInput>() as u32 {
+                    return INVALID;
                 }
-                .to_vec();
-                match String::from_utf8(bytes) {
-                    Ok(text) => input_text = text,
-                    Err(_) => return INVALID,
+                if packet.count != 0 && packet.events.is_null() {
+                    return INVALID;
+                }
+                if packet.text.len != 0 && packet.text.data.is_null() {
+                    return INVALID;
+                }
+                if packet.text.len != 0 {
+                    // SAFETY: text bytes borrowed for this call.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(packet.text.data, packet.text.len as usize)
+                    };
+                    let Ok(text) = std::str::from_utf8(bytes) else {
+                        return INVALID;
+                    };
+                    input_text.push_str(text);
+                }
+                // SAFETY: count events were provided by the platform for this frame.
+                let raw = if packet.count == 0 {
+                    &[][..]
+                } else {
+                    unsafe { std::slice::from_raw_parts(packet.events, packet.count as usize) }
+                };
+                events.reserve(raw.len());
+                for event in raw {
+                    events.push(InputEvent {
+                        kind: event.kind,
+                        device: event.device,
+                        code: event.code,
+                        a: event.a,
+                        b: event.b,
+                    });
+                }
+                dropped = packet.dropped;
+            }
+            let stats = ingest_batch(&mut handle.runtime.input, &events, dropped, focused);
+            if stats.dropped > 0 && !handle.input_dropped_reported {
+                eprintln!("runtime: input queue dropped {} event(s)", stats.dropped);
+                handle.input_dropped_reported = true;
+            }
+            #[cfg(feature = "render")]
+            if window_info.has_surface() && !handle.editor_mode {
+                handle.runtime.game_input(focused.unwrap_or(false));
+                handle.send_window_request();
+            }
+            let mut capture = game::Capture::default();
+            let mut editor_packet = None;
+            if handle.editor_mode {
+                match unsafe {
+                    run_editor_frame(
+                        handle,
+                        &window_info,
+                        input.now_ns,
+                        input.frame_index,
+                        dt_ns,
+                        &events,
+                        &input_text,
+                        focused.unwrap_or(true),
+                    )
+                } {
+                    Ok(packet) => {
+                        capture = packet.capture;
+                        editor_packet = Some(packet);
+                    }
+                    Err(status) => return status,
                 }
             }
-            // SAFETY: count events were provided by the platform for this frame.
-            let raw = if packet.count == 0 {
-                &[][..]
-            } else {
-                unsafe { std::slice::from_raw_parts(packet.events, packet.count as usize) }
-            };
-            events.reserve(raw.len());
-            for event in raw {
-                events.push(InputEvent {
-                    kind: event.kind,
-                    device: event.device,
-                    code: event.code,
-                    a: event.a,
-                    b: event.b,
-                });
-            }
-            dropped = packet.dropped;
-        }
-        let stats = ingest_batch(&mut handle.runtime.input, &events, dropped, focused);
-        if stats.dropped > 0 && !handle.input_dropped_reported {
-            eprintln!("runtime: input queue dropped {} event(s)", stats.dropped);
-            handle.input_dropped_reported = true;
-        }
-        #[cfg(feature = "render")]
-        if window_info.has_surface() && !handle.editor_mode {
-            handle.runtime.game_input(focused.unwrap_or(false));
-            handle.send_window_request();
-        }
-        let mut capture = game::Capture::default();
-        let mut editor_packet = None;
-        if handle.editor_mode {
-            match unsafe {
-                run_editor_frame(
-                    handle,
-                    &window_info,
-                    input.now_ns,
-                    input.frame_index,
-                    dt_ns,
-                    &events,
-                    &input_text,
-                    focused.unwrap_or(true),
-                )
-            } {
-                Ok(packet) => {
-                    capture = packet.capture;
-                    editor_packet = Some(packet);
+            let report = handle.runtime.simulate_frame(dt_ns, capture);
+            handle.runtime.end_input_frame();
+            #[cfg(feature = "render")]
+            if window_info.has_surface() {
+                let render_result = if let Some(packet) = editor_packet.as_ref() {
+                    let camera = (handle.runtime.playback.state == crate::PlaybackState::Stopped)
+                        .then_some(packet.camera);
+                    handle.runtime.render_frame_packet(
+                        &window_info,
+                        &packet.ui as *const render::AnchorRenderUiPacket,
+                        packet.viewport,
+                        camera,
+                        &handle.editor_scratch.selection,
+                    )
+                } else {
+                    handle.runtime.render_frame(&window_info)
+                };
+                if let Err(message) = render_result {
+                    eprintln!("runtime: {message}");
+                    return ERROR;
                 }
-                Err(status) => return status,
+                handle.send_window_request();
             }
-        }
-        let report = handle.runtime.simulate_frame(dt_ns, capture);
-        handle.runtime.end_input_frame();
-        #[cfg(feature = "render")]
-        if window_info.has_surface() {
-            let render_result = if let Some(packet) = editor_packet.as_ref() {
-                let camera = (handle.runtime.playback.state == crate::PlaybackState::Stopped)
-                    .then_some(packet.camera);
-                handle.runtime.render_frame_packet(
-                    &window_info,
-                    &packet.ui as *const render::AnchorRenderUiPacket,
-                    packet.viewport,
-                    camera,
-                    &packet.selection,
-                )
-            } else {
-                handle.runtime.render_frame(&window_info)
-            };
-            if let Err(message) = render_result {
+            handle.frames = handle.frames.saturating_add(1);
+            handle.ticks = handle.ticks.saturating_add(u64::from(report.ticks));
+            for message in report.messages {
                 eprintln!("runtime: {message}");
-                return ERROR;
             }
-            handle.send_window_request();
-        }
-        handle.frames = handle.frames.saturating_add(1);
-        handle.ticks = handle.ticks.saturating_add(u64::from(report.ticks));
-        for message in report.messages {
-            eprintln!("runtime: {message}");
-        }
-        let _ = &handle.project;
-        let done_frames = handle
-            .max_frames
-            .is_some_and(|limit| handle.frames >= limit);
-        let done_ticks = handle
-            .max_ticks
-            .is_some_and(|limit| handle.ticks >= limit);
-        if done_frames || done_ticks {
-            out.action = FRAME_EXIT;
-            out.exit_code = 0;
-            out.wake_ns = 0;
-        } else {
-            out.action = FRAME_NEXT;
-        }
-        OK
+            let _ = &handle.project;
+            let done_frames = handle
+                .max_frames
+                .is_some_and(|limit| handle.frames >= limit);
+            let done_ticks = handle
+                .max_ticks
+                .is_some_and(|limit| handle.ticks >= limit);
+            if done_frames || done_ticks {
+                out.action = FRAME_EXIT;
+                out.exit_code = 0;
+                out.wake_ns = 0;
+            } else {
+                out.action = FRAME_NEXT;
+            }
+            OK
+        })();
+        handle.input_events = events;
+        handle.input_text = input_text;
+        status
     }));
     match result {
         Ok(status) => status,

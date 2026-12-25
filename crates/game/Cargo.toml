@@ -9,7 +9,7 @@ tracy = ["profile/tracy"]
 [dependencies]
 input = { path = "../input" }
 notify = "8"
-physics = { path = "../physics" }
+physics = { path = "../physics", default-features = false }
 profile = { path = "../profile" }
 scene = { path = "../scene" }
 script = { path = "../script" }

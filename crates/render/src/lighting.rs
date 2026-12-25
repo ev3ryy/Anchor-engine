@@ -32,8 +32,12 @@ pub struct PreparedLights {
 }
 
 pub fn prepare(lights: &[ExtractedLight], camera: &Camera, extent: vk::Extent2D) -> PreparedLights {
-    let mut order: Vec<usize> = (0..lights.len().min(LIGHT_CAPACITY as usize)).collect();
-    order.sort_by_key(|&index| match lights[index].light_type {
+    let count = lights.len().min(LIGHT_CAPACITY as usize);
+    let mut order = [0usize; LIGHT_CAPACITY as usize];
+    for (slot, entry) in order[..count].iter_mut().enumerate() {
+        *entry = slot;
+    }
+    order[..count].sort_by_key(|&index| match lights[index].light_type {
         LIGHT_DIRECTIONAL => 0,
         LIGHT_POINT => 1,
         _ => 2,
@@ -63,7 +67,7 @@ pub fn prepare(lights: &[ExtractedLight], camera: &Camera, extent: vk::Extent2D)
     let mut point_params = [[POINT_NEAR, 1.0, 0.002, 0.0]; POINT_CAPACITY];
 
     let aspect = extent.width as f32 / extent.height.max(1) as f32;
-    for (slot, &index) in order.iter().enumerate() {
+    for (slot, &index) in order[..count].iter().enumerate() {
         let light = &lights[index];
         let mut gpu = GpuLight {
             position: light.position.to_array(),
@@ -113,7 +117,7 @@ pub fn prepare(lights: &[ExtractedLight], camera: &Camera, extent: vk::Extent2D)
 
     PreparedLights {
         lights: prepared,
-        count: order.len() as u32,
+        count: count as u32,
         dir_count,
         csm,
         splits,

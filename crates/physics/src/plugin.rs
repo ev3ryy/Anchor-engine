@@ -119,6 +119,8 @@ unsafe extern "C" fn plugin_shutdown(state: *mut c_void) {
         unsafe { drop(Box::from_raw(state_ref.root.backend)) };
         state_ref.root.backend = null_mut();
     }
+    #[cfg(feature = "alloc-metrics")]
+    profile::write_plugin_allocation_report("physics");
 }
 
 static DESC: PluginDesc = PluginDesc {

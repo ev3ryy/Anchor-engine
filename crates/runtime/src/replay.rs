@@ -14,6 +14,10 @@ use crate::{Runtime, diagnostics};
 /// Version of the replay file schema parsed by this build.
 pub const REPLAY_FORMAT_VERSION: u32 = 1;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReplayMode {
@@ -98,6 +102,10 @@ pub struct ReplayFile {
     pub mode: ReplayMode,
     pub stop: ReplayStop,
     pub frames: Vec<ReplayFrame>,
+    /// Whether hash reports are computed and emitted for this replay. Benchmark replays disable
+    /// diagnostics so hash work does not pollute frame timing; acceptance replays leave it on.
+    #[serde(default = "default_true")]
+    pub diagnostics: bool,
     #[serde(default)]
     pub tick_events: Vec<ReplayTickEvent>,
     #[serde(default)]
@@ -175,7 +183,7 @@ fn absorb_u64(hash: &mut u64, value: u64) {
 #[derive(Clone, Debug)]
 pub struct ReplayFrameOutput {
     pub tick_reports: Vec<diagnostics::HashReport>,
-    pub frame_report: diagnostics::HashReport,
+    pub frame_report: Option<diagnostics::HashReport>,
     pub messages: Vec<String>,
     pub done: bool,
 }
@@ -185,7 +193,9 @@ impl ReplayFrameOutput {
         for report in &self.tick_reports {
             println!("{}", report.line());
         }
-        println!("{}", self.frame_report.line());
+        if let Some(report) = &self.frame_report {
+            println!("{}", report.line());
+        }
         for message in &self.messages {
             eprintln!("runtime: {message}");
         }
@@ -361,12 +371,18 @@ impl ReplaySession {
             keyboard: frame.capture.keyboard,
             pointer: frame.capture.pointer,
         };
+        let diagnostics_enabled = self.file.diagnostics;
+        runtime.metrics.begin_frame(frame.dt_ns);
         let mut tick_reports = Vec::new();
         let report = runtime.simulate_frame_limited(frame.dt_ns, capture, tick_limit, |rt, _| {
-            tick_reports.push(diagnostics::tick_state_hash(rt));
+            if diagnostics_enabled {
+                tick_reports.push(diagnostics::tick_state_hash(rt));
+            }
         });
-        let frame_report = diagnostics::frame_state_hash(runtime);
+        let frame_report = diagnostics_enabled.then(|| diagnostics::frame_state_hash(runtime));
         runtime.end_input_frame();
+        runtime.metrics.mark_frame_submitted();
+        runtime.metrics.end_frame();
         self.frame_index = self.frame_index.saturating_add(1);
         self.ticks_run = self.ticks_run.saturating_add(u64::from(report.ticks));
         self.done = match self.file.stop {

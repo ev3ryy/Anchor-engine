@@ -111,6 +111,8 @@ unsafe extern "C" fn plugin_shutdown(state: *mut c_void) {
         state_ref.root.backend = null_mut();
     }
     state_ref.api = null_mut();
+    #[cfg(feature = "alloc-metrics")]
+    profile::write_plugin_allocation_report("asset");
 }
 
 /// Optional launcher hook: gives the provider its own scope so it can resolve `launcher.jobs`.

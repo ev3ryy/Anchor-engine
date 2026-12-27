@@ -350,6 +350,8 @@ pub struct AnchorRenderResult {
     pub gpu_ms: f32,
     pub wait_ms: f32,
     pub frame_index: u64,
+    pub cpu_ms: f32,
+    pub reserved5: u32,
 }
 
 #[repr(C)]
@@ -378,6 +380,8 @@ pub struct AnchorRenderStats {
     pub last_gpu_ms: f32,
     pub last_gpu_ms_valid: u32,
     pub reserved2: u32,
+    pub last_cpu_ms: f32,
+    pub reserved3: u32,
 }
 
 #[repr(C)]
@@ -476,12 +480,14 @@ const _: () = {
     assert!(std::mem::offset_of!(AnchorRenderUiImageDelta, row_stride) == 52);
     assert!(size_of::<AnchorRenderUiPacket>() == 104);
     assert!(std::mem::offset_of!(AnchorRenderUiPacket, reserved5) == 100);
-    assert!(size_of::<AnchorRenderResult>() == 48);
+    assert!(size_of::<AnchorRenderResult>() == 56);
     assert!(std::mem::offset_of!(AnchorRenderResult, frame_index) == 40);
+    assert!(std::mem::offset_of!(AnchorRenderResult, reserved5) == 52);
     assert!(size_of::<AnchorRenderCaps>() == 16);
     assert!(std::mem::offset_of!(AnchorRenderCaps, max_texture_size) == 12);
-    assert!(size_of::<AnchorRenderStats>() == 56);
+    assert!(size_of::<AnchorRenderStats>() == 64);
     assert!(std::mem::offset_of!(AnchorRenderStats, reserved2) == 52);
+    assert!(std::mem::offset_of!(AnchorRenderStats, reserved3) == 60);
     assert!(size_of::<AnchorRenderResourceResult>() == 40);
     assert!(std::mem::offset_of!(AnchorRenderResourceResult, generation) == 32);
     assert!(size_of::<AnchorRender>() == 80);

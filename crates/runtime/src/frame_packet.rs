@@ -71,36 +71,54 @@ impl PackDrawContext {
     }
 }
 
-/// Fills `out` with converted draws. Returns `true` when the job service ran the chunks.
+/// Outcome of one frame-packet draw conversion.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PrepOutcome {
+    /// The job service accepted and ran the chunked path.
+    pub jobs_used: bool,
+    /// Jobs or jobs-mode preparation was requested but fell back to the serial path.
+    pub fallback: bool,
+    /// Time spent inside the `run_chunks` call, including waiting for workers.
+    pub jobs_wait_ms: f64,
+}
+
+/// Fills `out` with converted draws. Returns the prep path and job wait time.
 pub fn pack_draws(
     draws: &[scene::Draw],
     materials: &HashMap<MaterialRef, AssetId>,
     out: &mut Vec<AnchorRenderDraw>,
     mode: FramePrepMode,
     jobs: Option<&JobsService>,
-) -> bool {
+) -> PrepOutcome {
     out.clear();
     out.resize(draws.len(), AnchorRenderDraw::default());
     if draws.is_empty() {
-        return false;
+        return PrepOutcome::default();
     }
     let mut context = PackDrawContext {
         source: draws.as_ptr(),
         output: out.as_mut_ptr(),
         materials: materials as *const _,
     };
-    if mode != FramePrepMode::Serial
-        && let Some(jobs) = jobs
-        && jobs
-            .run_chunks(
+    let mut outcome = PrepOutcome::default();
+    if mode != FramePrepMode::Serial {
+        if let Some(jobs) = jobs {
+            let started = std::time::Instant::now();
+            let result = jobs.run_chunks(
                 draws.len() as u64,
                 size_of::<AnchorRenderDraw>() as u64,
                 pack_draw_range as ChunkFn,
                 (&mut context as *mut PackDrawContext).cast::<c_void>(),
-            )
-            .is_ok()
-    {
-        return true;
+            );
+            outcome.jobs_wait_ms = started.elapsed().as_secs_f64() * 1000.0;
+            if result.is_ok() {
+                outcome.jobs_used = true;
+                return outcome;
+            }
+            outcome.fallback = true;
+        } else if mode == FramePrepMode::Jobs {
+            outcome.fallback = true;
+        }
     }
     let out_ptr = out.as_mut_ptr();
     for (index, draw) in draws.iter().enumerate() {
@@ -115,7 +133,7 @@ pub fn pack_draws(
             out_ptr.add(index).write(converted);
         }
     }
-    false
+    outcome
 }
 
 pub fn pack_lights(

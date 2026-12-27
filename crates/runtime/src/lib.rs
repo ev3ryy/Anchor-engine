@@ -1,3 +1,8 @@
+#[cfg(feature = "alloc-metrics")]
+#[global_allocator]
+static ANCHOR_ALLOC: profile::TrackingAllocator<std::alloc::System> =
+    profile::TrackingAllocator::new(std::alloc::System);
+
 #[cfg(feature = "render")]
 pub mod client;
 pub mod clock;
@@ -9,6 +14,7 @@ pub mod frame_packet;
 pub mod diagnostics;
 pub mod input;
 pub mod jobs;
+pub mod metrics;
 pub mod playback;
 pub mod replay;
 mod plugin;
@@ -93,6 +99,7 @@ pub struct Runtime<P: game::Project> {
     pub mesh_paths: HashMap<AssetId, PathBuf>,
     pub mesh_cache: HashMap<AssetId, scene::MeshData>,
     pub asset_generations: HashMap<AssetId, u64>,
+    pub metrics: metrics::Metrics,
 }
 
 impl<P: game::Project> Runtime<P> {
@@ -161,7 +168,12 @@ impl<P: game::Project> Runtime<P> {
             mesh_paths: HashMap::new(),
             mesh_cache: HashMap::new(),
             asset_generations: HashMap::new(),
+            metrics: metrics::Metrics::new(),
         }
+    }
+
+    pub fn enable_metrics(&mut self, warmup_frames: u64) {
+        self.metrics.enable(warmup_frames);
     }
 
     pub fn game_mode(mut self, game_mode: bool) -> Self {
@@ -343,7 +355,14 @@ impl<P: game::Project> Runtime<P> {
                     asset::abi::OK => {
                         self.asset_pending.pop_front();
                     }
-                    asset::abi::QUEUE_FULL | asset::abi::UNAVAILABLE => break,
+                    asset::abi::QUEUE_FULL => {
+                        self.metrics.note_asset_queue_full();
+                        break;
+                    }
+                    asset::abi::UNAVAILABLE => {
+                        self.metrics.note_asset_unavailable();
+                        break;
+                    }
                     _ => {
                         self.asset_pending.pop_front();
                     }
@@ -380,6 +399,8 @@ impl<P: game::Project> Runtime<P> {
             }
         }
         self.asset_ready_items.clear();
+        self.metrics
+            .set_asset_totals(self.asset_ready, self.asset_failed);
         #[cfg(feature = "render")]
         self.poll_render_completions();
     }
@@ -530,10 +551,14 @@ impl<P: game::Project> Runtime<P> {
         let mut report = FrameReport::default();
         {
             let _span = profile::span!("scene", profile::COLOR_FRAME);
+            let started = std::time::Instant::now();
             self.scene.update();
+            self.metrics
+                .add_phase(crate::metrics::Phase::Scene, started.elapsed());
         }
         {
             let _span = profile::span!("game", profile::COLOR_GAME);
+            let started = std::time::Instant::now();
             #[cfg(debug_assertions)]
             if self.playback.playing()
                 && let Some(status) = self.game.poll_reload(&mut self.scene)
@@ -543,7 +568,10 @@ impl<P: game::Project> Runtime<P> {
             self.game.drain_calls_into(&mut self.calls);
             self.project_debug_lines.clear();
             self.scene.begin_epoch();
+            self.metrics
+                .add_phase(crate::metrics::Phase::Scripts, started.elapsed());
             if self.playback.playing() {
+                let project_started = std::time::Instant::now();
                 let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
                 let alpha = if self.physics.is_some() {
                     self.clock.fraction_after(dt_ns)
@@ -565,7 +593,12 @@ impl<P: game::Project> Runtime<P> {
                 };
                 self.project.update(&mut ctx, dt);
                 self.project.debug_draw(&mut self.project_debug_lines);
+                self.metrics.add_phase(
+                    crate::metrics::Phase::ProjectUpdate,
+                    project_started.elapsed(),
+                );
             }
+            let scripts_started = std::time::Instant::now();
             let api = self.project.bridge();
             if let Err(err) = self.game.update_with_bridge(
                 &mut self.scene,
@@ -580,10 +613,15 @@ impl<P: game::Project> Runtime<P> {
             if let Some(status) = self.game.take_status() {
                 report.messages.push(status);
             }
+            self.metrics.add_phase(
+                crate::metrics::Phase::Scripts,
+                scripts_started.elapsed(),
+            );
         }
         let mut physics_ok = true;
         if self.physics.is_some() {
             let _span = profile::span!("physics", profile::COLOR_PHYSICS);
+            let sync_started = std::time::Instant::now();
             let playing = self.playback.playing();
             let enabled = self
                 .physics
@@ -592,7 +630,12 @@ impl<P: game::Project> Runtime<P> {
             if let Some(physics) = self.physics.as_mut() {
                 physics.sync(&self.scene);
             }
+            self.metrics.add_phase(
+                crate::metrics::Phase::PhysicsSync,
+                sync_started.elapsed(),
+            );
             if playing && enabled {
+                let ticks_started = std::time::Instant::now();
                 if let Some(physics) = self.physics.as_mut() {
                     physics.queue_body_commands(self.game.body_commands());
                 }
@@ -628,6 +671,10 @@ impl<P: game::Project> Runtime<P> {
                         }
                     }
                 }
+                self.metrics.add_phase(
+                    crate::metrics::Phase::PhysicsTick,
+                    ticks_started.elapsed(),
+                );
                 if report.ticks == self.clock.max_steps() {
                     self.clock.drop_backlog();
                 }
@@ -639,9 +686,15 @@ impl<P: game::Project> Runtime<P> {
         {
             // Every playing frame writes a pose, even one that ran no tick: the blend toward
             // the previous tick keeps motion continuous between 64 Hz steps.
+            let started = std::time::Instant::now();
             physics.write_back_interpolated(&mut self.scene, self.clock.fraction());
             self.scene.update();
+            self.metrics.add_phase(
+                crate::metrics::Phase::PhysicsWriteback,
+                started.elapsed(),
+            );
         }
+        let post_started = std::time::Instant::now();
         let playing = self.playback.state != PlaybackState::Stopped;
         if playing {
             let alpha = if self.physics.is_some() {
@@ -669,7 +722,13 @@ impl<P: game::Project> Runtime<P> {
         if self.playback.state != PlaybackState::Stopped {
             self.remember_scene_change();
         }
+        self.metrics
+            .add_phase(crate::metrics::Phase::PostPhysics, post_started.elapsed());
+        let assets_started = std::time::Instant::now();
         self.pump_assets();
+        self.metrics
+            .add_phase(crate::metrics::Phase::Assets, assets_started.elapsed());
+        self.metrics.set_ticks(report.ticks);
         report
     }
 

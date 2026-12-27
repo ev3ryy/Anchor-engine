@@ -26,6 +26,7 @@ edition = "2024"
 [features]
 default = ["tracy"]
 tracy = ["profile/tracy", "app/tracy"]
+alloc-metrics = []
 
 [dependencies]
 app = { path = "crates/app" }

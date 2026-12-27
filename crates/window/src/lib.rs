@@ -1,3 +1,8 @@
+#[cfg(feature = "alloc-metrics")]
+#[global_allocator]
+static ANCHOR_ALLOC: profile::TrackingAllocator<std::alloc::System> =
+    profile::TrackingAllocator::new(std::alloc::System);
+
 pub use winit;
 
 mod plugin;

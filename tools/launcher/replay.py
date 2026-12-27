@@ -89,6 +89,7 @@ def write_replay(
     stop_frames=None,
     stop_ticks=None,
     revision=None,
+    diagnostics=True,
 ) -> Path:
     revision = revision or content_revision(project.parent)
     frames_text = ",\n        ".join(frames)
@@ -104,6 +105,7 @@ def write_replay(
     content_revision: {ron_string(revision)},
     seed: {seed},
     mode: {mode},
+    diagnostics: {"true" if diagnostics else "false"},
     stop: ({stop_text}),
     frames: [
         {frames_text},

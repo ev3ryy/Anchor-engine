@@ -1,3 +1,8 @@
+#[cfg(feature = "alloc-metrics")]
+#[global_allocator]
+static ANCHOR_ALLOC: profile::TrackingAllocator<std::alloc::System> =
+    profile::TrackingAllocator::new(std::alloc::System);
+
 mod bindless;
 mod camera;
 pub mod abi;
@@ -243,6 +248,7 @@ pub struct Context {
     outline: Outline,
     frame_time: frame_time::FrameTimer,
     last_wait_ms: f32,
+    last_cpu_ms: f32,
     settings: RenderSettings,
     sample_support: vk::SampleCountFlags,
     current_msaa: vk::SampleCountFlags,
@@ -381,6 +387,7 @@ impl Context {
             outline: Outline::default(),
             frame_time,
             last_wait_ms: 0.0,
+            last_cpu_ms: 0.0,
             settings,
             sample_support,
             current_msaa: vk::SampleCountFlags::TYPE_1,
@@ -587,6 +594,14 @@ impl Context {
         self.last_wait_ms
     }
 
+    /// Wall time spent inside [`Self::draw`] after the explicit GPU-fence wait completed. This is
+    /// measured directly around engine/render CPU work and is never derived from frame minus wait.
+    ///
+    /// App diagnostics only; not part of the script surface.
+    pub fn last_cpu_ms(&self) -> f32 {
+        self.last_cpu_ms
+    }
+
     pub fn queue_mesh(&mut self, id: scene::AssetId, mesh: &scene::MeshData) {
         self.meshes.queue(id, mesh);
     }
@@ -618,6 +633,7 @@ impl Context {
             self.wait_frame()?;
             self.last_wait_ms = wait_start.elapsed().as_secs_f32() * 1000.0;
         }
+        let cpu_start = std::time::Instant::now();
         self.frame_time.collect(&self.device.device);
         self.gpu.collect(&self.device.device)?;
         {
@@ -632,6 +648,7 @@ impl Context {
         }
 
         if self.swapchain.extent.width == 0 || self.swapchain.extent.height == 0 {
+            self.last_cpu_ms = cpu_start.elapsed().as_secs_f32() * 1000.0;
             profile::frame_mark();
             return Ok(DrawStatus::Ok);
         }
@@ -744,6 +761,7 @@ impl Context {
         let (image_index, suboptimal) = match acquire {
             Ok((index, suboptimal)) => (index, suboptimal),
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                self.last_cpu_ms = cpu_start.elapsed().as_secs_f32() * 1000.0;
                 profile::frame_mark();
                 return Ok(DrawStatus::OutOfDate);
             }
@@ -1049,6 +1067,7 @@ impl Context {
             match unsafe { self.swapchain.loader.queue_present(queue, &present_info) } {
                 Ok(suboptimal) => suboptimal,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                    self.last_cpu_ms = cpu_start.elapsed().as_secs_f32() * 1000.0;
                     profile::frame_mark();
                     return Ok(DrawStatus::OutOfDate);
                 }
@@ -1057,6 +1076,7 @@ impl Context {
         };
 
         self.last_batches = self.draw_list.batches.len();
+        self.last_cpu_ms = cpu_start.elapsed().as_secs_f32() * 1000.0;
         profile::plot_batches(self.draw_list.batches.len() as f64);
         profile::plot_textures_resident(self.textures.resident_count() as f64);
         profile::plot_textures_inflight(f64::from(self.textures.inflight_count()));

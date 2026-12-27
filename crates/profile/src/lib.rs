@@ -7,11 +7,16 @@
 //! them earlier can crash the Tracy GUI (see wolfpld/tracy#1150).
 
 use std::alloc::{GlobalAlloc, Layout};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::Write;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 static ALLOC_EVENTS: AtomicU64 = AtomicU64::new(0);
 static REALLOC_EVENTS: AtomicU64 = AtomicU64::new(0);
 static DEALLOC_EVENTS: AtomicU64 = AtomicU64::new(0);
+static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
+static REALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
+static DEALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
+static LIVE_BYTES: AtomicI64 = AtomicI64::new(0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AllocationStats {
@@ -20,11 +25,103 @@ pub struct AllocationStats {
     pub deallocs: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AllocationMetrics {
+    pub alloc_events: u64,
+    pub realloc_events: u64,
+    pub dealloc_events: u64,
+    pub alloc_bytes: u64,
+    pub realloc_bytes: u64,
+    pub dealloc_bytes: u64,
+    pub live_bytes: i64,
+}
+
 pub fn allocation_stats() -> AllocationStats {
     AllocationStats {
         allocs: ALLOC_EVENTS.load(Ordering::Relaxed),
         reallocs: REALLOC_EVENTS.load(Ordering::Relaxed),
         deallocs: DEALLOC_EVENTS.load(Ordering::Relaxed),
+    }
+}
+
+/// Allocation events, requested bytes and live requested bytes observed by this module's
+/// allocator. Each Rust cdylib built with its `alloc-metrics` feature has its own copy of these
+/// counters; a single plugin's counters are never a process-wide result.
+pub fn allocation_metrics() -> AllocationMetrics {
+    AllocationMetrics {
+        alloc_events: ALLOC_EVENTS.load(Ordering::Relaxed),
+        realloc_events: REALLOC_EVENTS.load(Ordering::Relaxed),
+        dealloc_events: DEALLOC_EVENTS.load(Ordering::Relaxed),
+        alloc_bytes: ALLOC_BYTES.load(Ordering::Relaxed),
+        realloc_bytes: REALLOC_BYTES.load(Ordering::Relaxed),
+        dealloc_bytes: DEALLOC_BYTES.load(Ordering::Relaxed),
+        live_bytes: LIVE_BYTES.load(Ordering::Relaxed),
+    }
+}
+
+/// Appends one JSONL allocation-scope record to the file named by `ANCHOR_ALLOC_REPORT`.
+/// Best-effort: a missing env var or unwritable file leaves the run unaffected.
+pub fn write_plugin_allocation_report(plugin: &str) {
+    let Ok(path) = std::env::var("ANCHOR_ALLOC_REPORT") else {
+        return;
+    };
+    let metrics = allocation_metrics();
+    let line = format!(
+        "{{\"plugin\":\"{}\",\"scope\":\"module_global_allocator\",\"alloc_events\":{},\"realloc_events\":{},\"dealloc_events\":{},\"alloc_bytes\":{},\"realloc_bytes\":{},\"dealloc_bytes\":{},\"live_bytes\":{}}}\n",
+        plugin.replace('"', "\\\""),
+        metrics.alloc_events,
+        metrics.realloc_events,
+        metrics.dealloc_events,
+        metrics.alloc_bytes,
+        metrics.realloc_bytes,
+        metrics.dealloc_bytes,
+        metrics.live_bytes,
+    );
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+/// Wraps an allocator with event and requested-byte counters. Installing it as the global
+/// allocator requires a crate-level `#[global_allocator]` under the `alloc-metrics` feature.
+pub struct TrackingAllocator<A> {
+    inner: A,
+}
+
+impl<A> TrackingAllocator<A> {
+    pub const fn new(inner: A) -> Self {
+        Self { inner }
+    }
+}
+
+// SAFETY: every method forwards to `inner` unchanged; counters are added around the call.
+unsafe impl<A: GlobalAlloc> GlobalAlloc for TrackingAllocator<A> {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+        LIVE_BYTES.fetch_add(layout.size() as i64, Ordering::Relaxed);
+        // SAFETY: the caller's layout contract is forwarded unchanged to `inner`.
+        unsafe { self.inner.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        DEALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
+        DEALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+        LIVE_BYTES.fetch_sub(layout.size() as i64, Ordering::Relaxed);
+        // SAFETY: `pointer` came from a matching `alloc` on `inner`.
+        unsafe { self.inner.dealloc(pointer, layout) }
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        REALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
+        REALLOC_BYTES.fetch_add(size as u64, Ordering::Relaxed);
+        LIVE_BYTES.fetch_add(size as i64 - layout.size() as i64, Ordering::Relaxed);
+        // SAFETY: `pointer` came from `alloc` and `size` is the requested new size.
+        unsafe { self.inner.realloc(pointer, layout, size) }
     }
 }
 

@@ -61,6 +61,12 @@ pub struct Launch {
     pub project: Option<PathBuf>,
     /// Deterministic replay file; runs the headless old-host simulation core without a window.
     pub replay: Option<PathBuf>,
+    /// Structured metrics JSON output path (benchmark/diagnostics only).
+    pub metrics: Option<PathBuf>,
+    /// Number of leading frames treated as warmup before the warmup lifecycle marker.
+    pub metrics_warmup: u64,
+    /// Fixed frame delta override for benchmark traces.
+    pub fixed_dt_ns: Option<u64>,
     pub mode: Mode,
 }
 
@@ -83,6 +89,18 @@ impl Launch {
                 Some("--game") => launch.mode = Mode::Game,
                 Some("--project") => launch.project = args.next().map(PathBuf::from),
                 Some("--replay") => launch.replay = args.next().map(PathBuf::from),
+                Some("--metrics") => launch.metrics = args.next().map(PathBuf::from),
+                Some("--metrics-warmup") => {
+                    launch.metrics_warmup = args
+                        .next()
+                        .and_then(|value| value.to_str().and_then(|text| text.parse().ok()))
+                        .unwrap_or(0);
+                }
+                Some("--fixed-dt-ns") => {
+                    launch.fixed_dt_ns = args
+                        .next()
+                        .and_then(|value| value.to_str().and_then(|text| text.parse().ok()));
+                }
                 Some(text) if text.starts_with('-') => {}
                 _ => launch.project = Some(PathBuf::from(arg)),
             }
@@ -120,6 +138,8 @@ pub struct App<P: game::Project> {
     /// Script console history, oldest first; the Console tab shows it.
     console: Vec<String>,
     pending_workspace: Option<PathBuf>,
+    metrics_path: Option<PathBuf>,
+    fixed_dt_ns: Option<u64>,
     mode: Mode,
     baseline: Option<baseline::Recorder>,
 }
@@ -536,6 +556,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
             // mouse look only works while it cannot leave the window.
             self.grab_cursor(true);
         }
+        self.core.metrics.mark_entry_initialized();
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -570,15 +591,19 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 let baseline_start = self.baseline.as_ref().map(|_| std::time::Instant::now());
                 let now = std::time::Instant::now();
                 let dt_ns = self
-                    .last_frame
-                    .map(|then| {
-                        (now - then)
-                            .as_nanos()
-                            .min(runtime::MAX_FRAME_DT_NS as u128) as u64
-                    })
-                    .unwrap_or(0);
+                    .fixed_dt_ns
+                    .unwrap_or_else(|| {
+                        self.last_frame
+                            .map(|then| {
+                                (now - then)
+                                    .as_nanos()
+                                    .min(runtime::MAX_FRAME_DT_NS as u128) as u64
+                            })
+                            .unwrap_or(0)
+                    });
                 let dt = dt_ns as f32 / 1_000_000_000.0;
                 self.last_frame = Some(now);
+                self.core.metrics.begin_frame(dt_ns);
                 let keyboard_captured = self
                     .editor
                     .as_ref()
@@ -628,6 +653,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     debug_lines.extend_from_slice(self.core.game.debug_lines());
                     debug_lines.extend_from_slice(&self.core.project_debug_lines);
                 }
+                let editor_started = std::time::Instant::now();
                 let actions = {
                     let _span = profile::span!("editor", profile::COLOR_FRAME);
                     let App {
@@ -681,6 +707,10 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         self.request_redraw();
                     }
                 }
+                self.core.metrics.add_phase(
+                    runtime::metrics::Phase::Editor,
+                    editor_started.elapsed(),
+                );
                 self.sync_engine_settings();
                 let capture = game::Capture {
                     keyboard: keyboard_captured,
@@ -690,12 +720,14 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         .is_some_and(|editor| editor.egui_is_using_pointer()),
                 };
                 let report = self.core.simulate_frame(dt_ns, capture);
+                self.core.metrics.mark_frame_submitted();
                 let ticks_this_frame = report.ticks;
                 for message in report.messages {
                     self.game_status.set(message);
                 }
                 let playing = self.core.playback.state != PlaybackState::Stopped;
                 self.view.apply_game(&self.core.scene, playing);
+                let extract_started = std::time::Instant::now();
                 {
                     let _span = profile::span!("materials", profile::COLOR_FRAME);
                     self.sync_materials();
@@ -729,6 +761,10 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         Some(refs.get(&asset).copied().unwrap_or(error_material))
                     });
                 }
+                self.core.metrics.add_phase(
+                    runtime::metrics::Phase::Extract,
+                    extract_started.elapsed(),
+                );
                 profile::plot_frame_ms(f64::from(dt) * 1000.0);
                 profile::plot_entities(self.core.scene.len() as f64);
                 profile::plot_draws(self.extract.draws.len() as f64);
@@ -751,6 +787,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         .unwrap_or(render::RenderTarget::Viewport([1, 1])),
                 };
                 let editor = std::cell::RefCell::new(self.editor.take());
+                let draw_started = std::time::Instant::now();
                 let draw = {
                     let _span = profile::span!("draw", profile::COLOR_FRAME);
                     let Some(render) = self.render.as_mut() else {
@@ -788,9 +825,40 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     )
                 };
                 self.editor = editor.into_inner();
+                self.core.metrics.add_phase(
+                    runtime::metrics::Phase::RenderService,
+                    draw_started.elapsed(),
+                );
+                if let Some(render) = self.render.as_ref() {
+                    self.core.metrics.add_phase(
+                        runtime::metrics::Phase::RenderCpu,
+                        std::time::Duration::from_secs_f64(
+                            f64::from(render.last_cpu_ms()) / 1000.0,
+                        ),
+                    );
+                    self.core.metrics.add_phase(
+                        runtime::metrics::Phase::RenderWait,
+                        std::time::Duration::from_secs_f64(
+                            f64::from(render.last_wait_ms()) / 1000.0,
+                        ),
+                    );
+                    self.core
+                        .metrics
+                        .set_gpu_ms(render.last_gpu_ms().map(f64::from));
+                    self.core.metrics.set_render_counts(
+                        self.extract.draws.len() as u32,
+                        render.last_batch_count(),
+                        render.streaming(),
+                        0,
+                        0,
+                        0,
+                        0,
+                    );
+                }
+                let mut presented = false;
                 let mut failed = false;
                 match draw {
-                    Ok(render::DrawStatus::Ok) => {}
+                    Ok(render::DrawStatus::Ok) => presented = true,
                     Ok(render::DrawStatus::OutOfDate) => {
                         let size = self
                             .window
@@ -808,6 +876,9 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         failed = true;
                     }
                 }
+                if presented {
+                    self.core.metrics.mark_frame_presented();
+                }
                 let ctrl = self.core.input.key(input::Key::ControlLeft)
                     || self.core.input.key(input::Key::ControlRight);
                 let save_shortcut = ctrl
@@ -821,6 +892,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     self.request_redraw();
                 }
                 self.core.input.end_frame();
+                self.core.metrics.end_frame();
                 let baseline_done = if let (Some(recorder), Some(start)) =
                     (self.baseline.as_mut(), baseline_start)
                 {
@@ -983,15 +1055,28 @@ impl<P: game::Project> ApplicationHandler for App<P> {
         self.persist_editor_settings();
         self.persist_engine_settings();
         self.persist_project_game_settings();
+        if let Some(path) = self.metrics_path.as_deref()
+            && let Err(err) = self.core.metrics.write_json(path)
+        {
+            eprintln!("runtime: metrics report: {err}");
+        }
     }
 }
 
-fn run_replay<P: game::Project>(project: P, path: &std::path::Path) -> Result<(), String> {
+fn run_replay<P: game::Project>(
+    project: P,
+    path: &std::path::Path,
+    launch: &Launch,
+) -> Result<(), String> {
     let mut session = runtime::replay::ReplaySession::load(path)?;
     let mut core = Runtime::new(project, true);
+    if launch.metrics.is_some() {
+        core.enable_metrics(launch.metrics_warmup);
+    }
     core.init_project()?;
     core.open_project_file(session.project_path())?;
     session.prepare(&mut core)?;
+    core.metrics.mark_entry_initialized();
     while !session.is_done() {
         let output = session.run_frame(&mut core)?;
         let done = output.done;
@@ -1000,12 +1085,15 @@ fn run_replay<P: game::Project>(project: P, path: &std::path::Path) -> Result<()
             break;
         }
     }
+    if let Some(path) = launch.metrics.as_deref() {
+        core.metrics.write_json(path)?;
+    }
     Ok(())
 }
 
 pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), window::winit::error::EventLoopError> {
     if let Some(replay) = launch.replay.clone() {
-        if let Err(message) = run_replay(project, &replay) {
+        if let Err(message) = run_replay(project, &replay, &launch) {
             eprintln!("runtime: replay: {message}");
             std::process::exit(1);
         }
@@ -1027,7 +1115,10 @@ pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), window::w
     let mode = launch.mode;
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Wait);
-    let core = Runtime::new(project, mode == Mode::Game);
+    let mut core = Runtime::new(project, mode == Mode::Game);
+    if launch.metrics.is_some() {
+        core.enable_metrics(launch.metrics_warmup);
+    }
     event_loop.run_app(&mut App {
         core,
         editor: None,
@@ -1056,6 +1147,8 @@ pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), window::w
         script_failures: Vec::new(),
         console: Vec::new(),
         pending_workspace,
+        metrics_path: launch.metrics,
+        fixed_dt_ns: launch.fixed_dt_ns,
         mode,
         baseline,
     })

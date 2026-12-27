@@ -6,6 +6,10 @@ edition = "2024"
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[features]
+alloc-metrics = ["dep:profile"]
+
 [dependencies]
+profile = { path = "../profile", optional = true }
 winit = "0.30.13"
 raw-window-handle = "0.6"

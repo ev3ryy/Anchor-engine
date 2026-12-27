@@ -307,6 +307,8 @@ typedef struct AnchorRenderResult {
     float gpu_ms;
     float wait_ms;
     uint64_t frame_index;
+    float cpu_ms;
+    uint32_t reserved5;
 } AnchorRenderResult;
 
 typedef struct AnchorRenderCaps {
@@ -331,6 +333,8 @@ typedef struct AnchorRenderStats {
     float last_gpu_ms;
     uint32_t last_gpu_ms_valid;
     uint32_t reserved2;
+    float last_cpu_ms;
+    uint32_t reserved3;
 } AnchorRenderStats;
 
 typedef struct AnchorRenderResourceResult {
@@ -387,9 +391,9 @@ ANCHOR_RENDER_LAYOUT(AnchorRenderUiVertex, 32, 4, color, 16);
 ANCHOR_RENDER_LAYOUT(AnchorRenderUiClipRect, 24, 4, reserved, 20);
 ANCHOR_RENDER_LAYOUT(AnchorRenderUiImageDelta, 56, 8, row_stride, 52);
 ANCHOR_RENDER_LAYOUT(AnchorRenderUiPacket, 104, 8, reserved5, 100);
-ANCHOR_RENDER_LAYOUT(AnchorRenderResult, 48, 8, frame_index, 40);
+ANCHOR_RENDER_LAYOUT(AnchorRenderResult, 56, 8, reserved5, 52);
 ANCHOR_RENDER_LAYOUT(AnchorRenderCaps, 16, 4, max_texture_size, 12);
-ANCHOR_RENDER_LAYOUT(AnchorRenderStats, 56, 4, reserved2, 52);
+ANCHOR_RENDER_LAYOUT(AnchorRenderStats, 64, 4, reserved3, 60);
 ANCHOR_RENDER_LAYOUT(AnchorRenderResourceResult, 40, 8, generation, 32);
 ANCHOR_RENDER_LAYOUT(AnchorRender, 80, 8, poll_resource_completions, 72);
 #undef ANCHOR_RENDER_LAYOUT

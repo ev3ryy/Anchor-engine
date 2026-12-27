@@ -7,6 +7,7 @@ edition = "2024"
 crate-type = ["rlib", "cdylib"]
 
 [features]
+alloc-metrics = []
 tracy = ["profile/tracy"]
 
 [dependencies]

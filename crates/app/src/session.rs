@@ -564,15 +564,13 @@ impl<P: game::Project> App<P> {
                 }
             }
             Err(editor::SettingsError::Missing) => {
-                let Some(settings) = self.editor.as_ref().map(|editor| editor.export_settings())
-                else {
-                    self.file_status
-                        .set("Project failed: editor is not ready");
-                    return;
-                };
-                if let Err(err) = editor::save_settings(&editor_path, &settings) {
-                    eprintln!("failed to create editor settings: {err}");
-                    note = Some(err);
+                if let Some(settings) = self.editor.as_ref().map(|editor| editor.export_settings()) {
+                    if let Err(err) = editor::save_settings(&editor_path, &settings) {
+                        eprintln!("failed to create editor settings: {err}");
+                        note = Some(err);
+                    }
+                } else {
+                    persist_editor = false;
                 }
             }
             Err(editor::SettingsError::Invalid(err)) => {
@@ -591,18 +589,17 @@ impl<P: game::Project> App<P> {
                 }
             }
             Err(editor::EngineSettingsError::Missing) => {
-                let Some(settings) = self
+                if let Some(settings) = self
                     .editor
                     .as_ref()
                     .map(|editor| editor.export_engine_settings())
-                else {
-                    self.file_status
-                        .set("Project failed: editor is not ready");
-                    return;
-                };
-                if let Err(err) = editor::save_engine_settings(&engine_path, &settings) {
-                    eprintln!("failed to create engine settings: {err}");
-                    note = Some(err);
+                {
+                    if let Err(err) = editor::save_engine_settings(&engine_path, &settings) {
+                        eprintln!("failed to create engine settings: {err}");
+                        note = Some(err);
+                    }
+                } else {
+                    persist_engine = false;
                 }
             }
             Err(editor::EngineSettingsError::Invalid(err)) => {

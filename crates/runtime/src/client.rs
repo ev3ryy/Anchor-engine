@@ -345,6 +345,7 @@ impl<P: game::Project> Runtime<P> {
             project_debug_lines,
             game_camera,
             playback,
+            metrics,
             ..
         } = self;
         let Some(service) = render.as_ref() else {
@@ -383,15 +384,18 @@ impl<P: game::Project> Runtime<P> {
         } else if playback.state != crate::PlaybackState::Stopped {
             client.update_camera(scene, *game_camera, true);
         }
+        let extract_started = std::time::Instant::now();
         client.extract_scene(scene);
-        let jobs_used = frame_packet::pack_draws(
+        metrics.add_phase(crate::metrics::Phase::Extract, extract_started.elapsed());
+        let prep_started = std::time::Instant::now();
+        let prep = frame_packet::pack_draws(
             &client.extract.draws,
             &client.material_assets,
             &mut client.draws,
             client.prep_mode,
             jobs.as_ref(),
         );
-        if jobs_used {
+        if prep.jobs_used {
             client.prep_jobs_frames = client.prep_jobs_frames.saturating_add(1);
         } else {
             client.prep_serial_frames = client.prep_serial_frames.saturating_add(1);
@@ -409,6 +413,18 @@ impl<P: game::Project> Runtime<P> {
         client
             .packed_selection
             .extend(selection_entities.iter().map(|entity| entity.packed()));
+        metrics.add_phase(crate::metrics::Phase::Prep, prep_started.elapsed());
+        let prep_mode = match client.prep_mode {
+            FramePrepMode::Auto => "auto",
+            FramePrepMode::Serial => "serial",
+            FramePrepMode::Jobs => "jobs",
+        };
+        metrics.note_prep(
+            prep.jobs_used,
+            prep.fallback,
+            std::time::Duration::from_secs_f64(prep.jobs_wait_ms / 1000.0),
+            prep_mode,
+        );
 
         let camera = &client.camera;
         let frame = AnchorRenderFrame {
@@ -457,9 +473,44 @@ impl<P: game::Project> Runtime<P> {
             struct_size: std::mem::size_of::<AnchorRenderResult>() as u32,
             ..Default::default()
         };
+        let render_started = std::time::Instant::now();
         service
             .draw_frame(&frame, ui, &mut result)
             .map_err(|status| format!("render draw failed (status {status})"))?;
+        metrics.add_phase(
+            crate::metrics::Phase::RenderService,
+            render_started.elapsed(),
+        );
+        metrics.add_phase(
+            crate::metrics::Phase::RenderCpu,
+            std::time::Duration::from_secs_f64(f64::from(result.cpu_ms) / 1000.0),
+        );
+        metrics.add_phase(
+            crate::metrics::Phase::RenderWait,
+            std::time::Duration::from_secs_f64(f64::from(result.wait_ms) / 1000.0),
+        );
+        metrics.set_gpu_ms(
+            (result.gpu_ms_valid != 0).then_some(f64::from(result.gpu_ms)),
+        );
+        let stats = if metrics.is_enabled() {
+            service.stats().ok()
+        } else {
+            None
+        };
+        metrics.set_render_counts(
+            result.draw_count,
+            result.batch_count,
+            result.streaming != 0,
+            stats.map_or(0, |stats| stats.textures),
+            stats.map_or(0, |stats| stats.meshes),
+            stats.map_or(0, |stats| stats.materials),
+            stats.map_or(0, |stats| stats.queued_completions),
+        );
+        if result.status == render::abi::DRAW_OK
+            || result.status == render::abi::DRAW_OUT_OF_DATE
+        {
+            metrics.mark_frame_presented();
+        }
         client.frames = client.frames.saturating_add(1);
         if result.status == render::abi::DRAW_OUT_OF_DATE {
             let extent = AnchorRenderExtent {

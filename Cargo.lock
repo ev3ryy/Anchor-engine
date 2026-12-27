@@ -2984,6 +2984,7 @@ dependencies = [
  "scene",
  "script",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4020,6 +4021,7 @@ dependencies = [
 name = "window"
 version = "0.1.0"
 dependencies = [
+ "profile",
  "raw-window-handle",
  "winit",
 ]

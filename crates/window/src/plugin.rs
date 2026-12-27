@@ -974,6 +974,8 @@ unsafe extern "C" fn plugin_shutdown(opaque: *mut c_void) {
         unsafe { platform_close(opaque) };
     }
     state.api = null_mut();
+    #[cfg(feature = "alloc-metrics")]
+    profile::write_plugin_allocation_report("winit");
 }
 
 static DESC: PluginDesc = PluginDesc {

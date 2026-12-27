@@ -24,6 +24,7 @@ pub struct RenderBackend {
     frames: u32,
     last_draws: u32,
     last_batches: u32,
+    last_cpu_ms: f32,
 }
 
 struct RenderSession {
@@ -661,10 +662,12 @@ impl RenderBackend {
         let session = self.session.as_ref().expect("session");
         let batches = session.context.last_batch_count();
         let gpu_ms = session.context.last_gpu_ms();
+        let cpu_ms = session.context.last_cpu_ms();
         let draw_count = self.draws.len() as u32;
         self.frames = self.frames.saturating_add(1);
         self.last_draws = draw_count;
         self.last_batches = batches;
+        self.last_cpu_ms = cpu_ms;
         out.struct_size = size_of::<AnchorRenderResult>() as u32;
         out.status = status;
         out.width_px = session.width;
@@ -676,6 +679,8 @@ impl RenderBackend {
         out.gpu_ms = gpu_ms.unwrap_or(0.0);
         out.wait_ms = session.context.last_wait_ms();
         out.frame_index = frame.frame_index;
+        out.cpu_ms = cpu_ms;
+        out.reserved5 = 0;
         OK
     }
 
@@ -723,6 +728,8 @@ impl RenderBackend {
         out.last_gpu_ms = gpu_ms.unwrap_or(0.0);
         out.last_gpu_ms_valid = u32::from(gpu_ms.is_some());
         out.reserved2 = 0;
+        out.last_cpu_ms = self.last_cpu_ms;
+        out.reserved3 = 0;
         OK
     }
 

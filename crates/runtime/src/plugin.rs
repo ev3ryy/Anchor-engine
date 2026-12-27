@@ -324,6 +324,8 @@ struct Headless {
     replay: Option<crate::replay::ReplaySession>,
     asset_report: bool,
     render_report: bool,
+    metrics_path: Option<PathBuf>,
+    fixed_dt_ns: Option<u64>,
     resolver: *const LauncherResolver,
     scope: *mut c_void,
     platform_binding: u32,
@@ -463,6 +465,9 @@ struct Options {
     deterministic: bool,
     asset_report: bool,
     render_report: bool,
+    metrics: Option<PathBuf>,
+    metrics_warmup: u64,
+    fixed_dt_ns: Option<u64>,
     frame_prep: FramePrepMode,
     game: bool,
     editor: bool,
@@ -522,6 +527,29 @@ fn parse_options(args: &str) -> Result<Options, String> {
             "--deterministic" => options.deterministic = true,
             "--asset-report" => options.asset_report = true,
             "--render-report" => options.render_report = true,
+            "--metrics" => {
+                let path = tokens
+                    .next()
+                    .ok_or_else(|| "--metrics requires a path".to_string())?;
+                options.metrics = Some(PathBuf::from(path));
+            }
+            "--metrics-warmup" => {
+                let value = tokens
+                    .next()
+                    .ok_or_else(|| "--metrics-warmup requires a count".to_string())?;
+                options.metrics_warmup = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --metrics-warmup value '{value}'"))?;
+            }
+            "--fixed-dt-ns" => {
+                let value = tokens
+                    .next()
+                    .ok_or_else(|| "--fixed-dt-ns requires nanoseconds".to_string())?;
+                let dt = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --fixed-dt-ns value '{value}'"))?;
+                options.fixed_dt_ns = Some(dt);
+            }
             "--frame-prep" => {
                 let value = tokens
                     .next()
@@ -1764,6 +1792,9 @@ unsafe extern "C" fn entry_start(
         let mut runtime = Runtime::new_with_physics(game::Empty, !editor_mode, external_physics)
             .with_asset(external_asset)
             .with_jobs(jobs_service);
+        if options.metrics.is_some() {
+            runtime.enable_metrics(options.metrics_warmup);
+        }
         #[cfg(feature = "render")]
         {
             runtime = runtime.with_render(external_render);
@@ -1828,6 +1859,7 @@ unsafe extern "C" fn entry_start(
         }
         let resolver = state.resolver;
         let scope = state.scope;
+        runtime.metrics.mark_entry_initialized();
         let handle = Box::new(Headless {
             runtime,
             max_frames: options.max_frames,
@@ -1841,6 +1873,8 @@ unsafe extern "C" fn entry_start(
             replay: replay_session,
             asset_report: options.asset_report,
             render_report: options.render_report,
+            metrics_path: options.metrics,
+            fixed_dt_ns: options.fixed_dt_ns,
             resolver,
             scope,
             platform_binding,
@@ -1914,7 +1948,9 @@ unsafe extern "C" fn entry_frame(
             }
             return OK;
         }
-        let dt_ns = if handle.deterministic {
+        let dt_ns = if let Some(fixed) = handle.fixed_dt_ns {
+            fixed
+        } else if handle.deterministic {
             crate::TICK_INTERVAL_NS / 16
         } else {
             handle
@@ -1950,11 +1986,13 @@ unsafe extern "C" fn entry_frame(
             out.exit_code = 0;
             return OK;
         }
+        handle.runtime.metrics.begin_frame(dt_ns);
         let mut events = std::mem::take(&mut handle.input_events);
         let mut input_text = std::mem::take(&mut handle.input_text);
         events.clear();
         input_text.clear();
         let status = (|| -> Status {
+            let input_started = std::time::Instant::now();
             let mut dropped = 0u64;
             if !input.input.is_null() {
                 // SAFETY: the launcher borrows the input packet for the frame.
@@ -2006,9 +2044,14 @@ unsafe extern "C" fn entry_frame(
                 handle.runtime.game_input(focused.unwrap_or(false));
                 handle.send_window_request();
             }
+            handle.runtime.metrics.add_phase(
+                crate::metrics::Phase::Input,
+                input_started.elapsed(),
+            );
             let mut capture = game::Capture::default();
             let mut editor_packet = None;
             if handle.editor_mode {
+                let editor_started = std::time::Instant::now();
                 match unsafe {
                     run_editor_frame(
                         handle,
@@ -2027,9 +2070,14 @@ unsafe extern "C" fn entry_frame(
                     }
                     Err(status) => return status,
                 }
+                handle.runtime.metrics.add_phase(
+                    crate::metrics::Phase::Editor,
+                    editor_started.elapsed(),
+                );
             }
             let report = handle.runtime.simulate_frame(dt_ns, capture);
             handle.runtime.end_input_frame();
+            handle.runtime.metrics.mark_frame_submitted();
             #[cfg(feature = "render")]
             if window_info.has_surface() {
                 let render_result = if let Some(packet) = editor_packet.as_ref() {
@@ -2057,6 +2105,7 @@ unsafe extern "C" fn entry_frame(
                 eprintln!("runtime: {message}");
             }
             let _ = &handle.project;
+            handle.runtime.metrics.end_frame();
             let done_frames = handle
                 .max_frames
                 .is_some_and(|limit| handle.frames >= limit);
@@ -2110,6 +2159,11 @@ unsafe extern "C" fn entry_stop(opaque: *mut c_void) {
                     "runtime assets: {} loaded, {} failed",
                     handle.runtime.asset_ready, handle.runtime.asset_failed
                 );
+            }
+            if let Some(path) = handle.metrics_path.as_deref()
+                && let Err(err) = handle.runtime.metrics.write_json(path)
+            {
+                eprintln!("runtime: metrics report: {err}");
             }
             #[cfg(feature = "render")]
             if handle.render_report
@@ -2535,6 +2589,8 @@ unsafe extern "C" fn plugin_shutdown(state: *mut c_void) {
         unsafe { drop(Box::from_raw(state_ref.handle)) };
         state_ref.handle = null_mut();
     }
+    #[cfg(feature = "alloc-metrics")]
+    profile::write_plugin_allocation_report("runtime");
 }
 
 static DESC: PluginDesc = PluginDesc {

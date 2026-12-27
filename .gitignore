@@ -37,3 +37,7 @@ cooked/
 perf.data
 perf.data.old
 flamegraph.svg
+
+# Python bytecode
+__pycache__/
+*.pyc

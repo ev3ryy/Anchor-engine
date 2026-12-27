@@ -1746,3 +1746,44 @@ fn a_blended_pose_reads_back_as_physics_own_write() {
         "sync followed the blended pose back into the world: {after:?}"
     );
 }
+
+#[test]
+fn a_scaled_rotated_body_is_not_rebuilt_every_sync() {
+    let mut scene = Scene::new();
+    floor(&mut scene);
+    let cube = scene.spawn();
+    scene.insert(cube, Collider::default()).unwrap();
+    scene
+        .insert(
+            cube,
+            RigidBody {
+                mass: Some(10.0),
+                ..RigidBody::default()
+            },
+        )
+        .unwrap();
+    scene
+        .set_local_position(cube, Vec3::new(0.0, 5.0, 0.0))
+        .unwrap();
+    scene
+        .set_local_scale(cube, Vec3::new(4.389381, 2.400645, 0.99999833))
+        .unwrap();
+    scene
+        .set_local_rotation(cube, scene::Quat::from_rotation_y(1.0))
+        .unwrap();
+    scene.update();
+
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+    for _ in 0..32 {
+        physics.step().unwrap();
+        physics.write_back(&mut scene);
+        scene.update();
+        physics.sync(&scene);
+    }
+    let velocity = physics.linear_velocity(cube).expect("the cube is a body");
+    assert!(
+        velocity.y < -4.0,
+        "sync rebuilt the scaled, rotated body and reset its fall: {velocity:?}"
+    );
+}

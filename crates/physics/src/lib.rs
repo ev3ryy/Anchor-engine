@@ -39,6 +39,18 @@ fn valid_scale(scale: scene::Vec3) -> bool {
     scale.is_finite() && scale.min_element() > MIN_WORLD_SCALE
 }
 
+/// Scales compared across write-back and sync differ by float round-off when the world matrix is
+/// decomposed through a rotation; that must not rebuild the body and reset its velocity.
+fn scales_match(a: scene::Vec3, b: scene::Vec3) -> bool {
+    let tolerance = a
+        .max_element()
+        .abs()
+        .max(b.max_element().abs())
+        .max(1.0)
+        * 1.0e-5;
+    (a - b).max_element().abs() <= tolerance
+}
+
 /// A `Character` is moved by the controller, which builds its own shape from the tuning and never
 /// reads the `Collider`. A body for the same entity would put a second capsule at the same spot,
 /// and the two would push each other apart every step.
@@ -308,7 +320,7 @@ impl Physics {
                             .copied()
                             .unwrap_or_default()
                             == entry.rigid
-                        && scale == Some(entry.scale)
+                        && scale.is_some_and(|scale| scales_match(scale, entry.scale))
                 });
             if keep {
                 index += 1;

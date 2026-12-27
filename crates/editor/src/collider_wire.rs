@@ -176,12 +176,61 @@ fn push_polyline(segments: &mut Vec<[Vec3; 2]>, point: impl Fn(usize) -> Vec3) {
     }
 }
 
-fn clip_to_rect(ndc: Vec3, rect: egui::Rect) -> Option<egui::Pos2> {
+/// Projects a world-space segment, clipping it against the camera's near plane in clip space. An
+/// endpoint behind the eye has `w <= 0`; dividing it by `w` mirrors the point through the screen
+/// centre and stretches the edge across the viewport, so the crossing part is cut at the near
+/// plane — the same depth the scene pass starts drawing at.
+fn project_segment(
+    view_proj: Mat4,
+    near: f32,
+    a: Vec3,
+    b: Vec3,
+    rect: egui::Rect,
+) -> Option<[egui::Pos2; 2]> {
+    let mut a = view_proj * a.extend(1.0);
+    let mut b = view_proj * b.extend(1.0);
+    if a.w < near && b.w < near {
+        return None;
+    }
+    if a.w < near {
+        a = clip_to_near(a, b, near);
+    } else if b.w < near {
+        b = clip_to_near(b, a, near);
+    }
+    Some([to_screen(a, rect)?, to_screen(b, rect)?])
+}
+
+fn clip_to_near(behind: glam::Vec4, front: glam::Vec4, near: f32) -> glam::Vec4 {
+    let t = (near - behind.w) / (front.w - behind.w);
+    behind + (front - behind) * t
+}
+
+fn to_screen(clip: glam::Vec4, rect: egui::Rect) -> Option<egui::Pos2> {
     // The scene flips Y for Vulkan and the editor texture shows that image as-is, so the
     // unflipped camera NDC maps straight onto the viewport rect.
+    let ndc = clip.truncate() / clip.w;
+    if !ndc.is_finite() {
+        return None;
+    }
     let x = rect.min.x + (ndc.x * 0.5 + 0.5) * rect.width();
     let y = rect.min.y + (0.5 - ndc.y * 0.5) * rect.height();
-    egui::pos2(x, y).is_finite().then_some(egui::pos2(x, y))
+    Some(egui::pos2(x, y))
+}
+
+fn draw_segments(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    view_proj: Mat4,
+    near: f32,
+    segments: impl IntoIterator<Item = (Vec3, Vec3)>,
+    color: egui::Color32,
+) {
+    for (a, b) in segments {
+        let Some([a, b]) = project_segment(view_proj, near, a, b, rect) else {
+            continue;
+        };
+        painter.line_segment([a, b], egui::Stroke::new(1.0, color));
+    }
 }
 
 pub(crate) fn paint(
@@ -192,15 +241,6 @@ pub(crate) fn paint(
     selection: &crate::selection::Selection,
 ) {
     let view_proj = camera.projection(rect.aspect_ratio()) * camera.view();
-    let line = |a: Vec3, b: Vec3, color: egui::Color32| {
-        let Some(a) = clip_to_rect(project(view_proj, a), rect) else {
-            return;
-        };
-        let Some(b) = clip_to_rect(project(view_proj, b), rect) else {
-            return;
-        };
-        painter.line_segment([a, b], egui::Stroke::new(1.0, color));
-    };
     for entity in selection.entities() {
         let Ok(Some(collider)) = world.get::<scene::Collider>(*entity) else {
             continue;
@@ -226,9 +266,14 @@ pub(crate) fn paint(
             ColliderShape::Cylinder { .. } => CYLINDER_COLOR,
             ColliderShape::Plane { .. } => PLANE_COLOR,
         };
-        for [a, b] in segments(pose, &shape) {
-            line(a, b, color);
-        }
+        draw_segments(
+            painter,
+            rect,
+            view_proj,
+            camera.near(),
+            segments(pose, &shape).into_iter().map(|[a, b]| (a, b)),
+            color,
+        );
     }
 }
 
@@ -240,28 +285,24 @@ pub(crate) fn paint_lines(
     lines: &[(Vec3, Vec3, [f32; 4])],
 ) {
     let view_proj = camera.projection(rect.aspect_ratio()) * camera.view();
-    for (a, b, rgba) in lines {
-        let Some(a) = clip_to_rect(project(view_proj, *a), rect) else {
-            continue;
-        };
-        let Some(b) = clip_to_rect(project(view_proj, *b), rect) else {
-            continue;
-        };
-        let color = egui::Color32::from_rgba_unmultiplied(
+    let color = |rgba: [f32; 4]| {
+        egui::Color32::from_rgba_unmultiplied(
             (rgba[0].clamp(0.0, 1.0) * 255.0) as u8,
             (rgba[1].clamp(0.0, 1.0) * 255.0) as u8,
             (rgba[2].clamp(0.0, 1.0) * 255.0) as u8,
             (rgba[3].clamp(0.0, 1.0) * 255.0) as u8,
+        )
+    };
+    for (a, b, rgba) in lines {
+        draw_segments(
+            painter,
+            rect,
+            view_proj,
+            camera.near(),
+            [(*a, *b)],
+            color(*rgba),
         );
-        painter.line_segment([a, b], egui::Stroke::new(1.0, color));
     }
-}
-
-fn project(view_proj: Mat4, point: Vec3) -> Vec3 {    let clip = view_proj * point.extend(1.0);
-    if clip.w.abs() < 1.0e-6 {
-        return Vec3::splat(f32::NAN);
-    }
-    clip.truncate() / clip.w
 }
 
 #[cfg(test)]
@@ -269,7 +310,7 @@ mod tests {
     use glam::Vec3;
     use scene::ColliderShape;
 
-    use super::segments;
+    use super::{project_segment, segments};
 
     fn finite(points: &[[Vec3; 2]]) -> bool {
         points
@@ -343,5 +384,44 @@ mod tests {
             // normal · p + constant = 0, so the plane sits at y = 2.
             assert!((point.y - 2.0).abs() < 1.0e-4, "{point}");
         }
+    }
+
+    #[test]
+    fn segment_behind_the_eye_is_dropped() {
+        let camera = render::Camera::new();
+        let view_proj = camera.projection(1.5) * camera.view();
+        let behind = camera.position() + (camera.position() - Vec3::ZERO).normalize();
+        assert!(project_segment(view_proj, camera.near(), behind, behind * 2.0, rect()).is_none());
+    }
+
+    #[test]
+    fn segment_crossing_the_near_plane_ends_at_the_viewport_edge() {
+        let camera = render::Camera::new();
+        let view_proj = camera.projection(1.5) * camera.view();
+        let forward = (Vec3::ZERO - camera.position()).normalize();
+        let behind = camera.position() - forward * 5.0;
+        let ahead = camera.position() + forward * 2.0;
+        let [a, b] = project_segment(view_proj, camera.near(), behind, ahead, rect()).unwrap();
+        // The clipped endpoint stays inside the viewport; before the clip the mirrored point
+        // landed far outside it and dragged the edge across the screen.
+        assert!(rect().expand(1.0).contains(a), "{a:?}");
+        assert!(rect().contains(b), "{b:?}");
+    }
+
+    #[test]
+    fn segment_in_front_of_the_near_plane_is_untouched() {
+        let camera = render::Camera::new();
+        let view_proj = camera.projection(1.5) * camera.view();
+        let forward = (Vec3::ZERO - camera.position()).normalize();
+        let a = camera.position() + forward * 1.0;
+        let b = camera.position() + forward * 2.0;
+        let [a, b] = project_segment(view_proj, camera.near(), a, b, rect()).unwrap();
+        let center = rect().center();
+        assert!((a - center).length() < 1.0e-2, "{a:?}");
+        assert!((b - center).length() < 1.0e-2, "{b:?}");
+    }
+
+    fn rect() -> egui::Rect {
+        egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0))
     }
 }

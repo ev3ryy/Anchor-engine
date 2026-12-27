@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use scene::AssetId;
@@ -105,9 +105,9 @@ impl MaterialTable {
     }
 
     pub fn path_matches(&self, id: AssetId, path: &Path) -> bool {
-        self.entries
-            .get(&id)
-            .is_some_and(|entry| entry.path == asset::absolute_path(path))
+        self.entries.get(&id).is_some_and(|entry| {
+            asset::path_key(&entry.path) == asset::path_key(path)
+        })
     }
 
     pub fn retain(&mut self, keep: impl Fn(AssetId, &Entry) -> bool) -> Vec<AssetId> {
@@ -175,6 +175,7 @@ impl MaterialTable {
         let id = AssetId::parse(&document.guid)
             .ok_or_else(|| format!("asset guid: {}", document.guid))?;
         if write_disk {
+            let _guard = asset::lock_file_ops();
             asset::save_material(path, document).map_err(|err| err.to_string())?;
         }
         let (albedo_changed, normal_changed, orm_changed) = self
@@ -226,6 +227,93 @@ impl MaterialTable {
             Path::new(""),
             format!("missing path {}", id.canonical()),
         );
+    }
+
+    pub fn apply_moves(
+        &mut self,
+        moved: &[(PathBuf, PathBuf)],
+        rewritten: &[PathBuf],
+    ) {
+        let moved_map: HashMap<String, PathBuf> = moved
+            .iter()
+            .map(|(old, new)| (asset::path_key(old), new.clone()))
+            .collect();
+        let rewritten_keys: HashSet<String> =
+            rewritten.iter().map(|path| asset::path_key(path)).collect();
+        for entry in self.entries.values_mut() {
+            if entry.path.as_os_str().is_empty() {
+                continue;
+            }
+            let old_key = asset::path_key(&entry.path);
+            let moved_to = moved_map.get(&old_key).cloned();
+            let path_changed = moved_to.is_some();
+            if let Some(new_path) = moved_to {
+                entry.path = new_path;
+            }
+            if path_changed || rewritten_keys.contains(&old_key) {
+                match asset::load_material(&entry.path) {
+                    Ok(document) => {
+                        entry.document = document;
+                        entry.error = None;
+                    }
+                    Err(err) => {
+                        entry.error = Some(err.to_string());
+                    }
+                }
+                entry.gpu_dirty = true;
+                entry.albedo_dirty = true;
+                entry.normal_dirty = true;
+                entry.orm_dirty = true;
+            }
+        }
+        for (_, new_path) in moved {
+            let name = new_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if !name.ends_with(".mat.ron") {
+                continue;
+            }
+            let Ok(document) = asset::load_material(new_path) else {
+                continue;
+            };
+            let Some(id) = AssetId::parse(&document.guid) else {
+                continue;
+            };
+            let Some(entry) = self.entries.get_mut(&id) else {
+                continue;
+            };
+            let new_path = asset::lexical_absolute(new_path);
+            if asset::path_key(&entry.path) == asset::path_key(&new_path)
+                && entry.error.is_none()
+            {
+                continue;
+            }
+            entry.path = new_path;
+            entry.document = document;
+            entry.error = None;
+            entry.gpu_dirty = true;
+            entry.albedo_dirty = true;
+            entry.normal_dirty = true;
+            entry.orm_dirty = true;
+        }
+    }
+
+    pub fn remove_paths(&mut self, paths: &[PathBuf]) -> Vec<AssetId> {
+        let keys: HashSet<String> = paths.iter().map(|path| asset::path_key(path)).collect();
+        let ids: Vec<AssetId> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                !entry.path.as_os_str().is_empty()
+                    && keys.contains(&asset::path_key(&entry.path))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &ids {
+            self.entries.remove(id);
+        }
+        ids
     }
 
     pub fn sync(&mut self, render: &mut render::Context, gpu: &mut HashMap<AssetId, GpuSlot>) {
@@ -454,7 +542,11 @@ fn resolve_map(
     }
     let directory = mat_path.parent().unwrap_or_else(|| Path::new("."));
     let source = asset::resolve_stored(relative, directory);
-    let cooked = match asset::ensure_cooked(&source) {
+    let cooked = {
+        let _guard = asset::lock_file_ops();
+        asset::ensure_cooked(&source)
+    };
+    let cooked = match cooked {
         Ok(cooked) => cooked,
         Err(err) => return Err(err.to_string()),
     };

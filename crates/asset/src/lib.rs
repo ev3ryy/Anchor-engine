@@ -1,3 +1,4 @@
+mod atomic;
 mod convert;
 mod cook;
 mod document;
@@ -5,31 +6,39 @@ mod gltf;
 mod material;
 mod mesh;
 mod pak;
+mod path;
 mod resolve;
 mod texture;
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
+pub use atomic::{FileOpLock, file_op_lock, lock_file_ops, write_atomic};
 pub use convert::{
     Loaded, document_to_scene, document_to_scene_with_camera, document_to_scene_with_report,
     scene_to_document, scene_to_document_with_camera, scene_to_document_with_lookup,
 };
 pub use cook::{cook, instantiate_or_recook};
-pub use document::{Document, Node};
-pub use gltf::{ImportReport, import_model};
+pub use document::{
+    CameraValue, ColliderShapeValue, ColliderValue, CollisionLayerValue, Document,
+    EnvironmentValue, LightKind, LightValue, MeshValue, Node, Override, PrefabInstance,
+    PrimitiveValue, RigidBodyValue, ScriptValue, TransformValue,
+};
+pub use gltf::{ImportReport, import_model, model_has_external_resources};
 pub use material::{
-    Material, MaterialSampler, absolute_path, load_material, new_guid, parse_material, relative_to,
-    resolve_stored, resolve_stored_in, save_material, scene_material_path,
+    Material, MaterialSampler, absolute_path, format_material, load_material, new_guid,
+    parse_material, relative_to, resolve_stored, resolve_stored_in, save_material,
+    scene_material_path,
 };
 pub use mesh::{parse as parse_mesh, read as read_mesh, write as write_mesh};
 pub use pak::{Entry, Kind, Pak, PakFile};
+pub use path::{is_within, lexical_absolute, path_key, relative_to_lexical, unique_name};
 use scene::AssetId;
 pub use texture::{
     CookedImage, CookedTexture, ImportSettings, MipFilter, Preview, TextureUsage, ensure_cooked,
-    fresh_thumbnail, import_path as texture_import_path, load_ktx2, parse_ktx2,
-    prepare_color_texture, prepare_hdri, prepare_texture, preview as texture_preview,
-    read_import_settings, thumbnail, write_import_settings,
+    format_import_settings, fresh_thumbnail, import_path as texture_import_path, load_ktx2,
+    parse_import_settings, parse_ktx2, prepare_color_texture, prepare_hdri, prepare_texture,
+    preview as texture_preview, read_import_settings, thumbnail, write_import_settings,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -583,6 +583,18 @@ fn defs_and_strict_fixtures_parse_with_the_vendored_compiler() {
 }
 
 #[test]
+fn resolve_module_accepts_root_relative_and_stripped_paths() {
+    let root = temp_root("resolve-module").join("scripts");
+    let plain = crate::resolve_module(&root, "door.luau").unwrap();
+    assert_eq!(plain, root.join("door.luau"));
+    let prefixed = crate::resolve_module(&root, "scripts/door.luau").unwrap();
+    assert_eq!(prefixed, root.join("door.luau"));
+    assert!(crate::resolve_module(&root, "../door.luau").is_err());
+    assert!(crate::resolve_module(&root, "C:/door.luau").is_err());
+    assert!(crate::resolve_module(&root, "door.txt").is_err());
+}
+
+#[test]
 fn a_prefixed_module_path_is_not_resolved_twice() {
     let root = temp_root("prefixed").join("scripts");
     std::fs::create_dir_all(&root).unwrap();

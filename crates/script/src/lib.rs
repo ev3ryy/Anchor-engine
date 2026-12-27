@@ -8,6 +8,7 @@ mod query;
 #[cfg(test)]
 mod tests;
 
+pub use api::resolve_module;
 pub use bridge::{BridgeCall, BridgeValue, GameApi};
 pub use command::{
     CharacterDescriptor, ColliderDescriptor, Command, LightDescriptor, LightKind, MeshDescriptor,

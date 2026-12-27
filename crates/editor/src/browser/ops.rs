@@ -1,18 +1,30 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::browser::AssetKind;
 
-/// Every path a rename touches: the file, then the sidecar or cooked output that must move with it.
+/// Every path a rename or move touches: the asset, then the sidecar or cooked output that follows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RenamePlan {
+pub struct MovePlan {
     pub from: PathBuf,
     pub to: PathBuf,
-    /// `(from, to)` pairs for the files that follow the rename.
+    /// `(from, to)` pairs for the files that follow the move.
     pub follow: Vec<(PathBuf, PathBuf)>,
+    pub kind: AssetKind,
+}
+
+/// Moves `path` into `target_dir`, keeping its file name and moving its sidecar/cooked output.
+pub fn move_plan(path: &Path, target_dir: &Path, kind: AssetKind) -> MovePlan {
+    let name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_default();
+    let to = target_dir.join(name);
+    plan_to(path, to, kind)
 }
 
 /// A texture's import sidecar is keyed by file name, so renaming the image renames it too.
-pub(crate) fn rename_plan(path: &Path, new_stem: &str, kind: AssetKind) -> RenamePlan {
+pub(crate) fn rename_plan(path: &Path, new_stem: &str, kind: AssetKind) -> MovePlan {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let extension = path.extension().and_then(|extension| extension.to_str());
     let to = match (extension, kind) {
@@ -21,19 +33,68 @@ pub(crate) fn rename_plan(path: &Path, new_stem: &str, kind: AssetKind) -> Renam
         (Some(extension), _) => parent.join(format!("{new_stem}.{extension}")),
         (None, _) => parent.join(new_stem),
     };
+    plan_to(path, to, kind)
+}
+
+fn plan_to(path: &Path, to: PathBuf, kind: AssetKind) -> MovePlan {
+    let old_parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let new_parent = to.parent().unwrap_or_else(|| Path::new("."));
+    let different_folder =
+        asset::path_key(old_parent) != asset::path_key(new_parent);
     let mut follow = Vec::new();
     if matches!(kind, AssetKind::Texture | AssetKind::Hdri) {
         let sidecar = asset::texture_import_path(path);
         if sidecar.exists() {
-            // The sidecar is `<file name>.import.ron`, so it follows the new full name.
-            let new_name = to
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_default();
-            follow.push((sidecar, parent.join(format!("{new_name}.import.ron"))));
+            follow.push((sidecar, asset::texture_import_path(&to)));
+        }
+        if different_folder
+            && let Some(id) = texture_id(path)
+        {
+            let old_cooked = old_parent.join("cooked");
+            let new_cooked = new_parent.join("cooked");
+            for extension in ["ktx2", "thumb", "rev"] {
+                let source = old_cooked.join(format!("{}.{extension}", id.canonical()));
+                if source.exists() {
+                    follow.push((
+                        source,
+                        new_cooked.join(format!("{}.{extension}", id.canonical())),
+                    ));
+                }
+            }
+        }
+    } else if kind == AssetKind::Scene
+        && different_folder
+        && let Some(guid) = scene_guid(path)
+    {
+        let source = old_parent
+            .join("cooked")
+            .join(format!("{}.scene", guid.canonical()));
+        if source.exists() {
+            follow.push((
+                source,
+                new_parent
+                    .join("cooked")
+                    .join(format!("{}.scene", guid.canonical())),
+            ));
         }
     }
-    RenamePlan { from: path.to_path_buf(), to, follow }
+    MovePlan {
+        from: path.to_path_buf(),
+        to,
+        follow,
+        kind,
+    }
+}
+
+/// `<stem><suffix>` in `directory`, avoiding disk collisions and names already taken in `reserved`.
+#[allow(dead_code)]
+pub(crate) fn unique_name(
+    directory: &Path,
+    stem: &str,
+    suffix: &str,
+    reserved: &mut HashSet<String>,
+) -> PathBuf {
+    asset::unique_name(directory, stem, suffix, reserved)
 }
 
 /// Every path a delete removes: the file plus its cooked and sidecar output.
@@ -224,5 +285,72 @@ mod tests {
     fn a_rename_plan_keeps_the_original_path() {
         let plan = rename_plan(Path::new("a/b.png"), "c", AssetKind::Texture);
         assert_eq!(plan.from, PathBuf::from("a/b.png"));
+        assert_eq!(plan.kind, AssetKind::Texture);
+    }
+
+    #[test]
+    fn unique_name_uses_the_asset_suffix() {
+        let root = root("unique-name");
+        let mut reserved = std::collections::HashSet::new();
+        let first = super::unique_name(&root, "new_material", ".mat.ron", &mut reserved);
+        assert_eq!(first, root.join("new_material.mat.ron"));
+        let second = super::unique_name(&root, "new_material", ".mat.ron", &mut reserved);
+        assert_eq!(second, root.join("new_material_2.mat.ron"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn moving_a_texture_to_another_folder_follows_sidecar_and_cooked() {
+        let root = root("move-texture");
+        let source = root.join("wood.png");
+        std::fs::write(&source, b"png").unwrap();
+        std::fs::write(
+            root.join("wood.png.import.ron"),
+            format!("(guid: \"{GUID}\", usage: Color, max_extent: 2048)"),
+        )
+        .unwrap();
+        let cooked = root.join("cooked");
+        std::fs::create_dir_all(&cooked).unwrap();
+        for extension in ["ktx2", "thumb", "rev"] {
+            std::fs::write(cooked.join(format!("{GUID}.{extension}")), b"x").unwrap();
+        }
+        let target = root.join("moved");
+        let plan = super::move_plan(&source, &target, AssetKind::Texture);
+        assert_eq!(plan.to, target.join("wood.png"));
+        assert!(plan.follow.contains(&(
+            root.join("wood.png.import.ron"),
+            target.join("wood.png.import.ron")
+        )));
+        for extension in ["ktx2", "thumb", "rev"] {
+            assert!(plan.follow.contains(&(
+                cooked.join(format!("{GUID}.{extension}")),
+                target.join("cooked").join(format!("{GUID}.{extension}"))
+            )));
+        }
+        let rename = super::rename_plan(&source, "oak", AssetKind::Texture);
+        assert!(rename.follow.iter().all(|(_, to)| !to.ends_with("ktx2")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn moving_a_scene_follows_its_cooked_blob() {
+        let root = root("move-scene");
+        let source = root.join("room.ron");
+        std::fs::write(&source, format!("(guid: \"{GUID}\", nodes: [])")).unwrap();
+        let cooked = root.join("cooked");
+        std::fs::create_dir_all(&cooked).unwrap();
+        std::fs::write(cooked.join(format!("{GUID}.scene")), b"blob").unwrap();
+        let target = root.join("levels");
+        let plan = super::move_plan(&source, &target, AssetKind::Scene);
+        assert_eq!(
+            plan.follow,
+            vec![(
+                cooked.join(format!("{GUID}.scene")),
+                target.join("cooked").join(format!("{GUID}.scene"))
+            )]
+        );
+        let rename = super::rename_plan(&source, "other", AssetKind::Scene);
+        assert!(rename.follow.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

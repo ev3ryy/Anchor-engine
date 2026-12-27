@@ -10,6 +10,7 @@ impl<P: game::Project> App<P> {
         let Some(path) = self.pick_save_path(save_as) else {
             return;
         };
+        let _guard = asset::lock_file_ops();
         match scene_io::write(
             &self.scene,
             &self.scene_guid,
@@ -68,7 +69,11 @@ impl<P: game::Project> App<P> {
         let _frame = profile::frame!("open scene");
         profile::message(&path.display().to_string());
         let started = std::time::Instant::now();
-        match scene_io::read(&path) {
+        let read = {
+            let _guard = asset::lock_file_ops();
+            scene_io::read(&path)
+        };
+        match read {
             Ok(loaded) => {
                 let parsed = started.elapsed();
                 let skipped = loaded.warnings.len();
@@ -80,7 +85,10 @@ impl<P: game::Project> App<P> {
                 self.load_materials(&wanted_materials);
                 self.load_meshes(&wanted_meshes);
                 let assets = started.elapsed().saturating_sub(parsed);
-                let texture_count = self.recook_textures(&loaded.materials);
+                let texture_count = {
+                    let _guard = asset::lock_file_ops();
+                    self.recook_textures(&loaded.materials)
+                };
                 self.skyboxes = loaded.skyboxes;
                 self.scene = loaded.scene;
                 self.scene_guid = loaded.guid;
@@ -178,15 +186,19 @@ impl<P: game::Project> App<P> {
         materials: &HashMap<scene::AssetId, PathBuf>,
         meshes: &HashMap<scene::AssetId, PathBuf>,
     ) {
-        let dropped_materials = self
-            .materials
-            .retain(|id, entry| materials.get(&id).is_some_and(|path| entry.path == *path));
+        let dropped_materials = self.materials.retain(|id, entry| {
+            materials.get(&id).is_some_and(|path| {
+                asset::path_key(&entry.path) == asset::path_key(path)
+            })
+        });
         for id in dropped_materials {
             materials::release_slot_for(self.render.as_mut(), self.gpu.remove(&id));
         }
-        let dropped_meshes = self
-            .meshes
-            .retain(|id, entry| meshes.get(&id).is_some_and(|path| entry.path == *path));
+        let dropped_meshes = self.meshes.retain(|id, entry| {
+            meshes.get(&id).is_some_and(|path| {
+                asset::path_key(&entry.path) == asset::path_key(path)
+            })
+        });
         if let Some(render) = self.render.as_mut() {
             for id in dropped_meshes {
                 render.free_mesh(id);
@@ -341,52 +353,105 @@ impl<P: game::Project> App<P> {
         });
     }
 
-    /// Applies the browser's rename and delete requests after the frame's UI is drawn.
+    /// Applies the browser's asset requests after the frame's UI is drawn.
     pub(crate) fn apply_browser_requests(&mut self, requests: Vec<editor::browser::Request>) {
         for request in requests {
             match request {
-                editor::browser::Request::Rename { from, to, follow } => {
-                    if let Err(err) = std::fs::rename(&from, &to) {
-                        self.file_status.set(format!("Rename failed: {err}"));
-                        continue;
-                    }
-                    for (old, new) in follow {
-                        if let Err(err) = std::fs::rename(&old, &new) {
-                            self.file_status
-                                .set(format!("Sidecar rename failed: {err}"));
-                        }
-                    }
-                    if let Some(editor) = self.editor.as_mut() {
-                        editor.forget_asset(&from);
-                        editor.refresh_assets();
-                    }
-                    self.file_status.set(format!(
-                        "Renamed to {} (scene references keep the old path)",
-                        to.display()
-                    ));
+                editor::browser::Request::Move { plans } => {
+                    self.apply_asset_moves(plans);
                 }
                 editor::browser::Request::Delete { paths } => {
-                    let mut removed = 0usize;
-                    for path in &paths {
-                        if path.exists() && std::fs::remove_file(path).is_ok() {
-                            removed += 1;
-                        }
-                    }
-                    for path in &paths {
-                        if let Some(editor) = self.editor.as_mut() {
-                            editor.forget_asset(path);
-                        }
-                    }
-                    if let Some(editor) = self.editor.as_mut() {
-                        editor.refresh_assets();
-                    }
-                    self.file_status.set(format!("Deleted {removed} file(s)"));
+                    self.delete_assets(paths);
                 }
                 editor::browser::Request::Import { paths, folder } => {
                     self.import_files(&paths, &folder);
                 }
+                editor::browser::Request::CreateFolder { parent } => {
+                    let Some(roots) = self.project_roots() else {
+                        self.file_status.set("Create folder failed: no project is open");
+                        continue;
+                    };
+                    match crate::jobs::create_folder(&roots, &parent) {
+                        Ok(path) => {
+                            if let Some(editor) = self.editor.as_mut() {
+                                editor.refresh_assets();
+                            }
+                            self.file_status.set(format!("Created {}", path.display()));
+                        }
+                        Err(err) => self
+                            .file_status
+                            .set(format!("Create folder failed: {err}")),
+                    }
+                }
+                editor::browser::Request::CreateAsset { folder, kind } => {
+                    let Some(roots) = self.project_roots() else {
+                        self.file_status.set("Create asset failed: no project is open");
+                        continue;
+                    };
+                    match crate::jobs::create_asset(&roots, &folder, kind) {
+                        Ok(path) => {
+                            if let Some(editor) = self.editor.as_mut() {
+                                editor.refresh_assets();
+                            }
+                            self.file_status.set(format!("Created {}", path.display()));
+                        }
+                        Err(err) => self
+                            .file_status
+                            .set(format!("Create asset failed: {err}")),
+                    }
+                }
+                editor::browser::Request::Duplicate { sources } => {
+                    self.duplicate_assets(sources);
+                }
             }
         }
+    }
+
+    pub(crate) fn duplicate_assets(&mut self, sources: Vec<PathBuf>) {
+        let Some(roots) = self.project_roots() else {
+            self.file_status.set("Duplicate failed: no project is open");
+            return;
+        };
+        let generation = self.session_generation;
+        self.file_status
+            .set(format!("Duplicating {} asset(s)…", sources.len()));
+        self.submit_asset_job(crate::jobs::Job::Duplicate {
+            generation,
+            roots,
+            sources,
+        });
+    }
+
+    pub(crate) fn apply_asset_moves(&mut self, plans: Vec<editor::browser::MovePlan>) {
+        if plans.is_empty() {
+            return;
+        }
+        let Some(roots) = self.project_roots() else {
+            self.file_status.set("Move failed: no project is open");
+            return;
+        };
+        let generation = self.session_generation;
+        self.file_status
+            .set(format!("Moving {} asset(s)…", plans.len()));
+        self.submit_asset_job(crate::jobs::Job::ApplyMoves {
+            generation,
+            roots,
+            plans,
+        });
+    }
+
+    pub(crate) fn delete_assets(&mut self, paths: Vec<PathBuf>) {
+        let Some(roots) = self.project_roots() else {
+            self.file_status.set("Delete failed: no project is open");
+            return;
+        };
+        let generation = self.session_generation;
+        self.file_status.set("Deleting assets…");
+        self.submit_asset_job(crate::jobs::Job::Delete {
+            generation,
+            roots,
+            paths,
+        });
     }
 
     fn pick_save_path(&self, save_as: bool) -> Option<PathBuf> {

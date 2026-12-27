@@ -7,8 +7,8 @@ use std::sync::Arc;
 use scene::AssetId;
 
 use crate::browser::{
-    AssetKind, Catalog, Entry, FileStamp, Roots, WakeSlot, catalog_of, hidden_file, parent_of,
-    relative, skipped, wake,
+    AssetKind, Catalog, Entry, FileStamp, Roots, WakeSlot, catalog_of, hidden_file, relative,
+    skipped, wake,
 };
 
 struct CachedId {
@@ -213,6 +213,7 @@ fn scan_index(
     current: u64,
 ) -> Option<IndexSnapshot> {
     let mut entries = Vec::new();
+    let mut dirs = Vec::new();
     let old_cache = std::mem::take(cache);
     let mut next_cache = HashMap::new();
     for root in scan_roots(roots) {
@@ -220,6 +221,7 @@ fn scan_index(
             &root,
             &roots.project,
             &mut entries,
+            &mut dirs,
             &old_cache,
             &mut next_cache,
             force,
@@ -232,11 +234,6 @@ fn scan_index(
     }
     entries.sort_by(|a, b| a.rel.cmp(&b.rel));
     entries.dedup_by(|a, b| a.path == b.path);
-    let mut dirs: Vec<String> = entries
-        .iter()
-        .map(|entry| parent_of(&entry.rel))
-        .filter(|dir| !dir.is_empty())
-        .collect();
     dirs.sort();
     dirs.dedup();
     let catalog = catalog_of(&entries);
@@ -271,6 +268,7 @@ fn walk(
     directory: &Path,
     project: &Path,
     entries: &mut Vec<Entry>,
+    dirs: &mut Vec<String>,
     old_cache: &HashMap<PathBuf, CachedId>,
     next_cache: &mut HashMap<PathBuf, CachedId>,
     force: bool,
@@ -283,24 +281,35 @@ fn walk(
     let Ok(listing) = std::fs::read_dir(directory) else {
         return true;
     };
+    let rel = relative(directory, project);
+    if !rel.is_empty() {
+        dirs.push(rel);
+    }
     let mut children: Vec<PathBuf> = listing.flatten().map(|item| item.path()).collect();
     children.sort();
     for path in children {
         if generation.load(Ordering::Relaxed) != current {
             return false;
         }
-        let Ok(meta) = std::fs::metadata(&path) else {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_default();
         if meta.is_dir() {
-            if !skipped(&name) && !walk(
+            if skipped(&name) {
+                continue;
+            }
+            if !walk(
                 &path,
                 project,
                 entries,
+                dirs,
                 old_cache,
                 next_cache,
                 force,
@@ -311,7 +320,7 @@ fn walk(
             }
             continue;
         }
-        if hidden_file(&name) {
+        if !meta.is_file() || hidden_file(&name) {
             continue;
         }
         let Some(kind) = AssetKind::from_path(&path) else {

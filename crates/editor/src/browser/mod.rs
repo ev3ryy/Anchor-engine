@@ -1,11 +1,12 @@
 pub(crate) mod index;
 pub(crate) mod ops;
+pub use ops::MovePlan;
 pub(crate) mod preview;
 pub(crate) mod raster;
 pub(crate) mod thumbs;
 mod watcher;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
@@ -76,6 +77,9 @@ impl AssetKind {
 
     pub fn from_path(path: &Path) -> Option<Self> {
         let name = path.file_name()?.to_str()?;
+        if name.ends_with(".import.ron") {
+            return None;
+        }
         if name.ends_with(".mat.ron") {
             return Some(Self::Material);
         }
@@ -106,6 +110,8 @@ impl AssetKind {
 pub struct AssetDrag {
     pub path: PathBuf,
     pub kind: AssetKind,
+    /// All selected paths, primary first; only folder drop targets use the list.
+    pub paths: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -157,10 +163,8 @@ impl Catalog {
 /// The work a frame's UI asked for, run by the app after the dock is drawn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
-    Rename {
-        from: PathBuf,
-        to: PathBuf,
-        follow: Vec<(PathBuf, PathBuf)>,
+    Move {
+        plans: Vec<MovePlan>,
     },
     Delete {
         paths: Vec<PathBuf>,
@@ -168,6 +172,16 @@ pub enum Request {
     Import {
         paths: Vec<PathBuf>,
         folder: PathBuf,
+    },
+    CreateFolder {
+        parent: PathBuf,
+    },
+    CreateAsset {
+        folder: PathBuf,
+        kind: AssetKind,
+    },
+    Duplicate {
+        sources: Vec<PathBuf>,
     },
 }
 
@@ -177,12 +191,16 @@ pub(crate) struct Browser {
     entries: Vec<Entry>,
     dirs: Vec<String>,
     folder: Option<String>,
-    selected: Option<PathBuf>,
+    selected: Vec<PathBuf>,
+    anchor: Option<PathBuf>,
     renaming: Option<PathBuf>,
     rename_text: String,
     filter: String,
     visible_indices: Vec<usize>,
     visible_dirty: bool,
+    tree_hovered: bool,
+    hovered_dir: Option<String>,
+    tile_clicked: bool,
     pub(crate) thumbs: Cache,
     preview: Pane,
     service: Option<index::IndexService>,
@@ -202,12 +220,16 @@ impl Default for Browser {
             entries: Vec::new(),
             dirs: Vec::new(),
             folder: None,
-            selected: None,
+            selected: Vec::new(),
+            anchor: None,
             renaming: None,
             rename_text: String::new(),
             filter: String::new(),
             visible_indices: Vec::new(),
             visible_dirty: true,
+            tree_hovered: false,
+            hovered_dir: None,
+            tile_clicked: false,
             thumbs: Cache::default(),
             preview: Pane::default(),
             service: None,
@@ -241,16 +263,158 @@ impl Browser {
         std::mem::take(&mut self.actions)
     }
 
-    /// Drops cached work for a path the app renamed or deleted.
+    /// Drops cached work for a path the app deleted or replaced.
     pub(crate) fn forget(&mut self, path: &Path) {
         self.thumbs.forget(path);
         self.preview.forget(path);
-        if self.selected.as_deref() == Some(path) {
-            self.selected = None;
+        let key = asset::path_key(path);
+        self.selected
+            .retain(|selected| asset::path_key(selected) != key);
+        if self.anchor.as_ref().is_some_and(|anchor| asset::path_key(anchor) == key) {
+            self.anchor = None;
         }
-        if self.renaming.as_deref() == Some(path) {
+        if self.renaming.as_ref().is_some_and(|path| asset::path_key(path) == key) {
             self.renaming = None;
         }
+    }
+
+    /// Rewrites the selection and caches after the app moved asset paths.
+    pub(crate) fn apply_moves(&mut self, moved: &[(PathBuf, PathBuf)]) {
+        let map: HashMap<String, PathBuf> = moved
+            .iter()
+            .map(|(old, new)| (asset::path_key(old), new.clone()))
+            .collect();
+        for path in &mut self.selected {
+            if let Some(new_path) = map.get(&asset::path_key(path)) {
+                *path = new_path.clone();
+            }
+        }
+        if let Some(anchor) = self.anchor.clone()
+            && let Some(new_path) = map.get(&asset::path_key(&anchor))
+        {
+            self.anchor = Some(new_path.clone());
+        }
+        if let Some(renaming) = self.renaming.clone()
+            && let Some(new_path) = map.get(&asset::path_key(&renaming))
+        {
+            self.renaming = Some(new_path.clone());
+        }
+        for (old, new) in moved {
+            self.thumbs.forget(old);
+            self.thumbs.forget(new);
+            self.preview.forget(old);
+            self.preview.forget(new);
+        }
+    }
+
+    fn is_selected(&self, path: &Path) -> bool {
+        let key = asset::path_key(path);
+        self.selected
+            .iter()
+            .any(|selected| asset::path_key(selected) == key)
+    }
+
+    fn primary(&self) -> Option<&PathBuf> {
+        self.selected.last()
+    }
+
+    fn select_only(&mut self, path: &Path) {
+        self.selected.clear();
+        self.selected.push(path.to_path_buf());
+        self.anchor = Some(path.to_path_buf());
+    }
+
+    fn toggle(&mut self, path: &Path) {
+        let key = asset::path_key(path);
+        if let Some(position) = self
+            .selected
+            .iter()
+            .position(|selected| asset::path_key(selected) == key)
+        {
+            self.selected.remove(position);
+            if self
+                .anchor
+                .as_ref()
+                .is_some_and(|anchor| asset::path_key(anchor) == key)
+            {
+                self.anchor = self.selected.last().cloned();
+            }
+        } else {
+            self.selected.push(path.to_path_buf());
+            self.anchor = Some(path.to_path_buf());
+        }
+    }
+
+    fn select_range(&mut self, order: &[PathBuf], target: &Path) {
+        let target_key = asset::path_key(target);
+        let Some(target_pos) = order
+            .iter()
+            .position(|path| asset::path_key(path) == target_key)
+        else {
+            self.select_only(target);
+            return;
+        };
+        let anchor_pos = self.anchor.as_ref().and_then(|anchor| {
+            let anchor_key = asset::path_key(anchor);
+            order
+                .iter()
+                .position(|path| asset::path_key(path) == anchor_key)
+        });
+        let Some(anchor_pos) = anchor_pos else {
+            self.select_only(target);
+            return;
+        };
+        let (start, end) = if anchor_pos <= target_pos {
+            (anchor_pos, target_pos)
+        } else {
+            (target_pos, anchor_pos)
+        };
+        let mut range = order[start..=end].to_vec();
+        if let Some(position) = range
+            .iter()
+            .position(|path| asset::path_key(path) == target_key)
+        {
+            let target_path = range.remove(position);
+            range.push(target_path);
+        }
+        self.selected = range;
+    }
+
+    fn prune_selection(&mut self) {
+        let existing: HashSet<String> = self
+            .entries
+            .iter()
+            .map(|entry| asset::path_key(&entry.path))
+            .collect();
+        self.selected
+            .retain(|path| existing.contains(&asset::path_key(path)));
+        if self
+            .anchor
+            .as_ref()
+            .is_some_and(|anchor| !existing.contains(&asset::path_key(anchor)))
+        {
+            self.anchor = None;
+        }
+        if self
+            .renaming
+            .as_ref()
+            .is_some_and(|renaming| !existing.contains(&asset::path_key(renaming)))
+        {
+            self.renaming = None;
+        }
+    }
+
+    fn selected_entries(&self) -> Vec<Entry> {
+        self.selected
+            .iter()
+            .filter_map(|path| {
+                let key = asset::path_key(path);
+                self.entries
+                    .iter()
+                    .find(|entry| asset::path_key(&entry.path) == key)
+                    .cloned()
+            })
+            .collect()
     }
 
     /// Schedules a background rebuild after an import copied files in.
@@ -292,16 +456,7 @@ impl Browser {
         {
             self.folder = None;
         }
-        if let Some(selected) = &self.selected
-            && !self.entries.iter().any(|entry| &entry.path == selected)
-        {
-            self.selected = None;
-        }
-        if let Some(renaming) = &self.renaming
-            && !self.entries.iter().any(|entry| &entry.path == renaming)
-        {
-            self.renaming = None;
-        }
+        self.prune_selection();
     }
 
     fn ensure_service(&mut self) -> index::IndexHandle {
@@ -326,9 +481,28 @@ impl Browser {
             return;
         };
         self.ensure_visible();
+        let assets_hovering = ui.ui_contains_pointer();
 
         ui.horizontal(|ui| {
             ui.label(RichText::new("Assets").strong());
+            ui.menu_button("+", |ui| {
+                if ui.button("New Folder").clicked() {
+                    self.new_folder(&roots);
+                    ui.close();
+                }
+                if ui.button("New Material").clicked() {
+                    self.new_asset(&roots, AssetKind::Material);
+                    ui.close();
+                }
+                if ui.button("New Script").clicked() {
+                    self.new_asset(&roots, AssetKind::Script);
+                    ui.close();
+                }
+                if ui.button("New Scene").clicked() {
+                    self.new_asset(&roots, AssetKind::Scene);
+                    ui.close();
+                }
+            });
             let response = ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter"));
             if response.changed() {
                 self.visible_dirty = true;
@@ -359,10 +533,14 @@ impl Browser {
         let columns = ((ui.available_width() - 8.0) / tile_width).floor().max(1.0) as usize;
         let rows = self.visible_indices.len().div_ceil(columns);
         let indices = std::mem::take(&mut self.visible_indices);
+        let visible_paths: Vec<PathBuf> = indices
+            .iter()
+            .filter_map(|&index| self.entries.get(index).map(|entry| entry.path.clone()))
+            .collect();
+        self.tile_clicked = false;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
-                let hovering = ui.ui_contains_pointer();
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show_rows(ui, ROW_HEIGHT, rows, |ui, row_range| {
@@ -370,13 +548,20 @@ impl Browser {
                             ui.horizontal(|ui| {
                                 for column in 0..columns {
                                     if let Some(&index) = indices.get(row * columns + column) {
-                                        self.tile(ui, index);
+                                        self.tile(ui, index, &visible_paths);
                                     }
                                 }
                             });
                         }
                     });
-                self.shortcuts(ui, hovering);
+                if ui.ui_contains_pointer()
+                    && ui.input(|input| input.pointer.primary_clicked())
+                    && !self.tile_clicked
+                {
+                    self.selected.clear();
+                    self.anchor = None;
+                }
+                self.shortcuts(ui, &visible_paths, columns, assets_hovering);
             });
         self.visible_indices = indices;
         egui::Panel::right("asset-preview")
@@ -417,7 +602,8 @@ impl Browser {
         self.catalog = Catalog::default();
         self.visible_indices.clear();
         self.visible_dirty = true;
-        self.selected = None;
+        self.selected.clear();
+        self.anchor = None;
         self.renaming = None;
         self.folder = None;
         self.preview.forget_all();
@@ -439,8 +625,11 @@ impl Browser {
     }
 
     fn selected_entry(&self) -> Option<Entry> {
-        let path = self.selected.as_ref()?;
-        self.entries.iter().find(|entry| &entry.path == path).cloned()
+        let key = asset::path_key(self.primary()?);
+        self.entries
+            .iter()
+            .find(|entry| asset::path_key(&entry.path) == key)
+            .cloned()
     }
 
     fn matches_visible(&self, entry: &Entry, filter: &str, folder: Option<&str>) -> bool {
@@ -480,18 +669,32 @@ impl Browser {
     }
 
     fn tree(&mut self, ui: &mut egui::Ui) {
+        let roots = self.roots.clone();
         let current = self.folder.clone();
         let dirs = std::mem::take(&mut self.dirs);
         let total_rows = dirs.len() + 1;
         let mut select_all = false;
         let mut chosen: Option<String> = None;
+        let mut tree_hovered = false;
+        let mut hovered_dir: Option<String> = None;
+        let mut drop_on: Option<(Option<String>, Vec<PathBuf>)> = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show_rows(ui, TREE_ROW, total_rows, |ui, row_range| {
                 for row in row_range {
                     if row == 0 {
-                        if ui.selectable_label(current.is_none(), "All").clicked() {
+                        let response = ui.selectable_label(current.is_none(), "All");
+                        if ui.rect_contains_pointer(response.rect) {
+                            tree_hovered = true;
+                            hovered_dir = None;
+                        }
+                        if response.clicked() {
                             select_all = true;
+                        }
+                        if let Some(payload) =
+                            response.dnd_hover_payload::<AssetDrag>()
+                        {
+                            drop_on = Some((None, drag_paths(payload.as_ref())));
                         }
                         continue;
                     }
@@ -502,16 +705,26 @@ impl Browser {
                     let depth = dir.matches('/').count();
                     ui.horizontal(|ui| {
                         ui.add_space(depth as f32 * 10.0);
-                        if ui
-                            .selectable_label(current.as_deref() == Some(dir.as_str()), label)
-                            .clicked()
-                        {
+                        let response =
+                            ui.selectable_label(current.as_deref() == Some(dir.as_str()), label);
+                        if ui.rect_contains_pointer(response.rect) {
+                            tree_hovered = true;
+                            hovered_dir = Some(dir.clone());
+                        }
+                        if response.clicked() {
                             chosen = Some(dir.clone());
+                        }
+                        if let Some(payload) =
+                            response.dnd_hover_payload::<AssetDrag>()
+                        {
+                            drop_on = Some((Some(dir.clone()), drag_paths(payload.as_ref())));
                         }
                     });
                 }
             });
         self.dirs = dirs;
+        self.tree_hovered = tree_hovered;
+        self.hovered_dir = hovered_dir;
         if select_all {
             self.folder = None;
             self.visible_dirty = true;
@@ -519,21 +732,121 @@ impl Browser {
             self.folder = Some(dir);
             self.visible_dirty = true;
         }
+        if let Some((target, paths)) = drop_on
+            && let Some(roots) = roots.as_ref()
+        {
+            self.drop_assets_on_folder(roots, target.as_deref(), paths);
+        }
         self.ensure_visible();
         ui.separator();
         ui.label(format!("{} asset(s)", self.visible_indices.len()));
+        if !self.selected.is_empty() {
+            ui.label(format!("{} selected", self.selected.len()));
+        }
     }
 
-    fn tile(&mut self, ui: &mut egui::Ui, index: usize) {
+    fn drop_assets_on_folder(
+        &mut self,
+        roots: &Roots,
+        target: Option<&str>,
+        paths: Vec<PathBuf>,
+    ) {
+        let target_folder = match target {
+            Some(dir) => folder_path(roots, dir),
+            None => roots.assets.clone(),
+        };
+        let mut seen = HashSet::new();
+        let mut destinations = HashSet::new();
+        let mut plans = Vec::new();
+        for path in paths {
+            let from = asset::lexical_absolute(&path);
+            let key = asset::path_key(&from);
+            if !seen.insert(key) {
+                continue;
+            }
+            let Some(name) = from.file_name() else {
+                self.actions
+                    .push(EditorAction::Status(format!("{}: invalid path", path.display())));
+                return;
+            };
+            let Some(kind) = AssetKind::from_path(&from) else {
+                self.actions.push(EditorAction::Status(format!(
+                    "{} is not an asset",
+                    from.display()
+                )));
+                return;
+            };
+            let to = target_folder.join(name);
+            if asset::path_key(&to) == asset::path_key(&from) {
+                continue;
+            }
+            if !destinations.insert(asset::path_key(&to)) || to.exists() {
+                self.actions
+                    .push(EditorAction::Status(format!("{} already exists", to.display())));
+                return;
+            }
+            if kind == AssetKind::Script
+                && !asset::is_within(&target_folder, &roots.scripts)
+            {
+                self.actions.push(EditorAction::Status(format!(
+                    "script: {} is outside the scripts folder",
+                    to.display()
+                )));
+                return;
+            }
+            if kind == AssetKind::Model
+                && from
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("gltf"))
+                && asset::model_has_external_resources(&from).unwrap_or(false)
+            {
+                self.actions.push(EditorAction::Status(
+                    "model with external resources cannot be moved".to_string(),
+                ));
+                return;
+            }
+            plans.push(ops::move_plan(&from, &target_folder, kind));
+        }
+        if !plans.is_empty() {
+            self.requests.push(Request::Move { plans });
+        }
+    }
+
+    fn drag_payload(&self, entry: &Entry) -> AssetDrag {
+        let mut paths = Vec::new();
+        if self.is_selected(&entry.path) {
+            if let Some(primary) = self.primary() {
+                paths.push(primary.clone());
+            }
+            for path in &self.selected {
+                if !paths
+                    .iter()
+                    .any(|existing| asset::path_key(existing) == asset::path_key(path))
+                {
+                    paths.push(path.clone());
+                }
+            }
+        } else {
+            paths.push(entry.path.clone());
+        }
+        let path = paths.first().cloned().unwrap_or_else(|| entry.path.clone());
+        let kind = self
+            .entries
+            .iter()
+            .find(|candidate| asset::path_key(&candidate.path) == asset::path_key(&path))
+            .map(|candidate| candidate.kind)
+            .unwrap_or(entry.kind);
+        AssetDrag { path, kind, paths }
+    }
+
+    fn tile(&mut self, ui: &mut egui::Ui, index: usize, visible_paths: &[PathBuf]) {
         let Some(entry) = self.entries.get(index).cloned() else {
             return;
         };
-        let selected = self.selected.as_deref() == Some(entry.path.as_path());
+        let selected = self.is_selected(&entry.path);
         let renaming = self.renaming.as_deref() == Some(entry.path.as_path());
-        let payload = AssetDrag {
-            path: entry.path.clone(),
-            kind: entry.kind,
-        };
+        let payload = self.drag_payload(&entry);
         ui.push_id(&entry.rel, |ui| {
             ui.vertical(|ui| {
                 ui.set_width(TILE);
@@ -547,7 +860,7 @@ impl Browser {
                                 .desired_width(TILE),
                         );
                         if text.lost_focus() || ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                            self.commit_rename(&entry);
+                            self.commit_rename();
                         }
                     } else {
                         ui.add(
@@ -567,43 +880,71 @@ impl Browser {
                 // `dnd_drag_source` paints the drag overlay; the response is the square that
                 // started it and is what a click or a drag answers to.
                 let response = inner.response;
+                let modifiers = ui.input(|input| input.modifiers);
                 if response.clicked() {
-                    self.selected = Some(entry.path.clone());
+                    self.tile_clicked = true;
+                    if modifiers.shift {
+                        self.select_range(visible_paths, &entry.path);
+                    } else if modifiers.command {
+                        self.toggle(&entry.path);
+                    } else {
+                        self.select_only(&entry.path);
+                    }
                 }
                 if response.double_clicked() {
-                    self.selected = Some(entry.path.clone());
+                    self.tile_clicked = true;
+                    self.select_only(&entry.path);
                     self.actions.push(EditorAction::OpenAsset {
                         path: entry.path.clone(),
                         kind: entry.kind,
                     });
                 }
-                if response.secondary_clicked() {
-                    self.selected = Some(entry.path.clone());
+                if response.secondary_clicked() && !self.is_selected(&entry.path) {
+                    self.select_only(&entry.path);
                 }
                 response.context_menu(|ui| {
+                    let selected = self.selected_entries();
+                    let primary = self.selected_entry().unwrap_or_else(|| entry.clone());
+                    let sources: Vec<PathBuf> = if selected.is_empty() {
+                        vec![entry.path.clone()]
+                    } else {
+                        selected.iter().map(|entry| entry.path.clone()).collect()
+                    };
                     if ui.button("Open").clicked() {
                         self.actions.push(EditorAction::OpenAsset {
-                            path: entry.path.clone(),
-                            kind: entry.kind,
+                            path: primary.path.clone(),
+                            kind: primary.kind,
+                        });
+                        ui.close();
+                    }
+                    if ui.button("Duplicate").clicked() {
+                        self.requests.push(Request::Duplicate {
+                            sources: sources.clone(),
                         });
                         ui.close();
                     }
                     if ui.button("Rename").clicked() {
-                        self.begin_rename(&entry);
+                        self.begin_rename(&primary);
                         ui.close();
                     }
                     if ui.button("Delete").clicked() {
-                        self.confirms = Some(vec![entry.path.clone()]);
+                        self.confirms = Some(sources);
                         ui.close();
                     }
                     if ui.button("Reveal in Explorer").clicked() {
                         self.actions.push(EditorAction::Reveal {
-                            path: entry.path.clone(),
+                            path: primary.path.clone(),
                         });
                         ui.close();
                     }
                     if ui.button("Copy Path").clicked() {
-                        ui.ctx().copy_text(entry.rel.clone());
+                        ui.ctx().copy_text(primary.rel.clone());
+                        ui.close();
+                    }
+                    if let Some(id) = primary.id
+                        && ui.button("Copy GUID").clicked()
+                    {
+                        ui.ctx().copy_text(id.canonical());
                         ui.close();
                     }
                 });
@@ -642,16 +983,19 @@ impl Browser {
             .unwrap_or_default();
     }
 
-    fn commit_rename(&mut self, entry: &Entry) {
+    fn commit_rename(&mut self) {
         let text = self.rename_text.trim().to_string();
+        if self.renaming.take().is_none() {
+            return;
+        }
+        let Some(entry) = self.selected_entry() else {
+            return;
+        };
         let current = entry
             .path
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_default();
-        if self.renaming.take().is_none() {
-            return;
-        }
         if text.is_empty() || text == current {
             return;
         }
@@ -666,44 +1010,138 @@ impl Browser {
                 .unwrap_or_else(|| text.clone()),
         };
         let plan = ops::rename_plan(&entry.path, &stem, entry.kind);
-        if plan.to.exists() {
+        if plan.to.exists() || asset::path_key(&plan.to) == asset::path_key(&plan.from) {
             self.actions.push(EditorAction::Status(format!(
                 "{} already exists",
                 plan.to.display()
             )));
             return;
         }
-        self.thumbs.forget(&entry.path);
-        self.preview.forget(&entry.path);
-        self.selected = Some(plan.to.clone());
-        self.requests.push(Request::Rename {
-            from: plan.from,
-            to: plan.to,
-            follow: plan.follow,
-        });
+        self.requests.push(Request::Move { plans: vec![plan] });
     }
 
-    fn shortcuts(&mut self, ui: &mut egui::Ui, hovering: bool) {
+    fn new_folder(&mut self, roots: &Roots) {
+        let parent = self
+            .current_folder_path(roots)
+            .unwrap_or_else(|| roots.assets.clone());
+        self.requests.push(Request::CreateFolder { parent });
+    }
+
+    fn new_asset(&mut self, roots: &Roots, kind: AssetKind) {
+        let current = self.current_folder_path(roots);
+        let folder = match kind {
+            AssetKind::Material => current.unwrap_or_else(|| roots.assets.clone()),
+            AssetKind::Script => current
+                .filter(|folder| asset::is_within(folder, &roots.scripts))
+                .unwrap_or_else(|| roots.scripts.clone()),
+            AssetKind::Scene => current.unwrap_or_else(|| roots.project.join("scenes")),
+            _ => roots.assets.clone(),
+        };
+        self.requests.push(Request::CreateAsset { folder, kind });
+    }
+
+    fn current_folder_path(&self, roots: &Roots) -> Option<PathBuf> {
+        self.folder
+            .as_deref()
+            .map(|folder| folder_path(roots, folder))
+    }
+
+    fn shortcuts(
+        &mut self,
+        ui: &mut egui::Ui,
+        order: &[PathBuf],
+        columns: usize,
+        hovering: bool,
+    ) {
         if !hovering || ui.ctx().text_edit_focused() {
+            return;
+        }
+        let (
+            delete,
+            rename,
+            open,
+            select_all,
+            duplicate,
+            left,
+            right,
+            up,
+            down,
+            shift,
+        ) = ui.input(|input| {
+            let mods = input.modifiers;
+            (
+                input.key_pressed(egui::Key::Delete),
+                input.key_pressed(egui::Key::F2),
+                input.key_pressed(egui::Key::Enter),
+                mods.command && input.key_pressed(egui::Key::A),
+                mods.command && input.key_pressed(egui::Key::D),
+                input.key_pressed(egui::Key::ArrowLeft),
+                input.key_pressed(egui::Key::ArrowRight),
+                input.key_pressed(egui::Key::ArrowUp),
+                input.key_pressed(egui::Key::ArrowDown),
+                mods.shift,
+            )
+        });
+        if select_all {
+            self.selected = order.to_vec();
+            self.anchor = self.selected.first().cloned();
+            return;
+        }
+        if delete && !self.selected.is_empty() {
+            self.confirms = Some(self.selected.clone());
+            return;
+        }
+        if duplicate && !self.selected.is_empty() {
+            self.requests.push(Request::Duplicate {
+                sources: self.selected.clone(),
+            });
+            return;
+        }
+        if (left || right || up || down) && !order.is_empty() {
+            let primary_key = self.primary().map(|path| asset::path_key(path));
+            let current = primary_key.and_then(|key| {
+                order
+                    .iter()
+                    .position(|path| asset::path_key(path) == key)
+            });
+            let Some(current) = current else {
+                self.select_only(&order[0]);
+                return;
+            };
+            let target = if left {
+                current.saturating_sub(1)
+            } else if right {
+                (current + 1).min(order.len() - 1)
+            } else if up {
+                if current >= columns {
+                    current - columns
+                } else {
+                    current
+                }
+            } else if current + columns < order.len() {
+                current + columns
+            } else {
+                current
+            };
+            let target_path = order[target].clone();
+            if shift {
+                if self.anchor.is_none() {
+                    self.anchor = order.get(current).cloned();
+                }
+                self.select_range(order, &target_path);
+            } else {
+                self.select_only(&target_path);
+            }
             return;
         }
         let Some(entry) = self.selected_entry() else {
             return;
         };
-        let (delete, rename, open) = ui.input(|input| {
-            (
-                input.key_pressed(egui::Key::Delete),
-                input.key_pressed(egui::Key::F2),
-                input.key_pressed(egui::Key::Enter),
-            )
-        });
-        if delete {
-            self.confirms = Some(vec![entry.path]);
-        } else if rename {
+        if rename {
             self.begin_rename(&entry);
         } else if open {
             if self.renaming.is_some() {
-                self.commit_rename(&entry);
+                self.commit_rename();
             } else {
                 self.actions.push(EditorAction::OpenAsset {
                     path: entry.path,
@@ -721,7 +1159,7 @@ impl Browser {
         let mut close = false;
         let modal = egui::Modal::new(egui::Id::new("asset-delete")).show(ui.ctx(), |ui| {
             ui.set_width(320.0);
-            ui.heading("Delete");
+            ui.heading(format!("Delete {} asset(s)", paths.len()));
             for path in &paths {
                 ui.label(file_label(path));
             }
@@ -743,10 +1181,6 @@ impl Browser {
             for path in &paths {
                 let kind = AssetKind::from_path(path).unwrap_or(AssetKind::Scene);
                 all.extend(ops::delete_plan(path, kind));
-            }
-            for path in &paths {
-                self.thumbs.forget(path);
-                self.preview.forget(path);
             }
             self.requests.push(Request::Delete { paths: all });
             close = true;
@@ -771,10 +1205,23 @@ impl Browser {
         if dropped.is_empty() {
             return;
         }
-        let folder = match self.folder.as_ref() {
-            Some(folder) => roots.project.join(folder),
-            None => roots.assets.clone(),
+        let folder = if self.tree_hovered {
+            match self.hovered_dir.as_deref() {
+                Some(dir) => folder_path(roots, dir),
+                None => roots.assets.clone(),
+            }
+        } else {
+            self.current_folder_path(roots)
+                .unwrap_or_else(|| roots.assets.clone())
         };
+        for path in &dropped {
+            if path.is_dir() && asset::is_within(&folder, path) {
+                self.actions.push(EditorAction::Status(
+                    "cannot import a folder into itself".to_string(),
+                ));
+                return;
+            }
+        }
         self.requests.push(Request::Import {
             paths: dropped,
             folder,
@@ -812,18 +1259,37 @@ fn placeholder(ui: &mut egui::Ui, size: egui::Vec2, glyph: &str, fill: u8, text:
 
 /// Directories the browser never descends into.
 fn skipped(name: &str) -> bool {
-    matches!(
-        name,
-        "target" | ".git" | "src" | "cooked" | ".idea" | ".vscode" | "node_modules"
-    )
+    name.starts_with('.')
+        || matches!(
+            name,
+            "target" | ".git" | "src" | "cooked" | ".idea" | ".vscode" | "node_modules"
+        )
 }
 
 /// Project and settings files that are not assets.
 fn hidden_file(name: &str) -> bool {
-    matches!(
-        name,
-        "project.ron" | "Cargo.toml" | "Cargo.lock" | "editor.ron" | "engine.ron"
-    )
+    name.starts_with('.')
+        || matches!(
+            name,
+            "project.ron" | "Cargo.toml" | "Cargo.lock" | "editor.ron" | "engine.ron"
+        )
+}
+
+fn folder_path(roots: &Roots, folder: &str) -> PathBuf {
+    let path = Path::new(folder);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        roots.project.join(path)
+    }
+}
+
+fn drag_paths(payload: &AssetDrag) -> Vec<PathBuf> {
+    if payload.paths.is_empty() {
+        vec![payload.path.clone()]
+    } else {
+        payload.paths.clone()
+    }
 }
 
 fn catalog_of(entries: &[Entry]) -> Catalog {
@@ -895,6 +1361,7 @@ mod tests {
     #[test]
     fn kinds_follow_the_extension_and_the_mat_suffix() {
         assert_eq!(AssetKind::from_path(Path::new("a/b.mat.ron")), Some(AssetKind::Material));
+        assert_eq!(AssetKind::from_path(Path::new("a/b.png.import.ron")), None);
         assert_eq!(AssetKind::from_path(Path::new("a/b.ron")), Some(AssetKind::Scene));
         assert_eq!(AssetKind::from_path(Path::new("a/b.MESH")), Some(AssetKind::Mesh));
         assert_eq!(AssetKind::from_path(Path::new("a/b.png")), Some(AssetKind::Texture));
@@ -938,6 +1405,7 @@ mod tests {
         assert!(skipped("target"));
         assert!(skipped("src"));
         assert!(skipped("cooked"));
+        assert!(skipped(".hidden"));
         assert!(!skipped("scenes"));
     }
 
@@ -971,9 +1439,18 @@ mod tests {
     fn a_project_tree_indexes_its_assets_and_skips_build_output() {
         let root = std::env::temp_dir().join(format!("engine-browser-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for dir in ["scenes", "scripts", "assets/textures", "src", "target/debug"] {
+        for dir in [
+            "scenes",
+            "scripts",
+            "assets/textures",
+            "assets/empty",
+            "assets/.hidden",
+            "src",
+            "target/debug",
+        ] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
+        std::fs::write(root.join("assets/.dotfile.png"), b"png").unwrap();
         std::fs::write(root.join("project.ron"), "").unwrap();
         std::fs::write(root.join("Cargo.toml"), "").unwrap();
         std::fs::write(root.join("src/main.rs"), "").unwrap();
@@ -1007,6 +1484,11 @@ mod tests {
         assert!(!rels.iter().any(|rel| rel.starts_with("src/")), "{rels:?}");
         assert!(!rels.contains(&"project.ron"), "{rels:?}");
         assert!(!rels.contains(&"assets/notes.md"), "{rels:?}");
+        assert!(!rels.contains(&"assets/textures/wood.png.import.ron"), "{rels:?}");
+        assert!(!rels.contains(&"assets/.dotfile.png"), "{rels:?}");
+        assert!(browser.dirs.iter().any(|dir| dir == "assets/empty"), "{:?}", browser.dirs);
+        assert!(!browser.dirs.iter().any(|dir| dir.contains(".hidden")));
+        assert!(!browser.dirs.iter().any(|dir| dir.starts_with("target")));
         let scene = browser
             .entries
             .iter()
@@ -1029,6 +1511,127 @@ mod tests {
     fn a_rename_target_is_the_stem_with_the_kind_suffix() {
         let plan = super::ops::rename_plan(Path::new("a/wood.png"), "oak", AssetKind::Texture);
         assert_eq!(plan.to, PathBuf::from("a/oak.png"));
+    }
+
+    #[test]
+    fn selection_supports_toggle_range_primary_and_prune() {
+        let entries = vec![
+            entry("a/1.png"),
+            entry("a/2.png"),
+            entry("a/3.png"),
+        ];
+        let order: Vec<PathBuf> = entries.iter().map(|entry| entry.path.clone()).collect();
+        let mut browser = browser(entries);
+        browser.select_only(&order[0]);
+        assert_eq!(browser.primary(), Some(&order[0]));
+        browser.toggle(&order[1]);
+        assert!(browser.is_selected(&order[0]));
+        assert!(browser.is_selected(&order[1]));
+        assert_eq!(browser.primary(), Some(&order[1]));
+        browser.select_only(&order[0]);
+        browser.select_range(&order, &order[2]);
+        assert_eq!(browser.selected, order);
+        assert_eq!(browser.primary(), Some(&order[2]));
+        assert_eq!(browser.anchor.as_ref(), Some(&order[0]));
+        browser.entries.retain(|entry| entry.path != order[0]);
+        browser.prune_selection();
+        assert_eq!(browser.selected, order[1..].to_vec());
+        assert_eq!(browser.primary(), Some(&order[2]));
+        assert!(browser.anchor.is_none());
+    }
+
+    #[test]
+    fn applying_moves_updates_selection_primary_and_anchor() {
+        let entries = vec![entry("a/1.png"), entry("a/2.png")];
+        let order: Vec<PathBuf> = entries.iter().map(|entry| entry.path.clone()).collect();
+        let mut browser = browser(entries);
+        browser.selected = order.clone();
+        browser.anchor = Some(order[0].clone());
+        browser.renaming = Some(order[1].clone());
+        let moved = vec![
+            (order[0].clone(), PathBuf::from("b/1.png")),
+            (order[1].clone(), PathBuf::from("b/2.png")),
+        ];
+        browser.apply_moves(&moved);
+        assert_eq!(
+            browser.selected,
+            vec![PathBuf::from("b/1.png"), PathBuf::from("b/2.png")]
+        );
+        assert_eq!(browser.anchor, Some(PathBuf::from("b/1.png")));
+        assert_eq!(browser.renaming, Some(PathBuf::from("b/2.png")));
+    }
+
+    #[test]
+    fn dragging_a_selected_tile_carries_all_selected_paths_with_primary_first() {
+        let mut first = entry("a/1.png");
+        first.kind = AssetKind::Texture;
+        let mut second = entry("a/2.png");
+        second.kind = AssetKind::Material;
+        let mut third = entry("a/3.png");
+        third.kind = AssetKind::Script;
+        let paths: Vec<PathBuf> = [&first, &second, &third]
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        let mut browser = browser(vec![first.clone(), second.clone(), third.clone()]);
+        browser.selected = vec![paths[0].clone(), paths[1].clone()];
+        browser.anchor = Some(paths[1].clone());
+        let payload = browser.drag_payload(&first);
+        assert_eq!(payload.paths, vec![paths[1].clone(), paths[0].clone()]);
+        assert_eq!(payload.path, paths[1]);
+        assert_eq!(payload.kind, AssetKind::Material);
+        let unselected = browser.drag_payload(&third);
+        assert_eq!(unselected.paths, vec![paths[2].clone()]);
+        assert_eq!(unselected.path, paths[2]);
+        assert_eq!(unselected.kind, AssetKind::Script);
+    }
+
+    #[test]
+    fn folder_drop_aborts_on_name_collisions_and_builds_one_move_request() {
+        let root = std::env::temp_dir().join(format!("engine-browser-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["assets/a", "assets/b", "assets/moved", "scripts"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let first = root.join("assets/a/wood.png");
+        let second = root.join("assets/b/wood.png");
+        let script = root.join("scripts/door.luau");
+        std::fs::write(&first, b"a").unwrap();
+        std::fs::write(&second, b"b").unwrap();
+        std::fs::write(&script, b"return {}").unwrap();
+        let roots = Roots {
+            project: root.clone(),
+            assets: root.join("assets"),
+            scripts: root.join("scripts"),
+        };
+        let mut browser = Browser::default();
+        browser.drop_assets_on_folder(&roots, Some("assets/moved"), vec![first.clone(), second.clone()]);
+        assert!(browser.requests.is_empty());
+        assert!(browser.actions.iter().any(|action| matches!(
+            action,
+            crate::EditorAction::Status(message) if message.contains("already exists")
+        )));
+        assert!(first.is_file() && second.is_file());
+
+        browser.actions.clear();
+        browser.drop_assets_on_folder(&roots, None, vec![script.clone()]);
+        assert!(browser.requests.is_empty());
+        assert!(browser.actions.iter().any(|action| matches!(
+            action,
+            crate::EditorAction::Status(message) if message.contains("scripts folder")
+        )));
+
+        browser.actions.clear();
+        browser.drop_assets_on_folder(&roots, Some("assets/moved"), vec![first.clone()]);
+        match browser.requests.pop() {
+            Some(super::Request::Move { plans }) => {
+                assert_eq!(plans.len(), 1);
+                assert_eq!(plans[0].from, asset::lexical_absolute(&first));
+                assert_eq!(plans[0].to, roots.assets.join("moved/wood.png"));
+            }
+            other => panic!("expected move request, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

@@ -1,10 +1,14 @@
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
+use editor::browser::{MovePlan, Roots};
 use scene::{AssetId, MeshData};
 
-use crate::App;
+use crate::{App, refs};
 
 pub(crate) type Wake = Arc<dyn Fn() + Send + Sync + 'static>;
 
@@ -29,6 +33,21 @@ pub(crate) enum Job {
         id: AssetId,
         path: PathBuf,
     },
+    Duplicate {
+        generation: u64,
+        roots: Roots,
+        sources: Vec<PathBuf>,
+    },
+    ApplyMoves {
+        generation: u64,
+        roots: Roots,
+        plans: Vec<MovePlan>,
+    },
+    Delete {
+        generation: u64,
+        roots: Roots,
+        paths: Vec<PathBuf>,
+    },
 }
 
 impl Job {
@@ -37,7 +56,10 @@ impl Job {
             Self::Recook { generation, .. }
             | Self::ImportGltf { generation, .. }
             | Self::ImportFiles { generation, .. }
-            | Self::ReadMesh { generation, .. } => *generation,
+            | Self::ReadMesh { generation, .. }
+            | Self::Duplicate { generation, .. }
+            | Self::ApplyMoves { generation, .. }
+            | Self::Delete { generation, .. } => *generation,
         }
     }
 }
@@ -66,10 +88,33 @@ pub(crate) enum Done {
         path: PathBuf,
         result: Result<MeshData, String>,
     },
+    Duplicated {
+        generation: u64,
+        result: Result<Vec<PathBuf>, String>,
+    },
+    Moved {
+        generation: u64,
+        change_map: HashMap<String, PathBuf>,
+        rewritten: Vec<PathBuf>,
+        moved: Vec<(PathBuf, PathBuf)>,
+        warnings: Vec<String>,
+    },
+    Deleted {
+        generation: u64,
+        result: Result<Vec<PathBuf>, String>,
+    },
     Failed {
         generation: u64,
         message: String,
     },
+}
+
+#[derive(Debug)]
+pub(crate) struct MoveOutcome {
+    pub change_map: HashMap<String, PathBuf>,
+    pub rewritten: Vec<PathBuf>,
+    pub moved: Vec<(PathBuf, PathBuf)>,
+    pub warnings: Vec<String>,
 }
 
 pub(crate) struct Jobs {
@@ -127,6 +172,7 @@ fn worker(jobs: Receiver<Job>, done: Sender<Done>, wake: Wake) {
 fn run(job: Job) -> Done {
     match job {
         Job::Recook { generation, path } => {
+            let _guard = asset::lock_file_ops();
             let result = asset::ensure_cooked(&path)
                 .map(|cooked| cooked.id.canonical())
                 .map_err(|err| err.to_string());
@@ -140,23 +186,27 @@ fn run(job: Job) -> Done {
             generation,
             source,
             folder,
-        } => match asset::import_model(&source, &folder) {
-            Ok(report) => Done::ImportedGltf {
-                generation,
-                scene: report.scene,
-                result: Ok(report.warnings),
-            },
-            Err(err) => Done::ImportedGltf {
-                generation,
-                scene: PathBuf::new(),
-                result: Err(err.to_string()),
-            },
-        },
+        } => {
+            let _guard = asset::lock_file_ops();
+            match asset::import_model(&source, &folder) {
+                Ok(report) => Done::ImportedGltf {
+                    generation,
+                    scene: report.scene,
+                    result: Ok(report.warnings),
+                },
+                Err(err) => Done::ImportedGltf {
+                    generation,
+                    scene: PathBuf::new(),
+                    result: Err(err.to_string()),
+                },
+            }
+        }
         Job::ImportFiles {
             generation,
             paths,
             folder,
         } => {
+            let _guard = asset::lock_file_ops();
             let mut copied = 0usize;
             let mut failed = Vec::new();
             for source in paths {
@@ -167,12 +217,12 @@ fn run(job: Job) -> Done {
                     failed.push(format!("{}: a folder", source.display()));
                     continue;
                 }
-                let destination = folder.join(name);
-                if let Err(err) = std::fs::create_dir_all(&folder) {
+                if let Err(err) = fs::create_dir_all(&folder) {
                     failed.push(format!("{}: {err}", folder.display()));
                     continue;
                 }
-                match std::fs::copy(&source, &destination) {
+                let destination = folder.join(name);
+                match fs::copy(&source, &destination) {
                     Ok(_) => {
                         copied += 1;
                         if let Some(kind) = editor::browser::AssetKind::from_path(&source)
@@ -207,7 +257,748 @@ fn run(job: Job) -> Done {
                 result,
             }
         }
+        Job::Duplicate {
+            generation,
+            roots,
+            sources,
+        } => Done::Duplicated {
+            generation,
+            result: duplicate_assets(&roots, &sources),
+        },
+        Job::ApplyMoves {
+            generation,
+            roots,
+            plans,
+        } => match apply_moves(&roots, &plans) {
+            Ok(outcome) => Done::Moved {
+                generation,
+                change_map: outcome.change_map,
+                rewritten: outcome.rewritten,
+                moved: outcome.moved,
+                warnings: outcome.warnings,
+            },
+            Err(err) => Done::Failed {
+                generation,
+                message: format!("Move failed: {err}"),
+            },
+        },
+        Job::Delete {
+            generation,
+            roots,
+            paths,
+        } => Done::Deleted {
+            generation,
+            result: delete_paths(&roots, &paths),
+        },
     }
+}
+
+fn allowed_roots(roots: &editor::browser::Roots) -> Vec<PathBuf> {
+    [&roots.project, &roots.assets, &roots.scripts]
+        .into_iter()
+        .filter(|root| !root.as_os_str().is_empty())
+        .map(|root| asset::lexical_absolute(root))
+        .collect()
+}
+
+fn forbidden_component(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "target" | "src" | "cooked" | "node_modules" | ".git" | ".idea" | ".vscode"
+        )
+}
+
+fn has_forbidden_segment(path: &Path, root: &Path) -> bool {
+    let path_key = asset::path_key(path);
+    let root_key = asset::path_key(root);
+    let rest = if path_key == root_key {
+        ""
+    } else if let Some(rest) = path_key.strip_prefix(&root_key) {
+        rest.trim_start_matches('/')
+    } else {
+        return false;
+    };
+    rest.split('/').any(forbidden_component)
+}
+
+fn ensure_within(roots: &editor::browser::Roots, path: &Path) -> Result<PathBuf, String> {
+    let abs = asset::lexical_absolute(path);
+    let allowed = allowed_roots(roots);
+    let matched = allowed.iter().any(|root| asset::is_within(&abs, root));
+    if !matched {
+        return Err(format!(
+            "{} is outside the project folders",
+            abs.display()
+        ));
+    }
+    if abs.exists()
+        && let Ok(canonical) = fs::canonicalize(&abs)
+    {
+        let canonical_ok = allowed.iter().any(|root| {
+            fs::canonicalize(root).is_ok_and(|canonical_root| {
+                asset::is_within(&canonical, &canonical_root)
+            })
+        });
+        if !canonical_ok {
+            return Err(format!("{} resolves outside the project folders", abs.display()));
+        }
+    }
+    Ok(abs)
+}
+
+fn ensure_allowed(roots: &editor::browser::Roots, path: &Path) -> Result<PathBuf, String> {
+    let abs = ensure_within(roots, path)?;
+    let allowed = allowed_roots(roots);
+    let matched_root = allowed
+        .iter()
+        .find(|root| asset::is_within(&abs, root));
+    if let Some(root) = matched_root
+        && has_forbidden_segment(&abs, root)
+    {
+        return Err(format!("{} is inside a skipped folder", abs.display()));
+    }
+    if abs.exists()
+        && let Ok(canonical) = fs::canonicalize(&abs)
+    {
+        let forbidden = allowed.iter().any(|root| {
+            fs::canonicalize(root).is_ok_and(|canonical_root| {
+                asset::is_within(&canonical, &canonical_root)
+                    && has_forbidden_segment(&canonical, &canonical_root)
+            })
+        });
+        if forbidden {
+            return Err(format!("{} is inside a skipped folder", abs.display()));
+        }
+    }
+    Ok(abs)
+}
+
+pub(crate) fn create_folder(
+    roots: &editor::browser::Roots,
+    parent: &Path,
+) -> Result<PathBuf, String> {
+    let _guard = asset::lock_file_ops();
+    let parent = ensure_allowed(roots, parent)?;
+    let assets = asset::lexical_absolute(&roots.assets);
+    let scripts = asset::lexical_absolute(&roots.scripts);
+    if !parent.exists() {
+        if parent == assets || parent == scripts {
+            fs::create_dir_all(&parent).map_err(|err| format!("{}: {err}", parent.display()))?;
+        } else {
+            return Err(format!("folder does not exist: {}", parent.display()));
+        }
+    }
+    if !parent.is_dir() {
+        return Err(format!("not a folder: {}", parent.display()));
+    }
+    let mut reserved = HashSet::new();
+    let target = asset::unique_name(&parent, "new_folder", "", &mut reserved);
+    fs::create_dir(&target).map_err(|err| format!("{}: {err}", target.display()))?;
+    Ok(target)
+}
+
+pub(crate) fn create_asset(
+    roots: &editor::browser::Roots,
+    folder: &Path,
+    kind: editor::browser::AssetKind,
+) -> Result<PathBuf, String> {
+    use editor::browser::AssetKind;
+    let _guard = asset::lock_file_ops();
+    let folder = ensure_allowed(roots, folder)?;
+    match kind {
+        AssetKind::Material | AssetKind::Scene => {}
+        AssetKind::Script => {
+            let scripts = asset::lexical_absolute(&roots.scripts);
+            if !asset::is_within(&folder, &scripts) {
+                return Err(format!(
+                    "{} is outside the scripts folder",
+                    folder.display()
+                ));
+            }
+        }
+        _ => return Err("this asset kind cannot be created from the browser".to_string()),
+    }
+    if !folder.exists() {
+        let assets = asset::lexical_absolute(&roots.assets);
+        let scripts = asset::lexical_absolute(&roots.scripts);
+        let scenes = asset::lexical_absolute(&roots.project.join("scenes"));
+        let default_root = match kind {
+            AssetKind::Material => folder == assets,
+            AssetKind::Script => folder == scripts,
+            AssetKind::Scene => folder == scenes,
+            _ => false,
+        };
+        if default_root {
+            fs::create_dir_all(&folder).map_err(|err| format!("{}: {err}", folder.display()))?;
+        } else {
+            return Err(format!("folder does not exist: {}", folder.display()));
+        }
+    }
+    if !folder.is_dir() {
+        return Err(format!("not a folder: {}", folder.display()));
+    }
+    let (stem, suffix) = match kind {
+        AssetKind::Material => ("new_material", ".mat.ron"),
+        AssetKind::Script => ("new_script", ".luau"),
+        AssetKind::Scene => ("new_scene", ".ron"),
+        _ => return Err("this asset kind cannot be created from the browser".to_string()),
+    };
+    let mut reserved = HashSet::new();
+    let path = asset::unique_name(&folder, stem, suffix, &mut reserved);
+    match kind {
+        AssetKind::Material => {
+            let document = asset::Material::white(asset::new_guid());
+            asset::save_material(&path, &document).map_err(|err| err.to_string())?;
+        }
+        AssetKind::Script => {
+            let template = "--!strict\nlocal Script = {}\nreturn Script\n";
+            asset::write_atomic(&path, template.as_bytes())
+                .map_err(|err| format!("{}: {err}", path.display()))?;
+        }
+        AssetKind::Scene => {
+            let document = asset::Document {
+                guid: asset::new_guid(),
+                nodes: Vec::new(),
+                materials: Default::default(),
+                meshes: Default::default(),
+                game_camera: None,
+            };
+            let text = asset::format_document(&document).map_err(|err| err.to_string())?;
+            asset::write_atomic(&path, text.as_bytes())
+                .map_err(|err| format!("{}: {err}", path.display()))?;
+        }
+        _ => return Err("this asset kind cannot be created from the browser".to_string()),
+    }
+    Ok(path)
+}
+
+enum DuplicateOp {
+    Material {
+        to: PathBuf,
+        material: asset::Material,
+    },
+    Texture {
+        from: PathBuf,
+        to: PathBuf,
+        settings: Option<asset::ImportSettings>,
+    },
+    Scene {
+        to: PathBuf,
+        text: String,
+    },
+    Mesh {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    Script {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    Model {
+        from: PathBuf,
+        to: PathBuf,
+    },
+}
+
+impl DuplicateOp {
+    fn to(&self) -> &Path {
+        match self {
+            Self::Material { to, .. }
+            | Self::Texture { to, .. }
+            | Self::Scene { to, .. }
+            | Self::Mesh { to, .. }
+            | Self::Script { to, .. }
+            | Self::Model { to, .. } => to,
+        }
+    }
+}
+
+fn pick_unique(
+    directory: &Path,
+    stem: &str,
+    suffix: &str,
+    reserved: &mut HashSet<String>,
+    check_sidecar: bool,
+) -> PathBuf {
+    let mut index = 1u64;
+    loop {
+        let name = if index == 1 {
+            format!("{stem}{suffix}")
+        } else {
+            format!("{stem}_{index}{suffix}")
+        };
+        let candidate = directory.join(name);
+        let key = asset::path_key(&candidate);
+        let sidecar = asset::texture_import_path(&candidate);
+        let sidecar_key = asset::path_key(&sidecar);
+        let sidecar_free =
+            !check_sidecar || (!sidecar.exists() && !reserved.contains(&sidecar_key));
+        if !candidate.exists() && !reserved.contains(&key) && sidecar_free {
+            reserved.insert(key);
+            if check_sidecar {
+                reserved.insert(sidecar_key);
+            }
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+fn copy_new(from: &Path, to: &Path) -> Result<(), String> {
+    let mut source = fs::File::open(from).map_err(|err| format!("{}: {err}", from.display()))?;
+    let mut target = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)
+        .map_err(|err| format!("{}: {err}", to.display()))?;
+    if let Err(err) = io::copy(&mut source, &mut target) {
+        drop(target);
+        let _ = fs::remove_file(to);
+        return Err(format!("{}: {err}", to.display()));
+    }
+    Ok(())
+}
+
+pub(crate) fn duplicate_assets(
+    roots: &editor::browser::Roots,
+    sources: &[PathBuf],
+) -> Result<Vec<PathBuf>, String> {
+    use editor::browser::AssetKind;
+    let _guard = asset::lock_file_ops();
+    if sources.is_empty() {
+        return Err("no assets selected to duplicate".to_string());
+    }
+    let scripts = asset::lexical_absolute(&roots.scripts);
+    let mut reserved = HashSet::new();
+    let mut ops = Vec::new();
+    for source in sources {
+        let from = asset::lexical_absolute(source);
+        let meta = fs::symlink_metadata(&from)
+            .map_err(|err| format!("{}: {err}", from.display()))?;
+        if !meta.is_file() {
+            return Err(format!("{}: not a file", from.display()));
+        }
+        let name = from
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| format!("{}: invalid file name", from.display()))?;
+        if forbidden_component(name) {
+            return Err(format!("{}: hidden or skipped file", from.display()));
+        }
+        let kind = AssetKind::from_path(&from)
+            .ok_or_else(|| format!("{}: not an asset", from.display()))?;
+        let directory = from
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        ensure_allowed(roots, &directory)?;
+        if kind == AssetKind::Script && !asset::is_within(&directory, &scripts) {
+            return Err(format!(
+                "{} is outside the scripts folder",
+                from.display()
+            ));
+        }
+        let to = match kind {
+            AssetKind::Material => {
+                let stem = name.strip_suffix(".mat.ron").unwrap_or(name);
+                let to = pick_unique(
+                    &directory,
+                    &format!("{stem}-copy"),
+                    ".mat.ron",
+                    &mut reserved,
+                    false,
+                );
+                let mut document =
+                    asset::load_material(&from).map_err(|err| err.to_string())?;
+                document.guid = asset::new_guid();
+                ops.push(DuplicateOp::Material { to: to.clone(), material: document });
+                to
+            }
+            AssetKind::Texture | AssetKind::Hdri => {
+                let stem = from
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or(name);
+                let suffix = from
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| format!(".{ext}"))
+                    .unwrap_or_default();
+                let to = pick_unique(
+                    &directory,
+                    &format!("{stem}-copy"),
+                    &suffix,
+                    &mut reserved,
+                    true,
+                );
+                let settings = asset::read_import_settings(&from)
+                    .map_err(|err| format!("{}: {err}", from.display()))?
+                    .map(|mut settings| {
+                        settings.guid = asset::new_guid();
+                        settings
+                    });
+                ops.push(DuplicateOp::Texture {
+                    from: from.clone(),
+                    to: to.clone(),
+                    settings,
+                });
+                to
+            }
+            AssetKind::Scene => {
+                let stem = name.strip_suffix(".ron").unwrap_or(name);
+                let to = pick_unique(
+                    &directory,
+                    &format!("{stem}-copy"),
+                    ".ron",
+                    &mut reserved,
+                    false,
+                );
+                let text = fs::read_to_string(&from)
+                    .map_err(|err| format!("{}: {err}", from.display()))?;
+                let mut document =
+                    asset::parse_document(&text).map_err(|err| err.to_string())?;
+                document.guid = asset::new_guid();
+                let text = asset::format_document(&document).map_err(|err| err.to_string())?;
+                ops.push(DuplicateOp::Scene { to: to.clone(), text });
+                to
+            }
+            AssetKind::Mesh => {
+                let stem = from
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .ok_or_else(|| format!("mesh guid: {}", from.display()))?;
+                if AssetId::parse(stem).is_none() {
+                    return Err(format!("mesh guid: {}", from.display()));
+                }
+                let mut to = directory.join(format!("{}.mesh", asset::new_guid()));
+                while to.exists() || reserved.contains(&asset::path_key(&to)) {
+                    to = directory.join(format!("{}.mesh", asset::new_guid()));
+                }
+                reserved.insert(asset::path_key(&to));
+                ops.push(DuplicateOp::Mesh {
+                    from: from.clone(),
+                    to: to.clone(),
+                });
+                to
+            }
+            AssetKind::Script => {
+                let stem = from
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or(name);
+                let suffix = from
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| format!(".{ext}"))
+                    .unwrap_or_default();
+                let to = pick_unique(
+                    &directory,
+                    &format!("{stem}-copy"),
+                    &suffix,
+                    &mut reserved,
+                    false,
+                );
+                ops.push(DuplicateOp::Script {
+                    from: from.clone(),
+                    to: to.clone(),
+                });
+                to
+            }
+            AssetKind::Model => {
+                if from
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("gltf"))
+                    && asset::model_has_external_resources(&from)
+                        .map_err(|err| err.to_string())?
+                {
+                    return Err(
+                        "duplicate model with external resources is not supported".to_string(),
+                    );
+                }
+                let stem = from
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or(name);
+                let suffix = from
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| format!(".{ext}"))
+                    .unwrap_or_default();
+                let to = pick_unique(
+                    &directory,
+                    &format!("{stem}-copy"),
+                    &suffix,
+                    &mut reserved,
+                    false,
+                );
+                ops.push(DuplicateOp::Model {
+                    from: from.clone(),
+                    to: to.clone(),
+                });
+                to
+            }
+        };
+        let _ = to;
+    }
+    let targets: Vec<PathBuf> = ops.iter().map(|op| op.to().to_path_buf()).collect();
+    let mut created: Vec<PathBuf> = Vec::new();
+    let result = (|| -> Result<(), String> {
+        for op in ops {
+            match op {
+                DuplicateOp::Material { to, material } => {
+                    asset::save_material(&to, &material).map_err(|err| err.to_string())?;
+                    created.push(to);
+                }
+                DuplicateOp::Texture { from, to, settings } => {
+                    copy_new(&from, &to)?;
+                    created.push(to.clone());
+                    if let Some(settings) = settings {
+                        asset::write_import_settings(&to, &settings)
+                            .map_err(|err| err.to_string())?;
+                        created.push(asset::texture_import_path(&to));
+                    }
+                }
+                DuplicateOp::Scene { to, text } => {
+                    asset::write_atomic(&to, text.as_bytes())
+                        .map_err(|err| format!("{}: {err}", to.display()))?;
+                    created.push(to);
+                }
+                DuplicateOp::Mesh { from, to }
+                | DuplicateOp::Script { from, to }
+                | DuplicateOp::Model { from, to } => {
+                    copy_new(&from, &to)?;
+                    created.push(to);
+                }
+            }
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        for path in created.into_iter().rev() {
+            let _ = fs::remove_file(path);
+        }
+        return Err(err);
+    }
+    Ok(targets)
+}
+
+struct MoveEntry {
+    from: PathBuf,
+    to: PathBuf,
+    main: bool,
+}
+
+fn same_volume(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        fn prefix(path: &Path) -> Option<String> {
+            path.components().next().and_then(|component| match component {
+                std::path::Component::Prefix(prefix) => {
+                    Some(prefix.as_os_str().to_string_lossy().to_lowercase())
+                }
+                _ => None,
+            })
+        }
+        prefix(a) == prefix(b)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (a, b);
+        true
+    }
+}
+
+fn restore_rewrites(rewrites: &[refs::Rewrite], count: usize) {
+    for rewrite in rewrites[..count].iter().rev() {
+        let _ = asset::write_atomic(&rewrite.path, rewrite.original.as_bytes());
+    }
+}
+
+pub(crate) fn apply_moves(roots: &Roots, plans: &[MovePlan]) -> Result<MoveOutcome, String> {
+    let _guard = asset::lock_file_ops();
+    let scripts = asset::lexical_absolute(&roots.scripts);
+    let mut entries: Vec<MoveEntry> = Vec::new();
+    let mut changes: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for plan in plans {
+        let from = asset::lexical_absolute(&plan.from);
+        let to = asset::lexical_absolute(&plan.to);
+        if asset::path_key(&from) == asset::path_key(&to) {
+            continue;
+        }
+        let from_meta =
+            fs::symlink_metadata(&from).map_err(|err| format!("{}: {err}", from.display()))?;
+        if !from_meta.is_file() {
+            return Err(format!("{} is not a file", from.display()));
+        }
+        ensure_allowed(roots, &from)?;
+        ensure_allowed(roots, &to)?;
+        if plan.kind == editor::browser::AssetKind::Script {
+            let target_dir = to.parent().unwrap_or_else(|| Path::new("."));
+            if !asset::is_within(target_dir, &scripts) {
+                return Err(format!(
+                    "{} is outside the scripts folder",
+                    target_dir.display()
+                ));
+            }
+        }
+        if plan.kind == editor::browser::AssetKind::Model
+            && from
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gltf"))
+            && asset::path_key(from.parent().unwrap_or_else(|| Path::new(".")))
+                != asset::path_key(to.parent().unwrap_or_else(|| Path::new(".")))
+            && asset::model_has_external_resources(&from).map_err(|err| err.to_string())?
+        {
+            return Err("model with external resources cannot be moved".to_string());
+        }
+        if to.exists() {
+            return Err(format!("{} already exists", to.display()));
+        }
+        if !same_volume(&from, &to) {
+            return Err(format!(
+                "cross-volume move is not supported: {} -> {}",
+                from.display(),
+                to.display()
+            ));
+        }
+        let mut follow = Vec::new();
+        for (old, new) in &plan.follow {
+            let old = asset::lexical_absolute(old);
+            let new = asset::lexical_absolute(new);
+            if !old.exists() {
+                continue;
+            }
+            ensure_within(roots, &old)?;
+            ensure_within(roots, &new)?;
+            if new.exists() {
+                return Err(format!("{} already exists", new.display()));
+            }
+            if !same_volume(&old, &new) {
+                return Err(format!(
+                    "cross-volume move is not supported: {} -> {}",
+                    old.display(),
+                    new.display()
+                ));
+            }
+            follow.push((old, new));
+        }
+        entries.push(MoveEntry {
+            from: from.clone(),
+            to: to.clone(),
+            main: true,
+        });
+        for (old, new) in follow {
+            entries.push(MoveEntry {
+                from: old,
+                to: new,
+                main: false,
+            });
+        }
+        changes.push((from, to));
+    }
+    if entries.is_empty() {
+        return Ok(MoveOutcome {
+            change_map: HashMap::new(),
+            rewritten: Vec::new(),
+            moved: Vec::new(),
+            warnings: Vec::new(),
+        });
+    }
+    let mut sources = HashSet::new();
+    let mut destinations = HashSet::new();
+    for entry in &entries {
+        if !sources.insert(asset::path_key(&entry.from)) {
+            return Err(format!("{} is moved twice", entry.from.display()));
+        }
+        if !destinations.insert(asset::path_key(&entry.to)) {
+            return Err(format!(
+                "two moves target the same path {}",
+                entry.to.display()
+            ));
+        }
+        if asset::path_key(&entry.from) == asset::path_key(&entry.to) {
+            return Err(format!("{} is moved onto itself", entry.from.display()));
+        }
+    }
+    for entry in &entries {
+        if let Some(parent) = entry.to.parent()
+            && !parent.exists()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("{}: {err}", parent.display()))?;
+        }
+    }
+    let change_map = refs::change_map(&changes);
+    let rewrites = refs::plan_rewrites(roots, &changes);
+    for (index, rewrite) in rewrites.iter().enumerate() {
+        if let Err(err) = asset::write_atomic(&rewrite.path, rewrite.new_text.as_bytes()) {
+            restore_rewrites(&rewrites, index);
+            return Err(format!("rewrite {}: {err}", rewrite.path.display()));
+        }
+    }
+    let mut renamed: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for entry in &entries {
+        if let Err(err) = fs::rename(&entry.from, &entry.to) {
+            for (from, to) in renamed.iter().rev() {
+                let _ = fs::rename(to, from);
+            }
+            restore_rewrites(&rewrites, rewrites.len());
+            return Err(format!(
+                "{} -> {}: {err}",
+                entry.from.display(),
+                entry.to.display()
+            ));
+        }
+        renamed.push((entry.from.clone(), entry.to.clone()));
+    }
+    let moved = entries
+        .iter()
+        .filter(|entry| entry.main)
+        .map(|entry| (entry.from.clone(), entry.to.clone()))
+        .collect();
+    let rewritten = rewrites.iter().map(|rewrite| rewrite.path.clone()).collect();
+    Ok(MoveOutcome {
+        change_map,
+        rewritten,
+        moved,
+        warnings: Vec::new(),
+    })
+}
+
+pub(crate) fn delete_paths(roots: &Roots, paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let _guard = asset::lock_file_ops();
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    for path in paths {
+        let abs = asset::lexical_absolute(path);
+        if !seen.insert(asset::path_key(&abs)) {
+            continue;
+        }
+        let main = editor::browser::AssetKind::from_path(&abs).is_some();
+        if main {
+            ensure_allowed(roots, &abs)?;
+        } else {
+            ensure_within(roots, &abs)?;
+        }
+        if !abs.exists() {
+            continue;
+        }
+        let meta =
+            fs::symlink_metadata(&abs).map_err(|err| format!("{}: {err}", abs.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!("{} is not a regular file", abs.display()));
+        }
+        targets.push(abs);
+    }
+    let mut removed = Vec::new();
+    for path in targets {
+        fs::remove_file(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+        removed.push(path);
+    }
+    Ok(removed)
 }
 
 impl<P: game::Project> App<P> {
@@ -323,6 +1114,46 @@ impl<P: game::Project> App<P> {
                         }
                     }
                 }
+                Done::Duplicated { generation, result } => {
+                    if generation != self.session_generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(paths) => {
+                            if let Some(editor) = self.editor.as_mut() {
+                                editor.refresh_assets();
+                            }
+                            self.file_status
+                                .set(format!("Duplicated {} file(s)", paths.len()));
+                        }
+                        Err(err) => self.file_status.set(format!("Duplicate failed: {err}")),
+                    }
+                }
+                Done::Moved {
+                    generation,
+                    change_map,
+                    rewritten,
+                    moved,
+                    warnings,
+                } => {
+                    if generation != self.session_generation {
+                        continue;
+                    }
+                    self.apply_moved_state(change_map, rewritten, moved, warnings);
+                }
+                Done::Deleted { generation, result } => {
+                    if generation != self.session_generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(removed) => {
+                            let count = self.apply_deleted_state(&removed);
+                            self.file_status
+                                .set(format!("Deleted {count} file(s)"));
+                        }
+                        Err(err) => self.file_status.set(format!("Delete failed: {err}")),
+                    }
+                }
                 Done::Failed {
                     generation,
                     message,
@@ -335,9 +1166,640 @@ impl<P: game::Project> App<P> {
         }
     }
 
+    fn apply_moved_state(
+        &mut self,
+        change_map: HashMap<String, PathBuf>,
+        rewritten: Vec<PathBuf>,
+        moved: Vec<(PathBuf, PathBuf)>,
+        warnings: Vec<String>,
+    ) {
+        self.materials.apply_moves(&moved, &rewritten);
+        self.meshes.apply_moves(&moved);
+        let rewritten_keys: HashSet<String> =
+            rewritten.iter().map(|path| asset::path_key(path)).collect();
+        let mut skybox_changed = false;
+        for path in self.skyboxes.values_mut() {
+            if let Some(new_path) = change_map.get(&asset::path_key(path)) {
+                *path = new_path.clone();
+                skybox_changed = true;
+            }
+        }
+        if skybox_changed {
+            self.release_skybox();
+        }
+        self.refresh_scene_scripts_after_moves(&change_map);
+        if let Some(old_scene) = self.scene_path.clone() {
+            let old_key = asset::path_key(&old_scene);
+            let moved_scene = change_map.get(&old_key).cloned();
+            let new_key = moved_scene
+                .as_ref()
+                .map(|path| asset::path_key(path))
+                .unwrap_or_else(|| old_key.clone());
+            let scene_rewritten = rewritten_keys.contains(&old_key)
+                || rewritten.iter().any(|path| {
+                    change_map
+                        .get(&asset::path_key(path))
+                        .is_some_and(|new| asset::path_key(new) == new_key)
+                });
+            if let Some(new_path) = moved_scene {
+                self.scene_path = Some(new_path);
+            }
+            if scene_rewritten
+                && let Some(path) = self.scene_path.clone()
+                && let Ok(text) = fs::read_to_string(&path)
+                && let Ok(document) = asset::parse_document(&text)
+            {
+                self.loaded_document = Some(document);
+            }
+        }
+        if let Some(editor) = self.editor.as_mut() {
+            editor.clear_history();
+            editor.apply_asset_moves(&moved);
+            editor.refresh_assets();
+        }
+        let mut line = if moved.len() == 1 {
+            format!(
+                "Moved {} -> {}",
+                moved[0].0.display(),
+                moved[0].1.display()
+            )
+        } else {
+            format!("Moved {} asset(s)", moved.len())
+        };
+        if !warnings.is_empty() {
+            line.push_str(&format!(" ({})", warnings.join("; ")));
+        }
+        self.file_status.set(line);
+    }
+
+    fn refresh_scene_scripts_after_moves(&mut self, change_map: &HashMap<String, PathBuf>) {
+        let Some(roots) = self.project_roots() else {
+            return;
+        };
+        let updates: Vec<(scene::Entity, String)> = self
+            .scene
+            .iter::<scene::Script>()
+            .filter_map(|(entity, script)| {
+                if script.module.trim().is_empty() {
+                    return None;
+                }
+                let old_abs = script::resolve_module(&roots.scripts, &script.module).ok()?;
+                let new_abs = change_map.get(&asset::path_key(&old_abs))?;
+                let new_module = asset::relative_to_lexical(new_abs, &roots.scripts);
+                if new_module == script.module
+                    || new_module == "."
+                    || new_module.starts_with("../")
+                    || Path::new(&new_module).is_absolute()
+                {
+                    return None;
+                }
+                Some((entity, new_module))
+            })
+            .collect();
+        for (entity, module) in updates {
+            let _ = self.scene.insert(entity, scene::Script { module });
+        }
+    }
+
+    fn apply_deleted_state(&mut self, removed: &[PathBuf]) -> usize {
+        let removed_keys: HashSet<String> =
+            removed.iter().map(|path| asset::path_key(path)).collect();
+        if self
+            .scene_path
+            .as_ref()
+            .is_some_and(|path| removed_keys.contains(&asset::path_key(path)))
+        {
+            self.scene_path = None;
+            self.loaded_document = None;
+        }
+        for id in self.materials.remove_paths(removed) {
+            crate::materials::release_slot_for(self.render.as_mut(), self.gpu.remove(&id));
+        }
+        for id in self.meshes.remove_paths(removed) {
+            if let Some(render) = self.render.as_mut() {
+                render.free_mesh(id);
+            }
+        }
+        let mut skybox_removed = false;
+        self.skyboxes.retain(|_, path| {
+            let remove = removed_keys.contains(&asset::path_key(path));
+            skybox_removed |= remove;
+            !remove
+        });
+        if skybox_removed {
+            self.release_skybox();
+        }
+        if let Some(editor) = self.editor.as_mut() {
+            editor.clear_history();
+            for path in removed {
+                editor.forget_asset(path);
+            }
+            editor.refresh_assets();
+        }
+        removed.len()
+    }
+
     pub(crate) fn submit_asset_job(&mut self, job: Job) {
         if let Err(err) = self.jobs.submit(job) {
             self.file_status.set(err);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply_moves, create_asset, create_folder, delete_paths, duplicate_assets};
+    use crate::jobs::Job;
+    use editor::browser::{AssetKind, MovePlan, Roots};
+    use std::path::{Path, PathBuf};
+
+    const GUID_A: &str = "11111111-1111-4111-8111-111111111111";
+
+    fn root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("engine-jobs-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::create_dir_all(root.join("scenes")).unwrap();
+        root
+    }
+
+    fn roots(project: &Path) -> Roots {
+        Roots {
+            project: project.to_path_buf(),
+            assets: project.join("assets"),
+            scripts: project.join("scripts"),
+        }
+    }
+
+    fn names(directory: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn create_folder_picks_a_unique_name_and_stays_inside_roots() {
+        let project = root("create-folder");
+        let roots = roots(&project);
+        let first = create_folder(&roots, &roots.assets).unwrap();
+        let second = create_folder(&roots, &roots.assets).unwrap();
+        assert_eq!(first, roots.assets.join("new_folder"));
+        assert_eq!(second, roots.assets.join("new_folder_2"));
+        assert!(first.is_dir() && second.is_dir());
+        assert!(create_folder(&roots, Path::new("D:/outside")).is_err());
+        std::fs::create_dir_all(roots.assets.join("cooked")).unwrap();
+        assert!(create_folder(&roots, &roots.assets.join("cooked")).is_err());
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn create_asset_writes_material_script_and_scene_with_unique_names() {
+        let project = root("create-asset");
+        let roots = roots(&project);
+        let material = create_asset(&roots, &roots.assets, AssetKind::Material).unwrap();
+        let material2 = create_asset(&roots, &roots.assets, AssetKind::Material).unwrap();
+        assert_eq!(material, roots.assets.join("new_material.mat.ron"));
+        assert_eq!(material2, roots.assets.join("new_material_2.mat.ron"));
+        assert!(scene::AssetId::parse(&asset::load_material(&material).unwrap().guid).is_some());
+        assert_ne!(
+            asset::load_material(&material).unwrap().guid,
+            asset::load_material(&material2).unwrap().guid
+        );
+
+        let script = create_asset(&roots, &roots.scripts, AssetKind::Script).unwrap();
+        assert_eq!(script, roots.scripts.join("new_script.luau"));
+        assert_eq!(
+            std::fs::read_to_string(&script).unwrap(),
+            "--!strict\nlocal Script = {}\nreturn Script\n"
+        );
+        let nested = roots.scripts.join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert!(create_asset(&roots, &nested, AssetKind::Script).is_ok());
+        assert!(create_asset(&roots, &roots.assets, AssetKind::Script).is_err());
+
+        std::fs::remove_dir_all(roots.project.join("scenes")).unwrap();
+        let scene = create_asset(
+            &roots,
+            &roots.project.join("scenes"),
+            AssetKind::Scene,
+        )
+        .unwrap();
+        assert_eq!(scene, roots.project.join("scenes/new_scene.ron"));
+        let document = asset::parse_document(&std::fs::read_to_string(&scene).unwrap()).unwrap();
+        assert!(scene::AssetId::parse(&document.guid).is_some());
+        assert!(document.nodes.is_empty());
+        assert!(create_asset(&roots, &roots.assets.join("missing"), AssetKind::Material).is_err());
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn duplicate_material_and_scene_get_fresh_guids_and_unique_names() {
+        let project = root("duplicate-guid");
+        let roots = roots(&project);
+        let material = roots.assets.join("wood.mat.ron");
+        let source_material = asset::Material::white(asset::new_guid());
+        let source_guid = source_material.guid.clone();
+        asset::save_material(&material, &source_material).unwrap();
+        let copied = duplicate_assets(&roots, &[material.clone()]).unwrap();
+        assert_eq!(copied, vec![roots.assets.join("wood-copy.mat.ron")]);
+        let copy = asset::load_material(&copied[0]).unwrap();
+        assert_ne!(copy.guid, source_guid);
+        assert_eq!(asset::load_material(&material).unwrap().guid, source_guid);
+        let copied_again = duplicate_assets(&roots, &[material.clone()]).unwrap();
+        assert_eq!(copied_again, vec![roots.assets.join("wood-copy_2.mat.ron")]);
+
+        let scene = roots.project.join("scenes/room.ron");
+        let source_doc = asset::Document {
+            guid: GUID_A.to_string(),
+            nodes: Vec::new(),
+            materials: Default::default(),
+            meshes: Default::default(),
+            game_camera: None,
+        };
+        std::fs::write(
+            &scene,
+            asset::format_document(&source_doc).unwrap(),
+        )
+        .unwrap();
+        let scene_copy = duplicate_assets(&roots, &[scene.clone()]).unwrap();
+        assert_eq!(scene_copy, vec![roots.project.join("scenes/room-copy.ron")]);
+        let copy_doc =
+            asset::parse_document(&std::fs::read_to_string(&scene_copy[0]).unwrap()).unwrap();
+        assert_ne!(copy_doc.guid, GUID_A);
+        assert!(!roots
+            .project
+            .join("scenes/cooked")
+            .join(format!("{}.scene", copy_doc.guid))
+            .exists());
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn duplicate_texture_copies_sidecar_with_fresh_guid_and_skips_cooked() {
+        let project = root("duplicate-texture");
+        let roots = roots(&project);
+        let texture = roots.assets.join("wood.png");
+        std::fs::write(&texture, b"png-bytes").unwrap();
+        let settings = asset::ImportSettings {
+            guid: GUID_A.to_string(),
+            usage: asset::TextureUsage::Orm,
+            max_extent: 1024,
+            mip_filter: asset::MipFilter::Box,
+            ao: Some("wood_ao.png".to_string()),
+            roughness: Some("wood_r.png".to_string()),
+            metallic: Some("wood_m.png".to_string()),
+        };
+        asset::write_import_settings(&texture, &settings).unwrap();
+        std::fs::create_dir_all(roots.assets.join("cooked")).unwrap();
+        std::fs::write(
+            roots.assets.join("cooked").join(format!("{GUID_A}.ktx2")),
+            b"cooked",
+        )
+        .unwrap();
+        let copied = duplicate_assets(&roots, &[texture.clone()]).unwrap();
+        let copy = &copied[0];
+        assert_eq!(copy, &roots.assets.join("wood-copy.png"));
+        assert_eq!(std::fs::read(copy).unwrap(), b"png-bytes");
+        let copy_settings = asset::read_import_settings(copy).unwrap().unwrap();
+        assert_ne!(copy_settings.guid, GUID_A);
+        assert_eq!(copy_settings.usage, asset::TextureUsage::Orm);
+        assert_eq!(copy_settings.max_extent, 1024);
+        assert_eq!(copy_settings.ao, settings.ao);
+        let copied_guid = scene::AssetId::parse(&copy_settings.guid).unwrap();
+        assert!(!roots
+            .assets
+            .join("cooked")
+            .join(format!("{}.ktx2", copied_guid.canonical()))
+            .exists());
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn duplicate_mesh_requires_a_guid_name_and_script_stays_in_scripts() {
+        let project = root("duplicate-mesh-script");
+        let roots = roots(&project);
+        let mesh = roots.assets.join(format!("{GUID_A}.mesh"));
+        std::fs::write(&mesh, b"msh").unwrap();
+        let copied = duplicate_assets(&roots, &[mesh.clone()]).unwrap();
+        let new_stem = copied[0]
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap();
+        assert!(scene::AssetId::parse(new_stem).is_some());
+        assert_ne!(new_stem, GUID_A);
+        assert_eq!(std::fs::read(&copied[0]).unwrap(), b"msh");
+
+        let bad_mesh = roots.assets.join("not-a-guid.mesh");
+        std::fs::write(&bad_mesh, b"msh").unwrap();
+        assert!(duplicate_assets(&roots, &[bad_mesh]).is_err());
+
+        let script = roots.scripts.join("door.luau");
+        std::fs::write(&script, b"return {}").unwrap();
+        let script_copy = duplicate_assets(&roots, &[script]).unwrap();
+        assert_eq!(script_copy, vec![roots.scripts.join("door-copy.luau")]);
+        let stray = roots.assets.join("stray.luau");
+        std::fs::write(&stray, b"return {}").unwrap();
+        assert!(duplicate_assets(&roots, &[stray]).is_err());
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn duplicate_batch_validates_everything_before_writing() {
+        let project = root("duplicate-batch");
+        let roots = roots(&project);
+        let material = roots.assets.join("ok.mat.ron");
+        asset::save_material(&material, &asset::Material::white(asset::new_guid())).unwrap();
+        let broken = roots.project.join("scenes/broken.ron");
+        std::fs::write(&broken, "not ron").unwrap();
+        assert!(duplicate_assets(&roots, &[material.clone(), broken]).is_err());
+        let assets_before: Vec<String> = names(&roots.assets);
+        assert_eq!(assets_before, vec!["ok.mat.ron".to_string()]);
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn duplicate_model_with_external_resources_is_rejected() {
+        let project = root("duplicate-model");
+        let roots = roots(&project);
+        let model = roots.assets.join("scene.gltf");
+        std::fs::write(
+            &model,
+            r#"{"asset":{"version":"2.0"},"buffers":[{"uri":"scene.bin","byteLength":4}]}"#,
+        )
+        .unwrap();
+        let err = duplicate_assets(&roots, &[model]).unwrap_err();
+        assert!(err.contains("external resources"), "{err}");
+        assert_eq!(names(&roots.assets), vec!["scene.gltf".to_string()]);
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn job_generation_is_carried_to_done() {
+        let generation = 7;
+        let job = Job::Duplicate {
+            generation,
+            roots: Roots {
+                project: PathBuf::from("p"),
+                assets: PathBuf::from("a"),
+                scripts: PathBuf::from("s"),
+            },
+            sources: Vec::new(),
+        };
+        assert_eq!(job.generation(), generation);
+    }
+
+    #[test]
+    fn apply_moves_moves_texture_sidecar_cooked_and_rewrites_material() {
+        let project = root("move-texture");
+        let roots = roots(&project);
+        let textures = roots.assets.join("textures");
+        std::fs::create_dir_all(&textures).unwrap();
+        std::fs::create_dir_all(roots.assets.join("materials")).unwrap();
+        let texture = textures.join("wood.png");
+        std::fs::write(&texture, b"png").unwrap();
+        asset::write_import_settings(
+            &texture,
+            &asset::ImportSettings {
+                guid: GUID_A.to_string(),
+                usage: asset::TextureUsage::Orm,
+                max_extent: 2048,
+                mip_filter: asset::MipFilter::Box,
+                ao: Some("wood_ao.png".to_string()),
+                roughness: None,
+                metallic: None,
+            },
+        )
+        .unwrap();
+        let cooked = textures.join("cooked");
+        std::fs::create_dir_all(&cooked).unwrap();
+        for extension in ["ktx2", "thumb", "rev"] {
+            std::fs::write(cooked.join(format!("{GUID_A}.{extension}")), b"cooked").unwrap();
+        }
+        let material = roots.assets.join("materials/wood.mat.ron");
+        let mut material_doc = asset::Material::white(asset::new_guid());
+        material_doc.albedo = Some("../textures/wood.png".to_string());
+        asset::save_material(&material, &material_doc).unwrap();
+        let new_dir = roots.assets.join("moved");
+        let new_texture = new_dir.join("wood.png");
+        let plan = MovePlan {
+            from: texture.clone(),
+            to: new_texture.clone(),
+            follow: vec![
+                (
+                    asset::texture_import_path(&texture),
+                    asset::texture_import_path(&new_texture),
+                ),
+                (
+                    cooked.join(format!("{GUID_A}.ktx2")),
+                    new_dir.join("cooked").join(format!("{GUID_A}.ktx2")),
+                ),
+                (
+                    cooked.join(format!("{GUID_A}.thumb")),
+                    new_dir.join("cooked").join(format!("{GUID_A}.thumb")),
+                ),
+            ],
+            kind: AssetKind::Texture,
+        };
+        let outcome = apply_moves(&roots, &[plan]).unwrap();
+        assert!(!texture.exists());
+        assert!(!asset::texture_import_path(&texture).exists());
+        assert!(!cooked.join(format!("{GUID_A}.ktx2")).exists());
+        assert!(new_texture.is_file());
+        assert!(new_dir.join("cooked").join(format!("{GUID_A}.ktx2")).is_file());
+        assert!(outcome.moved.contains(&(texture.clone(), new_texture.clone())));
+        assert!(outcome
+            .rewritten
+            .contains(&asset::lexical_absolute(&material)));
+        assert!(outcome.change_map.contains_key(&asset::path_key(&texture)));
+        let settings = asset::read_import_settings(&new_texture).unwrap().unwrap();
+        assert_eq!(settings.guid, GUID_A);
+        assert_eq!(settings.ao.as_deref(), Some("../textures/wood_ao.png"));
+        assert_eq!(
+            asset::load_material(&material).unwrap().albedo.as_deref(),
+            Some("../moved/wood.png")
+        );
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn rename_texture_moves_sidecar_but_leaves_cooked_in_place() {
+        let project = root("rename-texture");
+        let roots = roots(&project);
+        let texture = roots.assets.join("wood.png");
+        std::fs::write(&texture, b"png").unwrap();
+        asset::write_import_settings(
+            &texture,
+            &asset::ImportSettings {
+                guid: GUID_A.to_string(),
+                usage: asset::TextureUsage::Color,
+                max_extent: 2048,
+                mip_filter: asset::MipFilter::Box,
+                ao: None,
+                roughness: None,
+                metallic: None,
+            },
+        )
+        .unwrap();
+        let cooked = roots.assets.join("cooked");
+        std::fs::create_dir_all(&cooked).unwrap();
+        std::fs::write(cooked.join(format!("{GUID_A}.ktx2")), b"cooked").unwrap();
+        let renamed = roots.assets.join("oak.png");
+        let plan = MovePlan {
+            from: texture.clone(),
+            to: renamed.clone(),
+            follow: vec![(
+                asset::texture_import_path(&texture),
+                asset::texture_import_path(&renamed),
+            )],
+            kind: AssetKind::Texture,
+        };
+        apply_moves(&roots, &[plan]).unwrap();
+        assert!(!texture.exists());
+        assert!(renamed.is_file());
+        assert!(asset::texture_import_path(&renamed).is_file());
+        assert!(cooked.join(format!("{GUID_A}.ktx2")).is_file());
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn move_batch_rejects_colliding_destinations_and_paths_outside_roots() {
+        let project = root("move-collision");
+        let roots = roots(&project);
+        std::fs::create_dir_all(roots.assets.join("a")).unwrap();
+        std::fs::create_dir_all(roots.assets.join("b")).unwrap();
+        let first = roots.assets.join("a/wood.png");
+        let second = roots.assets.join("b/wood.png");
+        std::fs::write(&first, b"a").unwrap();
+        std::fs::write(&second, b"b").unwrap();
+        let target = roots.assets.join("moved/wood.png");
+        let plans = vec![
+            MovePlan {
+                from: first.clone(),
+                to: target.clone(),
+                follow: Vec::new(),
+                kind: AssetKind::Texture,
+            },
+            MovePlan {
+                from: second.clone(),
+                to: target.clone(),
+                follow: Vec::new(),
+                kind: AssetKind::Texture,
+            },
+        ];
+        let err = apply_moves(&roots, &plans).unwrap_err();
+        assert!(err.contains("same path"), "{err}");
+        assert!(first.is_file() && second.is_file());
+        assert!(!target.exists());
+
+        let outside = project
+            .parent()
+            .unwrap()
+            .join(format!("engine-jobs-outside-{}.png", std::process::id()));
+        let err = apply_moves(
+            &roots,
+            &[MovePlan {
+                from: first.clone(),
+                to: outside.clone(),
+                follow: Vec::new(),
+                kind: AssetKind::Texture,
+            }],
+        )
+        .unwrap_err();
+        assert!(err.contains("outside the project"), "{err}");
+        assert!(first.is_file());
+        assert!(!outside.exists());
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn a_rewritten_scene_reopens_after_its_material_moves_without_a_cooked_blob() {
+        let project = root("move-reopen");
+        let roots = roots(&project);
+        std::fs::create_dir_all(roots.assets.join("materials")).unwrap();
+        let material = roots.assets.join("materials/wood.mat.ron");
+        let material_doc = asset::Material::white(GUID_A);
+        asset::save_material(&material, &material_doc).unwrap();
+        let scene = roots.project.join("scenes/room.ron");
+        let scene_doc = asset::Document {
+            guid: "22222222-2222-4222-8222-222222222222".to_string(),
+            nodes: vec![asset::Node {
+                id: 1,
+                parent: None,
+                name: Some("Cube".to_string()),
+                transform: Default::default(),
+                mesh: Some(asset::MeshValue {
+                    primitive: Default::default(),
+                    material: "materials/wood.mat.ron".to_string(),
+                    source: None,
+                }),
+                camera: None,
+                light: None,
+                environment: None,
+                collider: None,
+                rigid_body: None,
+                character: None,
+                script: None,
+                extensions: Default::default(),
+                prefab: None,
+            }],
+            materials: [(
+                GUID_A.to_string(),
+                "materials/wood.mat.ron".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            meshes: Default::default(),
+            game_camera: None,
+        };
+        let scene_text = asset::format_document(&scene_doc).unwrap();
+        // Material in the scene is resolved from the asset root (second root), not the scene folder.
+        std::fs::write(&scene, &scene_text).unwrap();
+        let new_dir = roots.assets.join("moved");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        let moved = new_dir.join("wood.mat.ron");
+        apply_moves(
+            &roots,
+            &[MovePlan {
+                from: material.clone(),
+                to: moved.clone(),
+                follow: Vec::new(),
+                kind: AssetKind::Material,
+            }],
+        )
+        .unwrap();
+        let rewritten =
+            asset::parse_document(&std::fs::read_to_string(&scene).unwrap()).unwrap();
+        let stored = rewritten.materials.get(GUID_A).unwrap();
+        assert_ne!(stored, "materials/wood.mat.ron");
+        let loaded = crate::scene_io::read(&scene).expect("the rewritten scene loads");
+        let cube = loaded.scene.find_named("Cube").expect("cube");
+        let mesh = loaded.scene.get::<scene::MeshRenderer>(cube).unwrap().unwrap();
+        assert_eq!(mesh.material, scene::AssetId::parse(GUID_A).unwrap());
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn delete_paths_validates_everything_before_removing() {
+        let project = root("delete");
+        let roots = roots(&project);
+        let inside = roots.assets.join("wood.png");
+        std::fs::write(&inside, b"png").unwrap();
+        let outside = project
+            .parent()
+            .unwrap()
+            .join(format!("engine-jobs-delete-outside-{}.png", std::process::id()));
+        std::fs::write(&outside, b"outside").unwrap();
+        let err = delete_paths(&roots, &[inside.clone(), outside.clone()]).unwrap_err();
+        assert!(err.contains("outside the project"), "{err}");
+        assert!(inside.is_file());
+        let removed = delete_paths(&roots, &[inside.clone()]).unwrap();
+        assert_eq!(removed, vec![asset::lexical_absolute(&inside)]);
+        assert!(!inside.exists());
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&project);
     }
 }

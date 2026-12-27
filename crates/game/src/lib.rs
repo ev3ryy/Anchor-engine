@@ -18,6 +18,7 @@ use script::{
 pub use project::{Context, DebugLine, Empty, Project, ProjectHook};
 pub use resources::{Resources, Rng};
 pub use schedule::{Schedule, SystemContext, TickContext};
+pub use script::resolve_module;
 
 /// [`script::Query`] over the current physics state.
 ///
@@ -522,7 +523,9 @@ impl Game {
         let root = self.script_root.clone();
         let mut touched = Vec::new();
         for (entity, module) in bound_scripts(scene) {
-            let path = root.join(&module);
+            let Ok(path) = script::resolve_module(&root, &module) else {
+                continue;
+            };
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };

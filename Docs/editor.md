@@ -15,13 +15,27 @@ The editor is a dock of panels over one scene. `editor.ron` beside `project.ron`
 
 The Assets tab indexes the project folder (`project.ron`), its `assets` folder and its `scripts` folder. It never descends into `target`, `src`, `.git` or a `cooked` folder, and it does not list `project.ron`, `Cargo.toml`, `Cargo.lock`, `editor.ron` or `engine.ron`.
 
-The index rebuilds when the filesystem changes, at most once every 200 ms after the last event. **Refresh** rebuilds it immediately.
+The index rebuilds when the filesystem changes, at most once every 200 ms after the last event. **Refresh** rebuilds it immediately. Empty folders inside the project, assets and scripts roots are listed in the tree so new assets can be created in or moved into them.
+
+## Creating and duplicating
+
+The **+** menu in the Assets header creates assets:
+
+| Action | Target folder | Name |
+|---|---|---|
+| New Folder | selected folder, or the project's `assets` folder at the root | `new_folder`, `new_folder_2`, ... |
+| New Material | selected folder, or `assets` | `new_material.mat.ron` with a fresh guid |
+| New Script | selected folder when it is inside the scripts folder, otherwise the scripts folder | `new_script.luau` with a `--!strict` template |
+| New Scene | selected folder, otherwise `<project>/scenes` | `new_scene.ron` with a fresh guid and no nodes |
+
+Colliding names get a numeric suffix; existing files are never overwritten. The right-click menu's **Duplicate** copies the selected asset beside itself as `<stem>-copy[.suffix]`: materials, textures and scenes get fresh guids, texture import sidecars are rewritten with their settings kept, and cooked output is not copied. Duplicating a `.gltf` with external buffers or images is rejected with a status message. Scripts can only be duplicated inside the scripts folder.
 
 ## What is listed
 
 | Extension | Kind | Preview |
 |---|---|---|
-| `*.ron` | Scene | Node, material and mesh counts |
+| `*.ron` except `*.mat.ron` and `*.import.ron` | Scene | Node, material and mesh counts |
+| `*.import.ron` | Texture import sidecar | Not listed as an asset |
 | `*.mat.ron` | Material | A shaded sphere with the material's albedo |
 | `*.mesh` | Mesh | The imported geometry, orbitable |
 | `png`, `jpg`, `jpeg`, `tga` | Texture | The image and its import settings |
@@ -44,26 +58,23 @@ Double-click, press Enter, or use the preview pane's **Open**.
 
 A material, texture or mesh has no separate editor window: its fields are in the preview pane and in the Inspector.
 
-## Rename and delete
+## Selection and shortcuts
 
-| Key | Action |
-|---|---|
-| `Delete` | Deletes the selected asset after a confirmation |
-| `F2` | Renames the selected asset in place; Enter commits |
-| `Enter` | Opens the selection |
+Click selects one asset; Ctrl/Cmd-click toggles; Shift-click selects the range in the visible order. Clicking empty grid space clears the selection. Arrow keys move the primary selection across the grid columns, Shift with an arrow extends the range, Ctrl+A selects every visible asset, Ctrl+D duplicates the selection, Enter opens the primary asset, F2 renames it and Delete deletes the selection after one confirmation. These keys act only while the pointer is over the Assets tab and no text field has focus. The footer shows the selected count.
 
-Both keys act only while the pointer is over the Assets tab, so the Hierarchy's `Delete` is not taken from it. Neither key acts while a text field has focus.
+Right-click a tile for **Open**, **Duplicate**, **Rename**, **Delete**, **Reveal in Explorer**, **Copy Path** and, when the asset has a guid, **Copy GUID**. Right-clicking a tile outside the selection selects only that tile; the menu actions apply to the whole selection.
 
-A rename moves the file and, for a texture, its `<name>.import.ron` beside it. Paths stored in scenes are not rewritten: a scene that referenced the old name keeps it and resolves to nothing. Delete also removes the asset's cooked output (`cooked/<guid>.ktx2`, `.thumb`, `.rev`) and, for a scene, `cooked/<guid>.scene`.
+## Rename, move and delete
 
-Right-click a tile for **Open**, **Rename**, **Delete**, **Reveal in Explorer** and **Copy Path**.
+A rename or move runs as a background job. It moves the file and its texture import sidecar and, when the asset changes folder, its cooked output. Before moving, the job rewrites references in project `.ron` documents atomically: material texture paths, texture ORM sidecar paths, scene material/mesh/mesh-material/skybox/script/prefab paths and script modules. Unparseable or unrelated `.ron` files are left untouched; a failed batch rolls back its moves and rewritten documents. Delete removes the selected assets together with their sidecars and cooked output through the same job queue; open scene paths, material/mesh tables and the undo history are cleared or refreshed when the job finishes.
 
 ## Drag and drop
 
-A tile is a drag source. The payload carries the file path and its kind.
+A tile is a drag source. The payload carries the primary file path and kind, plus every selected path when the dragged tile is part of a multi-selection. Drop targets outside the tree use only the primary asset; dropping on a tree folder or **All** moves every dragged path into that folder (`All` means the project's `assets` folder). Moves that collide with an existing file or another destination in the same drop are rejected before anything changes.
 
 | Drop target | Material | Mesh | Texture | Script |
 |---|---|---|---|---|
+| Folder in the tree | Moves into that folder | Moves into that folder | Moves and keeps its sidecar/cooked output | Moves only inside the scripts folder |
 | Hierarchy row | Assigned to the entity | Sets the entity's model | — | Adds or replaces the entity's Script component |
 | Inspector Material field | Assigned to the entity | — | — | — |
 | Inspector model field | — | Sets the entity's model | — | — |
@@ -75,7 +86,7 @@ A script module dropped from the browser is stored relative to the project's scr
 
 A texture dropped on Albedo, Normal or ORM is cooked with that row's `TextureUsage` and stored relative to the material's file.
 
-Files dropped from the operating system onto the Assets tab are copied into the folder currently selected in the tree, or the project's `assets` folder at the root. Images are cooked on arrival. A `.gltf` or `.glb` is imported into that folder.
+Files dropped from the operating system onto the Assets tab are copied into the folder under the pointer in the tree, otherwise the folder selected in the tree, or the project's `assets` folder when **All** is selected. A folder cannot be imported into itself. Images are cooked on arrival. A `.gltf` or `.glb` is imported into that folder.
 
 Dragging out of the editor into a file manager is not supported.
 

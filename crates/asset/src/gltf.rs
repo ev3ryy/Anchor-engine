@@ -19,6 +19,20 @@ pub struct ImportReport {
     pub warnings: Vec<String>,
 }
 
+/// Whether a `.gltf` file points at buffers or images beside it instead of embedding them.
+///
+/// Duplicating such a file by copying only the `.gltf` would leave broken references.
+pub fn model_has_external_resources(path: &Path) -> Result<bool, Error> {
+    let gltf = gltf::Gltf::open(path).map_err(|err| Error::Import(err.to_string()))?;
+    let external_buffer = gltf.document.buffers().any(|buffer| {
+        matches!(buffer.source(), gltf::buffer::Source::Uri(uri) if !uri.starts_with("data:"))
+    });
+    let external_image = gltf.document.images().any(|image| {
+        matches!(image.source(), gltf::image::Source::Uri { uri, .. } if !uri.starts_with("data:"))
+    });
+    Ok(external_buffer || external_image)
+}
+
 pub fn import_model(source: &Path, output: &Path) -> Result<ImportReport, Error> {
     let _frame = profile::frame!("import model");
     profile::message(&source.display().to_string());
@@ -73,7 +87,8 @@ pub fn import_model(source: &Path, output: &Path) -> Result<ImportReport, Error>
     };
     fs::create_dir_all(output).map_err(|err| Error::Import(err.to_string()))?;
     let text = crate::format_document(&doc)?;
-    fs::write(&scene_file, text).map_err(|err| Error::Import(err.to_string()))?;
+    crate::write_atomic(&scene_file, text.as_bytes())
+        .map_err(|err| Error::Import(err.to_string()))?;
     Ok(ImportReport {
         scene: scene_file,
         warnings: importer.warnings,

@@ -29,7 +29,34 @@ impl MeshTable {
     pub fn path_matches(&self, id: AssetId, path: &Path) -> bool {
         self.entries
             .get(&id)
-            .is_some_and(|entry| entry.path == path)
+            .is_some_and(|entry| asset::path_key(&entry.path) == asset::path_key(path))
+    }
+
+    pub fn apply_moves(&mut self, moved: &[(PathBuf, PathBuf)]) {
+        let moved_map: std::collections::HashMap<String, PathBuf> = moved
+            .iter()
+            .map(|(old, new)| (asset::path_key(old), new.clone()))
+            .collect();
+        for entry in self.entries.values_mut() {
+            if let Some(new_path) = moved_map.get(&asset::path_key(&entry.path)) {
+                entry.path = new_path.clone();
+            }
+        }
+    }
+
+    pub fn remove_paths(&mut self, paths: &[PathBuf]) -> Vec<AssetId> {
+        let keys: std::collections::HashSet<String> =
+            paths.iter().map(|path| asset::path_key(path)).collect();
+        let ids: Vec<AssetId> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| keys.contains(&asset::path_key(&entry.path)))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &ids {
+            self.entries.remove(id);
+        }
+        ids
     }
 
     pub fn retain(&mut self, keep: impl Fn(AssetId, &Entry) -> bool) -> Vec<AssetId> {

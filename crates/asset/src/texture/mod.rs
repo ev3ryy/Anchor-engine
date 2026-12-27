@@ -195,23 +195,31 @@ pub fn import_path(source: &Path) -> PathBuf {
     source.with_file_name(format!("{name}.import.ron"))
 }
 
+pub fn parse_import_settings(text: &str) -> Result<ImportSettings, Error> {
+    ron::Options::default()
+        .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
+        .from_str(text)
+        .map_err(|err| Error::Texture(err.to_string()))
+}
+
+pub fn format_import_settings(settings: &ImportSettings) -> Result<String, Error> {
+    ron::ser::to_string_pretty(settings, ron::ser::PrettyConfig::default())
+        .map_err(|err| Error::Texture(err.to_string()))
+}
+
 /// `None` when the image has no sidecar: it was never imported as an asset.
 pub fn read_import_settings(source: &Path) -> Result<Option<ImportSettings>, Error> {
     match fs::read_to_string(import_path(source)) {
-        Ok(text) => ron::Options::default()
-            .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
-            .from_str(&text)
-            .map(Some)
-            .map_err(|err| Error::Texture(err.to_string())),
+        Ok(text) => parse_import_settings(&text).map(Some),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(Error::Texture(err.to_string())),
     }
 }
 
 pub fn write_import_settings(source: &Path, settings: &ImportSettings) -> Result<(), Error> {
-    let text = ron::ser::to_string_pretty(settings, ron::ser::PrettyConfig::default())
-        .map_err(|err| Error::Texture(err.to_string()))?;
-    fs::write(import_path(source), text).map_err(|err| Error::Texture(err.to_string()))
+    let text = format_import_settings(settings)?;
+    crate::write_atomic(&import_path(source), text.as_bytes())
+        .map_err(|err| Error::Texture(err.to_string()))
 }
 
 /// Writes an import sidecar when the image has none, then cooks it.
@@ -227,9 +235,7 @@ pub fn prepare_texture(source: &Path, usage: TextureUsage) -> Result<CookedTextu
             roughness: None,
             metallic: None,
         };
-        let text = ron::ser::to_string_pretty(&settings, ron::ser::PrettyConfig::default())
-            .map_err(|err| Error::Texture(err.to_string()))?;
-        fs::write(&sidecar, text).map_err(|err| Error::Texture(err.to_string()))?;
+        write_import_settings(source, &settings)?;
     }
     ensure_cooked(source)
 }

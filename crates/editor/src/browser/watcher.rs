@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use notify::{EventKind, RecursiveMode, Watcher as _};
 
 use crate::browser::index::IndexHandle;
-use crate::browser::{Roots, hidden_file};
+use crate::browser::{Roots, hidden_file, skipped};
 
 const QUIET: Duration = Duration::from_millis(200);
 const TICK: Duration = Duration::from_millis(100);
@@ -121,10 +121,10 @@ pub(crate) fn relevant(path: &Path) -> bool {
         return false;
     }
     !path.components().any(|component| {
-        matches!(
-            component.as_os_str().to_str(),
-            Some("cooked" | "target" | ".git" | "src" | ".idea" | ".vscode" | "node_modules")
-        )
+        component
+            .as_os_str()
+            .to_str()
+            .is_some_and(skipped)
     })
 }
 

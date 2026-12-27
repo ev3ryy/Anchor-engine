@@ -29,7 +29,7 @@ pub fn read(path: &Path) -> Result<Loaded, String> {
     let materials = document.materials.clone();
     let meshes = document.meshes.clone();
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
-    let (assets, skyboxes) = skybox_assets(&document, directory)?;
+    let (assets, skyboxes) = scene_assets(&document, directory)?;
     let (scene, game_camera, warnings) = match cooked_scene(path, &document, &assets) {
         Some(cooked) => cooked,
         None => {
@@ -134,7 +134,7 @@ pub fn write(
         }
     }
     let text = asset::format_document(&document).map_err(|err| err.to_string())?;
-    std::fs::write(path, text).map_err(|err| err.to_string())?;
+    asset::write_atomic(path, text.as_bytes()).map_err(|err| err.to_string())?;
     // An imported mesh is not cookable, so the blob is skipped rather than failing the save. A
     // stale blob from an earlier save would shadow the document, so it goes too.
     if has_imported_mesh(scene) {
@@ -176,7 +176,10 @@ fn write_cooked(scene: &scene::Scene, path: &Path) -> Result<(), Box<dyn std::er
     let document = asset::parse_document(&text)?;
     let directory = path.parent().unwrap_or_else(|| Path::new(".")).join("cooked");
     std::fs::create_dir_all(&directory)?;
-    std::fs::write(directory.join(format!("{}.scene", document.guid)), bytes.as_slice())?;
+    asset::write_atomic(
+        &directory.join(format!("{}.scene", document.guid)),
+        bytes.as_slice(),
+    )?;
     Ok(())
 }
 
@@ -214,7 +217,7 @@ fn cooked_scene(
     }) {
         Ok((scene, rebuilt)) => {
             if let Some(rebuilt) = rebuilt
-                && let Err(err) = std::fs::write(&blob, rebuilt.as_slice())
+                && let Err(err) = asset::write_atomic(&blob, rebuilt.as_slice())
             {
                 eprintln!("failed to replace cooked scene: {err}");
             }
@@ -254,12 +257,26 @@ fn preserve_unknown(document: &mut asset::Document, previous: Option<&asset::Doc
     }
 }
 
-/// Cooks every skybox referenced by a stored path and maps its guid to the absolute texture.
-fn skybox_assets(
+/// Binds document materials/meshes and cooks every skybox referenced by a stored path.
+fn scene_assets(
     document: &asset::Document,
     directory: &Path,
 ) -> Result<(asset::Assets, HashMap<AssetId, PathBuf>), String> {
     let mut assets = asset::Assets::default();
+    for (guid, stored) in &document.materials {
+        if AssetId::parse(guid).is_some() {
+            assets
+                .insert_material(stored, guid)
+                .map_err(|err| err.to_string())?;
+        }
+    }
+    for (guid, stored) in &document.meshes {
+        if AssetId::parse(guid).is_some() {
+            assets
+                .insert_material(stored, guid)
+                .map_err(|err| err.to_string())?;
+        }
+    }
     let mut skyboxes = HashMap::new();
     for node in &document.nodes {
         let Some(reference) = node
@@ -401,6 +418,52 @@ mod tests {
             })
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_scene_reopens_without_cooked_blob_and_resolves_its_material_path() {
+        let root = std::env::temp_dir().join(format!("anchor-scene-materials-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let scene = root.join("main.ron");
+        let guid = "11111111-1111-4111-8111-111111111111";
+        let material_guid = "22222222-2222-4222-8222-222222222222";
+        let material_id = scene::AssetId::parse(material_guid).unwrap();
+        let document = asset::Document {
+            guid: guid.to_string(),
+            nodes: vec![asset::Node {
+                id: 1,
+                parent: None,
+                name: Some("Cube".to_string()),
+                transform: Default::default(),
+                mesh: Some(asset::MeshValue {
+                    primitive: Default::default(),
+                    material: "materials/wood.mat.ron".to_string(),
+                    source: None,
+                }),
+                camera: None,
+                light: None,
+                environment: None,
+                collider: None,
+                rigid_body: None,
+                character: None,
+                script: None,
+                extensions: Default::default(),
+                prefab: None,
+            }],
+            materials: [(material_guid.to_string(), "materials/wood.mat.ron".to_string())]
+                .into_iter()
+                .collect(),
+            meshes: Default::default(),
+            game_camera: None,
+        };
+        std::fs::write(&scene, asset::format_document(&document).unwrap()).unwrap();
+        assert!(!root.join("cooked").exists());
+        let loaded = read(&scene).expect("a document-only scene opens");
+        let cube = loaded.scene.find_named("Cube").expect("cube");
+        let mesh = loaded.scene.get::<scene::MeshRenderer>(cube).unwrap().unwrap();
+        assert_eq!(mesh.material, material_id);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

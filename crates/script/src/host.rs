@@ -456,7 +456,7 @@ impl ScriptHost {
         if let Some(index) = self.modules.iter().position(|entry| entry.path == module) {
             return Ok(index);
         }
-        let path = api::resolve(&self.root, module)?;
+        let path = api::resolve_module(&self.root, module)?;
         let text = std::fs::read_to_string(&path).map_err(|err| Error::Io(err.to_string()))?;
         let function = api::compile(&self.lua, &text, module)?;
         let chunk = self.lua.create_registry_value(function)?;
@@ -531,6 +531,6 @@ fn resolve_require(root: &Path, module: &str) -> mlua::Result<PathBuf> {
     } else {
         format!("{module}.luau")
     };
-    crate::api::resolve(root, &named)
+    crate::api::resolve_module(root, &named)
         .map_err(|err| mlua::Error::runtime(format!("require: {err}")))
 }

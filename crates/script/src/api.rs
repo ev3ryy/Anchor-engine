@@ -1300,7 +1300,7 @@ fn read_rotation(table: &Table) -> mlua::Result<Option<Quat>> {
 }
 
 /// Resolves a module path under `root`, refusing anything that escapes it.
-pub(crate) fn resolve(root: &Path, module: &str) -> Result<PathBuf, Error> {
+pub fn resolve_module(root: &Path, module: &str) -> Result<PathBuf, Error> {
     let path = Path::new(module);
     if path.is_absolute() {
         return Err(Error::Io(format!("module path is absolute: {module}")));
@@ -1322,7 +1322,10 @@ pub(crate) fn resolve(root: &Path, module: &str) -> Result<PathBuf, Error> {
     // A path already written relative to the scene ("scripts/door.luau") must not be resolved
     // twice into "scripts/scripts/door.luau"; strip one leading folder named like the root.
     if let Some(folder) = root.file_name()
-        && let Some(rest) = relative.strip_prefix(folder).ok().filter(|rest| !rest.as_os_str().is_empty())
+        && let Some(rest) = relative
+            .strip_prefix(folder)
+            .ok()
+            .filter(|rest| !rest.as_os_str().is_empty())
     {
         return Ok(root.join(rest));
     }

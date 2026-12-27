@@ -4,6 +4,7 @@ mod map;
 mod materials;
 mod meshes;
 mod playback;
+mod refs;
 pub mod scaffold;
 mod scene_io;
 mod session;
@@ -479,7 +480,11 @@ impl<P: game::Project> App<P> {
             return u32::MAX;
         };
         if self.skybox_gpu.is_none() {
-            let cooked = match asset::ensure_cooked(&path) {
+            let cooked = {
+                let _guard = asset::lock_file_ops();
+                asset::ensure_cooked(&path)
+            };
+            let cooked = match cooked {
                 Ok(cooked) => cooked,
                 Err(err) => {
                     self.file_status.set(err.to_string());

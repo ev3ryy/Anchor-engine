@@ -547,6 +547,11 @@ impl Editor {
         self.browser.forget(path);
     }
 
+    /// Updates the browser's selection and caches after the app moved assets.
+    pub fn apply_asset_moves(&mut self, moved: &[(std::path::PathBuf, std::path::PathBuf)]) {
+        self.browser.apply_moves(moved);
+    }
+
     /// Schedules an index rebuild, for a folder an import just filled.
     pub fn refresh_assets(&mut self) {
         self.browser.refresh();

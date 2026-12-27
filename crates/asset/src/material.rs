@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -88,15 +88,19 @@ pub fn load_material(path: &Path) -> Result<Material, Error> {
     parse_material(&text)
 }
 
+pub fn format_material(material: &Material) -> Result<String, Error> {
+    ron::ser::to_string_pretty(material, ron::ser::PrettyConfig::default())
+        .map_err(|err| Error::Material(err.to_string()))
+}
+
 pub fn save_material(path: &Path, material: &Material) -> Result<(), Error> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent).map_err(|err| Error::Material(err.to_string()))?;
     }
-    let text = ron::ser::to_string_pretty(material, ron::ser::PrettyConfig::default())
-        .map_err(|err| Error::Material(err.to_string()))?;
-    fs::write(path, text).map_err(|err| Error::Material(err.to_string()))
+    let text = format_material(material)?;
+    crate::write_atomic(path, text.as_bytes()).map_err(|err| Error::Material(err.to_string()))
 }
 
 pub fn absolute_path(path: &Path) -> PathBuf {
@@ -115,32 +119,7 @@ pub fn absolute_path(path: &Path) -> PathBuf {
 
 /// Path of `path` relative to `base`. Both may be absolute or relative.
 pub fn relative_to(path: &Path, base: &Path) -> String {
-    let path = absolute_path(path);
-    let base = absolute_path(base);
-    if let Ok(suffix) = path.strip_prefix(&base) {
-        let text = suffix.to_string_lossy().replace('\\', "/");
-        return if text.is_empty() {
-            ".".to_string()
-        } else {
-            text
-        };
-    }
-    let mut cursor = base.clone();
-    let mut ups = 0usize;
-    while !path.starts_with(&cursor) {
-        if !cursor.pop() || ups > 64 {
-            return display(&path);
-        }
-        ups += 1;
-    }
-    let mut relative = PathBuf::new();
-    for _ in 0..ups {
-        relative.push("..");
-    }
-    if let Ok(suffix) = path.strip_prefix(&cursor) {
-        relative.push(suffix);
-    }
-    display(&relative)
+    crate::path::relative_to_lexical(path, base)
 }
 
 /// Scene-table path. `outside` is set when the file is not under the scene directory.
@@ -150,7 +129,7 @@ pub fn scene_material_path(material: &Path, scene_file: &Path) -> (String, bool)
     let outside =
         relative == "." || relative.starts_with("../") || Path::new(&relative).is_absolute();
     if outside {
-        (display(&absolute_path(material)), true)
+        (display(&crate::path::lexical_absolute(material)), true)
     } else {
         (relative, false)
     }
@@ -197,17 +176,7 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
 }
 
 fn lexical(path: PathBuf) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
+    crate::path::lexical_path(&path)
 }
 
 #[cfg(test)]

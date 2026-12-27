@@ -673,7 +673,10 @@ impl Pane {
                     .add_enabled(draft.dirty, egui::Button::new("Save and recook"))
                     .clicked()
                 {
-                    let written = asset::write_import_settings(path, &draft.settings);
+                    let written = {
+                        let _guard = asset::lock_file_ops();
+                        asset::write_import_settings(path, &draft.settings)
+                    };
                     match written {
                         Ok(()) => {
                             draft.exists = true;
@@ -693,7 +696,10 @@ impl Pane {
                         .unwrap_or_else(|| default_settings(kind));
                 }
             } else if ui.button("Create import settings").clicked() {
-                let written = asset::write_import_settings(path, &draft.settings);
+                let written = {
+                    let _guard = asset::lock_file_ops();
+                    asset::write_import_settings(path, &draft.settings)
+                };
                 match written {
                     Ok(()) => {
                         draft.exists = true;

@@ -105,7 +105,8 @@ pub fn save(path: &Path, project: &Project) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
     let text = format(project)?;
-    fs::write(path, text).map_err(|err| err.to_string())
+    let _guard = asset::lock_file_ops();
+    asset::write_atomic(path, text.as_bytes()).map_err(|err| err.to_string())
 }
 
 /// Resolves a path stored in the project file against the directory that contains it. An absolute

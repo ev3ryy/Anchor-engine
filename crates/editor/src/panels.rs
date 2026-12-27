@@ -393,7 +393,7 @@ fn hierarchy_panel(
 }
 
 fn hierarchy_shortcut(ui: &mut egui::Ui, selection: &Selection) -> Option<HierarchyAction> {
-    if selection.is_empty() || ui.ctx().text_edit_focused() {
+    if selection.is_empty() || ui.ctx().text_edit_focused() || !ui.ui_contains_pointer() {
         return None;
     }
     ui.input_mut(|input| {
@@ -776,6 +776,13 @@ fn script_module_path(
         || Path::new(&relative).is_absolute()
         || (relative.len() >= 2 && relative.as_bytes()[1] == b':')
     {
+        return Err(format!(
+            "script: {} is outside the scripts folder",
+            path.display()
+        ));
+    }
+    let resolved = game::resolve_module(&roots.scripts, &relative).map_err(|err| err.to_string())?;
+    if asset::path_key(&resolved) != asset::path_key(path) {
         return Err(format!(
             "script: {} is outside the scripts folder",
             path.display()
@@ -1857,7 +1864,11 @@ fn edit_material(
             && let Some(path) = material_dialog(window).save_file().map(ensure_mat_ron)
         {
             let document = asset::Material::white(asset::new_guid());
-            match asset::save_material(&path, &document) {
+            let saved = {
+                let _guard = asset::lock_file_ops();
+                asset::save_material(&path, &document)
+            };
+            match saved {
                 Ok(()) => chosen = Some((path, document)),
                 Err(err) => actions.push(EditorAction::Status(err.to_string())),
             }
@@ -1905,7 +1916,11 @@ fn edit_material(
         let path = crate::browser::ops::unique_material_path(directory, stem);
         let mut document = binding.document.clone();
         document.guid = asset::new_guid();
-        match asset::save_material(&path, &document) {
+        let saved = {
+            let _guard = asset::lock_file_ops();
+            asset::save_material(&path, &document)
+        };
+        match saved {
             Ok(()) => {
                 actions.push(EditorAction::Status(format!(
                     "Made {}",
@@ -2085,7 +2100,11 @@ fn map_row(
             if ui.button("Open...").clicked()
                 && let Some(file) = image_dialog(window, usage).pick_file()
             {
-                match asset::prepare_texture(&file, usage) {
+                let prepared = {
+                    let _guard = asset::lock_file_ops();
+                    asset::prepare_texture(&file, usage)
+                };
+                match prepared {
                     Ok(_) => {
                         field.set(
                             &mut draft.document,
@@ -2103,7 +2122,11 @@ fn map_row(
             if let Some(payload) = response.dnd_hover_payload::<crate::browser::AssetDrag>()
                 && payload.kind.texture_usage().is_some()
             {
-                match asset::prepare_texture(&payload.path, usage) {
+                let prepared = {
+                    let _guard = asset::lock_file_ops();
+                    asset::prepare_texture(&payload.path, usage)
+                };
+                match prepared {
                     Ok(_) => {
                         field.set(
                             &mut draft.document,
@@ -2486,7 +2509,11 @@ fn edit_environment(
         if ui.button("Open...").clicked()
             && let Some(file) = hdri_dialog(window).pick_file()
         {
-            match asset::prepare_hdri(&file) {
+            let prepared = {
+                let _guard = asset::lock_file_ops();
+                asset::prepare_hdri(&file)
+            };
+            match prepared {
                 Ok(cooked) => {
                     history.record(world, selection, materials, None);
                     skybox = Some(cooked.id);
@@ -2922,8 +2949,9 @@ mod tests {
         let materials = Vec::new();
         let mut actions = Vec::new();
         let asset = crate::browser::AssetDrag {
-            path,
+            path: path.clone(),
             kind: crate::browser::AssetKind::Script,
+            paths: vec![path.clone(), roots.assets.join("other.luau")],
         };
         drop_asset(
             &mut world,
@@ -2963,8 +2991,9 @@ mod tests {
         let materials = Vec::new();
         let mut actions = Vec::new();
         let asset = crate::browser::AssetDrag {
-            path,
+            path: path.clone(),
             kind: crate::browser::AssetKind::Script,
+            paths: vec![path],
         };
         drop_asset(
             &mut world,

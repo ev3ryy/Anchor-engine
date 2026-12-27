@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use editor::browser::{MovePlan, Roots};
@@ -24,6 +24,7 @@ pub(crate) enum Job {
     },
     ImportFiles {
         generation: u64,
+        roots: Roots,
         paths: Vec<PathBuf>,
         folder: PathBuf,
     },
@@ -79,6 +80,9 @@ pub(crate) enum Done {
         generation: u64,
         folder: PathBuf,
         copied: usize,
+        renamed: usize,
+        scenes: Vec<PathBuf>,
+        warnings: Vec<String>,
         failed: Vec<String>,
     },
     MeshLoaded {
@@ -117,29 +121,54 @@ pub(crate) struct MoveOutcome {
     pub warnings: Vec<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct JobProgress {
+    pub current: usize,
+    pub total: usize,
+    pub file: String,
+}
+
+type ProgressSlot = Arc<Mutex<Option<JobProgress>>>;
+
 pub(crate) struct Jobs {
     tx: Sender<Job>,
+    import_tx: Sender<Job>,
     done: Receiver<Done>,
+    progress: ProgressSlot,
 }
 
 impl Jobs {
     pub(crate) fn new(wake: Wake) -> Self {
         let (job_tx, job_rx) = mpsc::channel();
+        let (import_tx, import_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("asset-jobs".to_string())
-            .spawn(move || worker(job_rx, done_tx, wake));
-        if let Err(err) = spawned {
-            eprintln!("failed to start the asset job worker: {err}");
+        let progress: ProgressSlot = Arc::new(Mutex::new(None));
+        for (name, jobs) in [("asset-jobs", job_rx), ("asset-import", import_rx)] {
+            let done_tx = done_tx.clone();
+            let wake = Arc::clone(&wake);
+            let progress = Arc::clone(&progress);
+            let spawned = std::thread::Builder::new()
+                .name(name.to_string())
+                .spawn(move || worker(jobs, done_tx, wake, progress));
+            if let Err(err) = spawned {
+                eprintln!("failed to start the {name} worker: {err}");
+            }
         }
         Self {
             tx: job_tx,
+            import_tx,
             done: done_rx,
+            progress,
         }
     }
 
     pub(crate) fn submit(&self, job: Job) -> Result<(), String> {
-        self.tx
+        let sender = if matches!(job, Job::ImportFiles { .. }) {
+            &self.import_tx
+        } else {
+            &self.tx
+        };
+        sender
             .send(job)
             .map_err(|_| "the asset job worker is not running".to_string())
     }
@@ -151,16 +180,28 @@ impl Jobs {
         }
         done
     }
+
+    pub(crate) fn progress(&self) -> Option<JobProgress> {
+        self.progress.lock().ok().and_then(|slot| slot.clone())
+    }
 }
 
-fn worker(jobs: Receiver<Job>, done: Sender<Done>, wake: Wake) {
+fn set_progress(progress: &ProgressSlot, value: Option<JobProgress>) {
+    if let Ok(mut slot) = progress.lock() {
+        *slot = value;
+    }
+}
+
+fn worker(jobs: Receiver<Job>, done: Sender<Done>, wake: Wake, progress: ProgressSlot) {
     for job in jobs {
         let generation = job.generation();
-        let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(job)))
-            .unwrap_or_else(|_| Done::Failed {
-                generation,
-                message: "asset job panicked".to_string(),
-            });
+        let finished =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(job, &progress, &wake)))
+                .unwrap_or_else(|_| Done::Failed {
+                    generation,
+                    message: "asset job panicked".to_string(),
+                });
+        set_progress(&progress, None);
         let sent = done.send(finished).is_ok();
         wake();
         if !sent {
@@ -169,7 +210,7 @@ fn worker(jobs: Receiver<Job>, done: Sender<Done>, wake: Wake) {
     }
 }
 
-fn run(job: Job) -> Done {
+fn run(job: Job, progress: &ProgressSlot, wake: &Wake) -> Done {
     match job {
         Job::Recook { generation, path } => {
             let _guard = asset::lock_file_ops();
@@ -203,43 +244,37 @@ fn run(job: Job) -> Done {
         }
         Job::ImportFiles {
             generation,
+            roots,
             paths,
             folder,
         } => {
             let _guard = asset::lock_file_ops();
-            let mut copied = 0usize;
-            let mut failed = Vec::new();
-            for source in paths {
-                let Some(name) = source.file_name() else {
-                    continue;
-                };
-                if source.is_dir() {
-                    failed.push(format!("{}: a folder", source.display()));
-                    continue;
-                }
-                if let Err(err) = fs::create_dir_all(&folder) {
-                    failed.push(format!("{}: {err}", folder.display()));
-                    continue;
-                }
-                let destination = folder.join(name);
-                match fs::copy(&source, &destination) {
-                    Ok(_) => {
-                        copied += 1;
-                        if let Some(kind) = editor::browser::AssetKind::from_path(&source)
-                            && let Some(usage) = kind.texture_usage()
-                            && let Err(err) = asset::prepare_texture(&destination, usage)
-                        {
-                            failed.push(err.to_string());
-                        }
-                    }
-                    Err(err) => failed.push(format!("{}: {err}", source.display())),
-                }
-            }
-            Done::ImportedFiles {
-                generation,
-                folder,
-                copied,
-                failed,
+            let slot = Arc::clone(progress);
+            let report = |current: usize, total: usize, file: &str| {
+                set_progress(
+                    &slot,
+                    Some(JobProgress {
+                        current,
+                        total,
+                        file: file.to_string(),
+                    }),
+                );
+                wake();
+            };
+            match import_files(&roots, &paths, &folder, &report) {
+                Ok(outcome) => Done::ImportedFiles {
+                    generation,
+                    folder,
+                    copied: outcome.copied,
+                    renamed: outcome.renamed,
+                    scenes: outcome.scenes,
+                    warnings: outcome.warnings,
+                    failed: outcome.failed,
+                },
+                Err(err) => Done::Failed {
+                    generation,
+                    message: format!("Import failed: {err}"),
+                },
             }
         }
         Job::ReadMesh {
@@ -372,6 +407,312 @@ fn ensure_allowed(roots: &editor::browser::Roots, path: &Path) -> Result<PathBuf
         }
     }
     Ok(abs)
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ImportOutcome {
+    pub copied: usize,
+    pub renamed: usize,
+    pub failed: Vec<String>,
+    pub warnings: Vec<String>,
+    pub scenes: Vec<PathBuf>,
+}
+
+enum ImportAction {
+    Copy {
+        source: PathBuf,
+        destination: PathBuf,
+        kind: Option<editor::browser::AssetKind>,
+        renamed: bool,
+    },
+    Model {
+        source: PathBuf,
+        folder: PathBuf,
+    },
+}
+
+#[derive(Default)]
+struct ImportPlan {
+    dirs: Vec<(PathBuf, bool)>,
+    actions: Vec<ImportAction>,
+}
+
+fn path_exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+fn split_import_name(name: &str, is_dir: bool) -> (String, String) {
+    if is_dir {
+        return (name.to_string(), String::new());
+    }
+    let path = Path::new(name);
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("");
+    if stem.is_empty() {
+        return (name.to_string(), String::new());
+    }
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) => (stem.to_string(), format!(".{ext}")),
+        None => (name.to_string(), String::new()),
+    }
+}
+
+fn unique_import_destination(
+    directory: &Path,
+    name: &str,
+    is_dir: bool,
+    reserved: &mut HashSet<String>,
+) -> (PathBuf, bool) {
+    let (stem, suffix) = split_import_name(name, is_dir);
+    let mut index = 1u64;
+    loop {
+        let candidate_name = if index == 1 {
+            name.to_string()
+        } else if is_dir {
+            format!("{stem}-{index}")
+        } else {
+            format!("{stem}-{index}{suffix}")
+        };
+        let candidate = directory.join(&candidate_name);
+        let key = asset::path_key(&candidate);
+        if !reserved.contains(&key) && !path_exists(&candidate) {
+            reserved.insert(key);
+            return (candidate, candidate_name != name);
+        }
+        index += 1;
+    }
+}
+
+fn plan_import_directory(
+    source_dir: &Path,
+    destination_dir: &Path,
+    plan: &mut ImportPlan,
+    reserved: &mut HashSet<String>,
+    outcome: &mut ImportOutcome,
+) {
+    let listing = match fs::read_dir(source_dir) {
+        Ok(listing) => listing,
+        Err(err) => {
+            outcome
+                .failed
+                .push(format!("{}: {err}", source_dir.display()));
+            return;
+        }
+    };
+    let mut children: Vec<PathBuf> = listing.flatten().map(|entry| entry.path()).collect();
+    children.sort();
+    for path in children {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                outcome.failed.push(format!("{}: {err}", path.display()));
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(name) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if meta.is_dir() {
+            if forbidden_component(&name) {
+                continue;
+            }
+            let (destination, renamed) =
+                unique_import_destination(destination_dir, &name, true, reserved);
+            plan.dirs.push((destination.clone(), renamed));
+            plan_import_directory(&path, &destination, plan, reserved, outcome);
+        } else if meta.is_file() {
+            if name.starts_with('.')
+                || name.ends_with(".import.ron")
+                || forbidden_component(&name)
+            {
+                continue;
+            }
+            let kind = editor::browser::AssetKind::from_path(Path::new(&name));
+            if kind == Some(editor::browser::AssetKind::Model) {
+                plan.actions.push(ImportAction::Model {
+                    source: path,
+                    folder: destination_dir.to_path_buf(),
+                });
+            } else {
+                let (destination, renamed) =
+                    unique_import_destination(destination_dir, &name, false, reserved);
+                plan.actions.push(ImportAction::Copy {
+                    source: path,
+                    destination,
+                    kind,
+                    renamed,
+                });
+            }
+        }
+    }
+}
+
+pub(crate) fn import_files(
+    roots: &editor::browser::Roots,
+    paths: &[PathBuf],
+    folder: &Path,
+    progress: &dyn Fn(usize, usize, &str),
+) -> Result<ImportOutcome, String> {
+    use editor::browser::AssetKind;
+    let _guard = asset::lock_file_ops();
+    let folder = ensure_allowed(roots, folder)?;
+    if folder.exists() {
+        let meta = fs::symlink_metadata(&folder)
+            .map_err(|err| format!("{}: {err}", folder.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!("{} is not a folder", folder.display()));
+        }
+    }
+    let mut outcome = ImportOutcome::default();
+    let mut reserved = HashSet::new();
+    let mut plan = ImportPlan::default();
+    for source in paths {
+        let source = asset::lexical_absolute(source);
+        let Some(name) = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_string)
+        else {
+            outcome
+                .failed
+                .push(format!("{}: invalid file name", source.display()));
+            continue;
+        };
+        let meta = match fs::symlink_metadata(&source) {
+            Ok(meta) => meta,
+            Err(err) => {
+                outcome.failed.push(format!("{}: {err}", source.display()));
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            outcome
+                .failed
+                .push(format!("{}: symbolic links are not imported", source.display()));
+            continue;
+        }
+        if meta.is_dir() {
+            if forbidden_component(&name) {
+                outcome
+                    .warnings
+                    .push(format!("{}: skipped folder", source.display()));
+                continue;
+            }
+            if asset::is_within(&folder, &source) {
+                return Err(format!(
+                    "cannot import a folder into itself: {}",
+                    source.display()
+                ));
+            }
+            let direct = folder.join(&name);
+            if asset::path_key(&direct) == asset::path_key(&source) {
+                continue;
+            }
+            let (destination, renamed) =
+                unique_import_destination(&folder, &name, true, &mut reserved);
+            plan.dirs.push((destination.clone(), renamed));
+            plan_import_directory(&source, &destination, &mut plan, &mut reserved, &mut outcome);
+        } else if meta.is_file() {
+            if name.starts_with('.') || name.ends_with(".import.ron") {
+                continue;
+            }
+            let direct = folder.join(&name);
+            if asset::path_key(&direct) == asset::path_key(&source) {
+                continue;
+            }
+            let kind = AssetKind::from_path(Path::new(&name));
+            if kind == Some(AssetKind::Model) {
+                plan.actions.push(ImportAction::Model {
+                    source,
+                    folder: folder.clone(),
+                });
+            } else {
+                let (destination, renamed) =
+                    unique_import_destination(&folder, &name, false, &mut reserved);
+                plan.actions.push(ImportAction::Copy {
+                    source,
+                    destination,
+                    kind,
+                    renamed,
+                });
+            }
+        } else {
+            outcome
+                .failed
+                .push(format!("{}: not a regular file or folder", source.display()));
+        }
+    }
+    if !plan.actions.is_empty() || !plan.dirs.is_empty() {
+        if !folder.exists() {
+            fs::create_dir_all(&folder)
+                .map_err(|err| format!("{}: {err}", folder.display()))?;
+        }
+    }
+    for (directory, renamed) in &plan.dirs {
+        fs::create_dir_all(directory)
+            .map_err(|err| format!("{}: {err}", directory.display()))?;
+        if *renamed {
+            outcome.renamed += 1;
+        }
+    }
+    let total = plan.actions.len();
+    for (index, action) in plan.actions.into_iter().enumerate() {
+        let source = match &action {
+            ImportAction::Copy { source, .. } | ImportAction::Model { source, .. } => source,
+        };
+        progress(index + 1, total, &source.display().to_string());
+        match action {
+            ImportAction::Copy {
+                source,
+                destination,
+                kind,
+                renamed,
+            } => match copy_new(&source, &destination) {
+                Ok(()) => {
+                    outcome.copied += 1;
+                    if renamed {
+                        outcome.renamed += 1;
+                    }
+                    let prepared = match kind {
+                        Some(AssetKind::Texture) => asset::prepare_texture(
+                            &destination,
+                            asset::TextureUsage::Color,
+                        )
+                        .map(|_| ()),
+                        Some(AssetKind::Hdri) => asset::prepare_hdri(&destination).map(|_| ()),
+                        _ => Ok(()),
+                    };
+                    if let Err(err) = prepared {
+                        outcome
+                            .failed
+                            .push(format!("{}: {err}", destination.display()));
+                    }
+                }
+                Err(err) => outcome.failed.push(err),
+            },
+            ImportAction::Model { source, folder } => match asset::import_model(&source, &folder)
+            {
+                Ok(report) => {
+                    outcome.copied += 1;
+                    outcome.scenes.push(report.scene);
+                    outcome.warnings.extend(report.warnings);
+                }
+                Err(err) => outcome
+                    .failed
+                    .push(format!("{}: {err}", source.display())),
+            },
+        }
+    }
+    Ok(outcome)
 }
 
 pub(crate) fn create_folder(
@@ -1004,6 +1345,7 @@ pub(crate) fn delete_paths(roots: &Roots, paths: &[PathBuf]) -> Result<Vec<PathB
 impl<P: game::Project> App<P> {
     pub(crate) fn poll_jobs(&mut self) {
         let done = self.jobs.poll();
+        let progress = self.jobs.progress();
         for item in done {
             match item {
                 Done::Recook {
@@ -1057,15 +1399,27 @@ impl<P: game::Project> App<P> {
                     generation,
                     folder,
                     copied,
+                    renamed,
+                    scenes,
+                    warnings,
                     failed,
                 } => {
                     if generation != self.session_generation {
                         continue;
                     }
+                    if let Some(scene) = scenes.last().cloned() {
+                        self.open_scene_at(scene);
+                    }
                     if let Some(editor) = self.editor.as_mut() {
                         editor.refresh_assets();
                     }
                     let mut line = format!("Imported {copied} file(s) into {}", folder.display());
+                    if renamed > 0 {
+                        line.push_str(&format!("; {renamed} renamed"));
+                    }
+                    if !warnings.is_empty() {
+                        line.push_str(&format!("; {}", warnings.join("; ")));
+                    }
                     if !failed.is_empty() {
                         line.push_str(&format!(
                             "; {} failed: {}",
@@ -1163,6 +1517,17 @@ impl<P: game::Project> App<P> {
                     }
                 }
             }
+        }
+        if let Some(progress) = progress {
+            let line = if progress.total > 0 {
+                format!(
+                    "Importing {}/{}: {}",
+                    progress.current, progress.total, progress.file
+                )
+            } else {
+                format!("Importing: {}", progress.file)
+            };
+            self.file_status.set(line);
         }
     }
 
@@ -1308,12 +1673,21 @@ impl<P: game::Project> App<P> {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_moves, create_asset, create_folder, delete_paths, duplicate_assets};
+    use super::{
+        apply_moves, create_asset, create_folder, delete_paths, duplicate_assets, import_files,
+    };
     use crate::jobs::Job;
     use editor::browser::{AssetKind, MovePlan, Roots};
     use std::path::{Path, PathBuf};
 
     const GUID_A: &str = "11111111-1111-4111-8111-111111111111";
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8,
+        0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
 
     fn root(tag: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!("engine-jobs-{tag}-{}", std::process::id()));
@@ -1535,6 +1909,224 @@ mod tests {
         assert!(err.contains("external resources"), "{err}");
         assert_eq!(names(&roots.assets), vec!["scene.gltf".to_string()]);
         let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn importing_folders_is_recursive_unique_and_skips_build_output() {
+        let project = root("import-folder");
+        let roots = roots(&project);
+        let outside = std::env::temp_dir().join(format!(
+            "engine-jobs-import-src-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&outside);
+        let drop = outside.join("drop");
+        for dir in ["sub", "cooked", "target", "src", ".hidden"] {
+            std::fs::create_dir_all(drop.join(dir)).unwrap();
+        }
+        std::fs::write(drop.join("a.txt"), b"a").unwrap();
+        std::fs::write(drop.join("sub/b.txt"), b"b").unwrap();
+        std::fs::write(drop.join("sub/wood.png"), PNG_1X1).unwrap();
+        std::fs::write(
+            drop.join("sub/wood.png.import.ron"),
+            format!("(guid: \"{GUID_A}\", usage: Color, max_extent: 2048)"),
+        )
+        .unwrap();
+        for skipped in [
+            "cooked/skip.txt",
+            "target/skip.txt",
+            "src/skip.txt",
+            ".hidden/skip.txt",
+        ] {
+            std::fs::write(drop.join(skipped), b"skip").unwrap();
+        }
+        #[cfg(windows)]
+        let _ = std::os::windows::fs::symlink_dir(&drop, drop.join("link"));
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(&drop, drop.join("link"));
+
+        let outcome = import_files(&roots, &[drop.clone()], &roots.assets, &|_, _, _| {}).unwrap();
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(outcome.copied, 3, "{:?}", outcome.failed);
+        let copied = roots.assets.join("drop");
+        assert!(copied.join("a.txt").is_file());
+        assert!(copied.join("sub/b.txt").is_file());
+        assert!(copied.join("sub/wood.png").is_file());
+        let settings = asset::read_import_settings(&copied.join("sub/wood.png"))
+            .unwrap()
+            .expect("import settings are generated");
+        assert_ne!(settings.guid, GUID_A, "imported images get a fresh guid");
+        assert!(scene::AssetId::parse(&settings.guid).is_some());
+        assert!(!copied.join("cooked").exists());
+        assert!(!copied.join("target").exists());
+        assert!(!copied.join("src").exists());
+        assert!(!copied.join(".hidden").exists());
+        assert!(std::fs::symlink_metadata(copied.join("link")).is_err());
+
+        let second = import_files(&roots, &[drop.clone()], &roots.assets, &|_, _, _| {}).unwrap();
+        assert!(second.failed.is_empty(), "{:?}", second.failed);
+        assert!(roots.assets.join("drop-2/sub/b.txt").is_file());
+        assert!(second.renamed >= 1);
+
+        let first_dir = outside.join("first");
+        let second_dir = outside.join("second");
+        std::fs::create_dir_all(&first_dir).unwrap();
+        std::fs::create_dir_all(&second_dir).unwrap();
+        std::fs::write(first_dir.join("note.txt"), b"one").unwrap();
+        std::fs::write(second_dir.join("note.txt"), b"two").unwrap();
+        let files = import_files(
+            &roots,
+            &[first_dir.join("note.txt"), second_dir.join("note.txt")],
+            &roots.assets,
+            &|_, _, _| {},
+        )
+        .unwrap();
+        assert!(files.failed.is_empty(), "{:?}", files.failed);
+        assert_eq!(files.copied, 2);
+        assert_eq!(files.renamed, 1);
+        assert_eq!(
+            std::fs::read(roots.assets.join("note.txt")).unwrap(),
+            b"one"
+        );
+        assert_eq!(
+            std::fs::read(roots.assets.join("note-2.txt")).unwrap(),
+            b"two"
+        );
+
+        let skipped = import_files(
+            &roots,
+            &[roots.assets.join("note.txt")],
+            &roots.assets,
+            &|_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(skipped.copied, 0);
+        assert_eq!(skipped.renamed, 0);
+
+        let nested = roots.assets.join("drop/sub");
+        let err = import_files(&roots, &[roots.assets.join("drop")], &nested, &|_, _, _| {})
+            .unwrap_err();
+        assert!(err.contains("into itself"), "{err}");
+        let err = import_files(
+            &roots,
+            &[roots.assets.join("note.txt")],
+            &outside,
+            &|_, _, _| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("outside the project"), "{err}");
+        std::fs::create_dir_all(roots.assets.join("cooked")).unwrap();
+        let err = import_files(
+            &roots,
+            &[roots.assets.join("note.txt")],
+            &roots.assets.join("cooked"),
+            &|_, _, _| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("skipped folder"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn importing_a_broken_model_reports_an_error_without_copying_it() {
+        let project = root("import-model");
+        let roots = roots(&project);
+        let outside = std::env::temp_dir().join(format!(
+            "engine-jobs-import-model-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        let model = outside.join("broken.gltf");
+        std::fs::write(&model, b"not a gltf").unwrap();
+        let outcome = import_files(&roots, &[model.clone()], &roots.assets, &|_, _, _| {}).unwrap();
+        assert_eq!(outcome.copied, 0);
+        assert_eq!(outcome.scenes.len(), 0);
+        assert_eq!(outcome.failed.len(), 1);
+        assert!(!roots.assets.join("broken.gltf").exists());
+        assert!(!roots.assets.join("broken.ron").exists());
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn importing_a_model_generates_a_scene_without_copying_the_gltf() {
+        let project = root("import-valid-model");
+        let roots = roots(&project);
+        let outside = std::env::temp_dir().join(format!(
+            "engine-jobs-import-valid-model-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        let model = outside.join("triangle.gltf");
+        std::fs::write(
+            &model,
+            r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],"buffers":[{"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAABAAIAAAA=","byteLength":44}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962},{"buffer":0,"byteOffset":36,"byteLength":6,"target":34963}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}]}"#,
+        )
+        .unwrap();
+        let outcome = import_files(&roots, &[model], &roots.assets, &|_, _, _| {}).unwrap();
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(outcome.copied, 1);
+        assert_eq!(outcome.scenes, vec![roots.assets.join("triangle.ron")]);
+        assert!(outcome.scenes[0].is_file());
+        assert!(!roots.assets.join("triangle.gltf").exists());
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_rename_rolls_back_rewritten_documents() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let project = root("rollback");
+        let roots = roots(&project);
+        let material = roots.assets.join("materials/wood.mat.ron");
+        std::fs::create_dir_all(material.parent().unwrap()).unwrap();
+        asset::save_material(&material, &asset::Material::white(GUID_A)).unwrap();
+        let scene = roots.project.join("scenes/room.ron");
+        let document = asset::Document {
+            guid: "22222222-2222-4222-8222-222222222222".to_string(),
+            nodes: Vec::new(),
+            materials: [(GUID_A.to_string(), "materials/wood.mat.ron".to_string())]
+                .into_iter()
+                .collect(),
+            meshes: Default::default(),
+            game_camera: None,
+        };
+        std::fs::write(&scene, asset::format_document(&document).unwrap()).unwrap();
+        let before = std::fs::read_to_string(&scene).unwrap();
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&material)
+            .unwrap();
+        let new_material = roots.assets.join("moved/wood.mat.ron");
+        let err = apply_moves(
+            &roots,
+            &[MovePlan {
+                from: material.clone(),
+                to: new_material.clone(),
+                follow: Vec::new(),
+                kind: AssetKind::Material,
+            }],
+        )
+        .unwrap_err();
+        drop(locked);
+        assert!(!err.is_empty());
+        assert!(material.is_file());
+        assert!(!new_material.exists());
+        assert_eq!(std::fs::read_to_string(&scene).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn different_windows_drives_are_different_volumes() {
+        #[cfg(windows)]
+        assert!(!super::same_volume(Path::new("C:/a"), Path::new("D:/b")));
+        assert!(super::same_volume(Path::new("C:/a"), Path::new("C:/b")));
     }
 
     #[test]

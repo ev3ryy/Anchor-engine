@@ -105,6 +105,74 @@ impl AssetKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum KindFilter {
+    #[default]
+    All,
+    Scene,
+    Material,
+    Mesh,
+    Image,
+    Script,
+    Model,
+}
+
+impl KindFilter {
+    const ALL: [Self; 7] = [
+        Self::All,
+        Self::Scene,
+        Self::Material,
+        Self::Mesh,
+        Self::Image,
+        Self::Script,
+        Self::Model,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Scene => "Scenes",
+            Self::Material => "Materials",
+            Self::Mesh => "Meshes",
+            Self::Image => "Images",
+            Self::Script => "Scripts",
+            Self::Model => "Models",
+        }
+    }
+
+    fn matches(self, kind: AssetKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::Scene => kind == AssetKind::Scene,
+            Self::Material => kind == AssetKind::Material,
+            Self::Mesh => kind == AssetKind::Mesh,
+            Self::Image => matches!(kind, AssetKind::Texture | AssetKind::Hdri),
+            Self::Script => kind == AssetKind::Script,
+            Self::Model => kind == AssetKind::Model,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SortKey {
+    #[default]
+    Name,
+    Kind,
+    Modified,
+}
+
+impl SortKey {
+    const ALL: [Self; 3] = [Self::Name, Self::Kind, Self::Modified];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Kind => "Kind",
+            Self::Modified => "Modified",
+        }
+    }
+}
+
 /// The payload a browser tile puts on egui's drag-and-drop.
 #[derive(Clone, Debug)]
 pub struct AssetDrag {
@@ -198,6 +266,9 @@ pub(crate) struct Browser {
     rename_text: String,
     rename_focus: bool,
     filter: String,
+    kind_filter: KindFilter,
+    sort_key: SortKey,
+    sort_ascending: bool,
     problems_only: bool,
     visible_indices: Vec<usize>,
     visible_dirty: bool,
@@ -229,6 +300,9 @@ impl Default for Browser {
             rename_text: String::new(),
             rename_focus: false,
             filter: String::new(),
+            kind_filter: KindFilter::All,
+            sort_key: SortKey::Name,
+            sort_ascending: true,
             problems_only: false,
             visible_indices: Vec::new(),
             visible_dirty: true,
@@ -515,6 +589,40 @@ impl Browser {
             if response.changed() {
                 self.visible_dirty = true;
             }
+            let mut kind = self.kind_filter;
+            egui::ComboBox::from_id_salt("asset-kind-filter")
+                .selected_text(kind.label())
+                .width(78.0)
+                .show_ui(ui, |ui| {
+                    for option in KindFilter::ALL {
+                        ui.selectable_value(&mut kind, option, option.label());
+                    }
+                });
+            if kind != self.kind_filter {
+                self.kind_filter = kind;
+                self.visible_dirty = true;
+            }
+            let mut sort = self.sort_key;
+            egui::ComboBox::from_id_salt("asset-sort-key")
+                .selected_text(sort.label())
+                .width(72.0)
+                .show_ui(ui, |ui| {
+                    for option in SortKey::ALL {
+                        ui.selectable_value(&mut sort, option, option.label());
+                    }
+                });
+            if sort != self.sort_key {
+                self.sort_key = sort;
+                self.visible_dirty = true;
+            }
+            if ui
+                .button(if self.sort_ascending { "Asc" } else { "Desc" })
+                .on_hover_text("Sort direction")
+                .clicked()
+            {
+                self.sort_ascending = !self.sort_ascending;
+                self.visible_dirty = true;
+            }
             if ui
                 .toggle_value(&mut self.problems_only, "Problems")
                 .changed()
@@ -659,6 +767,9 @@ impl Browser {
         if self.problems_only && entry.problem.is_none() {
             return false;
         }
+        if !self.kind_filter.matches(entry.kind) {
+            return false;
+        }
         let under = match folder {
             Some(folder) if filter.is_empty() => parent_of(&entry.rel) == folder,
             Some(folder) => entry.rel.starts_with(folder),
@@ -680,18 +791,27 @@ impl Browser {
                 self.visible_indices.push(index);
             }
         }
+        sort_visible(
+            &mut self.visible_indices,
+            &self.entries,
+            self.sort_key,
+            self.sort_ascending,
+        );
     }
 
     #[cfg(test)]
     fn visible(&self) -> Vec<usize> {
         let filter = self.filter.trim().to_lowercase();
         let folder = self.folder.as_deref();
-        self.entries
+        let mut indices: Vec<usize> = self
+            .entries
             .iter()
             .enumerate()
             .filter(|(_, entry)| self.matches_visible(entry, &filter, folder))
             .map(|(index, _)| index)
-            .collect()
+            .collect();
+        sort_visible(&mut indices, &self.entries, self.sort_key, self.sort_ascending);
+        indices
     }
 
     fn tree(&mut self, ui: &mut egui::Ui) {
@@ -718,7 +838,7 @@ impl Browser {
                             select_all = true;
                         }
                         if let Some(payload) =
-                            response.dnd_hover_payload::<AssetDrag>()
+                            response.dnd_release_payload::<AssetDrag>()
                         {
                             drop_on = Some((None, drag_paths(payload.as_ref())));
                         }
@@ -741,7 +861,7 @@ impl Browser {
                             chosen = Some(dir.clone());
                         }
                         if let Some(payload) =
-                            response.dnd_hover_payload::<AssetDrag>()
+                            response.dnd_release_payload::<AssetDrag>()
                         {
                             drop_on = Some((Some(dir.clone()), drag_paths(payload.as_ref())));
                         }
@@ -766,6 +886,21 @@ impl Browser {
         self.ensure_visible();
         ui.separator();
         ui.label(format!("{} asset(s)", self.visible_indices.len()));
+        let visible_problems = self
+            .visible_indices
+            .iter()
+            .filter(|&&index| {
+                self.entries
+                    .get(index)
+                    .is_some_and(|entry| entry.problem.is_some())
+            })
+            .count();
+        if visible_problems > 0 {
+            ui.colored_label(
+                Color32::from_rgb(230, 160, 70),
+                format!("{visible_problems} problem(s)"),
+            );
+        }
         if !self.selected.is_empty() {
             ui.label(format!("{} selected", self.selected.len()));
         }
@@ -1277,8 +1412,15 @@ impl Browser {
             self.current_folder_path(roots)
                 .unwrap_or_else(|| roots.assets.clone())
         };
+        if let Err(message) = import_folder_allowed(roots, &folder) {
+            self.actions.push(EditorAction::Status(message));
+            return;
+        }
         for path in &dropped {
-            if path.is_dir() && asset::is_within(&folder, path) {
+            let source = asset::lexical_absolute(path);
+            let is_dir = std::fs::symlink_metadata(&source)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
+            if is_dir && asset::is_within(&folder, &source) {
                 self.actions.push(EditorAction::Status(
                     "cannot import a folder into itself".to_string(),
                 ));
@@ -1367,12 +1509,82 @@ fn hidden_file(name: &str) -> bool {
         )
 }
 
+fn kind_rank(kind: AssetKind) -> u8 {
+    match kind {
+        AssetKind::Scene => 0,
+        AssetKind::Material => 1,
+        AssetKind::Mesh => 2,
+        AssetKind::Texture => 3,
+        AssetKind::Hdri => 4,
+        AssetKind::Script => 5,
+        AssetKind::Model => 6,
+    }
+}
+
+fn sort_visible(indices: &mut [usize], entries: &[Entry], key: SortKey, ascending: bool) {
+    indices.sort_by(|&left, &right| {
+        let (Some(a), Some(b)) = (entries.get(left), entries.get(right)) else {
+            return left.cmp(&right);
+        };
+        match key {
+            SortKey::Name => {
+                let order = a
+                    .rel
+                    .to_lowercase()
+                    .cmp(&b.rel.to_lowercase())
+                    .then_with(|| a.rel.cmp(&b.rel));
+                if ascending { order } else { order.reverse() }
+            }
+            SortKey::Kind => {
+                let order = kind_rank(a.kind)
+                    .cmp(&kind_rank(b.kind))
+                    .then_with(|| a.rel.cmp(&b.rel));
+                if ascending { order } else { order.reverse() }
+            }
+            SortKey::Modified => {
+                let order = match (a.stamp.modified, b.stamp.modified) {
+                    (Some(x), Some(y)) => {
+                        let order = x.cmp(&y);
+                        if ascending { order } else { order.reverse() }
+                    }
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                };
+                order.then_with(|| a.rel.cmp(&b.rel))
+            }
+        }
+    });
+}
+
 fn folder_path(roots: &Roots, folder: &str) -> PathBuf {
     let path = Path::new(folder);
     if path.is_absolute() {
         path.to_path_buf()
     } else {
         roots.project.join(path)
+    }
+}
+
+fn import_folder_allowed(roots: &Roots, folder: &Path) -> Result<(), String> {
+    let abs = asset::lexical_absolute(folder);
+    let allowed = [&roots.project, &roots.assets, &roots.scripts]
+        .map(|root| asset::lexical_absolute(root));
+    let mut within = false;
+    for root in &allowed {
+        if !asset::is_within(&abs, root) {
+            continue;
+        }
+        within = true;
+        let relative = asset::relative_to_lexical(&abs, root);
+        if relative == "." || !relative.split('/').any(skipped) {
+            return Ok(());
+        }
+    }
+    if within {
+        Err(format!("{} is inside a skipped folder", abs.display()))
+    } else {
+        Err(format!("{} is outside the project folders", abs.display()))
     }
 }
 
@@ -1444,9 +1656,11 @@ fn relative(path: &Path, root: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        AssetKind, Browser, Entry, FileStamp, Roots, catalog_of, parent_of, relative, skipped,
+        AssetKind, Browser, Entry, FileStamp, KindFilter, Roots, SortKey, catalog_of, parent_of,
+        relative, skipped,
     };
     use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime};
 
     fn entry(rel: &str) -> Entry {
         Entry {
@@ -1507,6 +1721,122 @@ mod tests {
         assert_eq!(browser.visible().len(), 0);
         browser.filter = "wood".to_string();
         assert_eq!(browser.visible().len(), 1);
+    }
+
+    #[test]
+    fn kind_filter_images_match_both_textures_and_hdris() {
+        let mut texture = entry("assets/wood.png");
+        texture.kind = AssetKind::Texture;
+        let mut hdri = entry("assets/sky.hdr");
+        hdri.kind = AssetKind::Hdri;
+        let mut material = entry("assets/wood.mat.ron");
+        material.kind = AssetKind::Material;
+        let mut browser = browser(vec![material, texture, hdri]);
+        browser.kind_filter = KindFilter::Image;
+        let visible = browser.visible();
+        let rels: Vec<&str> = visible
+            .iter()
+            .map(|&index| browser.entries[index].rel.as_str())
+            .collect();
+        assert_eq!(rels, vec!["assets/sky.hdr", "assets/wood.png"]);
+        browser.kind_filter = KindFilter::Material;
+        let rels: Vec<&str> = browser
+            .visible()
+            .iter()
+            .map(|&index| browser.entries[index].rel.as_str())
+            .collect();
+        assert_eq!(rels, vec!["assets/wood.mat.ron"]);
+    }
+
+    #[test]
+    fn sorting_keeps_missing_modified_times_last_in_both_directions() {
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let mut older = entry("assets/older.png");
+        older.stamp.modified = Some(base);
+        let mut newer = entry("assets/newer.png");
+        newer.stamp.modified = Some(base + Duration::from_secs(10));
+        let mut missing = entry("assets/missing.png");
+        missing.stamp.modified = None;
+        let mut browser = browser(vec![older, newer, missing]);
+        browser.sort_key = SortKey::Modified;
+        browser.sort_ascending = true;
+        let rels: Vec<String> = browser
+            .visible()
+            .iter()
+            .map(|&index| browser.entries[index].rel.clone())
+            .collect();
+        assert_eq!(
+            rels,
+            vec![
+                "assets/older.png",
+                "assets/newer.png",
+                "assets/missing.png"
+            ]
+        );
+        browser.sort_ascending = false;
+        let rels: Vec<String> = browser
+            .visible()
+            .iter()
+            .map(|&index| browser.entries[index].rel.clone())
+            .collect();
+        assert_eq!(
+            rels,
+            vec![
+                "assets/newer.png",
+                "assets/older.png",
+                "assets/missing.png"
+            ]
+        );
+        browser.sort_key = SortKey::Name;
+        browser.sort_ascending = false;
+        let rels: Vec<&str> = browser
+            .visible()
+            .iter()
+            .map(|&index| browser.entries[index].rel.as_str())
+            .collect();
+        assert_eq!(
+            rels,
+            vec![
+                "assets/older.png",
+                "assets/newer.png",
+                "assets/missing.png"
+            ]
+        );
+    }
+
+    #[test]
+    fn sort_by_kind_orders_kinds_then_paths() {
+        let mut script = entry("scripts/a.luau");
+        script.kind = AssetKind::Script;
+        let mut material = entry("assets/b.mat.ron");
+        material.kind = AssetKind::Material;
+        let mut scene = entry("scenes/a.ron");
+        scene.kind = AssetKind::Scene;
+        let mut browser = browser(vec![script, material, scene]);
+        browser.sort_key = SortKey::Kind;
+        let rels: Vec<&str> = browser
+            .visible()
+            .iter()
+            .map(|&index| browser.entries[index].rel.as_str())
+            .collect();
+        assert_eq!(
+            rels,
+            vec!["scenes/a.ron", "assets/b.mat.ron", "scripts/a.luau"]
+        );
+    }
+
+    #[test]
+    fn import_targets_must_be_inside_roots_and_outside_skipped_folders() {
+        let roots = Roots {
+            project: PathBuf::from("C:/project"),
+            assets: PathBuf::from("C:/project/assets"),
+            scripts: PathBuf::from("D:/shared/scripts"),
+        };
+        assert!(super::import_folder_allowed(&roots, Path::new("C:/project/assets")).is_ok());
+        assert!(super::import_folder_allowed(&roots, Path::new("D:/shared/scripts/sub")).is_ok());
+        assert!(super::import_folder_allowed(&roots, Path::new("C:/project/assets/cooked")).is_err());
+        assert!(super::import_folder_allowed(&roots, Path::new("C:/project/src")).is_err());
+        assert!(super::import_folder_allowed(&roots, Path::new("C:/outside")).is_err());
     }
 
     #[test]

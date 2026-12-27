@@ -343,11 +343,17 @@ impl<P: game::Project> App<P> {
 
     /// Copies dropped files into `folder`, cooks images, and reports one line.
     pub(crate) fn import_files(&mut self, paths: &[PathBuf], folder: &Path) {
+        let Some(roots) = self.project_roots() else {
+            self.file_status
+                .set("Import failed: no project is open");
+            return;
+        };
         let generation = self.session_generation;
         self.file_status
             .set(format!("Importing {} file(s)…", paths.len()));
         self.submit_asset_job(crate::jobs::Job::ImportFiles {
             generation,
+            roots,
             paths: paths.to_vec(),
             folder: folder.to_path_buf(),
         });

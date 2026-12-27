@@ -243,7 +243,7 @@ impl TabViewer for Panels<'_> {
                 // A mesh dragged from the browser lands in front of the eye where it was dropped.
                 let drop = ui
                     .interact(rect, egui::Id::new("viewport-asset-drop"), egui::Sense::hover())
-                    .dnd_hover_payload::<crate::browser::AssetDrag>()
+                    .dnd_release_payload::<crate::browser::AssetDrag>()
                     .map(|payload| (*payload).clone());
                 if let Some(asset) = drop {
                     match asset.kind {
@@ -267,7 +267,20 @@ impl TabViewer for Panels<'_> {
                             self.roots.as_ref(),
                             self.actions,
                         ),
-                        _ => {}
+                        crate::browser::AssetKind::Model => {
+                            self.actions.push(EditorAction::OpenAsset {
+                                path: asset.path.clone(),
+                                kind: asset.kind,
+                            });
+                        }
+                        crate::browser::AssetKind::Material
+                        | crate::browser::AssetKind::Texture
+                        | crate::browser::AssetKind::Hdri
+                        | crate::browser::AssetKind::Scene => {
+                            self.actions.push(EditorAction::Status(
+                                "this asset cannot be dropped into the viewport".to_string(),
+                            ));
+                        }
                     }
                 }
             }
@@ -490,7 +503,7 @@ fn hierarchy_row(
             if response.secondary_clicked() && !selection.contains(entity) {
                 selection.select_only(entity);
             }
-            if let Some(asset) = response.dnd_hover_payload::<crate::browser::AssetDrag>() {
+            if let Some(asset) = response.dnd_release_payload::<crate::browser::AssetDrag>() {
                 action = Some(HierarchyAction::DropAsset {
                     entity,
                     asset: (*asset).clone(),
@@ -759,10 +772,21 @@ fn drop_asset(
             }
             Err(err) => actions.push(EditorAction::Status(err)),
         },
-        crate::browser::AssetKind::Texture
-        | crate::browser::AssetKind::Hdri
-        | crate::browser::AssetKind::Scene
-        | crate::browser::AssetKind::Model => {}
+        crate::browser::AssetKind::Texture | crate::browser::AssetKind::Hdri => {
+            actions.push(EditorAction::Status(
+                "texture: assign it to a material map row in the Inspector".to_string(),
+            ));
+        }
+        crate::browser::AssetKind::Scene => {
+            actions.push(EditorAction::Status(
+                "scene: open it from Assets instead of dropping it on an entity".to_string(),
+            ));
+        }
+        crate::browser::AssetKind::Model => {
+            actions.push(EditorAction::Status(
+                "model: import it from the Assets preview or double-click it".to_string(),
+            ));
+        }
     }
 }
 
@@ -1378,10 +1402,15 @@ fn edit_script(
         egui::Sense::hover(),
     );
     let dropped = drop_zone
-        .dnd_hover_payload::<crate::browser::AssetDrag>()
-        .filter(|asset| asset.kind == crate::browser::AssetKind::Script)
+        .dnd_release_payload::<crate::browser::AssetDrag>()
         .map(|asset| (*asset).clone());
     if let Some(asset) = dropped {
+        if asset.kind != crate::browser::AssetKind::Script {
+            actions.push(EditorAction::Status(
+                "script module: drop a script asset".to_string(),
+            ));
+            return;
+        }
         match script_module_path(&asset.path, roots) {
             Ok(module) => {
                 history.record(world, selection, materials, None);
@@ -1891,11 +1920,20 @@ fn edit_material(
                 egui::Id::new(("material-drop", entity)),
                 egui::Sense::hover(),
             )
-            .dnd_hover_payload::<crate::browser::AssetDrag>()
-            && payload.kind == crate::browser::AssetKind::Material
-            && let Ok(document) = asset::load_material(&payload.path)
+            .dnd_release_payload::<crate::browser::AssetDrag>()
         {
-            dropped = Some((payload.path.clone(), document));
+            if payload.kind != crate::browser::AssetKind::Material {
+                actions.push(EditorAction::Status(
+                    "material field: drop a material asset".to_string(),
+                ));
+            } else if let Ok(document) = asset::load_material(&payload.path) {
+                dropped = Some((payload.path.clone(), document));
+            } else {
+                actions.push(EditorAction::Status(format!(
+                    "material: {}",
+                    payload.path.display()
+                )));
+            }
         }
     });
     if let Some((path, document)) = chosen {
@@ -2126,22 +2164,26 @@ fn map_row(
                 field.set(&mut draft.document, None);
                 draft.changed = true;
             }
-            if let Some(payload) = response.dnd_hover_payload::<crate::browser::AssetDrag>()
-                && payload.kind.texture_usage().is_some()
-            {
-                let prepared = {
-                    let _guard = asset::lock_file_ops();
-                    asset::prepare_texture(&payload.path, usage)
-                };
-                match prepared {
-                    Ok(_) => {
-                        field.set(
-                            &mut draft.document,
-                            Some(asset::relative_to(&payload.path, directory)),
-                        );
-                        draft.changed = true;
+            if let Some(payload) = response.dnd_release_payload::<crate::browser::AssetDrag>() {
+                if payload.kind.texture_usage().is_none() {
+                    actions.push(EditorAction::Status(
+                        "map row: drop a texture or HDRI asset".to_string(),
+                    ));
+                } else {
+                    let prepared = {
+                        let _guard = asset::lock_file_ops();
+                        asset::prepare_texture(&payload.path, usage)
+                    };
+                    match prepared {
+                        Ok(_) => {
+                            field.set(
+                                &mut draft.document,
+                                Some(asset::relative_to(&payload.path, directory)),
+                            );
+                            draft.changed = true;
+                        }
+                        Err(err) => actions.push(EditorAction::Status(err.to_string())),
                     }
-                    Err(err) => actions.push(EditorAction::Status(err.to_string())),
                 }
             }
         });

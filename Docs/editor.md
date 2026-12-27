@@ -45,6 +45,12 @@ Colliding names get a numeric suffix; existing files are never overwritten. The 
 
 The preview header shows the file's relative path, GUID when it has one, and size. A material also shows how many entities in the current scene use it and warns when it is shared. Textures also show their source file path. Textures, materials and meshes show a 64-point thumbnail rendered on a background thread. The thumbnail is replaced when the file's modification time changes.
 
+## Filters and sorting
+
+The header has a substring filter, a kind filter, a sort key, a sort direction button and a **Problems** toggle. Kind choices are **All**, **Scenes**, **Materials**, **Meshes**, **Images** (textures and HDRIs), **Scripts** and **Models**. The sort key is **Name**, **Kind** or **Modified**, ascending or descending. Missing modification times sort last in either direction; ties break by relative path so the order is deterministic.
+
+The text filter matches the relative path case-insensitively. A folder lists its direct assets when the text filter is empty and searches all descendants when it is not. The footer shows the visible asset count and, when any visible asset has a problem, the visible problem count; the header shows the project-wide problem count. Arrow-key navigation and Shift ranges follow the visible, filtered and sorted order.
+
 ## Problems
 
 Each indexed asset is checked against the current files, without waiting for the asset itself to change. A failing asset gets a `!` badge on its tile, a tooltip with the first problem, and a problem block in the preview pane. The header shows the problem count and a **Problems** toggle filters the grid to failing assets.
@@ -98,7 +104,11 @@ A script module dropped from the browser is stored relative to the project's scr
 
 A texture dropped on Albedo, Normal or ORM is cooked with that row's `TextureUsage` and stored relative to the material's file.
 
-Files dropped from the operating system onto the Assets tab are copied into the folder under the pointer in the tree, otherwise the folder selected in the tree, or the project's `assets` folder when **All** is selected. A folder cannot be imported into itself. Images are cooked on arrival. A `.gltf` or `.glb` is imported into that folder.
+Dropping a model on the Viewport imports it into its folder and opens the generated scene. Other unsupported drop combinations report a status message instead of doing nothing; multi-asset drags apply only the primary asset outside folder drop targets.
+
+Files dropped from the operating system onto the Assets tab are imported into the folder under the pointer in the tree, otherwise the folder selected in the tree, or the project's `assets` folder when **All** is selected. A folder cannot be imported into itself, and targets outside the project, `assets` and `scripts` roots or inside skipped folders are rejected before anything is copied.
+
+Import never overwrites existing files or folders. A colliding file gets a numeric suffix before its extension (`name-2.ext`); a colliding folder gets a unique folder name (`folder-2`) and is copied as a whole rather than merged. Folders are copied recursively while skipping hidden entries, symlinks and `target`, `src`, `cooked`, `.git`, `.idea`, `.vscode` and `node_modules` folders. Dropping a file onto its own folder is a no-op. Image files get fresh import settings and are cooked on arrival; `.gltf` and `.glb` files are imported into the folder with `import_model` (not copied twice) and the generated scene is opened. Import progress and a summary line report copied, renamed and failed entries.
 
 Dragging out of the editor into a file manager is not supported.
 

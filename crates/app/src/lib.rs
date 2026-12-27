@@ -1,4 +1,5 @@
 mod camera;
+mod jobs;
 mod map;
 mod materials;
 mod meshes;
@@ -15,7 +16,7 @@ use camera::Viewer;
 use playback::Playback;
 use window::winit::application::ApplicationHandler;
 use window::winit::event::{DeviceEvent, DeviceId, WindowEvent};
-use window::winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use window::winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use window::winit::keyboard::PhysicalKey;
 use window::winit::window::{Window, WindowId};
 
@@ -134,6 +135,9 @@ pub struct App<P: game::Project> {
     project_initialized: bool,
     /// Deterministic project state read and written by the tick phase.
     resources: game::Resources,
+    proxy: EventLoopProxy<()>,
+    jobs: jobs::Jobs,
+    session_generation: u64,
 }
 
 impl<P: game::Project> App<P> {
@@ -427,7 +431,6 @@ impl<P: game::Project> App<P> {
                 .to_path_buf(),
             assets: session.assets.clone(),
             scripts: session.scripts.clone(),
-            scene: self.scene_path.clone(),
         })
     }
 
@@ -555,7 +558,13 @@ impl<P: game::Project> ApplicationHandler for App<P> {
             None
         } else {
             match editor::Editor::new(&mut render, &window) {
-                Ok(editor) => Some(editor),
+                Ok(mut editor) => {
+                    let proxy = self.proxy.clone();
+                    editor.set_wake(std::sync::Arc::new(move || {
+                        let _ = proxy.send_event(());
+                    }));
+                    Some(editor)
+                }
                 Err(err) => {
                     eprintln!("failed to create editor: {err}");
                     event_loop.exit();
@@ -720,6 +729,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         self.request_redraw();
                     }
                 }
+                self.poll_jobs();
                 self.sync_engine_settings();
                 {
                     let _span = profile::span!("scene", profile::COLOR_FRAME);
@@ -1110,6 +1120,10 @@ impl<P: game::Project> ApplicationHandler for App<P> {
         event_loop.set_control_flow(flow);
     }
 
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
+        self.request_redraw();
+    }
+
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.grab_cursor(false);
         self.persist_editor_settings();
@@ -1131,8 +1145,16 @@ pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), window::w
         .build_global();
     let pending_workspace = launch.project.clone();
     let mode = launch.mode;
-    let event_loop = EventLoop::new()?;
+    let event_loop = EventLoop::builder().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
+    let proxy = event_loop.create_proxy();
+    let wake: editor::Wake = {
+        let proxy = proxy.clone();
+        std::sync::Arc::new(move || {
+            let _ = proxy.send_event(());
+        })
+    };
+    let jobs = jobs::Jobs::new(std::sync::Arc::clone(&wake));
     let physics = match physics::Physics::new(&physics::PhysicsSettings::default()) {
         Ok(physics) => Some(physics),
         Err(err) => {
@@ -1185,6 +1207,9 @@ pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), window::w
         project_debug_lines: Vec::new(),
         project_initialized: false,
         resources: game::Resources::new(),
+        proxy,
+        jobs,
+        session_generation: 0,
     })
 }
 

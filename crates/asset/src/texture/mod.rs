@@ -104,6 +104,43 @@ pub fn thumbnail(source: &Path) -> Result<Vec<u8>, Error> {
     fs::read(&cooked.thumb).map_err(|err| Error::Texture(err.to_string()))
 }
 
+/// Reads the cooked 128×128 RGBA thumbnail without cooking or writing anything.
+///
+/// `None` means there is no fresh cooked output for the current source and sidecar.
+pub fn fresh_thumbnail(source: &Path) -> Result<Option<Vec<u8>>, Error> {
+    if !import_path(source).is_file() {
+        return Ok(None);
+    }
+    let settings = match read_settings(source) {
+        Ok(settings) => settings,
+        Err(_) => return Ok(None),
+    };
+    let Some(id) = AssetId::parse(&settings.guid) else {
+        return Ok(None);
+    };
+    let directory = source
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("cooked");
+    let stem = id.canonical();
+    let thumb = directory.join(format!("{stem}.thumb"));
+    let revision = directory.join(format!("{stem}.rev"));
+    let current = fs::read_to_string(&revision)
+        .map(|text| text.trim() == COOK_REVISION)
+        .unwrap_or(false);
+    if !current || stale(&thumb, &input_paths(source, &settings)).unwrap_or(true) {
+        return Ok(None);
+    }
+    let bytes = match fs::read(&thumb) {
+        Ok(bytes) => bytes,
+        Err(_) => return Ok(None),
+    };
+    if bytes.len() != (128 * 128 * 4) {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
+
 /// Decodes `source` and fits it to `max_extent` without writing anything.
 ///
 /// `.hdr`/`.exr` are read in linear light; everything else through sRGB.

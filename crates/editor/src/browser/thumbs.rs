@@ -1,18 +1,23 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
-use std::time::SystemTime;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use egui::TextureHandle;
 
 use crate::browser::raster;
-use crate::browser::AssetKind;
+use crate::browser::{AssetKind, FileStamp, WakeSlot, wake};
 
 /// Results uploaded to egui per frame. A folder of fresh images must not queue a hundred texture
 /// uploads into one frame.
 const UPLOADS_PER_FRAME: usize = 4;
-/// Jobs in flight at once; further tiles draw a placeholder until a slot frees.
-const MAX_INFLIGHT: usize = 16;
+/// Jobs in flight or queued at once; further tiles draw a placeholder until a slot frees.
+const MAX_QUEUE: usize = 64;
+/// Two workers bound decode/raster memory while still keeping a visible page warm.
+const WORKERS: usize = 2;
+/// Ready textures kept in GPU memory; older off-screen entries are dropped and re-rendered when
+/// revisited rather than growing without bound across a large project.
+const MAX_TEXTURES: usize = 256;
 /// Preview extent: the tile is 64 pt, so this stays sharp under fractional scaling.
 const THUMB_SIZE: u32 = 128;
 
@@ -25,99 +30,220 @@ pub(crate) enum Thumb {
 
 struct Job {
     key: PathBuf,
-    stamp: Option<SystemTime>,
+    stamp: FileStamp,
     kind: AssetKind,
 }
 
 struct Finished {
     key: PathBuf,
-    stamp: Option<SystemTime>,
+    stamp: FileStamp,
     image: Result<egui::ColorImage, String>,
+}
+
+struct Queue {
+    jobs: VecDeque<Job>,
+    stop: bool,
+}
+
+struct Shared {
+    queue: Mutex<Queue>,
+    ready: Condvar,
+    results: Sender<Finished>,
+    wake: Mutex<WakeSlot>,
+}
+
+impl Shared {
+    fn stop(&self) {
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.stop = true;
+            queue.jobs.clear();
+        }
+        self.ready.notify_all();
+    }
+
+    fn clear_pending(&self) {
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.jobs.clear();
+        }
+    }
+
+    fn notify_wake(&self) {
+        let slot = self
+            .wake
+            .lock()
+            .ok()
+            .map(|slot| Arc::clone(&slot));
+        if let Some(slot) = slot {
+            wake(&slot);
+        }
+    }
+}
+
+struct Pool {
+    shared: Arc<Shared>,
+    results: Receiver<Finished>,
+}
+
+impl Pool {
+    fn start(wake_slot: WakeSlot) -> Self {
+        let (results, receiver) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(Queue {
+                jobs: VecDeque::new(),
+                stop: false,
+            }),
+            ready: Condvar::new(),
+            results,
+            wake: Mutex::new(wake_slot),
+        });
+        for index in 0..WORKERS {
+            let worker_shared = Arc::clone(&shared);
+            let spawned = std::thread::Builder::new()
+                .name(format!("asset-thumbs-{index}"))
+                .spawn(move || worker(worker_shared));
+            if let Err(err) = spawned {
+                eprintln!("asset browser: failed to start a thumbnail worker: {err}");
+            }
+        }
+        Self {
+            shared,
+            results: receiver,
+        }
+    }
 }
 
 pub(crate) struct Cache {
     handles: HashMap<PathBuf, Thumb>,
-    stamps: HashMap<PathBuf, Option<SystemTime>>,
-    inflight: HashSet<PathBuf>,
-    jobs: SyncSender<Job>,
-    results: Receiver<Finished>,
+    order: VecDeque<PathBuf>,
+    stamps: HashMap<PathBuf, FileStamp>,
+    active: HashSet<PathBuf>,
+    pool: Option<Pool>,
+    wake: WakeSlot,
 }
 
 impl Default for Cache {
     fn default() -> Self {
-        let (jobs, job_rx) = sync_channel::<Job>(MAX_INFLIGHT);
-        let (result_tx, results) = channel::<Finished>();
-        std::thread::Builder::new()
-            .name("asset-thumbs".to_string())
-            .spawn(move || worker(job_rx, result_tx))
-            .ok();
         Self {
             handles: HashMap::new(),
+            order: VecDeque::new(),
             stamps: HashMap::new(),
-            inflight: HashSet::new(),
-            jobs,
-            results,
+            active: HashSet::new(),
+            pool: None,
+            wake: Arc::new(OnceLock::new()),
+        }
+    }
+}
+
+impl Drop for Cache {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            pool.shared.stop();
         }
     }
 }
 
 impl Cache {
+    pub(crate) fn set_wake_slot(&mut self, wake_slot: WakeSlot) {
+        self.wake = Arc::clone(&wake_slot);
+        if let Some(pool) = &self.pool
+            && let Ok(mut slot) = pool.shared.wake.lock()
+        {
+            *slot = wake_slot;
+        }
+    }
+
     /// The handle for `path`, queueing a render when none exists or the file changed.
     ///
-    /// Call only for tiles that are actually drawn: an off-screen row must not queue work.
+    /// Call only for tiles that are actually drawn: off-screen tiles must not queue work.
     pub(crate) fn thumb(
         &mut self,
         _ctx: &egui::Context,
         path: &Path,
         kind: AssetKind,
+        stamp: Option<FileStamp>,
     ) -> Option<&Thumb> {
-        let stamp = std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
+        let stamp = match stamp {
+            Some(stamp) => stamp,
+            None => self
+                .stamps
+                .get(path)
+                .copied()
+                .unwrap_or_else(|| FileStamp::read(path)),
+        };
         let stale = self.stamps.get(path) != Some(&stamp);
         if stale {
             self.handles.remove(path);
             self.stamps.insert(path.to_path_buf(), stamp);
         }
-        if !self.handles.contains_key(path)
-            && !self.inflight.contains(path)
-            && self.inflight.len() < MAX_INFLIGHT
-            && !matches!(kind, AssetKind::Scene | AssetKind::Script | AssetKind::Model)
+        let thumbnailable = !matches!(
+            kind,
+            AssetKind::Scene | AssetKind::Script | AssetKind::Model
+        );
+        if thumbnailable
+            && !self.handles.contains_key(path)
+            && !self.active.contains(path)
         {
-            if self
-                .jobs
-                .try_send(Job {
-                    key: path.to_path_buf(),
-                    stamp,
-                    kind,
-                })
-                .is_ok()
-            {
-                self.inflight.insert(path.to_path_buf());
+            if self.pool.is_none() {
+                self.pool = Some(Pool::start(Arc::clone(&self.wake)));
             }
-            self.handles.insert(path.to_path_buf(), Thumb::Pending);
+            let queued = self
+                .pool
+                .as_ref()
+                .is_some_and(|pool| {
+                    pool.shared.queue.lock().is_ok_and(|mut queue| {
+                        if queue.stop || queue.jobs.len() >= MAX_QUEUE {
+                            false
+                        } else {
+                            queue.jobs.push_back(Job {
+                                key: path.to_path_buf(),
+                                stamp,
+                                kind,
+                            });
+                            pool.shared.ready.notify_one();
+                            true
+                        }
+                    })
+                });
+            if queued {
+                self.active.insert(path.to_path_buf());
+                self.handles.insert(path.to_path_buf(), Thumb::Pending);
+            }
         }
         self.handles.get(path)
     }
 
-    /// Moves finished renders from the worker into egui textures.
+    /// Moves finished renders from the workers into egui textures.
     pub(crate) fn pump(&mut self, ctx: &egui::Context) {
+        let Some(pool) = &self.pool else {
+            return;
+        };
         for _ in 0..UPLOADS_PER_FRAME {
-            let Ok(done) = self.results.try_recv() else {
+            let Ok(done) = pool.results.try_recv() else {
                 break;
             };
-            self.inflight.remove(&done.key);
+            self.active.remove(&done.key);
             if self.stamps.get(&done.key) != Some(&done.stamp) {
-                // The file changed again while the worker was reading it; the tile re-queues.
                 continue;
             }
+            let key = done.key;
             let thumb = match done.image {
                 Ok(image) => Thumb::Ready(ctx.load_texture(
-                    done.key.to_string_lossy().to_string(),
+                    key.to_string_lossy().to_string(),
                     image,
                     egui::TextureOptions::LINEAR,
                 )),
                 Err(message) => Thumb::Failed(message),
             };
-            self.handles.insert(done.key, thumb);
+            self.order.push_back(key.clone());
+            self.handles.insert(key.clone(), thumb);
+            while self.order.len() > MAX_TEXTURES {
+                let Some(old) = self.order.pop_front() else {
+                    break;
+                };
+                if old != key && !self.active.contains(&old) {
+                    self.handles.remove(&old);
+                }
+            }
         }
     }
 
@@ -125,26 +251,65 @@ impl Cache {
     pub(crate) fn forget(&mut self, path: &Path) {
         self.handles.remove(path);
         self.stamps.remove(path);
+        self.active.remove(path);
+        self.order.retain(|key| key != path);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.handles.clear();
+        self.order.clear();
+        self.stamps.clear();
+        self.active.clear();
+        if let Some(pool) = &self.pool {
+            pool.shared.clear_pending();
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn inflight(&self) -> usize {
-        self.inflight.len()
+        self.active.len()
     }
 }
 
-fn worker(jobs: Receiver<Job>, results: std::sync::mpsc::Sender<Finished>) {
+fn worker(shared: Arc<Shared>) {
     let mut sphere = None;
-    for job in jobs {
-        let image = render(&job, &mut sphere);
-        if results
+    loop {
+        let job = {
+            let Ok(mut queue) = shared.queue.lock() else {
+                return;
+            };
+            loop {
+                if let Some(job) = queue.jobs.pop_front() {
+                    break Some(job);
+                }
+                if queue.stop {
+                    break None;
+                }
+                match shared.ready.wait(queue) {
+                    Ok(next) => queue = next,
+                    Err(_) => return,
+                }
+            }
+        };
+        let Some(job) = job else {
+            return;
+        };
+        let key = job.key.clone();
+        let stamp = job.stamp;
+        let image = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            render(&job, &mut sphere)
+        }))
+        .unwrap_or_else(|_| Err("thumbnail render panicked".to_string()));
+        let sent = shared
+            .results
             .send(Finished {
-                key: job.key,
-                stamp: job.stamp,
+                key,
+                stamp,
                 image,
             })
-            .is_err()
-        {
+            .is_ok();
+        shared.notify_wake();
+        if !sent {
             return;
         }
     }
@@ -153,6 +318,12 @@ fn worker(jobs: Receiver<Job>, results: std::sync::mpsc::Sender<Finished>) {
 fn render(job: &Job, sphere: &mut Option<scene::MeshData>) -> Result<egui::ColorImage, String> {
     let pixels = match job.kind {
         AssetKind::Texture | AssetKind::Hdri => {
+            if let Ok(Some(bytes)) = asset::fresh_thumbnail(&job.key) {
+                return Ok(egui::ColorImage::from_rgba_unmultiplied(
+                    [THUMB_SIZE as usize, THUMB_SIZE as usize],
+                    &bytes,
+                ));
+            }
             let preview =
                 asset::texture_preview(&job.key, THUMB_SIZE).map_err(|err| err.to_string())?;
             fit_square(&preview)
@@ -220,7 +391,9 @@ fn fit_square(preview: &asset::Preview) -> Vec<u8> {
             }
             let from = ((source_y * preview.width + source_x) * 4) as usize;
             let to = (((top + y) * extent + left + x) * 4) as usize;
-            out[to..to + 4].copy_from_slice(&preview.rgba[from..from + 4]);
+            if from + 4 <= preview.rgba.len() && to + 4 <= out.len() {
+                out[to..to + 4].copy_from_slice(&preview.rgba[from..from + 4]);
+            }
         }
     }
     out
@@ -246,8 +419,8 @@ mod tests {
         let ctx = egui::Context::default();
         let path = png();
         let mut cache = Cache::default();
-        let _ = cache.thumb(&ctx, &path, AssetKind::Texture);
-        let _ = cache.thumb(&ctx, &path, AssetKind::Texture);
+        let _ = cache.thumb(&ctx, &path, AssetKind::Texture, None);
+        let _ = cache.thumb(&ctx, &path, AssetKind::Texture, None);
         assert!(cache.inflight() <= 1);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
@@ -256,7 +429,7 @@ mod tests {
     fn scenes_and_scripts_never_queue_a_job() {
         let ctx = egui::Context::default();
         let mut cache = Cache::default();
-        assert!(cache.thumb(&ctx, &png(), AssetKind::Scene).is_none());
+        assert!(cache.thumb(&ctx, &png(), AssetKind::Scene, None).is_none());
         assert_eq!(cache.inflight(), 0);
     }
 
@@ -268,8 +441,7 @@ mod tests {
         let path = root.join("broken.mesh");
         std::fs::write(&path, b"not a mesh").unwrap();
         let mut cache = Cache::default();
-        let _ = cache.thumb(&ctx, &path, AssetKind::Mesh);
-        // The worker answers out of band; give it a bounded number of frames to deliver.
+        let _ = cache.thumb(&ctx, &path, AssetKind::Mesh, None);
         let mut failed = false;
         for _ in 0..200 {
             std::thread::sleep(std::time::Duration::from_millis(5));

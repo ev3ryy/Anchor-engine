@@ -48,20 +48,13 @@ impl<P: game::Project> App<P> {
         else {
             return;
         };
-        match asset::import_model(&source, &output) {
-            Ok(report) => {
-                let warnings = report.warnings.join("; ");
-                self.open_scene_at(report.scene);
-                if !warnings.is_empty() {
-                    let line = format!("{} ({warnings})", self.file_status.text());
-                    self.file_status.set(line);
-                }
-            }
-            Err(err) => {
-                eprintln!("failed to import model: {err}");
-                self.file_status.set(format!("Import failed: {err}"));
-            }
-        }
+        let generation = self.session_generation;
+        self.file_status.set(format!("Importing {}…", source.display()));
+        self.submit_asset_job(crate::jobs::Job::ImportGltf {
+            generation,
+            source,
+            folder: output,
+        });
     }
 
     pub(crate) fn open_scene(&mut self) {
@@ -299,34 +292,25 @@ impl<P: game::Project> App<P> {
         let Some(folder) = source.parent().map(Path::to_path_buf) else {
             return;
         };
-        match asset::import_model(source, &folder) {
-            Ok(report) => {
-                self.open_scene_at(report.scene);
-                if let Some(editor) = self.editor.as_mut() {
-                    editor.refresh_assets();
-                }
-                if !report.warnings.is_empty() {
-                    self.file_status.set(report.warnings.join("; "));
-                }
-            }
-            Err(err) => self.file_status.set(format!("Import failed: {err}")),
-        }
+        let generation = self.session_generation;
+        self.file_status
+            .set(format!("Importing {}…", source.display()));
+        self.submit_asset_job(crate::jobs::Job::ImportGltf {
+            generation,
+            source: source.to_path_buf(),
+            folder,
+        });
     }
 
     /// Re-cooks one texture and refreshes every material that names it.
     pub(crate) fn recook_texture(&mut self, path: &Path) {
-        let _span = profile::span!("recook", profile::COLOR_ASSET);
-        match asset::ensure_cooked(path) {
-            Ok(cooked) => {
-                if let Some(editor) = self.editor.as_mut() {
-                    editor.forget_asset(path);
-                    editor.refresh_assets();
-                }
-                self.file_status
-                    .set(format!("Cooked {} ({})", path.display(), cooked.id.canonical()));
-            }
-            Err(err) => self.file_status.set(err.to_string()),
-        }
+        let generation = self.session_generation;
+        self.file_status
+            .set(format!("Cooking {}…", path.display()));
+        self.submit_asset_job(crate::jobs::Job::Recook {
+            generation,
+            path: path.to_path_buf(),
+        });
     }
 
     /// Loads a mesh file and puts it on `entity`, so a browser drop or a model choice has a body.
@@ -336,75 +320,25 @@ impl<P: game::Project> App<P> {
         id: scene::AssetId,
         path: PathBuf,
     ) {
-        match asset::read_mesh(&path) {
-            Ok(data) => {
-                self.meshes.insert_loaded(id, &path, data);
-                let material = self
-                    .scene
-                    .get::<scene::MeshRenderer>(entity)
-                    .ok()
-                    .flatten()
-                    .map(|mesh| mesh.material)
-                    .unwrap_or(scene::DEFAULT_MATERIAL);
-                let _ = self.scene.insert(
-                    entity,
-                    scene::MeshRenderer {
-                        model: scene::Model::Mesh(id),
-                        material,
-                    },
-                );
-                self.file_status
-                    .set(format!("Assigned {}", path.display()));
-                self.scene.update();
-            }
-            Err(err) => self.file_status.set(format!("mesh {}: {err}", id.canonical())),
-        }
+        let generation = self.session_generation;
+        self.submit_asset_job(crate::jobs::Job::ReadMesh {
+            generation,
+            entity,
+            id,
+            path,
+        });
     }
 
     /// Copies dropped files into `folder`, cooks images, and reports one line.
     pub(crate) fn import_files(&mut self, paths: &[PathBuf], folder: &Path) {
-        let mut copied = 0usize;
-        let mut failed = Vec::new();
-        for source in paths {
-            let Some(name) = source.file_name() else {
-                continue;
-            };
-            if source.is_dir() {
-                failed.push(format!("{}: a folder", source.display()));
-                continue;
-            }
-            let destination = folder.join(name);
-            if let Err(err) = std::fs::create_dir_all(folder) {
-                failed.push(format!("{}: {err}", folder.display()));
-                continue;
-            }
-            match std::fs::copy(source, &destination) {
-                Ok(_) => {
-                    copied += 1;
-                    if editor::browser::AssetKind::from_path(source)
-                        .is_some_and(|kind| kind.texture_usage().is_some())
-                    {
-                        if let Err(err) = asset::prepare_texture(
-                            &destination,
-                            editor::browser::AssetKind::from_path(source)
-                                .and_then(|kind| kind.texture_usage())
-                                .unwrap_or(asset::TextureUsage::Color),
-                        ) {
-                            failed.push(err.to_string());
-                        }
-                    }
-                }
-                Err(err) => failed.push(format!("{}: {err}", source.display())),
-            }
-        }
-        if let Some(editor) = self.editor.as_mut() {
-            editor.refresh_assets();
-        }
-        let mut line = format!("Imported {copied} file(s) into {}", folder.display());
-        if !failed.is_empty() {
-            line.push_str(&format!("; {} failed: {}", failed.len(), failed.join("; ")));
-        }
-        self.file_status.set(line);
+        let generation = self.session_generation;
+        self.file_status
+            .set(format!("Importing {} file(s)…", paths.len()));
+        self.submit_asset_job(crate::jobs::Job::ImportFiles {
+            generation,
+            paths: paths.to_vec(),
+            folder: folder.to_path_buf(),
+        });
     }
 
     /// Applies the browser's rename and delete requests after the frame's UI is drawn.
@@ -556,6 +490,7 @@ impl<P: game::Project> App<P> {
     }
 
     fn activate_project(&mut self, project_path: PathBuf, project: workspace::Project) {
+        self.session_generation = self.session_generation.wrapping_add(1);
         let editor_path = workspace::editor_path(&project_path, &project.editor);
         let engine_path = workspace::engine_path(&project_path, &project.engine);
         let scripts = workspace::resolve_path(&project_path, &project.scripts);

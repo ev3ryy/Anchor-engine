@@ -27,9 +27,9 @@ pub use pak::{Entry, Kind, Pak, PakFile};
 use scene::AssetId;
 pub use texture::{
     CookedImage, CookedTexture, ImportSettings, MipFilter, Preview, TextureUsage, ensure_cooked,
-    import_path as texture_import_path, load_ktx2, parse_ktx2, prepare_color_texture, prepare_hdri,
-    prepare_texture, preview as texture_preview, read_import_settings, thumbnail,
-    write_import_settings,
+    fresh_thumbnail, import_path as texture_import_path, load_ktx2, parse_ktx2,
+    prepare_color_texture, prepare_hdri, prepare_texture, preview as texture_preview,
+    read_import_settings, thumbnail, write_import_settings,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1,138 +1,186 @@
-use std::path::Path;
-use std::sync::mpsc::{Receiver, channel};
-use std::time::Instant;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use notify::{EventKind, RecursiveMode, Watcher as _};
 
-use crate::browser::Roots;
+use crate::browser::index::IndexHandle;
+use crate::browser::{Roots, hidden_file};
 
-/// How long after the last filesystem event a rescan is allowed to run. Editors write a file in
-/// several steps, and a rescan per step would rebuild the index several times.
-const QUIET: std::time::Duration = std::time::Duration::from_millis(200);
+const QUIET: Duration = Duration::from_millis(200);
+const TICK: Duration = Duration::from_millis(100);
 
-/// Watches the project roots. Events only mark the browser dirty; the rescan is the browser's.
 pub(crate) struct Watch {
-    _watcher: notify::RecommendedWatcher,
-    events: Receiver<notify::Result<notify::Event>>,
-    dirty_at: Option<Instant>,
+    stop: Arc<AtomicBool>,
 }
 
 impl Watch {
-    pub(crate) fn new(roots: &Roots) -> Result<Self, String> {
-        let (sender, events) = channel();
-        let mut watcher = notify::recommended_watcher(move |event| {
-            let _ = sender.send(event);
-        })
-        .map_err(|err| err.to_string())?;
-        for root in [&roots.project, &roots.assets, &roots.scripts] {
-            if root.is_dir() {
-                watcher
-                    .watch(root, RecursiveMode::Recursive)
-                    .map_err(|err| err.to_string())?;
-            }
+    pub(crate) fn spawn(roots: Roots, index: IndexHandle) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let spawned = std::thread::Builder::new()
+            .name("asset-watch".to_string())
+            .spawn(move || watch_loop(&roots, index, &worker_stop));
+        if let Err(err) = spawned {
+            eprintln!("asset browser: failed to start the watch worker: {err}");
         }
-        Ok(Self {
-            _watcher: watcher,
-            events,
-            dirty_at: None,
-        })
+        Self { stop }
     }
+}
 
-    /// `true` when a relevant change settled and the caller should rescan.
-    pub(crate) fn take_dirty(&mut self) -> bool {
-        while let Ok(event) = self.events.try_recv() {
-            match event {
-                Ok(event) => {
-                    if matches!(
-                        event.kind,
-                        EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(_)
-                    ) && event.paths.iter().any(|path| relevant(path))
-                    {
-                        self.dirty_at = Some(Instant::now());
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn watch_loop(roots: &Roots, index: IndexHandle, stop: &AtomicBool) {
+    let (sender, events) = mpsc::channel();
+    let mut watcher = match notify::recommended_watcher(move |event| {
+        let _ = sender.send(event);
+    }) {
+        Ok(watcher) => watcher,
+        Err(err) => {
+            eprintln!("asset browser: failed to watch the project: {err}");
+            return;
+        }
+    };
+    for root in watch_roots(roots) {
+        if !root.is_dir() {
+            continue;
+        }
+        if let Err(err) = watcher.watch(&root, RecursiveMode::Recursive) {
+            eprintln!("asset browser: failed to watch {}: {err}", root.display());
+            return;
+        }
+    }
+    let mut changed: HashSet<PathBuf> = HashSet::new();
+    let mut overflow = false;
+    let mut due: Option<Instant> = None;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let timeout = due
+            .map(|at| at.saturating_duration_since(Instant::now()).min(TICK))
+            .unwrap_or(TICK);
+        match events.recv_timeout(timeout) {
+            Ok(Ok(event)) => {
+                if matches!(
+                    event.kind,
+                    EventKind::Create(_)
+                        | EventKind::Remove(_)
+                        | EventKind::Modify(_)
+                        | EventKind::Any
+                        | EventKind::Other
+                ) {
+                    let mut any = false;
+                    for path in event.paths {
+                        if relevant(&path) {
+                            changed.insert(path);
+                            any = true;
+                        }
+                    }
+                    if any {
+                        due = Some(Instant::now() + QUIET);
                     }
                 }
-                Err(_) => self.dirty_at = Some(Instant::now()),
             }
-        }
-        match self.dirty_at {
-            Some(at) if at.elapsed() >= QUIET => {
-                self.dirty_at = None;
-                true
+            Ok(Err(_)) => {
+                overflow = true;
+                due = Some(Instant::now() + QUIET);
             }
-            _ => false,
+            Err(RecvTimeoutError::Timeout) => {
+                if (overflow || !changed.is_empty())
+                    && due.is_some_and(|at| Instant::now() >= at)
+                {
+                    let paths = if overflow {
+                        Vec::new()
+                    } else {
+                        changed.drain().collect()
+                    };
+                    overflow = false;
+                    due = None;
+                    index.dirty(paths);
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
 }
 
-/// The same directories the index skips; a `cooked/` write must not rescan the world.
-fn relevant(path: &Path) -> bool {
+pub(crate) fn relevant(path: &Path) -> bool {
+    if path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(hidden_file)
+    {
+        return false;
+    }
     !path.components().any(|component| {
         matches!(
             component.as_os_str().to_str(),
-            Some("cooked" | "target" | ".git" | "src")
+            Some("cooked" | "target" | ".git" | "src" | ".idea" | ".vscode" | "node_modules")
         )
     })
 }
 
+pub(crate) fn watch_roots(roots: &Roots) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for candidate in [&roots.project, &roots.assets, &roots.scripts] {
+        if candidate.as_os_str().is_empty() {
+            continue;
+        }
+        if out
+            .iter()
+            .any(|existing| candidate == existing || candidate.starts_with(existing))
+        {
+            continue;
+        }
+        out.retain(|existing| !existing.starts_with(candidate));
+        out.push(candidate.clone());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Watch, relevant};
+    use super::{relevant, watch_roots};
     use crate::browser::Roots;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn cooked_and_target_writes_are_not_relevant() {
         assert!(!relevant(Path::new("assets/textures/cooked/abc.ktx2")));
         assert!(!relevant(Path::new("target/debug/build/x")));
         assert!(relevant(Path::new("assets/textures/wood.png")));
+        assert!(!relevant(Path::new("project.ron")));
     }
 
     #[test]
-    fn a_new_file_in_a_watched_root_marks_the_browser_dirty() {
-        let root =
-            std::env::temp_dir().join(format!("engine-watch-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("assets")).unwrap();
-        std::fs::create_dir_all(root.join("scripts")).unwrap();
+    fn nested_roots_watch_the_parent_once() {
+        let project = PathBuf::from("C:/p");
         let roots = Roots {
-            project: root.clone(),
-            assets: root.join("assets"),
-            scripts: root.join("scripts"),
-            scene: None,
+            project: project.clone(),
+            assets: project.join("assets"),
+            scripts: project.join("scripts"),
         };
-        let mut watch = match Watch::new(&roots) {
-            Ok(watch) => watch,
-            Err(_) => {
-                // A machine without inotify/ReadDirectoryChangesW still has a working browser via
-                // the Refresh button; skip rather than fail for the environment.
-                let _ = std::fs::remove_dir_all(&root);
-                return;
-            }
-        };
-        std::fs::write(root.join("assets").join("new.png"), b"png").unwrap();
-        let mut dirty = false;
-        for _ in 0..100 {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            if watch.take_dirty() {
-                dirty = true;
-                break;
-            }
-        }
-        assert!(dirty, "a created asset must reach the index");
-        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(watch_roots(&roots), vec![project]);
     }
 
     #[test]
-    fn a_root_without_the_subfolders_still_watches() {
-        let root = std::env::temp_dir().join(format!("engine-watch-bare-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+    fn missing_subfolders_do_not_drop_the_project_root() {
+        let project = PathBuf::from("C:/p");
         let roots = Roots {
-            project: root.clone(),
-            assets: root.join("missing"),
-            scripts: root.join("missing"),
-            scene: None,
+            project: project.clone(),
+            assets: PathBuf::from("D:/outside/assets"),
+            scripts: project.join("scripts"),
         };
-        assert!(Watch::new(&roots).is_ok());
-        let _ = std::fs::remove_dir_all(&root);
+        let watched = watch_roots(&roots);
+        assert!(watched.contains(&project));
+        assert!(watched.contains(&PathBuf::from("D:/outside/assets")));
     }
 }

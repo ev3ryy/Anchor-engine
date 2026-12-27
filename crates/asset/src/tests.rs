@@ -1221,3 +1221,29 @@ fn import_settings_roundtrip_and_absent_sidecar_reads_none() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn fresh_thumbnail_never_cooks_or_writes() {
+    use crate::texture::{ImportSettings, MipFilter, TextureUsage};
+
+    let root = temp_root("fresh-thumb");
+    let source = root.join("rock.png");
+    write_test_png(&source, 8, 8);
+    let settings = ImportSettings {
+        guid: "55555555-5555-4555-8555-555555555555".to_string(),
+        usage: TextureUsage::Color,
+        max_extent: 2048,
+        mip_filter: MipFilter::Box,
+        ao: None,
+        roughness: None,
+        metallic: None,
+    };
+    crate::write_import_settings(&source, &settings).unwrap();
+    assert!(crate::fresh_thumbnail(&source).unwrap().is_none());
+    assert!(!root.join("cooked").exists());
+
+    crate::ensure_cooked(&source).unwrap();
+    let bytes = crate::fresh_thumbnail(&source).unwrap().expect("fresh thumb");
+    assert_eq!(bytes.len(), 128 * 128 * 4);
+    let _ = std::fs::remove_dir_all(&root);
+}

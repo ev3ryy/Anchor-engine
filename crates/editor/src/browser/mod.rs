@@ -1,24 +1,54 @@
+pub(crate) mod index;
 pub(crate) mod ops;
 pub(crate) mod preview;
 pub(crate) mod raster;
 pub(crate) mod thumbs;
 mod watcher;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
 
 use egui::{Color32, RichText};
 use scene::AssetId;
 
+use crate::browser::index::IndexReady;
 use crate::browser::preview::{Pane, file_label};
 use crate::browser::thumbs::{Cache, Thumb};
-use crate::{EditorAction, MaterialBinding};
+use crate::{EditorAction, MaterialBinding, Wake};
 
-/// Tile side in points, thumbnail side, and the rescan fallback interval.
+/// Tile side in points, thumbnail side, and the row height used by the virtualized grid.
 const TILE: f32 = 76.0;
 const THUMB: f32 = 64.0;
-/// How often the index is rebuilt even when the watcher is quiet, to pick up dropped filesystem
-/// events. A live watcher shortens this; without one it is the only refresh.
-const RESCAN_SECS: u64 = 2;
+const ROW_HEIGHT: f32 = 88.0;
+const TREE_ROW: f32 = 20.0;
+
+pub(crate) type WakeSlot = Arc<OnceLock<Wake>>;
+
+pub(crate) fn wake(slot: &WakeSlot) {
+    if let Some(wake) = slot.get() {
+        wake();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct FileStamp {
+    pub modified: Option<SystemTime>,
+    pub len: u64,
+}
+
+impl FileStamp {
+    pub(crate) fn read(path: &Path) -> Self {
+        match std::fs::metadata(path) {
+            Ok(meta) => Self {
+                modified: meta.modified().ok(),
+                len: meta.len(),
+            },
+            Err(_) => Self::default(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AssetKind {
@@ -85,6 +115,7 @@ pub struct Entry {
     pub rel: String,
     pub kind: AssetKind,
     pub id: Option<AssetId>,
+    pub(crate) stamp: FileStamp,
 }
 
 /// The directories a browser indexes. `None` on the browser when no project is open.
@@ -93,7 +124,6 @@ pub struct Roots {
     pub project: PathBuf,
     pub assets: PathBuf,
     pub scripts: PathBuf,
-    pub scene: Option<PathBuf>,
 }
 
 /// Every assignable asset the project holds, rebuilt with the index.
@@ -101,15 +131,26 @@ pub struct Roots {
 pub struct Catalog {
     pub materials: Vec<Entry>,
     pub meshes: Vec<Entry>,
+    material_index: HashMap<AssetId, usize>,
+    mesh_index: HashMap<AssetId, usize>,
+    stamps: HashMap<PathBuf, FileStamp>,
 }
 
 impl Catalog {
     pub fn material(&self, id: AssetId) -> Option<&Entry> {
-        self.materials.iter().find(|entry| entry.id == Some(id))
+        self.material_index
+            .get(&id)
+            .and_then(|index| self.materials.get(*index))
     }
 
     pub fn mesh(&self, id: AssetId) -> Option<&Entry> {
-        self.meshes.iter().find(|entry| entry.id == Some(id))
+        self.mesh_index
+            .get(&id)
+            .and_then(|index| self.meshes.get(*index))
+    }
+
+    pub(crate) fn stamp(&self, path: &Path) -> Option<FileStamp> {
+        self.stamps.get(path).copied()
     }
 }
 
@@ -130,7 +171,6 @@ pub enum Request {
     },
 }
 
-#[derive(Default)]
 pub(crate) struct Browser {
     roots: Option<Roots>,
     catalog: Catalog,
@@ -141,18 +181,53 @@ pub(crate) struct Browser {
     renaming: Option<PathBuf>,
     rename_text: String,
     filter: String,
+    visible_indices: Vec<usize>,
+    visible_dirty: bool,
     pub(crate) thumbs: Cache,
     preview: Pane,
-    watcher: Option<watcher::Watch>,
-    watched_root: Option<PathBuf>,
-    watch_failed: bool,
-    rescan_at: Option<std::time::Instant>,
+    service: Option<index::IndexService>,
+    watch: Option<watcher::Watch>,
+    wake: WakeSlot,
+    indexing: bool,
     confirms: Option<Vec<PathBuf>>,
     requests: Vec<Request>,
     actions: Vec<EditorAction>,
 }
 
+impl Default for Browser {
+    fn default() -> Self {
+        Self {
+            roots: None,
+            catalog: Catalog::default(),
+            entries: Vec::new(),
+            dirs: Vec::new(),
+            folder: None,
+            selected: None,
+            renaming: None,
+            rename_text: String::new(),
+            filter: String::new(),
+            visible_indices: Vec::new(),
+            visible_dirty: true,
+            thumbs: Cache::default(),
+            preview: Pane::default(),
+            service: None,
+            watch: None,
+            wake: Arc::new(OnceLock::new()),
+            indexing: false,
+            confirms: None,
+            requests: Vec::new(),
+            actions: Vec::new(),
+        }
+    }
+}
+
 impl Browser {
+    pub(crate) fn set_wake(&mut self, wake: Wake) {
+        let _ = self.wake.set(wake);
+        self.thumbs.set_wake_slot(Arc::clone(&self.wake));
+        self.preview.set_wake_slot(Arc::clone(&self.wake));
+    }
+
     /// Split borrows, so a panel can read the catalog and fill thumbnails in one call.
     pub(crate) fn catalog_and_thumbs(&mut self) -> (&Catalog, &mut Cache) {
         (&self.catalog, &mut self.thumbs)
@@ -173,18 +248,67 @@ impl Browser {
         if self.selected.as_deref() == Some(path) {
             self.selected = None;
         }
-        self.index_now();
-    }
-
-    /// Schedules a rebuild after an import copied files in.
-    pub(crate) fn refresh(&mut self) {
-        self.rescan_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
-    }
-
-    fn index_now(&mut self) {
-        if let Some(roots) = self.roots.clone() {
-            self.index(&roots);
+        if self.renaming.as_deref() == Some(path) {
+            self.renaming = None;
         }
+    }
+
+    /// Schedules a background rebuild after an import copied files in.
+    pub(crate) fn refresh(&mut self) {
+        if let Some(service) = &self.service {
+            service.handle.refresh(false);
+        }
+    }
+
+    fn refresh_full(&mut self) {
+        if let Some(service) = &self.service {
+            self.indexing = true;
+            service.handle.refresh(true);
+        }
+    }
+
+    /// Drains background work each frame, whether the Assets tab is visible or not.
+    pub(crate) fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(service) = &self.service
+            && let Some(ready) = service.poll()
+        {
+            self.apply_snapshot(ready);
+        }
+        self.thumbs.pump(ctx);
+        self.preview.pump(ctx);
+    }
+
+    fn apply_snapshot(&mut self, ready: IndexReady) {
+        if ready.roots != self.roots {
+            return;
+        }
+        self.entries = ready.snapshot.entries;
+        self.dirs = ready.snapshot.dirs;
+        self.catalog = ready.snapshot.catalog;
+        self.visible_dirty = true;
+        self.indexing = false;
+        if let Some(folder) = &self.folder
+            && !self.dirs.iter().any(|dir| dir == folder)
+        {
+            self.folder = None;
+        }
+        if let Some(selected) = &self.selected
+            && !self.entries.iter().any(|entry| &entry.path == selected)
+        {
+            self.selected = None;
+        }
+        if let Some(renaming) = &self.renaming
+            && !self.entries.iter().any(|entry| &entry.path == renaming)
+        {
+            self.renaming = None;
+        }
+    }
+
+    fn ensure_service(&mut self) -> index::IndexHandle {
+        let service = self.service.get_or_insert_with(|| {
+            index::IndexService::new(Arc::clone(&self.wake))
+        });
+        service.handle.clone()
     }
 
     pub(crate) fn show(
@@ -201,59 +325,60 @@ impl Browser {
             });
             return;
         };
-        let dirty = self.watcher.as_mut().is_some_and(|watch| watch.take_dirty());
-        if dirty {
-            self.rescan_at = Some(std::time::Instant::now());
-        }
-        let due = self.rescan_at.is_some_and(|at| {
-            at.elapsed() >= std::time::Duration::from_secs(RESCAN_SECS)
-        });
-        if self.entries.is_empty() || due {
-            self.index(&roots);
-            self.rescan_at = Some(std::time::Instant::now());
-        }
-        self.thumbs.pump(ui.ctx());
+        self.ensure_visible();
 
         ui.horizontal(|ui| {
             ui.label(RichText::new("Assets").strong());
-            ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter"));
-            if ui.button("Refresh").clicked() {
-                self.index(&roots);
+            let response = ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter"));
+            if response.changed() {
+                self.visible_dirty = true;
             }
-            if let Some(folder) = self.folder.clone() {
-                if ui.button("Up").clicked() {
-                    self.folder = Some(parent_of(&folder));
-                    if self.folder.as_deref() == Some("") {
-                        self.folder = None;
-                    }
+            if ui.button("Refresh").clicked() {
+                self.refresh_full();
+            }
+            if self.indexing {
+                ui.spinner();
+            }
+            if let Some(folder) = self.folder.clone()
+                && ui.button("Up").clicked()
+            {
+                self.folder = Some(parent_of(&folder));
+                if self.folder.as_deref() == Some("") {
+                    self.folder = None;
                 }
+                self.visible_dirty = true;
             }
         });
+        self.ensure_visible();
         ui.separator();
         egui::Panel::left("asset-tree")
             .resizable(true)
             .default_size(180.0)
             .show(ui, |ui| self.tree(ui));
-        let visible = self.visible();
         let tile_width = TILE + 18.0;
         let columns = ((ui.available_width() - 8.0) / tile_width).floor().max(1.0) as usize;
+        let rows = self.visible_indices.len().div_ceil(columns);
+        let indices = std::mem::take(&mut self.visible_indices);
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 let hovering = ui.ui_contains_pointer();
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for row in visible.chunks(columns) {
+                    .show_rows(ui, ROW_HEIGHT, rows, |ui, row_range| {
+                        for row in row_range {
                             ui.horizontal(|ui| {
-                                for index in row {
-                                    self.tile(ui, *index);
+                                for column in 0..columns {
+                                    if let Some(&index) = indices.get(row * columns + column) {
+                                        self.tile(ui, index);
+                                    }
                                 }
                             });
                         }
                     });
                 self.shortcuts(ui, hovering);
             });
+        self.visible_indices = indices;
         egui::Panel::right("asset-preview")
             .resizable(true)
             .default_size(320.0)
@@ -266,6 +391,7 @@ impl Browser {
                                 ui,
                                 &entry.path,
                                 entry.kind,
+                                entry.stamp,
                                 bindings,
                                 &self.catalog,
                                 &mut self.thumbs,
@@ -281,7 +407,7 @@ impl Browser {
         self.confirm(ui);
     }
 
-    fn apply_roots(&mut self, roots: Option<&Roots>) {
+    pub(crate) fn apply_roots(&mut self, roots: Option<&Roots>) {
         if roots == self.roots.as_ref() {
             return;
         }
@@ -289,32 +415,25 @@ impl Browser {
         self.entries.clear();
         self.dirs.clear();
         self.catalog = Catalog::default();
+        self.visible_indices.clear();
+        self.visible_dirty = true;
         self.selected = None;
+        self.renaming = None;
         self.folder = None;
         self.preview.forget_all();
-        self.rescan_at = None;
+        self.thumbs.clear();
+        self.watch = None;
+        self.indexing = roots.is_some();
         match roots {
-            Some(roots) => self.open_watch(roots),
-            None => {
-                self.watcher = None;
-                self.watched_root = None;
+            Some(roots) => {
+                let handle = self.ensure_service();
+                handle.set_roots(Some(roots.clone()));
+                self.watch = Some(watcher::Watch::spawn(roots.clone(), handle));
             }
-        }
-    }
-
-    fn open_watch(&mut self, roots: &Roots) {
-        if self.watched_root.as_ref() == Some(&roots.project) && self.watcher.is_some() {
-            return;
-        }
-        self.watched_root = Some(roots.project.clone());
-        match watcher::Watch::new(roots) {
-            Ok(watch) => self.watcher = Some(watch),
-            Err(err) => {
-                if !self.watch_failed {
-                    eprintln!("asset browser: failed to watch the project: {err}");
-                    self.watch_failed = true;
+            None => {
+                if let Some(service) = &self.service {
+                    service.handle.set_roots(None);
                 }
-                self.watcher = None;
             }
         }
     }
@@ -324,50 +443,85 @@ impl Browser {
         self.entries.iter().find(|entry| &entry.path == path).cloned()
     }
 
+    fn matches_visible(&self, entry: &Entry, filter: &str, folder: Option<&str>) -> bool {
+        let under = match folder {
+            Some(folder) if filter.is_empty() => parent_of(&entry.rel) == folder,
+            Some(folder) => entry.rel.starts_with(folder),
+            None => true,
+        };
+        under && (filter.is_empty() || entry.rel.to_lowercase().contains(filter))
+    }
+
+    fn ensure_visible(&mut self) {
+        if !self.visible_dirty {
+            return;
+        }
+        self.visible_dirty = false;
+        self.visible_indices.clear();
+        let filter = self.filter.trim().to_lowercase();
+        let folder = self.folder.as_deref();
+        for (index, entry) in self.entries.iter().enumerate() {
+            if self.matches_visible(entry, &filter, folder) {
+                self.visible_indices.push(index);
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn visible(&self) -> Vec<usize> {
         let filter = self.filter.trim().to_lowercase();
         let folder = self.folder.as_deref();
         self.entries
             .iter()
             .enumerate()
-            .filter(|(_, entry)| {
-                let under = match folder {
-                    Some(folder) if filter.is_empty() => parent_of(&entry.rel) == folder,
-                    Some(folder) => entry.rel.starts_with(folder),
-                    None => true,
-                };
-                under && (filter.is_empty() || entry.rel.to_lowercase().contains(&filter))
-            })
+            .filter(|(_, entry)| self.matches_visible(entry, &filter, folder))
             .map(|(index, _)| index)
             .collect()
     }
 
     fn tree(&mut self, ui: &mut egui::Ui) {
-        if ui
-            .selectable_label(self.folder.is_none(), "All")
-            .clicked()
-        {
-            self.folder = None;
-        }
-        let mut chosen = None;
-        for dir in &self.dirs {
-            let label = file_label(Path::new(dir));
-            let depth = dir.matches('/').count();
-            ui.horizontal(|ui| {
-                ui.add_space(depth as f32 * 10.0);
-                if ui
-                    .selectable_label(self.folder.as_deref() == Some(dir.as_str()), label)
-                    .clicked()
-                {
-                    chosen = Some(dir.clone());
+        let current = self.folder.clone();
+        let dirs = std::mem::take(&mut self.dirs);
+        let total_rows = dirs.len() + 1;
+        let mut select_all = false;
+        let mut chosen: Option<String> = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_rows(ui, TREE_ROW, total_rows, |ui, row_range| {
+                for row in row_range {
+                    if row == 0 {
+                        if ui.selectable_label(current.is_none(), "All").clicked() {
+                            select_all = true;
+                        }
+                        continue;
+                    }
+                    let Some(dir) = dirs.get(row - 1) else {
+                        continue;
+                    };
+                    let label = file_label(Path::new(dir));
+                    let depth = dir.matches('/').count();
+                    ui.horizontal(|ui| {
+                        ui.add_space(depth as f32 * 10.0);
+                        if ui
+                            .selectable_label(current.as_deref() == Some(dir.as_str()), label)
+                            .clicked()
+                        {
+                            chosen = Some(dir.clone());
+                        }
+                    });
                 }
             });
-        }
-        if let Some(dir) = chosen {
+        self.dirs = dirs;
+        if select_all {
+            self.folder = None;
+            self.visible_dirty = true;
+        } else if let Some(dir) = chosen {
             self.folder = Some(dir);
+            self.visible_dirty = true;
         }
+        self.ensure_visible();
         ui.separator();
-        ui.label(format!("{} asset(s)", self.visible().len()));
+        ui.label(format!("{} asset(s)", self.visible_indices.len()));
     }
 
     fn tile(&mut self, ui: &mut egui::Ui, index: usize) {
@@ -383,6 +537,7 @@ impl Browser {
         ui.push_id(&entry.rel, |ui| {
             ui.vertical(|ui| {
                 ui.set_width(TILE);
+                ui.set_min_height(ROW_HEIGHT);
                 let id = egui::Id::new(("asset-tile", &entry.rel));
                 let inner = ui.dnd_drag_source(id, payload, |ui| {
                     self.thumbnail(ui, &entry);
@@ -395,14 +550,17 @@ impl Browser {
                             self.commit_rename(&entry);
                         }
                     } else {
-                        ui.label(
-                            RichText::new(file_label(&entry.path))
-                                .size(11.0)
-                                .color(if selected {
-                                    Color32::LIGHT_YELLOW
-                                } else {
-                                    ui.visuals().text_color()
-                                }),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(file_label(&entry.path)).size(11.0).color(
+                                    if selected {
+                                        Color32::LIGHT_YELLOW
+                                    } else {
+                                        ui.visuals().text_color()
+                                    },
+                                ),
+                            )
+                            .truncate(),
                         );
                     }
                 });
@@ -455,7 +613,10 @@ impl Browser {
 
     fn thumbnail(&mut self, ui: &mut egui::Ui, entry: &Entry) {
         let size = egui::Vec2::splat(THUMB);
-        match self.thumbs.thumb(ui.ctx(), &entry.path, entry.kind) {
+        match self
+            .thumbs
+            .thumb(ui.ctx(), &entry.path, entry.kind, Some(entry.stamp))
+        {
             Some(Thumb::Ready(texture)) => {
                 ui.add(egui::Image::new(texture).fit_to_exact_size(size));
             }
@@ -620,29 +781,13 @@ impl Browser {
         });
     }
 
-    /// Rebuilds the flattened index, the directory list and the catalogs.
+    #[cfg(test)]
     fn index(&mut self, roots: &Roots) {
-        let mut entries = Vec::new();
-        for root in [&roots.project, &roots.assets, &roots.scripts] {
-            walk(root, &roots.project, &mut entries);
-        }
-        entries.sort_by(|a, b| a.rel.cmp(&b.rel));
-        entries.dedup_by(|a, b| a.path == b.path);
-        let mut dirs: Vec<String> = entries
-            .iter()
-            .map(|entry| parent_of(&entry.rel))
-            .filter(|dir| !dir.is_empty())
-            .collect();
-        dirs.sort();
-        dirs.dedup();
-        self.entries = entries;
-        self.dirs = dirs;
-        self.catalog = catalog_of(&self.entries);
-        if let Some(selected) = &self.selected
-            && !self.entries.iter().any(|entry| &entry.path == selected)
-        {
-            self.selected = None;
-        }
+        let snapshot = index::scan_for_test(roots);
+        self.entries = snapshot.entries;
+        self.dirs = snapshot.dirs;
+        self.catalog = snapshot.catalog;
+        self.visible_dirty = true;
     }
 }
 
@@ -665,38 +810,6 @@ fn placeholder(ui: &mut egui::Ui, size: egui::Vec2, glyph: &str, fill: u8, text:
     response
 }
 
-fn walk(root: &Path, project: &Path, entries: &mut Vec<Entry>) {
-    let Ok(listing) = std::fs::read_dir(root) else {
-        return;
-    };
-    let mut children: Vec<_> = listing.flatten().map(|item| item.path()).collect();
-    children.sort();
-    for path in children {
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_default();
-        if path.is_dir() {
-            if !skipped(&name) {
-                walk(&path, project, entries);
-            }
-            continue;
-        }
-        if hidden_file(&name) {
-            continue;
-        }
-        let Some(kind) = AssetKind::from_path(&path) else {
-            continue;
-        };
-        entries.push(Entry {
-            rel: relative(&path, project),
-            id: asset_id(&path, kind),
-            path,
-            kind,
-        });
-    }
-}
-
 /// Directories the browser never descends into.
 fn skipped(name: &str) -> bool {
     matches!(
@@ -713,37 +826,31 @@ fn hidden_file(name: &str) -> bool {
     )
 }
 
-fn asset_id(path: &Path, kind: AssetKind) -> Option<AssetId> {
-    match kind {
-        AssetKind::Mesh | AssetKind::Model => path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .and_then(AssetId::parse),
-        AssetKind::Material => asset::load_material(path)
-            .ok()
-            .and_then(|document| AssetId::parse(&document.guid)),
-        AssetKind::Scene => std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| asset::parse_document(&text).ok())
-            .and_then(|document| AssetId::parse(&document.guid)),
-        AssetKind::Texture | AssetKind::Hdri => preview::texture_asset(path),
-        AssetKind::Script => None,
-    }
-}
-
 fn catalog_of(entries: &[Entry]) -> Catalog {
-    Catalog {
-        materials: entries
-            .iter()
-            .filter(|entry| entry.kind == AssetKind::Material && entry.id.is_some())
-            .cloned()
-            .collect(),
-        meshes: entries
-            .iter()
-            .filter(|entry| entry.kind == AssetKind::Mesh && entry.id.is_some())
-            .cloned()
-            .collect(),
+    let mut catalog = Catalog::default();
+    for entry in entries {
+        catalog.stamps.insert(entry.path.clone(), entry.stamp);
+        match entry.kind {
+            AssetKind::Material => {
+                if let Some(id) = entry.id
+                    && !catalog.material_index.contains_key(&id)
+                {
+                    catalog.material_index.insert(id, catalog.materials.len());
+                    catalog.materials.push(entry.clone());
+                }
+            }
+            AssetKind::Mesh => {
+                if let Some(id) = entry.id
+                    && !catalog.mesh_index.contains_key(&id)
+                {
+                    catalog.mesh_index.insert(id, catalog.meshes.len());
+                    catalog.meshes.push(entry.clone());
+                }
+            }
+            _ => {}
+        }
     }
+    catalog
 }
 
 /// The folder of a relative path, empty at the root.
@@ -762,7 +869,9 @@ fn relative(path: &Path, root: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{AssetKind, Browser, Entry, Roots, catalog_of, parent_of, relative, skipped};
+    use super::{
+        AssetKind, Browser, Entry, FileStamp, Roots, catalog_of, parent_of, relative, skipped,
+    };
     use std::path::{Path, PathBuf};
 
     fn entry(rel: &str) -> Entry {
@@ -771,12 +880,14 @@ mod tests {
             rel: rel.to_string(),
             kind: AssetKind::Texture,
             id: None,
+            stamp: FileStamp::default(),
         }
     }
 
     fn browser(entries: Vec<Entry>) -> Browser {
         Browser {
             entries,
+            visible_dirty: true,
             ..Browser::default()
         }
     }
@@ -885,7 +996,6 @@ mod tests {
             project: root.clone(),
             assets: root.join("assets"),
             scripts: root.join("scripts"),
-            scene: None,
         };
         let mut browser = Browser::default();
         browser.index(&roots);

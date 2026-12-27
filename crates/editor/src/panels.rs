@@ -1627,7 +1627,12 @@ fn edit_model(
         }
         if let scene::Model::Mesh(id) = mesh.model {
             if let Some(entry) = catalog.mesh(id) {
-                if let Some(thumb) = thumbs.thumb(ui.ctx(), &entry.path, crate::browser::AssetKind::Mesh) {
+                if let Some(thumb) = thumbs.thumb(
+                    ui.ctx(),
+                    &entry.path,
+                    crate::browser::AssetKind::Mesh,
+                    Some(entry.stamp),
+                ) {
                     if let crate::browser::thumbs::Thumb::Ready(texture) = thumb {
                         ui.add(egui::Image::new(texture).fit_to_exact_size(egui::Vec2::splat(48.0)));
                     }
@@ -1950,15 +1955,15 @@ fn map_row(
     usage: asset::TextureUsage,
     field: MapField,
 ) {
-    let _ = catalog;
     let directory = material_path.parent().unwrap_or_else(|| Path::new("."));
     let stored = field.get(&draft.document);
     let source = stored
         .as_deref()
         .map(|stored| asset::resolve_stored(stored, directory));
+    let stamp = source.as_deref().and_then(|source| catalog.stamp(source));
     ui.push_id(id, |ui| {
         ui.horizontal(|ui| {
-            let response = map_thumbnail(ui, thumbs, source.as_deref());
+            let response = map_thumbnail(ui, thumbs, source.as_deref(), stamp);
             ui.vertical(|ui| {
                 ui.label(label);
                 ui.label(stored.clone().unwrap_or_else(|| "none".to_string()));
@@ -2004,6 +2009,7 @@ fn map_thumbnail(
     ui: &mut egui::Ui,
     thumbs: &mut crate::browser::thumbs::Cache,
     source: Option<&Path>,
+    stamp: Option<crate::browser::FileStamp>,
 ) -> egui::Response {
     let size = egui::Vec2::splat(48.0);
     let Some(source) = source else {
@@ -2011,7 +2017,12 @@ fn map_thumbnail(
         ui.painter().rect_filled(rect, 2.0, egui::Color32::from_gray(28));
         return response;
     };
-    match thumbs.thumb(ui.ctx(), source, crate::browser::AssetKind::Texture) {
+    match thumbs.thumb(
+        ui.ctx(),
+        source,
+        crate::browser::AssetKind::Texture,
+        stamp,
+    ) {
         Some(crate::browser::thumbs::Thumb::Ready(texture)) => ui
             .add(egui::Image::new(texture).fit_to_exact_size(size))
             .on_hover_text(source.to_string_lossy().to_string()),

@@ -10,6 +10,8 @@ mod scene_texture;
 mod selection;
 mod settings;
 
+pub type Wake = std::sync::Arc<dyn Fn() + Send + Sync + 'static>;
+
 pub use engine_settings::{
     EngineSettings, EngineSettingsError, load_engine_settings, save_engine_settings,
 };
@@ -317,8 +319,16 @@ impl Editor {
         self.winit.on_window_event(window, event).repaint
     }
 
+    /// Wakes the event loop from background asset work.
+    pub fn set_wake(&mut self, wake: Wake) {
+        self.browser.set_wake(wake);
+    }
+
     pub fn begin_frame(&mut self, window: &Window, view: FrameView<'_>) -> Vec<EditorAction> {
         let _span = profile::span!("begin_frame", profile::COLOR_EDITOR);
+        self.browser.apply_roots(view.roots.as_ref());
+        let context = self.context.clone();
+        self.browser.poll(&context);
         let mut dock = self.dock.take().unwrap_or_else(panels::dock_state);
         let mut selection = std::mem::take(&mut self.selection);
         let mut history = std::mem::take(&mut self.history);

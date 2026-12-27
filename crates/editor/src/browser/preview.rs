@@ -1,33 +1,382 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use egui::{TextureHandle, Vec2};
+use scene::MeshData;
 
 use crate::browser::raster;
 use crate::browser::thumbs::Cache;
-use crate::browser::{AssetKind, Catalog};
+use crate::browser::{AssetKind, Catalog, FileStamp, WakeSlot, wake};
 use crate::panels::{MaterialDraft, material_body};
 use crate::{EditorAction, MaterialBinding};
-use scene::AssetId;
 
 /// Extent of the enlarged preview.
 const LARGE: u32 = 384;
 /// Albedo sampled into the material sphere.
 const SPHERE_MAP: u32 = 128;
+const ALBEDO_CACHE: usize = 16;
+
+struct Pixels {
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
+}
+
+impl Pixels {
+    fn square(size: u32, rgba: Vec<u8>) -> Self {
+        Self {
+            width: size as usize,
+            height: size as usize,
+            rgba,
+        }
+    }
+}
+
+struct SceneSummary {
+    guid: String,
+    nodes: usize,
+    materials: usize,
+}
+
+enum Job {
+    Texture {
+        id: u64,
+        path: PathBuf,
+    },
+    Material {
+        id: u64,
+        path: PathBuf,
+        document: asset::Material,
+        yaw: f32,
+        pitch: f32,
+        extent: u32,
+    },
+    MeshLoad {
+        id: u64,
+        path: PathBuf,
+    },
+    MeshRender {
+        id: u64,
+        mesh: Arc<MeshData>,
+        yaw: f32,
+        pitch: f32,
+        extent: u32,
+    },
+    Scene {
+        id: u64,
+        path: PathBuf,
+    },
+    Script {
+        id: u64,
+        path: PathBuf,
+    },
+}
+
+impl Job {
+    fn id(&self) -> u64 {
+        match self {
+            Self::Texture { id, .. }
+            | Self::Material { id, .. }
+            | Self::MeshLoad { id, .. }
+            | Self::MeshRender { id, .. }
+            | Self::Scene { id, .. }
+            | Self::Script { id, .. } => *id,
+        }
+    }
+}
+
+enum Response {
+    Texture {
+        id: u64,
+        result: Result<Pixels, String>,
+    },
+    Material {
+        id: u64,
+        result: Result<Pixels, String>,
+    },
+    MeshLoaded {
+        id: u64,
+        result: Result<Arc<MeshData>, String>,
+    },
+    MeshRendered {
+        id: u64,
+        result: Result<Pixels, String>,
+    },
+    Scene {
+        id: u64,
+        result: Result<SceneSummary, String>,
+    },
+    Script {
+        id: u64,
+        result: Result<String, String>,
+    },
+    Failed {
+        id: u64,
+        message: String,
+    },
+}
+
+struct WorkerShared {
+    pending: Mutex<Option<Job>>,
+    ready: Condvar,
+    results: Sender<Response>,
+    stop: AtomicBool,
+    wake: Mutex<WakeSlot>,
+}
+
+struct Worker {
+    shared: Arc<WorkerShared>,
+    results: Receiver<Response>,
+}
+
+impl Worker {
+    fn start(wake_slot: WakeSlot) -> Self {
+        let (results, receiver) = mpsc::channel();
+        let shared = Arc::new(WorkerShared {
+            pending: Mutex::new(None),
+            ready: Condvar::new(),
+            results,
+            stop: AtomicBool::new(false),
+            wake: Mutex::new(wake_slot),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let spawned = std::thread::Builder::new()
+            .name("asset-preview".to_string())
+            .spawn(move || worker_loop(worker_shared));
+        if let Err(err) = spawned {
+            eprintln!("asset browser: failed to start the preview worker: {err}");
+        }
+        Self {
+            shared,
+            results: receiver,
+        }
+    }
+
+    fn submit(&self, job: Job) {
+        if let Ok(mut pending) = self.shared.pending.lock() {
+            *pending = Some(job);
+            self.shared.ready.notify_one();
+        }
+    }
+
+    fn discard_pending(&self) {
+        if let Ok(mut pending) = self.shared.pending.lock() {
+            *pending = None;
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+        self.shared.ready.notify_all();
+    }
+}
+
+#[derive(Default)]
+struct WorkerState {
+    sphere: Option<MeshData>,
+    albedo: HashMap<(PathBuf, FileStamp), asset::Preview>,
+}
+
+fn worker_loop(shared: Arc<WorkerShared>) {
+    let mut state = WorkerState::default();
+    loop {
+        let job = {
+            let Ok(mut pending) = shared.pending.lock() else {
+                return;
+            };
+            loop {
+                if shared.stop.load(Ordering::Relaxed) {
+                    break None;
+                }
+                if let Some(job) = pending.take() {
+                    break Some(job);
+                }
+                match shared.ready.wait(pending) {
+                    Ok(next) => pending = next,
+                    Err(_) => return,
+                }
+            }
+        };
+        let Some(job) = job else {
+            return;
+        };
+        let id = job.id();
+        let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            execute(job, &mut state)
+        }))
+        .unwrap_or_else(|_| Response::Failed {
+            id,
+            message: "preview render panicked".to_string(),
+        });
+        let sent = shared.results.send(response).is_ok();
+        let slot = shared
+            .wake
+            .lock()
+            .ok()
+            .map(|slot| Arc::clone(&slot));
+        if let Some(slot) = slot {
+            wake(&slot);
+        }
+        if !sent {
+            return;
+        }
+    }
+}
+
+fn execute(job: Job, state: &mut WorkerState) -> Response {
+    match job {
+        Job::Texture { id, path } => {
+            let result = asset::texture_preview(&path, LARGE)
+                .map(|preview| Pixels {
+                    width: preview.width as usize,
+                    height: preview.height as usize,
+                    rgba: preview.rgba,
+                })
+                .map_err(|err| err.to_string());
+            Response::Texture { id, result }
+        }
+        Job::Material {
+            id,
+            path,
+            document,
+            yaw,
+            pitch,
+            extent,
+        } => {
+            let sphere = state
+                .sphere
+                .get_or_insert_with(|| raster::primitive(scene::Primitive::Sphere));
+            let albedo = document.albedo.as_ref().and_then(|stored| {
+                let directory = path.parent().unwrap_or_else(|| Path::new("."));
+                let source = asset::resolve_stored(stored, directory);
+                let stamp = FileStamp::read(&source);
+                let key = (source.clone(), stamp);
+                if let Some(preview) = state.albedo.get(&key) {
+                    return Some(preview.clone());
+                }
+                let preview = asset::texture_preview(&source, SPHERE_MAP).ok()?;
+                if state.albedo.len() >= ALBEDO_CACHE {
+                    state.albedo.clear();
+                }
+                state.albedo.insert(key, preview.clone());
+                Some(preview)
+            });
+            let shade = raster::Shade {
+                color: document.color,
+                metallic: document.metallic,
+                roughness: document.roughness,
+                albedo,
+            };
+            let pixels = raster::render(sphere, yaw, pitch, extent, &shade);
+            Response::Material {
+                id,
+                result: Ok(Pixels::square(extent, pixels)),
+            }
+        }
+        Job::MeshLoad { id, path } => {
+            let result = asset::read_mesh(&path)
+                .map(Arc::new)
+                .map_err(|err| err.to_string());
+            Response::MeshLoaded { id, result }
+        }
+        Job::MeshRender {
+            id,
+            mesh,
+            yaw,
+            pitch,
+            extent,
+        } => {
+            let pixels = raster::render(&mesh, yaw, pitch, extent, &raster::Shade::default());
+            Response::MeshRendered {
+                id,
+                result: Ok(Pixels::square(extent, pixels)),
+            }
+        }
+        Job::Scene { id, path } => {
+            let result = std::fs::read_to_string(&path)
+                .map_err(|err| err.to_string())
+                .and_then(|text| {
+                    asset::parse_document(&text).map_err(|err| err.to_string())
+                })
+                .map(|document| SceneSummary {
+                    guid: document.guid,
+                    nodes: document.nodes.len(),
+                    materials: document.materials.len(),
+                });
+            Response::Scene { id, result }
+        }
+        Job::Script { id, path } => {
+            let result = std::fs::read_to_string(&path)
+                .map_err(|err| err.to_string())
+                .map(|text| {
+                    text.lines()
+                        .take(24)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
+            Response::Script { id, result }
+        }
+    }
+}
 
 /// The right-hand pane: the selected asset, enlarged and editable.
-#[derive(Default)]
 pub(crate) struct Pane {
     path: Option<PathBuf>,
-    stamp: Option<std::time::SystemTime>,
+    stamp: Option<FileStamp>,
+    kind: Option<AssetKind>,
     image: Option<TextureHandle>,
+    image_pending: Option<u64>,
     yaw: f32,
     pitch: f32,
     error: Option<String>,
     /// A material loaded for editing, so a colour drag does not re-read the file every frame.
     material: Option<MaterialDraft>,
     import: Option<ImportDraft>,
-    /// The sphere render is stale and must be rebuilt on the next frame.
+    import_error: Option<String>,
+    /// The material/mesh image is stale and must be rebuilt in the background.
     stale: bool,
+    mesh: Option<Result<Arc<MeshData>, String>>,
+    mesh_load_pending: Option<u64>,
+    scene: Option<Result<SceneSummary, String>>,
+    scene_pending: Option<u64>,
+    script: Option<Result<String, String>>,
+    script_pending: Option<u64>,
+    worker: Option<Worker>,
+    wake: WakeSlot,
+    next_id: u64,
+}
+
+impl Default for Pane {
+    fn default() -> Self {
+        Self {
+            path: None,
+            stamp: None,
+            kind: None,
+            image: None,
+            image_pending: None,
+            yaw: 0.7,
+            pitch: 0.3,
+            error: None,
+            material: None,
+            import: None,
+            import_error: None,
+            stale: true,
+            mesh: None,
+            mesh_load_pending: None,
+            scene: None,
+            scene_pending: None,
+            script: None,
+            script_pending: None,
+            worker: None,
+            wake: Arc::new(OnceLock::new()),
+            next_id: 1,
+        }
+    }
 }
 
 struct ImportDraft {
@@ -37,19 +386,144 @@ struct ImportDraft {
 }
 
 impl Pane {
+    pub(crate) fn set_wake_slot(&mut self, wake_slot: WakeSlot) {
+        self.wake = Arc::clone(&wake_slot);
+        if let Some(worker) = &self.worker
+            && let Ok(mut slot) = worker.shared.wake.lock()
+        {
+            *slot = wake_slot;
+        }
+    }
+
     pub(crate) fn forget_all(&mut self) {
-        self.path = None;
-        self.image = None;
-        self.material = None;
-        self.import = None;
+        self.clear_state();
+        if let Some(worker) = &self.worker {
+            worker.discard_pending();
+        }
     }
 
     pub(crate) fn forget(&mut self, path: &Path) {
         if self.path.as_deref() == Some(path) {
-            self.path = None;
-            self.image = None;
-            self.material = None;
-            self.import = None;
+            self.forget_all();
+        }
+    }
+
+    fn clear_state(&mut self) {
+        self.path = None;
+        self.stamp = None;
+        self.kind = None;
+        self.image = None;
+        self.image_pending = None;
+        self.material = None;
+        self.import = None;
+        self.import_error = None;
+        self.mesh = None;
+        self.mesh_load_pending = None;
+        self.scene = None;
+        self.scene_pending = None;
+        self.script = None;
+        self.script_pending = None;
+        self.error = None;
+        self.stale = true;
+    }
+
+    fn next_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        id
+    }
+
+    fn submit(&mut self, job: Job) {
+        if self.worker.is_none() {
+            self.worker = Some(Worker::start(Arc::clone(&self.wake)));
+        }
+        if let Some(worker) = &self.worker {
+            worker.submit(job);
+        }
+    }
+
+    pub(crate) fn pump(&mut self, ctx: &egui::Context) {
+        let mut responses = Vec::new();
+        if let Some(worker) = &self.worker {
+            while let Ok(response) = worker.results.try_recv() {
+                responses.push(response);
+            }
+        }
+        for response in responses {
+            self.apply_response(ctx, response);
+        }
+    }
+
+    fn apply_response(&mut self, ctx: &egui::Context, response: Response) {
+        match response {
+            Response::Texture { id, result }
+            | Response::Material { id, result }
+            | Response::MeshRendered { id, result } => {
+                if self.image_pending != Some(id) {
+                    return;
+                }
+                self.image_pending = None;
+                match result {
+                    Ok(pixels) => {
+                        let Some(path) = self.path.clone() else {
+                            return;
+                        };
+                        match upload_pixels(ctx, &path, pixels) {
+                            Ok(texture) => {
+                                self.image = Some(texture);
+                                self.error = None;
+                            }
+                            Err(err) => self.error = Some(err),
+                        }
+                    }
+                    Err(err) => self.error = Some(err),
+                }
+            }
+            Response::MeshLoaded { id, result } => {
+                if self.mesh_load_pending != Some(id) {
+                    return;
+                }
+                self.mesh_load_pending = None;
+                match result {
+                    Ok(mesh) => {
+                        self.mesh = Some(Ok(mesh));
+                        self.error = None;
+                    }
+                    Err(err) => self.mesh = Some(Err(err)),
+                }
+            }
+            Response::Scene { id, result } => {
+                if self.scene_pending != Some(id) {
+                    return;
+                }
+                self.scene_pending = None;
+                self.scene = Some(result);
+            }
+            Response::Script { id, result } => {
+                if self.script_pending != Some(id) {
+                    return;
+                }
+                self.script_pending = None;
+                self.script = Some(result);
+            }
+            Response::Failed { id, message } => {
+                if self.image_pending == Some(id) {
+                    self.image_pending = None;
+                    self.error = Some(message.clone());
+                }
+                if self.mesh_load_pending == Some(id) {
+                    self.mesh_load_pending = None;
+                    self.mesh = Some(Err(message.clone()));
+                }
+                if self.scene_pending == Some(id) {
+                    self.scene_pending = None;
+                    self.scene = Some(Err(message.clone()));
+                }
+                if self.script_pending == Some(id) {
+                    self.script_pending = None;
+                    self.script = Some(Err(message));
+                }
+            }
         }
     }
 
@@ -58,23 +532,26 @@ impl Pane {
         ui: &mut egui::Ui,
         path: &Path,
         kind: AssetKind,
+        stamp: FileStamp,
         bindings: &[MaterialBinding],
         catalog: &Catalog,
         thumbs: &mut Cache,
         actions: &mut Vec<EditorAction>,
         window: &window::winit::window::Window,
     ) {
-        let stamp = std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
-        if self.path.as_deref() != Some(path) || self.stamp != stamp {
+        if self.path.as_deref() != Some(path)
+            || self.stamp != Some(stamp)
+            || self.kind != Some(kind)
+        {
+            self.clear_state();
             self.path = Some(path.to_path_buf());
-            self.stamp = stamp;
-            self.image = None;
-            self.material = None;
-            self.import = None;
-            self.error = None;
-            self.stale = true;
+            self.stamp = Some(stamp);
+            self.kind = Some(kind);
             self.yaw = 0.7;
             self.pitch = 0.3;
+            if let Some(worker) = &self.worker {
+                worker.discard_pending();
+            }
         }
         ui.horizontal(|ui| {
             ui.heading(file_label(path));
@@ -110,18 +587,16 @@ impl Pane {
         kind: AssetKind,
         actions: &mut Vec<EditorAction>,
     ) {
-        if self.image.is_none() {
-            match asset::texture_preview(path, LARGE) {
-                Ok(preview) => {
-                    self.image = Some(upload(
-                        ui.ctx(),
-                        path,
-                        &preview.rgba,
-                        [preview.width as usize, preview.height as usize],
-                    ));
-                }
-                Err(err) => self.error = Some(err.to_string()),
-            }
+        if self.image.is_none()
+            && self.image_pending.is_none()
+            && self.error.is_none()
+        {
+            let id = self.next_id();
+            self.image_pending = Some(id);
+            self.submit(Job::Texture {
+                id,
+                path: path.to_path_buf(),
+            });
         }
         show_image(ui, self.image.as_ref(), &self.error);
         ui.separator();
@@ -135,23 +610,28 @@ impl Pane {
         kind: AssetKind,
         actions: &mut Vec<EditorAction>,
     ) {
-        if self.import.is_none() {
-            self.import = Some(match asset::read_import_settings(path) {
-                Ok(Some(settings)) => ImportDraft {
-                    settings,
-                    exists: true,
-                    dirty: false,
-                },
-                Ok(None) => ImportDraft {
-                    settings: default_settings(kind),
-                    exists: false,
-                    dirty: false,
-                },
-                Err(err) => {
-                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err.to_string());
-                    return;
+        if self.import.is_none() && self.import_error.is_none() {
+            match asset::read_import_settings(path) {
+                Ok(Some(settings)) => {
+                    self.import = Some(ImportDraft {
+                        settings,
+                        exists: true,
+                        dirty: false,
+                    });
                 }
-            });
+                Ok(None) => {
+                    self.import = Some(ImportDraft {
+                        settings: default_settings(kind),
+                        exists: false,
+                        dirty: false,
+                    });
+                }
+                Err(err) => self.import_error = Some(err.to_string()),
+            }
+        }
+        if let Some(err) = &self.import_error {
+            ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
+            return;
         }
         let Some(draft) = self.import.as_mut() else {
             return;
@@ -238,21 +718,39 @@ impl Pane {
         actions: &mut Vec<EditorAction>,
         window: &window::winit::window::Window,
     ) {
-        if self.material.is_none() {
+        if self.material.is_none() && self.error.is_none() {
             match asset::load_material(path) {
                 Ok(document) => self.material = Some(MaterialDraft::new(document)),
-                Err(err) => {
-                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err.to_string());
-                    return;
-                }
+                Err(err) => self.error = Some(err.to_string()),
             }
         }
-        let Some(document) = self.material.as_ref().map(|draft| draft.document.clone()) else {
-            return;
-        };
-        if self.image.is_none() || self.stale {
-            self.image = Some(sphere_texture(ui.ctx(), path, &document, [LARGE, LARGE]));
-            self.stale = false;
+        if let Some(err) = &self.error {
+            if self.material.is_none() {
+                ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
+                return;
+            }
+        }
+        if (self.image.is_none() || self.stale)
+            && self.image_pending.is_none()
+            && self.error.is_none()
+        {
+            let document = self
+                .material
+                .as_ref()
+                .map(|draft| draft.document.clone());
+            if let Some(document) = document {
+                let id = self.next_id();
+                self.image_pending = Some(id);
+                self.stale = false;
+                self.submit(Job::Material {
+                    id,
+                    path: path.to_path_buf(),
+                    document,
+                    yaw: self.yaw,
+                    pitch: self.pitch,
+                    extent: LARGE,
+                });
+            }
         }
         if let Some(response) = show_image(ui, self.image.as_ref(), &self.error)
             && response.dragged()
@@ -276,6 +774,7 @@ impl Pane {
                 document: draft.document.clone(),
                 write_disk: false,
             });
+            self.error = None;
             self.stale = true;
         }
         if released && draft.changed {
@@ -289,18 +788,47 @@ impl Pane {
     }
 
     fn mesh_pane(&mut self, ui: &mut egui::Ui, path: &Path) {
-        let mesh = match asset::read_mesh(path) {
-            Ok(mesh) => mesh,
-            Err(err) => {
-                self.error = Some(err.to_string());
-                show_image(ui, None, &self.error);
-                return;
+        if self.mesh.is_none() && self.mesh_load_pending.is_none() && self.error.is_none() {
+            let id = self.next_id();
+            self.mesh_load_pending = Some(id);
+            self.submit(Job::MeshLoad {
+                id,
+                path: path.to_path_buf(),
+            });
+        }
+        let mesh = match &self.mesh {
+            Some(Ok(mesh)) => Some(Arc::clone(mesh)),
+            Some(Err(err)) => {
+                let err = err.clone();
+                ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
+                None
+            }
+            None => {
+                if let Some(err) = &self.error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
+                } else {
+                    ui.label("Loading…");
+                }
+                None
             }
         };
-        if self.image.is_none() || self.stale {
-            let pixels = raster::render(&mesh, self.yaw, self.pitch, LARGE, &raster::Shade::default());
-            self.image = Some(upload(ui.ctx(), path, &pixels, [LARGE as usize; 2]));
+        let Some(mesh) = mesh else {
+            return;
+        };
+        if (self.image.is_none() || self.stale)
+            && self.image_pending.is_none()
+            && self.error.is_none()
+        {
+            let id = self.next_id();
+            self.image_pending = Some(id);
             self.stale = false;
+            self.submit(Job::MeshRender {
+                id,
+                mesh: Arc::clone(&mesh),
+                yaw: self.yaw,
+                pitch: self.pitch,
+                extent: LARGE,
+            });
         }
         if let Some(response) = show_image(ui, self.image.as_ref(), &self.error) {
             orbit(&response, self);
@@ -323,14 +851,19 @@ impl Pane {
     }
 
     fn scene_pane(&mut self, ui: &mut egui::Ui, path: &Path, actions: &mut Vec<EditorAction>) {
-        match std::fs::read_to_string(path)
-            .map_err(|err| err.to_string())
-            .and_then(|text| asset::parse_document(&text).map_err(|err| err.to_string()))
-        {
-            Ok(document) => {
-                ui.label(format!("guid {}", document.guid));
-                ui.label(format!("{} nodes", document.nodes.len()));
-                ui.label(format!("{} materials", document.materials.len()));
+        if self.scene.is_none() && self.scene_pending.is_none() {
+            let id = self.next_id();
+            self.scene_pending = Some(id);
+            self.submit(Job::Scene {
+                id,
+                path: path.to_path_buf(),
+            });
+        }
+        match &self.scene {
+            Some(Ok(info)) => {
+                ui.label(format!("guid {}", info.guid));
+                ui.label(format!("{} nodes", info.nodes));
+                ui.label(format!("{} materials", info.materials));
                 if ui.button("Open scene").clicked() {
                     actions.push(EditorAction::OpenAsset {
                         path: path.to_path_buf(),
@@ -338,17 +871,31 @@ impl Pane {
                     });
                 }
             }
-            Err(err) => {
+            Some(Err(err)) => {
+                let err = err.clone();
                 ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
+            }
+            None => {
+                ui.label("Loading…");
             }
         }
     }
 
     fn script_pane(&mut self, ui: &mut egui::Ui, path: &Path, actions: &mut Vec<EditorAction>) {
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
-                let head: String = text.lines().take(24).collect::<Vec<_>>().join("\n");
-                ui.add(egui::Label::new(egui::RichText::new(head).monospace()).selectable(true));
+        if self.script.is_none() && self.script_pending.is_none() {
+            let id = self.next_id();
+            self.script_pending = Some(id);
+            self.submit(Job::Script {
+                id,
+                path: path.to_path_buf(),
+            });
+        }
+        match &self.script {
+            Some(Ok(text)) => {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(text.clone()).monospace())
+                        .selectable(true),
+                );
                 if ui.button("Open in editor").clicked() {
                     actions.push(EditorAction::OpenAsset {
                         path: path.to_path_buf(),
@@ -356,8 +903,12 @@ impl Pane {
                     });
                 }
             }
-            Err(err) => {
-                ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err.to_string());
+            Some(Err(err)) => {
+                let err = err.clone();
+                ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
+            }
+            None => {
+                ui.label("Loading…");
             }
         }
     }
@@ -375,6 +926,7 @@ fn orbit(response: &egui::Response, pane: &mut Pane) {
     pane.yaw += delta.x * 0.01;
     pane.pitch = (pane.pitch + delta.y * 0.01).clamp(-1.5, 1.5);
     pane.stale = true;
+    pane.error = None;
 }
 
 /// Draws the preview image; returns the response when there is one.
@@ -403,34 +955,25 @@ fn show_image(
     }
 }
 
-fn sphere_texture(
+fn upload_pixels(
     ctx: &egui::Context,
     path: &Path,
-    document: &asset::Material,
-    extent: [u32; 2],
-) -> TextureHandle {
-    let sphere = raster::primitive(scene::Primitive::Sphere);
-    let albedo = document.albedo.as_ref().and_then(|stored| {
-        let directory = path.parent().unwrap_or_else(|| Path::new("."));
-        let source = asset::resolve_stored(stored, directory);
-        asset::texture_preview(&source, SPHERE_MAP).ok()
-    });
-    let shade = raster::Shade {
-        color: document.color,
-        metallic: document.metallic,
-        roughness: document.roughness,
-        albedo,
-    };
-    let pixels = raster::render(&sphere, 0.7, 0.3, extent[0], &shade);
-    upload(ctx, path, &pixels, [extent[0] as usize, extent[1] as usize])
-}
-
-fn upload(ctx: &egui::Context, path: &Path, pixels: &[u8], extent: [usize; 2]) -> TextureHandle {
-    ctx.load_texture(
+    pixels: Pixels,
+) -> Result<TextureHandle, String> {
+    if pixels.width == 0
+        || pixels.height == 0
+        || pixels.rgba.len() != pixels.width * pixels.height * 4
+    {
+        return Err("preview image has an invalid size".to_string());
+    }
+    Ok(ctx.load_texture(
         format!("pane:{}", path.to_string_lossy()),
-        egui::ColorImage::from_rgba_unmultiplied(extent, pixels),
+        egui::ColorImage::from_rgba_unmultiplied(
+            [pixels.width, pixels.height],
+            &pixels.rgba,
+        ),
         egui::TextureOptions::LINEAR,
-    )
+    ))
 }
 
 fn default_settings(kind: AssetKind) -> asset::ImportSettings {
@@ -460,11 +1003,11 @@ pub(crate) fn usage_name(usage: asset::TextureUsage) -> &'static str {
 }
 
 /// A texture's GUID from its import sidecar, for assigning it from the browser.
-pub(crate) fn texture_asset(path: &Path) -> Option<AssetId> {
+pub(crate) fn texture_asset(path: &Path) -> Option<scene::AssetId> {
     asset::read_import_settings(path)
         .ok()
         .flatten()
-        .and_then(|settings| AssetId::parse(&settings.guid))
+        .and_then(|settings| scene::AssetId::parse(&settings.guid))
 }
 
 pub(crate) fn file_label(path: &Path) -> String {

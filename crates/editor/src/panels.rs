@@ -48,6 +48,8 @@ pub(crate) struct Panels<'a> {
     pub browser: &'a mut crate::browser::Browser,
     /// Project roots the browser indexes; `None` without a project.
     pub roots: Option<crate::browser::Roots>,
+    /// How many mesh renderers in the current scene use each material.
+    pub material_usage: &'a std::collections::HashMap<scene::AssetId, usize>,
 }
 
 #[derive(Clone)]
@@ -172,8 +174,13 @@ impl TabViewer for Panels<'_> {
                 );
             }
             Tab::Assets => {
-                self.browser
-                    .show(ui, self.roots.as_ref(), self.materials, self.window);
+                self.browser.show(
+                    ui,
+                    self.roots.as_ref(),
+                    self.materials,
+                    self.material_usage,
+                    self.window,
+                );
             }
             Tab::Viewport => {
                 let rect = ui.max_rect();

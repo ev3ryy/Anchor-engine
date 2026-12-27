@@ -339,6 +339,11 @@ impl Editor {
         let mut viewport_rect = None;
         let mut viewport_px = self.viewport_pixels().unwrap_or([0, 0]);
         let mut actions = Vec::new();
+        let mut material_usage: std::collections::HashMap<scene::AssetId, usize> =
+            std::collections::HashMap::new();
+        for (_, mesh) in view.scene.iter::<scene::MeshRenderer>() {
+            *material_usage.entry(mesh.material).or_insert(0) += 1;
+        }
         let mut browser = std::mem::take(&mut self.browser);
         if let Some(roots) = view.roots {
             self.roots = Some(roots.clone());
@@ -498,6 +503,7 @@ impl Editor {
                 console: view.console,
                 browser: &mut browser,
                 roots: self.roots.clone(),
+                material_usage: &material_usage,
             };
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)

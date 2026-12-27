@@ -1189,6 +1189,11 @@ fn preview_fits_the_extent_and_writes_nothing() {
     write_test_png(&source, 64, 16);
     let preview = crate::texture_preview(&source, 32).expect("preview");
     assert_eq!((preview.width, preview.height), (32, 8));
+    assert_eq!(
+        (preview.source_width, preview.source_height),
+        (64, 16),
+        "the preview keeps the source dimensions"
+    );
     assert_eq!(preview.rgba.len(), (32 * 8 * 4) as usize);
     assert!(!crate::texture_import_path(&source).exists());
     assert!(!root.join("cooked").exists());

@@ -122,6 +122,7 @@ pub struct Entry {
     pub kind: AssetKind,
     pub id: Option<AssetId>,
     pub(crate) stamp: FileStamp,
+    pub(crate) problem: Option<String>,
 }
 
 /// The directories a browser indexes. `None` on the browser when no project is open.
@@ -195,7 +196,9 @@ pub(crate) struct Browser {
     anchor: Option<PathBuf>,
     renaming: Option<PathBuf>,
     rename_text: String,
+    rename_focus: bool,
     filter: String,
+    problems_only: bool,
     visible_indices: Vec<usize>,
     visible_dirty: bool,
     tree_hovered: bool,
@@ -224,7 +227,9 @@ impl Default for Browser {
             anchor: None,
             renaming: None,
             rename_text: String::new(),
+            rename_focus: false,
             filter: String::new(),
+            problems_only: false,
             visible_indices: Vec::new(),
             visible_dirty: true,
             tree_hovered: false,
@@ -275,6 +280,7 @@ impl Browser {
         }
         if self.renaming.as_ref().is_some_and(|path| asset::path_key(path) == key) {
             self.renaming = None;
+            self.rename_focus = false;
         }
     }
 
@@ -401,6 +407,7 @@ impl Browser {
             .is_some_and(|renaming| !existing.contains(&asset::path_key(renaming)))
         {
             self.renaming = None;
+            self.rename_focus = false;
         }
     }
 
@@ -471,6 +478,7 @@ impl Browser {
         ui: &mut egui::Ui,
         roots: Option<&Roots>,
         bindings: &[MaterialBinding],
+        material_usage: &HashMap<AssetId, usize>,
         window: &window::winit::window::Window,
     ) {
         self.apply_roots(roots);
@@ -506,6 +514,19 @@ impl Browser {
             let response = ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter"));
             if response.changed() {
                 self.visible_dirty = true;
+            }
+            if ui
+                .toggle_value(&mut self.problems_only, "Problems")
+                .changed()
+            {
+                self.visible_dirty = true;
+            }
+            let problems = self.entries.iter().filter(|entry| entry.problem.is_some()).count();
+            if problems > 0 {
+                ui.colored_label(
+                    Color32::from_rgb(230, 160, 70),
+                    format!("{problems} problem(s)"),
+                );
             }
             if ui.button("Refresh").clicked() {
                 self.refresh_full();
@@ -557,6 +578,7 @@ impl Browser {
                 if ui.ui_contains_pointer()
                     && ui.input(|input| input.pointer.primary_clicked())
                     && !self.tile_clicked
+                    && self.renaming.is_none()
                 {
                     self.selected.clear();
                     self.anchor = None;
@@ -574,10 +596,9 @@ impl Browser {
                         if let Some(entry) = self.selected_entry() {
                             self.preview.show(
                                 ui,
-                                &entry.path,
-                                entry.kind,
-                                entry.stamp,
+                                &entry,
                                 bindings,
+                                material_usage,
                                 &self.catalog,
                                 &mut self.thumbs,
                                 &mut self.actions,
@@ -602,9 +623,11 @@ impl Browser {
         self.catalog = Catalog::default();
         self.visible_indices.clear();
         self.visible_dirty = true;
+        self.problems_only = false;
         self.selected.clear();
         self.anchor = None;
         self.renaming = None;
+        self.rename_focus = false;
         self.folder = None;
         self.preview.forget_all();
         self.thumbs.clear();
@@ -633,6 +656,9 @@ impl Browser {
     }
 
     fn matches_visible(&self, entry: &Entry, filter: &str, folder: Option<&str>) -> bool {
+        if self.problems_only && entry.problem.is_none() {
+            return false;
+        }
         let under = match folder {
             Some(folder) if filter.is_empty() => parent_of(&entry.rel) == folder,
             Some(folder) => entry.rel.starts_with(folder),
@@ -848,134 +874,168 @@ impl Browser {
         let renaming = self.renaming.as_deref() == Some(entry.path.as_path());
         let payload = self.drag_payload(&entry);
         ui.push_id(&entry.rel, |ui| {
-            ui.vertical(|ui| {
+            let inner = ui.vertical(|ui| {
                 ui.set_width(TILE);
                 ui.set_min_height(ROW_HEIGHT);
-                let id = egui::Id::new(("asset-tile", &entry.rel));
-                let inner = ui.dnd_drag_source(id, payload, |ui| {
-                    self.thumbnail(ui, &entry);
-                    if renaming {
-                        let text = ui.add(
-                            egui::TextEdit::singleline(&mut self.rename_text)
-                                .desired_width(TILE),
-                        );
-                        if text.lost_focus() || ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                            self.commit_rename();
-                        }
-                    } else {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(file_label(&entry.path)).size(11.0).color(
-                                    if selected {
-                                        Color32::LIGHT_YELLOW
-                                    } else {
-                                        ui.visuals().text_color()
-                                    },
-                                ),
-                            )
-                            .truncate(),
-                        );
+                self.thumbnail(ui, &entry);
+                if renaming {
+                    let text = ui.add(
+                        egui::TextEdit::singleline(&mut self.rename_text)
+                            .desired_width(TILE),
+                    );
+                    if self.rename_focus {
+                        text.request_focus();
+                        self.rename_focus = false;
                     }
-                });
-                // `dnd_drag_source` paints the drag overlay; the response is the square that
-                // started it and is what a click or a drag answers to.
-                let response = inner.response;
-                let modifiers = ui.input(|input| input.modifiers);
-                if response.clicked() {
-                    self.tile_clicked = true;
-                    if modifiers.shift {
-                        self.select_range(visible_paths, &entry.path);
-                    } else if modifiers.command {
-                        self.toggle(&entry.path);
-                    } else {
-                        self.select_only(&entry.path);
-                    }
-                }
-                if response.double_clicked() {
-                    self.tile_clicked = true;
-                    self.select_only(&entry.path);
-                    self.actions.push(EditorAction::OpenAsset {
-                        path: entry.path.clone(),
-                        kind: entry.kind,
+                    let enter = ui.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
                     });
+                    if text.lost_focus() || enter {
+                        self.commit_rename();
+                    }
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(file_label(&entry.path)).size(11.0).color(
+                                if selected {
+                                    Color32::LIGHT_YELLOW
+                                } else {
+                                    ui.visuals().text_color()
+                                },
+                            ),
+                        )
+                        .truncate(),
+                    );
                 }
-                if response.secondary_clicked() && !self.is_selected(&entry.path) {
+            });
+            if renaming {
+                return;
+            }
+            let id = egui::Id::new(("asset-tile", &entry.rel));
+            // `dnd_drag_source` uses `Sense::drag()` alone, which starts dragging on the press
+            // frame and swallows clicks and the context menu. `click_and_drag` waits for pointer
+            // movement before a drag begins, so click, double-click and right-click still work.
+            let response = ui
+                .interact(inner.response.rect, id, egui::Sense::click_and_drag())
+                .on_hover_cursor(egui::CursorIcon::Grab);
+            response.dnd_set_drag_payload(payload);
+            if response.dragged()
+                && let Some(pointer) = ui.ctx().pointer_interact_pos()
+            {
+                paint_drag_preview(ui.ctx(), id, pointer, &entry.path);
+            }
+            let response = match entry.problem.as_deref() {
+                Some(problem) => response.on_hover_text(problem),
+                None => response,
+            };
+            let modifiers = ui.input(|input| input.modifiers);
+            if response.clicked() {
+                self.tile_clicked = true;
+                if modifiers.shift {
+                    self.select_range(visible_paths, &entry.path);
+                } else if modifiers.command {
+                    self.toggle(&entry.path);
+                } else {
                     self.select_only(&entry.path);
                 }
-                response.context_menu(|ui| {
-                    let selected = self.selected_entries();
-                    let primary = self.selected_entry().unwrap_or_else(|| entry.clone());
-                    let sources: Vec<PathBuf> = if selected.is_empty() {
-                        vec![entry.path.clone()]
-                    } else {
-                        selected.iter().map(|entry| entry.path.clone()).collect()
-                    };
-                    if ui.button("Open").clicked() {
-                        self.actions.push(EditorAction::OpenAsset {
-                            path: primary.path.clone(),
-                            kind: primary.kind,
-                        });
-                        ui.close();
-                    }
-                    if ui.button("Duplicate").clicked() {
-                        self.requests.push(Request::Duplicate {
-                            sources: sources.clone(),
-                        });
-                        ui.close();
-                    }
-                    if ui.button("Rename").clicked() {
-                        self.begin_rename(&primary);
-                        ui.close();
-                    }
-                    if ui.button("Delete").clicked() {
-                        self.confirms = Some(sources);
-                        ui.close();
-                    }
-                    if ui.button("Reveal in Explorer").clicked() {
-                        self.actions.push(EditorAction::Reveal {
-                            path: primary.path.clone(),
-                        });
-                        ui.close();
-                    }
-                    if ui.button("Copy Path").clicked() {
-                        ui.ctx().copy_text(primary.rel.clone());
-                        ui.close();
-                    }
-                    if let Some(id) = primary.id
-                        && ui.button("Copy GUID").clicked()
-                    {
-                        ui.ctx().copy_text(id.canonical());
-                        ui.close();
-                    }
-                });
+            }
+            if response.double_clicked() {
+                self.tile_clicked = true;
+                self.select_only(&entry.path);
+                push_asset_action(&mut self.actions, &entry.path, entry.kind);
+            }
+            if response.secondary_clicked() && !self.is_selected(&entry.path) {
+                self.select_only(&entry.path);
+            }
+            response.context_menu(|ui| {
+                let selected = self.selected_entries();
+                let primary = self.selected_entry().unwrap_or_else(|| entry.clone());
+                let sources: Vec<PathBuf> = if selected.is_empty() {
+                    vec![entry.path.clone()]
+                } else {
+                    selected.iter().map(|entry| entry.path.clone()).collect()
+                };
+                let action = match primary.kind {
+                    AssetKind::Scene => Some("Open scene"),
+                    AssetKind::Script => Some("Open in editor"),
+                    AssetKind::Model => Some("Import model…"),
+                    AssetKind::Material
+                    | AssetKind::Texture
+                    | AssetKind::Hdri
+                    | AssetKind::Mesh => None,
+                };
+                if let Some(label) = action
+                    && ui.button(label).clicked()
+                {
+                    push_asset_action(&mut self.actions, &primary.path, primary.kind);
+                    ui.close();
+                }
+                if ui.button("Duplicate").clicked() {
+                    self.requests.push(Request::Duplicate {
+                        sources: sources.clone(),
+                    });
+                    ui.close();
+                }
+                if ui.button("Rename").clicked() {
+                    self.begin_rename(&primary);
+                    ui.close();
+                }
+                if ui.button("Delete").clicked() {
+                    self.confirms = Some(sources);
+                    ui.close();
+                }
+                if ui.button("Reveal in Explorer").clicked() {
+                    self.actions.push(EditorAction::Reveal {
+                        path: primary.path.clone(),
+                    });
+                    ui.close();
+                }
+                if ui.button("Copy Path").clicked() {
+                    ui.ctx().copy_text(primary.rel.clone());
+                    ui.close();
+                }
+                if let Some(id) = primary.id
+                    && ui.button("Copy GUID").clicked()
+                {
+                    ui.ctx().copy_text(id.canonical());
+                    ui.close();
+                }
             });
         });
     }
 
     fn thumbnail(&mut self, ui: &mut egui::Ui, entry: &Entry) {
         let size = egui::Vec2::splat(THUMB);
-        match self
+        let response = match self
             .thumbs
             .thumb(ui.ctx(), &entry.path, entry.kind, Some(entry.stamp))
         {
             Some(Thumb::Ready(texture)) => {
-                ui.add(egui::Image::new(texture).fit_to_exact_size(size));
+                ui.add(egui::Image::new(texture).fit_to_exact_size(size))
             }
             Some(Thumb::Failed(message)) => {
                 let response = placeholder(ui, size, entry.kind.glyph(), 40, 150);
-                response.on_hover_text(message);
+                response.on_hover_text(message)
             }
-            Some(Thumb::Pending) => {
-                placeholder(ui, size, "", 30, 0);
-            }
-            None => {
-                placeholder(ui, size, entry.kind.glyph(), 26, 140);
-            }
+            Some(Thumb::Pending) => placeholder(ui, size, "", 30, 0),
+            None => placeholder(ui, size, entry.kind.glyph(), 26, 140),
+        };
+        if entry.problem.is_some() {
+            let center = response.rect.right_top() + egui::vec2(-8.0, 8.0);
+            ui.painter().circle_filled(center, 8.0, Color32::from_rgb(190, 60, 40));
+            ui.painter().text(
+                center,
+                egui::Align2::CENTER_CENTER,
+                "!",
+                egui::FontId::proportional(12.0),
+                Color32::WHITE,
+            );
         }
     }
 
     fn begin_rename(&mut self, entry: &Entry) {
         self.renaming = Some(entry.path.clone());
+        self.rename_focus = true;
         self.rename_text = entry
             .path
             .file_name()
@@ -985,10 +1045,16 @@ impl Browser {
 
     fn commit_rename(&mut self) {
         let text = self.rename_text.trim().to_string();
-        if self.renaming.take().is_none() {
+        let Some(path) = self.renaming.take() else {
             return;
-        }
-        let Some(entry) = self.selected_entry() else {
+        };
+        self.rename_focus = false;
+        let Some(entry) = self
+            .entries
+            .iter()
+            .find(|entry| asset::path_key(&entry.path) == asset::path_key(&path))
+            .cloned()
+        else {
             return;
         };
         let current = entry
@@ -1143,10 +1209,7 @@ impl Browser {
             if self.renaming.is_some() {
                 self.commit_rename();
             } else {
-                self.actions.push(EditorAction::OpenAsset {
-                    path: entry.path,
-                    kind: entry.kind,
-                });
+                push_asset_action(&mut self.actions, &entry.path, entry.kind);
             }
         }
     }
@@ -1242,6 +1305,35 @@ fn hovering_of(ui: &egui::Ui) -> bool {
     ui.ui_contains_pointer()
 }
 
+fn paint_drag_preview(
+    ctx: &egui::Context,
+    tile_id: egui::Id,
+    pointer: egui::Pos2,
+    path: &Path,
+) {
+    let layer = egui::LayerId::new(egui::Order::Tooltip, tile_id.with("drag-preview"));
+    let painter = ctx.layer_painter(layer);
+    let rect = egui::Rect::from_center_size(pointer, egui::vec2(TILE, ROW_HEIGHT));
+    painter.rect_filled(
+        rect,
+        4.0,
+        Color32::from_rgba_unmultiplied(24, 24, 24, 210),
+    );
+    painter.rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(1.0, Color32::from_gray(110)),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        file_label(path),
+        egui::FontId::proportional(11.0),
+        Color32::from_gray(230),
+    );
+}
+
 fn placeholder(ui: &mut egui::Ui, size: egui::Vec2, glyph: &str, fill: u8, text: u8) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
     ui.painter().rect_filled(rect, 2.0, Color32::from_gray(fill));
@@ -1289,6 +1381,22 @@ fn drag_paths(payload: &AssetDrag) -> Vec<PathBuf> {
         vec![payload.path.clone()]
     } else {
         payload.paths.clone()
+    }
+}
+
+pub(crate) fn push_asset_action(actions: &mut Vec<EditorAction>, path: &Path, kind: AssetKind) {
+    match kind {
+        AssetKind::Material | AssetKind::Texture | AssetKind::Hdri | AssetKind::Mesh => {
+            actions.push(EditorAction::Reveal {
+                path: path.to_path_buf(),
+            });
+        }
+        AssetKind::Scene | AssetKind::Script | AssetKind::Model => {
+            actions.push(EditorAction::OpenAsset {
+                path: path.to_path_buf(),
+                kind,
+            });
+        }
     }
 }
 
@@ -1347,6 +1455,7 @@ mod tests {
             kind: AssetKind::Texture,
             id: None,
             stamp: FileStamp::default(),
+            problem: None,
         }
     }
 
@@ -1511,6 +1620,28 @@ mod tests {
     fn a_rename_target_is_the_stem_with_the_kind_suffix() {
         let plan = super::ops::rename_plan(Path::new("a/wood.png"), "oak", AssetKind::Texture);
         assert_eq!(plan.to, PathBuf::from("a/oak.png"));
+    }
+
+    #[test]
+    fn committing_a_rename_does_not_depend_on_the_still_selected_entry() {
+        let mut material = entry("assets/wood.mat.ron");
+        material.kind = AssetKind::Material;
+        let path = material.path.clone();
+        let mut browser = browser(vec![material]);
+        browser.begin_rename(&browser.entries[0].clone());
+        browser.rename_text = "oak".to_string();
+        browser.selected.clear();
+        browser.anchor = None;
+        browser.commit_rename();
+        match browser.requests.pop() {
+            Some(super::Request::Move { plans }) => {
+                assert_eq!(plans.len(), 1);
+                assert_eq!(plans[0].from, path);
+                assert_eq!(plans[0].to, PathBuf::from("assets/oak.mat.ron"));
+                assert_eq!(plans[0].kind, AssetKind::Material);
+            }
+            other => panic!("expected a move request, got {other:?}"),
+        }
     }
 
     #[test]

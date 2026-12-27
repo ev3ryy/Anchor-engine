@@ -9,7 +9,7 @@ use scene::MeshData;
 
 use crate::browser::raster;
 use crate::browser::thumbs::Cache;
-use crate::browser::{AssetKind, Catalog, FileStamp, WakeSlot, wake};
+use crate::browser::{AssetKind, Catalog, Entry, FileStamp, WakeSlot, wake};
 use crate::panels::{MaterialDraft, material_body};
 use crate::{EditorAction, MaterialBinding};
 
@@ -18,10 +18,14 @@ const LARGE: u32 = 384;
 /// Albedo sampled into the material sphere.
 const SPHERE_MAP: u32 = 128;
 const ALBEDO_CACHE: usize = 16;
+const SCRIPT_LIMIT: usize = 256 * 1024;
+const SCENE_NODE_PREVIEW: usize = 32;
 
 struct Pixels {
     width: usize,
     height: usize,
+    source_width: u32,
+    source_height: u32,
     rgba: Vec<u8>,
 }
 
@@ -30,6 +34,8 @@ impl Pixels {
         Self {
             width: size as usize,
             height: size as usize,
+            source_width: size,
+            source_height: size,
             rgba,
         }
     }
@@ -39,6 +45,13 @@ struct SceneSummary {
     guid: String,
     nodes: usize,
     materials: usize,
+    meshes: usize,
+    node_names: Vec<String>,
+}
+
+struct ScriptPreview {
+    text: String,
+    truncated: bool,
 }
 
 enum Job {
@@ -111,7 +124,7 @@ enum Response {
     },
     Script {
         id: u64,
-        result: Result<String, String>,
+        result: Result<ScriptPreview, String>,
     },
     Failed {
         id: u64,
@@ -235,6 +248,8 @@ fn execute(job: Job, state: &mut WorkerState) -> Response {
                 .map(|preview| Pixels {
                     width: preview.width as usize,
                     height: preview.height as usize,
+                    source_width: preview.source_width,
+                    source_height: preview.source_height,
                     rgba: preview.rgba,
                 })
                 .map_err(|err| err.to_string());
@@ -303,22 +318,32 @@ fn execute(job: Job, state: &mut WorkerState) -> Response {
                 .and_then(|text| {
                     asset::parse_document(&text).map_err(|err| err.to_string())
                 })
-                .map(|document| SceneSummary {
-                    guid: document.guid,
-                    nodes: document.nodes.len(),
-                    materials: document.materials.len(),
+                .map(|document| {
+                    let node_names = document
+                        .nodes
+                        .iter()
+                        .take(SCENE_NODE_PREVIEW)
+                        .map(|node| {
+                            node.name
+                                .clone()
+                                .filter(|name| !name.trim().is_empty())
+                                .unwrap_or_else(|| format!("Node {}", node.id))
+                        })
+                        .collect();
+                    SceneSummary {
+                        guid: document.guid,
+                        nodes: document.nodes.len(),
+                        materials: document.materials.len(),
+                        meshes: document.meshes.len(),
+                        node_names,
+                    }
                 });
             Response::Scene { id, result }
         }
         Job::Script { id, path } => {
             let result = std::fs::read_to_string(&path)
                 .map_err(|err| err.to_string())
-                .map(|text| {
-                    text.lines()
-                        .take(24)
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                });
+                .map(|text| truncate_script(text));
             Response::Script { id, result }
         }
     }
@@ -331,6 +356,7 @@ pub(crate) struct Pane {
     kind: Option<AssetKind>,
     image: Option<TextureHandle>,
     image_pending: Option<u64>,
+    texture_size: Option<(u32, u32)>,
     yaw: f32,
     pitch: f32,
     error: Option<String>,
@@ -344,7 +370,7 @@ pub(crate) struct Pane {
     mesh_load_pending: Option<u64>,
     scene: Option<Result<SceneSummary, String>>,
     scene_pending: Option<u64>,
-    script: Option<Result<String, String>>,
+    script: Option<Result<ScriptPreview, String>>,
     script_pending: Option<u64>,
     worker: Option<Worker>,
     wake: WakeSlot,
@@ -359,6 +385,7 @@ impl Default for Pane {
             kind: None,
             image: None,
             image_pending: None,
+            texture_size: None,
             yaw: 0.7,
             pitch: 0.3,
             error: None,
@@ -414,6 +441,7 @@ impl Pane {
         self.kind = None;
         self.image = None;
         self.image_pending = None;
+        self.texture_size = None;
         self.material = None;
         self.import = None;
         self.import_error = None;
@@ -456,28 +484,20 @@ impl Pane {
 
     fn apply_response(&mut self, ctx: &egui::Context, response: Response) {
         match response {
-            Response::Texture { id, result }
-            | Response::Material { id, result }
-            | Response::MeshRendered { id, result } => {
+            Response::Texture { id, result } => {
                 if self.image_pending != Some(id) {
                     return;
                 }
-                self.image_pending = None;
-                match result {
-                    Ok(pixels) => {
-                        let Some(path) = self.path.clone() else {
-                            return;
-                        };
-                        match upload_pixels(ctx, &path, pixels) {
-                            Ok(texture) => {
-                                self.image = Some(texture);
-                                self.error = None;
-                            }
-                            Err(err) => self.error = Some(err),
-                        }
-                    }
-                    Err(err) => self.error = Some(err),
+                if let Ok(pixels) = &result {
+                    self.texture_size = Some((pixels.source_width, pixels.source_height));
                 }
+                self.finish_image(ctx, result);
+            }
+            Response::Material { id, result } | Response::MeshRendered { id, result } => {
+                if self.image_pending != Some(id) {
+                    return;
+                }
+                self.finish_image(ctx, result);
             }
             Response::MeshLoaded { id, result } => {
                 if self.mesh_load_pending != Some(id) {
@@ -527,18 +547,39 @@ impl Pane {
         }
     }
 
+    fn finish_image(&mut self, ctx: &egui::Context, result: Result<Pixels, String>) {
+        self.image_pending = None;
+        match result {
+            Ok(pixels) => {
+                let Some(path) = self.path.clone() else {
+                    return;
+                };
+                match upload_pixels(ctx, &path, pixels) {
+                    Ok(texture) => {
+                        self.image = Some(texture);
+                        self.error = None;
+                    }
+                    Err(err) => self.error = Some(err),
+                }
+            }
+            Err(err) => self.error = Some(err),
+        }
+    }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
-        path: &Path,
-        kind: AssetKind,
-        stamp: FileStamp,
+        entry: &Entry,
         bindings: &[MaterialBinding],
+        material_usage: &HashMap<scene::AssetId, usize>,
         catalog: &Catalog,
         thumbs: &mut Cache,
         actions: &mut Vec<EditorAction>,
         window: &window::winit::window::Window,
     ) {
+        let path = entry.path.as_path();
+        let kind = entry.kind;
+        let stamp = entry.stamp;
         if self.path.as_deref() != Some(path)
             || self.stamp != Some(stamp)
             || self.kind != Some(kind)
@@ -553,30 +594,62 @@ impl Pane {
                 worker.discard_pending();
             }
         }
+        let material_uses = entry
+            .id
+            .and_then(|id| material_usage.get(&id).copied())
+            .unwrap_or(0);
         ui.horizontal(|ui| {
             ui.heading(file_label(path));
-            if ui.button("Open").clicked() {
-                actions.push(EditorAction::OpenAsset {
-                    path: path.to_path_buf(),
-                    kind,
-                });
-            }
-            if ui.button("Reveal").clicked() {
-                actions.push(EditorAction::Reveal {
-                    path: path.to_path_buf(),
-                });
+            if ui.button(kind_action_label(kind)).clicked() {
+                crate::browser::push_asset_action(actions, path, kind);
             }
         });
+        ui.label(egui::RichText::new(&entry.rel).monospace().small());
+        if let Some(id) = entry.id {
+            ui.label(
+                egui::RichText::new(format!("GUID {}", id.canonical()))
+                    .monospace()
+                    .small(),
+            );
+        }
+        ui.label(format!("Size {}", format_size(entry.stamp.len)));
+        if kind == AssetKind::Material {
+            ui.label(format!(
+                "Used by {} entity(ies) in the current scene",
+                material_uses
+            ));
+        }
+        if matches!(kind, AssetKind::Texture | AssetKind::Hdri) {
+            ui.label(format!("Path {}", path.display()));
+        }
+        if let Some(problem) = &entry.problem {
+            egui::Frame::group(ui.style())
+                .fill(egui::Color32::from_rgb(60, 24, 20))
+                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(190, 60, 40)))
+                .show(ui, |ui| {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(240, 130, 100),
+                        format!("Problem: {problem}"),
+                    );
+                });
+        }
         ui.separator();
         match kind {
             AssetKind::Texture | AssetKind::Hdri => self.texture_pane(ui, path, kind, actions),
-            AssetKind::Material => {
-                self.material_pane(ui, path, bindings, catalog, thumbs, actions, window)
-            }
+            AssetKind::Material => self.material_pane(
+                ui,
+                path,
+                material_uses,
+                bindings,
+                catalog,
+                thumbs,
+                actions,
+                window,
+            ),
             AssetKind::Mesh => self.mesh_pane(ui, path),
-            AssetKind::Model => self.model_pane(ui, path, actions),
-            AssetKind::Scene => self.scene_pane(ui, path, actions),
-            AssetKind::Script => self.script_pane(ui, path, actions),
+            AssetKind::Model => self.model_pane(ui, path, entry.stamp.len),
+            AssetKind::Scene => self.scene_pane(ui, path),
+            AssetKind::Script => self.script_pane(ui, path),
         }
     }
 
@@ -599,6 +672,9 @@ impl Pane {
             });
         }
         show_image(ui, self.image.as_ref(), &self.error);
+        if let Some((width, height)) = self.texture_size {
+            ui.label(format!("Source: {width} × {height} px"));
+        }
         ui.separator();
         self.import_editor(ui, path, kind, actions);
     }
@@ -714,10 +790,12 @@ impl Pane {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn material_pane(
         &mut self,
         ui: &mut egui::Ui,
         path: &Path,
+        usage: usize,
         bindings: &[MaterialBinding],
         catalog: &Catalog,
         thumbs: &mut Cache,
@@ -765,6 +843,12 @@ impl Pane {
             let delta = response.drag_delta();
             self.yaw += delta.x * 0.01;
             self.pitch = (self.pitch + delta.y * 0.01).clamp(-1.5, 1.5);
+        }
+        if usage > 1 {
+            ui.colored_label(
+                egui::Color32::from_rgb(230, 170, 70),
+                format!("Shared by {usage} entities"),
+            );
         }
         ui.separator();
         let id = egui::Id::new(("browser-material", path));
@@ -844,19 +928,14 @@ impl Pane {
         ui.label(format!("{} triangles", mesh.indices.len() / 3));
     }
 
-    fn model_pane(&mut self, ui: &mut egui::Ui, path: &Path, actions: &mut Vec<EditorAction>) {
+    fn model_pane(&mut self, ui: &mut egui::Ui, path: &Path, len: u64) {
         ui.label("glTF / GLB");
+        ui.label(format!("Size {}", format_size(len)));
         ui.label("Importing writes a scene, its meshes, materials and textures into the folder.");
         ui.label(relative(path));
-        if ui.button("Import model…").clicked() {
-            actions.push(EditorAction::OpenAsset {
-                path: path.to_path_buf(),
-                kind: AssetKind::Model,
-            });
-        }
     }
 
-    fn scene_pane(&mut self, ui: &mut egui::Ui, path: &Path, actions: &mut Vec<EditorAction>) {
+    fn scene_pane(&mut self, ui: &mut egui::Ui, path: &Path) {
         if self.scene.is_none() && self.scene_pending.is_none() {
             let id = self.next_id();
             self.scene_pending = Some(id);
@@ -870,11 +949,21 @@ impl Pane {
                 ui.label(format!("guid {}", info.guid));
                 ui.label(format!("{} nodes", info.nodes));
                 ui.label(format!("{} materials", info.materials));
-                if ui.button("Open scene").clicked() {
-                    actions.push(EditorAction::OpenAsset {
-                        path: path.to_path_buf(),
-                        kind: AssetKind::Scene,
-                    });
+                ui.label(format!("{} meshes", info.meshes));
+                if !info.node_names.is_empty() {
+                    egui::CollapsingHeader::new("Nodes")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            for name in &info.node_names {
+                                ui.label(name);
+                            }
+                            if info.nodes > info.node_names.len() {
+                                ui.label(format!(
+                                    "… and {} more",
+                                    info.nodes - info.node_names.len()
+                                ));
+                            }
+                        });
                 }
             }
             Some(Err(err)) => {
@@ -887,7 +976,7 @@ impl Pane {
         }
     }
 
-    fn script_pane(&mut self, ui: &mut egui::Ui, path: &Path, actions: &mut Vec<EditorAction>) {
+    fn script_pane(&mut self, ui: &mut egui::Ui, path: &Path) {
         if self.script.is_none() && self.script_pending.is_none() {
             let id = self.next_id();
             self.script_pending = Some(id);
@@ -897,16 +986,16 @@ impl Pane {
             });
         }
         match &self.script {
-            Some(Ok(text)) => {
+            Some(Ok(preview)) => {
                 ui.add(
-                    egui::Label::new(egui::RichText::new(text.clone()).monospace())
+                    egui::Label::new(egui::RichText::new(preview.text.clone()).monospace())
                         .selectable(true),
                 );
-                if ui.button("Open in editor").clicked() {
-                    actions.push(EditorAction::OpenAsset {
-                        path: path.to_path_buf(),
-                        kind: AssetKind::Script,
-                    });
+                if preview.truncated {
+                    ui.label(format!(
+                        "Preview truncated to {} KiB",
+                        SCRIPT_LIMIT / 1024
+                    ));
                 }
             }
             Some(Err(err)) => {
@@ -1008,12 +1097,46 @@ pub(crate) fn usage_name(usage: asset::TextureUsage) -> &'static str {
     }
 }
 
-/// A texture's GUID from its import sidecar, for assigning it from the browser.
-pub(crate) fn texture_asset(path: &Path) -> Option<scene::AssetId> {
-    asset::read_import_settings(path)
-        .ok()
-        .flatten()
-        .and_then(|settings| scene::AssetId::parse(&settings.guid))
+fn kind_action_label(kind: AssetKind) -> &'static str {
+    match kind {
+        AssetKind::Scene => "Open scene",
+        AssetKind::Script => "Open in editor",
+        AssetKind::Model => "Import model…",
+        AssetKind::Material | AssetKind::Texture | AssetKind::Hdri | AssetKind::Mesh => "Reveal",
+    }
+}
+
+fn truncate_script(mut text: String) -> ScriptPreview {
+    if text.len() <= SCRIPT_LIMIT {
+        return ScriptPreview {
+            text,
+            truncated: false,
+        };
+    }
+    let mut end = SCRIPT_LIMIT;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    ScriptPreview {
+        text,
+        truncated: true,
+    }
+}
+
+pub(crate) fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
 }
 
 pub(crate) fn file_label(path: &Path) -> String {
@@ -1024,4 +1147,34 @@ pub(crate) fn file_label(path: &Path) -> String {
 
 fn relative(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SCRIPT_LIMIT, format_size, truncate_script};
+
+    #[test]
+    fn script_preview_truncates_on_a_utf8_boundary_and_marks_it() {
+        let short = "return 1\n".to_string();
+        let preview = truncate_script(short.clone());
+        assert!(!preview.truncated);
+        assert_eq!(preview.text, short);
+
+        let mut long = "a".repeat(SCRIPT_LIMIT - 1);
+        long.push('ж');
+        long.push('b');
+        let preview = truncate_script(long);
+        assert!(preview.truncated);
+        assert_eq!(preview.text.len(), SCRIPT_LIMIT - 1);
+        assert!(preview.text.is_char_boundary(preview.text.len()));
+    }
+
+    #[test]
+    fn sizes_are_human_readable() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(1023), "1023 B");
+        assert_eq!(format_size(1024), "1.0 KiB");
+        assert_eq!(format_size(1536), "1.5 KiB");
+        assert_eq!(format_size(1024 * 1024), "1.0 MiB");
+    }
 }

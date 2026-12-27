@@ -26,6 +26,8 @@ pub struct CookedTexture {
 pub struct Preview {
     pub width: u32,
     pub height: u32,
+    pub source_width: u32,
+    pub source_height: u32,
     pub rgba: Vec<u8>,
 }
 
@@ -146,25 +148,42 @@ pub fn fresh_thumbnail(source: &Path) -> Result<Option<Vec<u8>>, Error> {
 /// `.hdr`/`.exr` are read in linear light; everything else through sRGB.
 pub fn preview(source: &Path, max_extent: u32) -> Result<Preview, Error> {
     let hdri = is_hdri(source);
-    let (width, height, pixels) = if hdri {
-        let (width, height, pixels) = load_hdri(source)?;
+    let (source_width, source_height, width, height, pixels) = if hdri {
+        let (source_width, source_height, pixels) = load_hdri(source)?;
         let image = color::fit(
             color::Image {
-                width,
-                height,
+                width: source_width,
+                height: source_height,
                 pixels,
             },
             max_extent,
             color::WorkingSpace::Linear,
         );
         let rgba = color::to_rgba8(&image, color::WorkingSpace::Linear);
-        (image.width, image.height, rgba)
+        (
+            source_width,
+            source_height,
+            image.width,
+            image.height,
+            rgba,
+        )
     } else {
-        let (width, height, pixels) = load_rgba(source)?;
-        let image = color::from_rgba8(width, height, &pixels, color::WorkingSpace::Srgb);
+        let (source_width, source_height, pixels) = load_rgba(source)?;
+        let image = color::from_rgba8(
+            source_width,
+            source_height,
+            &pixels,
+            color::WorkingSpace::Srgb,
+        );
         let image = color::fit(image, max_extent, color::WorkingSpace::Srgb);
         let rgba = color::to_rgba8(&image, color::WorkingSpace::Srgb);
-        (image.width, image.height, rgba)
+        (
+            source_width,
+            source_height,
+            image.width,
+            image.height,
+            rgba,
+        )
     };
     let mut bytes = Vec::with_capacity((width * height * 4) as usize);
     for pixel in pixels {
@@ -173,6 +192,8 @@ pub fn preview(source: &Path, max_extent: u32) -> Result<Preview, Error> {
     Ok(Preview {
         width,
         height,
+        source_width,
+        source_height,
         rgba: bytes,
     })
 }

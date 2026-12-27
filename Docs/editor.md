@@ -34,35 +34,47 @@ Colliding names get a numeric suffix; existing files are never overwritten. The 
 
 | Extension | Kind | Preview |
 |---|---|---|
-| `*.ron` except `*.mat.ron` and `*.import.ron` | Scene | Node, material and mesh counts |
+| `*.ron` except `*.mat.ron` and `*.import.ron` | Scene | Guid, node, material and mesh counts, first 32 node names |
 | `*.import.ron` | Texture import sidecar | Not listed as an asset |
 | `*.mat.ron` | Material | A shaded sphere with the material's albedo |
 | `*.mesh` | Mesh | The imported geometry, orbitable |
-| `png`, `jpg`, `jpeg`, `tga` | Texture | The image and its import settings |
-| `hdr`, `exr` | HDRI | The image and its import settings |
-| `luau` | Script | The first 24 lines |
-| `gltf`, `glb` | Model | The import action |
+| `png`, `jpg`, `jpeg`, `tga` | Texture | The image, its source dimensions and its import settings |
+| `hdr`, `exr` | HDRI | The image, its source dimensions and its import settings |
+| `luau` | Script | The full text up to 256 KiB, with a truncation note beyond that |
+| `gltf`, `glb` | Model | The import action, file size and written-file warning |
 
-Textures, materials and meshes show a 64-point thumbnail rendered on a background thread. The thumbnail is replaced when the file's modification time changes.
+The preview header shows the file's relative path, GUID when it has one, and size. A material also shows how many entities in the current scene use it and warns when it is shared. Textures also show their source file path. Textures, materials and meshes show a 64-point thumbnail rendered on a background thread. The thumbnail is replaced when the file's modification time changes.
+
+## Problems
+
+Each indexed asset is checked against the current files, without waiting for the asset itself to change. A failing asset gets a `!` badge on its tile, a tooltip with the first problem, and a problem block in the preview pane. The header shows the problem count and a **Problems** toggle filters the grid to failing assets.
+
+| Kind | Checked |
+|---|---|
+| Texture, HDRI | The import sidecar parses and has a valid GUID; ORM `ao`, `roughness` and `metallic` files exist relative to the texture folder. A missing sidecar is valid. |
+| Material | The file parses, has a valid GUID, and every `albedo`, `normal`, `orm` path resolves to an existing file relative to the material file. |
+| Scene | The file parses, has a valid GUID, material and mesh table keys are valid GUIDs, their paths and node material/mesh/skybox paths exist, and every non-empty script module resolves inside the scripts folder. Canonical GUID references are not treated as paths. |
+| Mesh | The file name is a valid GUID. |
+| Model, script | Not checked. |
 
 ## Open
 
-Double-click, press Enter, or use the preview pane's **Open**.
+Double-click or press Enter to run the asset's action. The preview pane header has one button for the same action.
 
-| Kind | Open action |
+| Kind | Action |
 |---|---|
-| Scene | Loaded in the Viewport |
-| Material, texture, HDRI, mesh | Shown in the preview pane |
-| Script | Opened in the operating system's default `.luau` application |
-| Model | Imported into the file's folder; the generated scene is opened |
+| Scene | **Open scene**: loaded in the Viewport |
+| Script | **Open in editor**: opened in the operating system's default `.luau` application |
+| Model | **Import model…**: imported into the file's folder; the generated scene is opened |
+| Material, texture, HDRI, mesh | **Reveal**: selected in the operating system's file manager; the asset is shown in the preview pane and there is no separate Open action |
 
 A material, texture or mesh has no separate editor window: its fields are in the preview pane and in the Inspector.
 
 ## Selection and shortcuts
 
-Click selects one asset; Ctrl/Cmd-click toggles; Shift-click selects the range in the visible order. Clicking empty grid space clears the selection. Arrow keys move the primary selection across the grid columns, Shift with an arrow extends the range, Ctrl+A selects every visible asset, Ctrl+D duplicates the selection, Enter opens the primary asset, F2 renames it and Delete deletes the selection after one confirmation. These keys act only while the pointer is over the Assets tab and no text field has focus. The footer shows the selected count.
+Click selects one asset; Ctrl/Cmd-click toggles; Shift-click selects the range in the visible order. Clicking empty grid space clears the selection. Arrow keys move the primary selection across the grid columns, Shift with an arrow extends the range, Ctrl+A selects every visible asset, Ctrl+D duplicates the selection, Enter runs the primary asset's action, F2 renames it and Delete deletes the selection after one confirmation. These keys act only while the pointer is over the Assets tab and no text field has focus. The footer shows the selected count.
 
-Right-click a tile for **Open**, **Duplicate**, **Rename**, **Delete**, **Reveal in Explorer**, **Copy Path** and, when the asset has a guid, **Copy GUID**. Right-clicking a tile outside the selection selects only that tile; the menu actions apply to the whole selection.
+Right-click a tile for the kind's action (**Open scene**, **Open in editor** or **Import model…** when it has one), **Duplicate**, **Rename**, **Delete**, **Reveal in Explorer**, **Copy Path** and, when the asset has a guid, **Copy GUID**. Material, texture, HDRI and mesh tiles have no Open item. Right-clicking a tile outside the selection selects only that tile; the menu actions apply to the whole selection.
 
 ## Rename, move and delete
 

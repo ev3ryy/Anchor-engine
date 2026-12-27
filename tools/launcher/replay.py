@@ -138,7 +138,8 @@ def ensure_binaries(args):
     if need_launcher:
         run(sys.executable, ROOT / "tools" / "launcher" / "build.py")
     if not runtime.is_file() or not physics.is_file():
-        run("cargo", "build", "-p", "runtime", "-p", "physics", "-p", "asset")
+        run("cargo", "build", "-p", "runtime", "--features", "empty-plugin")
+        run("cargo", "build", "-p", "physics", "-p", "asset")
     if not engine.is_file():
         # Keep this separate: selecting the engine package with the cdylib crates unifies the
         # tracy feature into runtime.dll, whose profiler worker thread then blocks DLL unload.
@@ -198,7 +199,7 @@ def write_host_project(root: Path):
         root / "project.ron",
         """(version: 1, name: "replay-host", start_scene: "scenes/main.ron",
             scripts: "scripts", assets: "assets",
-            rust: (package: "replay-host", bin: "replay-host"),
+            rust: (package: "", bin: ""),
             game: Some((scripts_enabled: true, max_step_ms: 8.0, memory_limit_mb: 64, seed: 7)),
             editor: "editor.ron", engine: "engine.ron")
 """,
@@ -256,7 +257,7 @@ def write_physics_project(root: Path):
         root / "project.ron",
         """(version: 1, name: "replay-physics", start_scene: "scenes/main.ron",
             scripts: "scripts", assets: "assets",
-            rust: (package: "replay-physics", bin: "replay-physics"),
+            rust: (package: "", bin: ""),
             game: Some((scripts_enabled: false, max_step_ms: 8.0, memory_limit_mb: 64, seed: 1)),
             editor: "editor.ron", engine: "engine.ron")
 """,
@@ -289,7 +290,7 @@ def write_provider_project(root: Path):
         root / "project.ron",
         """(version: 1, name: "replay-provider", start_scene: "scenes/main.ron",
             scripts: "scripts", assets: "assets",
-            rust: (package: "replay-provider", bin: "replay-provider"),
+            rust: (package: "", bin: ""),
             game: Some((scripts_enabled: true, max_step_ms: 8.0, memory_limit_mb: 64, seed: 3)),
             editor: "editor.ron", engine: "engine.ron")
 """,
@@ -392,7 +393,7 @@ def suite_host(out: Path, binaries, launcher_modules: Path):
         binaries["launcher"],
         launcher_modules / "host.manifest",
         f'--game --replay "{replay}"',
-        ["runtime"],
+        ["runtime", "physics"],
     )
     launcher_details = check_success("launcher host replay", launcher_result)
     old_lines = hash_lines(old_host)
@@ -431,7 +432,7 @@ def suite_tick(out: Path, binaries, launcher_modules: Path):
             binaries["launcher"],
             launcher_modules / f"{name}.manifest",
             f'--game --replay "{replay}"',
-            ["runtime"],
+            ["runtime", "physics"],
         )
         details = check_success(f"fixed-tick replay {name}", result)
         reports = hash_reports(result)
@@ -481,7 +482,6 @@ def suite_provider(out: Path, binaries, launcher_modules: Path):
     )
 
     providers = [
-        ("rust-adapter", ["runtime"], "--game --replay"),
         ("rust-plugin", ["runtime", "physics"], "--game --replay"),
         ("cpp-plugin", ["runtime", "physics_cpp"], "--game --replay"),
     ]

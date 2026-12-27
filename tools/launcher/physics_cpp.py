@@ -179,7 +179,8 @@ def main():
     if not launcher.is_file():
         run(sys.executable, ROOT / "tools" / "launcher" / "build.py")
     if not runtime_dll.is_file():
-        run("cargo", "build", "-p", "runtime", "-p", "physics", "-p", "asset")
+        run("cargo", "build", "-p", "runtime", "--features", "empty-plugin")
+        run("cargo", "build", "-p", "physics", "-p", "asset")
     if not cpp_dll.is_file():
         run(sys.executable, ROOT / "tools" / "launcher" / "build.py")
 
@@ -192,7 +193,7 @@ def main():
     shutil.copy2(cpp_dll, out / ("physics_cpp" + MODULE))
     write(out / "project.ron", """(version: 1, name: "cpp-parity", start_scene: "scenes/main.ron",
     scripts: "scripts", assets: "assets",
-    rust: (package: "cpp-parity", bin: "cpp-parity"),
+    rust: (package: "", bin: ""),
     game: Some((scripts_enabled: true, max_step_ms: 8.0, memory_limit_mb: 64, seed: 1)),
     editor: "editor.ron", engine: "engine.ron")
 """)
@@ -234,11 +235,10 @@ def main():
         print(f"{name}: {state[0]}", flush=True)
         return state[0]
 
-    adapter = run_case("rust-adapter", None, None)
     plugin = run_case("rust-plugin", "physics", "physics")
     cpp = run_case("cpp-plugin", "physics_cpp", "physics_cpp")
     # Smoke parity regression fixture; replay.py owns repeatability coverage.
-    assert adapter == plugin == cpp, f"replay mismatch: {adapter} {plugin} {cpp}"
+    assert plugin == cpp, f"replay mismatch: {plugin} {cpp}"
     print("physics_cpp: parity replay passed", flush=True)
 
 

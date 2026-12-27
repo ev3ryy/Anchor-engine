@@ -688,7 +688,7 @@ mod tests {
     }
 
     fn playing_runtime<P: Project>(project: P) -> Runtime<P> {
-        let mut runtime = Runtime::new(project, true);
+        let mut runtime = Runtime::in_process(project, true).unwrap();
         runtime.init_project().unwrap();
         if let Some(message) =
             runtime.set_playback(PlaybackState::Playing, game::Capture::default())
@@ -714,7 +714,7 @@ mod tests {
             root.join("project.ron"),
             r#"(version: 1, name: "diag", start_scene: "scenes/main.ron",
                 scripts: "scripts", assets: "assets",
-                rust: (package: "diag", bin: "diag"),
+                rust: (package: "", bin: ""),
                 game: Some((scripts_enabled: true, max_step_ms: 8.0, memory_limit_mb: 64, seed: 1)),
                 editor: "editor.ron", engine: "engine.ron")"#,
         )
@@ -750,7 +750,7 @@ mod tests {
     }
 
     fn run_one_frame(root: &Path) -> HashReport {
-        let mut runtime = Runtime::new(game::Empty, true);
+        let mut runtime = Runtime::in_process(game::Empty, true).unwrap();
         runtime.init_project().unwrap();
         runtime.open_project_file(root).unwrap();
         if let Some(message) =
@@ -789,7 +789,7 @@ mod tests {
 
     #[test]
     fn changing_a_project_resource_changes_both_hashes() {
-        let mut runtime = Runtime::new(ResourceProject, true);
+        let mut runtime = Runtime::in_process(ResourceProject, true).unwrap();
         runtime.init_project().unwrap();
         runtime.resources.insert(Counter(1));
         if let Some(message) =
@@ -816,7 +816,7 @@ mod tests {
     }
 
     fn first_tick_with_velocity(velocity: Vec3) -> (Entity, HashReport) {
-        let mut runtime = Runtime::new(PlainProject, true);
+        let mut runtime = Runtime::in_process(PlainProject, true).unwrap();
         runtime.init_project().unwrap();
         let entity = runtime.scene.spawn();
         runtime.scene.insert(entity, Collider::default()).unwrap();

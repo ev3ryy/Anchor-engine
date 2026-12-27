@@ -69,6 +69,27 @@ def nm_tool():
     return None
 
 
+def check_panic_unwind():
+    flags = os.environ.get("CARGO_ENCODED_RUSTFLAGS", "") + " " + os.environ.get("RUSTFLAGS", "")
+    if "panic=abort" in flags:
+        raise SystemExit("launcher: Rust plugins require panic=unwind for the C ABI panic barrier")
+    for profile in ("dev", "release", "profiling"):
+        key = f"CARGO_PROFILE_{profile.upper()}_PANIC"
+        if os.environ.get(key, "").strip() == "abort":
+            raise SystemExit(f"launcher: {key}=abort disables the Rust plugin panic barrier")
+    try:
+        import tomllib
+    except ImportError:
+        tomllib = None
+    if tomllib is not None:
+        manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        for name, profile in manifest.get("profile", {}).items():
+            if isinstance(profile, dict) and profile.get("panic") == "abort":
+                raise SystemExit(
+                    f"launcher: profile.{name} sets panic=abort; Rust plugins require panic=unwind"
+                )
+
+
 def check_core(core):
     revision = run("git", "-C", core, "rev-parse", "HEAD", capture_output=True, text=True).stdout.strip()
     if revision != CORE_REVISION:
@@ -453,6 +474,7 @@ def main():
     args = parser.parse_args()
     core = args.core.resolve()
     out_root = args.out.resolve()
+    check_panic_unwind()
     check_core(core)
 
     if args.release or args.profiles:
@@ -504,16 +526,19 @@ def main():
             run(sys.executable, Path(__file__).with_name("test.py"), exe, MODULE,
                 "static" if static else "dynamic")
         if args.headless and not static:
-            run("cargo", "build", "-p", "runtime", "-p", "physics", "-p", "asset")
+            run("cargo", "build", "-p", "runtime", "--features", "empty-plugin")
+            run("cargo", "build", "-p", "physics", "-p", "asset")
             run(sys.executable, Path(__file__).with_name("headless.py"), "--launcher", exe,
                 "--runtime", ROOT / "target" / "debug" / ("runtime" + MODULE))
             run(sys.executable, Path(__file__).with_name("physics_cpp.py"), "--launcher", exe,
                 "--physics-cpp", out / ("physics_cpp" + MODULE))
         if args.game and not static:
-            run("cargo", "build", "-p", "runtime", "-p", "physics", "-p", "asset", "-p", "render")
+            run("cargo", "build", "-p", "runtime", "--features", "empty-plugin")
+            run("cargo", "build", "-p", "physics", "-p", "asset", "-p", "render")
             run(sys.executable, Path(__file__).with_name("game.py"), "--launcher", exe)
         if args.editor and not static:
-            run("cargo", "build", "-p", "runtime", "-p", "physics", "-p", "asset",
+            run("cargo", "build", "-p", "runtime", "--features", "empty-plugin")
+            run("cargo", "build", "-p", "physics", "-p", "asset",
                 "-p", "render", "-p", "editor", "-p", "window")
             run(sys.executable, Path(__file__).with_name("editor.py"), "--launcher", exe)
 

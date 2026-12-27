@@ -1069,7 +1069,7 @@ fn run_replay<P: game::Project>(
     launch: &Launch,
 ) -> Result<(), String> {
     let mut session = runtime::replay::ReplaySession::load(path)?;
-    let mut core = Runtime::new(project, true);
+    let mut core = Runtime::in_process(project, true)?;
     if launch.metrics.is_some() {
         core.enable_metrics(launch.metrics_warmup);
     }
@@ -1115,7 +1115,13 @@ pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), window::w
     let mode = launch.mode;
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut core = Runtime::new(project, mode == Mode::Game);
+    let mut core = match Runtime::in_process(project, mode == Mode::Game) {
+        Ok(core) => core,
+        Err(message) => {
+            eprintln!("runtime: {message}");
+            return Ok(());
+        }
+    };
     if launch.metrics.is_some() {
         core.enable_metrics(launch.metrics_warmup);
     }

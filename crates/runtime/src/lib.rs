@@ -17,7 +17,8 @@ pub mod jobs;
 pub mod metrics;
 pub mod playback;
 pub mod replay;
-mod plugin;
+#[doc(hidden)]
+pub mod plugin;
 pub mod prep;
 pub mod scene_abi;
 pub mod scene_io;
@@ -103,28 +104,29 @@ pub struct Runtime<P: game::Project> {
 }
 
 impl<P: game::Project> Runtime<P> {
-    pub fn new(project: P, game_mode: bool) -> Self {
-        Self::new_with_physics(project, game_mode, None)
+    /// Builds a runtime around an already opened physics backend (for example the `physics`
+    /// plugin's scoped service). The backend is required and injected explicitly; this path
+    /// never creates an in-process world on its own.
+    pub fn with_resolved_physics(project: P, game_mode: bool, physics: physics::Physics) -> Self {
+        Self::build(project, game_mode, Some(physics))
     }
 
-    /// Builds a runtime around an already opened physics backend (for example the `physics`
-    /// plugin's scoped service). `None` uses the in-process Rust adapter.
-    pub fn new_with_physics(
-        project: P,
-        game_mode: bool,
-        physics: Option<physics::Physics>,
-    ) -> Self {
+    /// Builds a runtime with the in-process Rust physics adapter. Tests and the legacy in-process
+    /// host use this explicitly; launcher profiles resolve the scoped `anchor.physics` service.
+    pub fn in_process(project: P, game_mode: bool) -> Result<Self, String> {
+        let physics = physics::Physics::new(&physics::PhysicsSettings::default())
+            .map_err(|err| format!("failed to initialize physics: {err}"))?;
+        Ok(Self::with_resolved_physics(project, game_mode, physics))
+    }
+
+    /// Builds a runtime without a physics backend. Only callers that explicitly permit the
+    /// absence of simulation should use this; the launcher requires a physics role.
+    pub fn without_physics(project: P, game_mode: bool) -> Self {
+        Self::build(project, game_mode, None)
+    }
+
+    fn build(project: P, game_mode: bool, physics: Option<physics::Physics>) -> Self {
         let settings = project.settings();
-        let physics = match physics {
-            Some(physics) => Some(physics),
-            None => match physics::Physics::new(&physics::PhysicsSettings::default()) {
-                Ok(physics) => Some(physics),
-                Err(err) => {
-                    eprintln!("failed to initialize physics: {err}");
-                    None
-                }
-            },
-        };
         scene::with_registry_mut(|registry| project.register_components(registry));
         let scene = scene::Scene::new();
         let game = game::Game::new(&settings).expect("game host init");
@@ -411,6 +413,13 @@ impl<P: game::Project> Runtime<P> {
     pub fn open_project_file(&mut self, path: &Path) -> Result<ActivatedProject, String> {
         let path = workspace::locate(path).unwrap_or_else(|| path.to_path_buf());
         let project = workspace::load(&path)?;
+        if P::CONTENT_ONLY && !project.rust.package.trim().is_empty() {
+            return Err(format!(
+                "project '{}' declares rust.package '{}'; a project-linked runtime is required (content-only Empty runtime cannot run it)",
+                path.display(),
+                project.rust.package
+            ));
+        }
         let editor_path = workspace::editor_path(&path, &project.editor);
         let engine_path = workspace::engine_path(&path, &project.engine);
         let scripts = workspace::resolve_path(&path, &project.scripts);

@@ -382,7 +382,7 @@ def write_project(root: Path, scene_name: str, objects: int, assets: bool):
         root / "project.ron",
         """(version: 1, name: "benchmark", start_scene: "scenes/main.ron",
             scripts: "scripts", assets: "assets",
-            rust: (package: "benchmark", bin: "benchmark"),
+            rust: (package: "", bin: ""),
             game: Some((scripts_enabled: true, max_step_ms: 8.0, memory_limit_mb: 64, seed: 1)),
             editor: "editor.ron", engine: "engine.ron")
 """,
@@ -488,7 +488,12 @@ def build_normal(binaries, out: Path, need_render: bool):
     if not launcher.is_file() or not binaries["window_c"].is_file():
         run(sys.executable, ROOT / "tools" / "launcher" / "build.py")
     modules = out / "modules"
-    packages = ["runtime", "physics", "asset"]
+    run("cargo", "build", "-p", "runtime", "--features", "empty-plugin")
+    copy_module(
+        ROOT / "target" / "debug" / ("runtime" + MODULE),
+        modules / ("runtime" + MODULE),
+    )
+    packages = ["physics", "asset"]
     if need_render:
         packages += ["render", "editor", "window"]
     for package in packages:
@@ -507,7 +512,8 @@ def build_normal(binaries, out: Path, need_render: bool):
 
 def build_alloc_modules(binaries, out: Path):
     modules = out / "alloc_modules"
-    for package in ["runtime", "physics", "asset", "render", "editor", "window"]:
+    run("cargo", "build", "-p", "runtime", "--features", "empty-plugin,alloc-metrics")
+    for package in ["physics", "asset", "render", "editor", "window"]:
         run("cargo", "build", "-p", package, "--features", "alloc-metrics")
         name = "winit" if package == "window" else package
         copy_module(ROOT / "target" / "debug" / (package + MODULE), modules / (name + MODULE))

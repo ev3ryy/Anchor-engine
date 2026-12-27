@@ -1,4 +1,10 @@
 #![allow(non_camel_case_types)]
+#![doc(hidden)]
+
+#[cfg(panic = "abort")]
+compile_error!(
+    "runtime plugin requires panic=unwind so exported callbacks can contain project panics"
+);
 
 use std::ffi::{c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -40,7 +46,7 @@ const WINDOW_FOCUSED: u32 = 1;
 #[cfg(feature = "render")]
 const WINDOW_COMMAND_CURSOR: u32 = 3;
 
-type Status = i32;
+pub type Status = i32;
 
 #[repr(C)]
 struct LauncherAbi {
@@ -50,7 +56,7 @@ struct LauncherAbi {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct LauncherString {
+pub struct LauncherString {
     data: *const u8,
     len: u64,
 }
@@ -85,7 +91,7 @@ impl LauncherString {
 }
 
 #[repr(C)]
-struct LauncherContext {
+pub struct LauncherContext {
     struct_size: u32,
     reserved: u32,
     args: LauncherString,
@@ -126,7 +132,7 @@ struct LauncherInput {
 }
 
 #[repr(C)]
-struct LauncherFrameInput {
+pub struct LauncherFrameInput {
     struct_size: u32,
     reserved: u32,
     now_ns: u64,
@@ -136,7 +142,7 @@ struct LauncherFrameInput {
 }
 
 #[repr(C)]
-struct LauncherFrameRequest {
+pub struct LauncherFrameRequest {
     struct_size: u32,
     action: u32,
     wake_ns: u64,
@@ -159,7 +165,7 @@ struct LauncherResolver {
 }
 
 #[repr(C)]
-struct LauncherEntry {
+pub struct LauncherEntry {
     abi: LauncherAbi,
     start: unsafe extern "C" fn(*mut c_void, *const LauncherContext) -> Status,
     frame: unsafe extern "C" fn(
@@ -189,7 +195,7 @@ struct LauncherPlatformVtable {
 }
 
 #[repr(C)]
-struct AnchorRay {
+pub struct AnchorRay {
     struct_size: u32,
     reserved: u32,
     origin: [f32; 3],
@@ -198,7 +204,7 @@ struct AnchorRay {
 }
 
 #[repr(C)]
-struct AnchorRayHit {
+pub struct AnchorRayHit {
     struct_size: u32,
     entity_index: u32,
     entity_generation: u32,
@@ -206,7 +212,7 @@ struct AnchorRayHit {
 }
 
 #[repr(C)]
-struct AnchorSceneVtable {
+pub struct AnchorSceneVtable {
     struct_size: u32,
     version: u32,
     open_scene: unsafe extern "C" fn(*mut c_void, LauncherString) -> Status,
@@ -233,7 +239,7 @@ type JobSubmitFn = unsafe extern "C" fn(*mut EngineApi, *const c_void, *const c_
 type JobCancelledFn = unsafe extern "C" fn(*mut EngineApi) -> i32;
 
 #[repr(C)]
-struct EngineApi {
+pub struct EngineApi {
     api_version: u32,
     struct_size: u32,
     owner: u64,
@@ -301,18 +307,30 @@ const _: () = {
     assert!(size_of::<PluginState>() == 40);
 };
 
+const STATE_POISONED: u32 = 1 << 0;
+
 #[repr(C)]
 struct PluginState {
     api: *mut EngineApi,
-    handle: *mut Headless,
+    handle: *mut c_void,
     jobs_binding: u32,
-    reserved: u32,
+    flags: u32,
     resolver: *const LauncherResolver,
     scope: *mut c_void,
 }
 
-struct Headless {
-    runtime: Runtime<game::Empty>,
+impl PluginState {
+    fn poisoned(&self) -> bool {
+        self.flags & STATE_POISONED != 0
+    }
+
+    fn poison(&mut self) {
+        self.flags |= STATE_POISONED;
+    }
+}
+
+struct Headless<P: game::Project> {
+    runtime: Runtime<P>,
     max_frames: Option<u64>,
     max_ticks: Option<u64>,
     frames: u64,
@@ -410,7 +428,7 @@ impl EditorScratch {
     }
 }
 
-impl Headless {
+impl<P: game::Project> Headless<P> {
     #[cfg(feature = "render")]
     fn send_window_request(&mut self) {
         let request = self.runtime.take_window_request();
@@ -624,38 +642,54 @@ fn state_from<'a>(opaque: *mut c_void) -> Result<&'a mut PluginState, Status> {
     Ok(unsafe { &mut *opaque.cast::<PluginState>() })
 }
 
-fn handle_from<'a>(opaque: *mut c_void) -> Result<&'a mut Headless, Status> {
+fn handle_from<'a, P: game::Project + 'static>(
+    opaque: *mut c_void,
+) -> Result<&'a mut Headless<P>, Status> {
     let state = state_from(opaque)?;
+    if state.poisoned() {
+        return Err(ERROR);
+    }
     if state.handle.is_null() {
         return Err(UNAVAILABLE);
     }
-    // SAFETY: handle is owned by this plugin state until stop or shutdown clears it.
-    Ok(unsafe { &mut *state.handle })
+    // SAFETY: handle is owned by this plugin state until stop or shutdown clears it and was
+    // allocated for this concrete project type by entry_start.
+    Ok(unsafe { &mut *state.handle.cast::<Headless<P>>() })
+}
+
+fn boundary<T>(
+    state: *mut c_void,
+    stage: &'static str,
+    fallback: T,
+    run: impl FnOnce() -> T,
+) -> T {
+    match catch_unwind(AssertUnwindSafe(run)) {
+        Ok(value) => value,
+        Err(_) => {
+            if !state.is_null() {
+                // SAFETY: every callback receives the provider state pointer allocated by the
+                // launcher; the state stays live until shutdown even when poisoned.
+                let state = unsafe { &mut *state.cast::<PluginState>() };
+                state.poison();
+            }
+            eprintln!("runtime: panic during {stage}; session poisoned");
+            fallback
+        }
+    }
 }
 
 unsafe fn bind_physics(
     context: &LauncherContext,
-) -> Result<Option<physics::Physics>, Status> {
+) -> Result<physics::Physics, Status> {
+    let Some(binding) = (unsafe { find_role(context, b"physics") })? else {
+        eprintln!("runtime: physics role is required");
+        return Err(ERROR);
+    };
     if context.services.is_null() || context.scope.is_null() {
         return Err(INVALID);
     }
     // SAFETY: services and scope are borrowed from the live launch context for the session.
     let resolver = unsafe { &*context.services };
-    let mut binding = 0u32;
-    // SAFETY: resolver and scope are live; binding is a writable out parameter.
-    let status = unsafe {
-        (resolver.find)(
-            context.scope,
-            LauncherString::from_bytes(b"physics"),
-            &mut binding,
-        )
-    };
-    if status == UNAVAILABLE {
-        return Ok(None);
-    }
-    if status != OK || binding == 0 {
-        return Err(if status == OK { INVALID } else { status });
-    }
     let mut service = LauncherService {
         ops: null(),
         state: null_mut(),
@@ -675,7 +709,7 @@ unsafe fn bind_physics(
             &physics::PhysicsSettings::default(),
         )
     } {
-        Ok(physics) => Ok(Some(physics)),
+        Ok(physics) => Ok(physics),
         Err(err) => {
             eprintln!("runtime: physics service rejected: {err}");
             Err(ERROR)
@@ -861,12 +895,50 @@ unsafe fn resolve_editor(
     Ok((table, service.state))
 }
 
-unsafe fn open_editor_service(
+struct EditorSessionGuard {
     resolver: *const LauncherResolver,
     scope: *mut c_void,
     binding: u32,
-    runtime: &Runtime<game::Empty>,
-) -> Result<(), Status> {
+    open: bool,
+}
+
+impl EditorSessionGuard {
+    fn disarm(&mut self) {
+        self.open = false;
+    }
+}
+
+impl Drop for EditorSessionGuard {
+    fn drop(&mut self) {
+        if !self.open {
+            return;
+        }
+        let closed = catch_unwind(AssertUnwindSafe(|| unsafe {
+            close_editor_service(self.resolver, self.scope, self.binding);
+        }));
+        if closed.is_err() {
+            eprintln!("runtime: panic while closing editor service");
+        }
+    }
+}
+
+unsafe fn close_editor_service(
+    resolver: *const LauncherResolver,
+    scope: *mut c_void,
+    binding: u32,
+) {
+    if let Ok((table, editor_state)) = unsafe { resolve_editor(resolver, scope, binding) } {
+        // SAFETY: provider stays loaded until modules_unload after entry stop.
+        let _ = unsafe { ((*table).close)(editor_state) };
+    }
+}
+
+unsafe fn open_editor_service<P: game::Project>(
+    resolver: *const LauncherResolver,
+    scope: *mut c_void,
+    binding: u32,
+    runtime: &Runtime<P>,
+) -> Result<EditorSessionGuard, Status> {
     let (table, state) = unsafe { resolve_editor(resolver, scope, binding) }?;
     let mut strings = Vec::<Box<[u8]>>::new();
     let mut put = |bytes: &[u8]| -> EditorString {
@@ -893,7 +965,16 @@ unsafe fn open_editor_service(
     }
     // SAFETY: table/state are live and config borrows strings through this call.
     let status = unsafe { ((*table).open)(state, &config) };
-    if status == OK { Ok(()) } else { Err(status) }
+    if status == OK {
+        Ok(EditorSessionGuard {
+            resolver,
+            scope,
+            binding,
+            open: true,
+        })
+    } else {
+        Err(status)
+    }
 }
 
 unsafe fn action_text(ptr: *const u8, len: u64) -> Result<String, ()> {
@@ -902,7 +983,10 @@ unsafe fn action_text(ptr: *const u8, len: u64) -> Result<String, ()> {
     Ok(bytes.to_string())
 }
 
-fn save_current_scene(runtime: &mut Runtime<game::Empty>, path: &std::path::Path) -> Status {
+fn save_current_scene<P: game::Project>(
+    runtime: &mut Runtime<P>,
+    path: &std::path::Path,
+) -> Status {
     let materials: Vec<_> = runtime
         .material_paths
         .iter()
@@ -931,14 +1015,14 @@ fn save_current_scene(runtime: &mut Runtime<game::Empty>, path: &std::path::Path
     }
 }
 
-fn request_asset(runtime: &mut Runtime<game::Empty>, id: scene::AssetId) {
+fn request_asset<P: game::Project>(runtime: &mut Runtime<P>, id: scene::AssetId) {
     if runtime.asset.is_some() && !runtime.asset_pending.contains(&id) {
         runtime.asset_pending.push_back(id);
     }
 }
 
-fn perform_editor_action(
-    runtime: &mut Runtime<game::Empty>,
+fn perform_editor_action<P: game::Project>(
+    runtime: &mut Runtime<P>,
     scratch: &mut EditorScratch,
     action: &AnchorEditorAction,
 ) -> Status {
@@ -1268,8 +1352,8 @@ struct EditorRenderPacket {
     capture: game::Capture,
 }
 
-unsafe fn run_editor_frame(
-    handle: &mut Headless,
+unsafe fn run_editor_frame<P: game::Project>(
+    handle: &mut Headless<P>,
     window: &WindowInfo,
     now_ns: u64,
     frame_index: u64,
@@ -1283,10 +1367,12 @@ unsafe fn run_editor_frame(
     let binding = handle.editor_binding;
     if handle.editor_scratch.reload_editor {
         handle.editor_scratch.reload_editor = false;
-        if let Ok((table, editor_state)) = unsafe { resolve_editor(resolver, scope, binding) } {
-            let _ = unsafe { ((*table).close)(editor_state) };
-        }
-        unsafe { open_editor_service(resolver, scope, binding, &handle.runtime)? };
+        unsafe { close_editor_service(resolver, scope, binding) };
+        handle.editor_opened = false;
+        let mut guard =
+            unsafe { open_editor_service(resolver, scope, binding, &handle.runtime) }?;
+        guard.disarm();
+        handle.editor_opened = true;
     }
     let (table, editor_state) = unsafe { resolve_editor(resolver, scope, binding) }?;
     handle.runtime.pump_assets();
@@ -1687,11 +1773,12 @@ unsafe fn run_editor_frame(
     })
 }
 
-unsafe extern "C" fn entry_start(
+pub unsafe fn entry_start<P: game::Project + 'static>(
     opaque: *mut c_void,
     context: *const LauncherContext,
+    create: fn() -> P,
 ) -> Status {
-    let result = catch_unwind(AssertUnwindSafe(|| {
+    boundary(opaque, "start", ERROR, || {
         if context.is_null() {
             return INVALID;
         }
@@ -1704,6 +1791,9 @@ unsafe extern "C" fn entry_start(
             Ok(state) => state,
             Err(status) => return status,
         };
+        if state.poisoned() {
+            return ERROR;
+        }
         if !state.handle.is_null() {
             return INVALID;
         }
@@ -1789,9 +1879,11 @@ unsafe extern "C" fn entry_start(
                 .unwrap_or_else(|| std::path::PathBuf::from("")),
         };
         let project_path = project_path.as_path();
-        let mut runtime = Runtime::new_with_physics(game::Empty, !editor_mode, external_physics)
-            .with_asset(external_asset)
-            .with_jobs(jobs_service);
+        let project = create();
+        let mut runtime =
+            Runtime::with_resolved_physics(project, !editor_mode, external_physics)
+                .with_asset(external_asset)
+                .with_jobs(jobs_service);
         if options.metrics.is_some() {
             runtime.enable_metrics(options.metrics_warmup);
         }
@@ -1837,20 +1929,27 @@ unsafe extern "C" fn entry_start(
                 return ERROR;
             }
         };
+        let mut editor_guard = None;
         if let Some(session) = replay_session.as_mut() {
             if let Err(message) = session.prepare(&mut runtime) {
                 eprintln!("runtime: replay: {message}");
                 return ERROR;
             }
         } else if editor_mode {
-            if let Err(status) = unsafe { open_editor_service(context.services, context.scope, editor_binding, &runtime) } {
-                eprintln!("runtime: editor open failed (status {status})");
-                return ERROR;
+            match unsafe {
+                open_editor_service(context.services, context.scope, editor_binding, &runtime)
+            } {
+                Ok(guard) => editor_guard = Some(guard),
+                Err(status) => {
+                    eprintln!("runtime: editor open failed (status {status})");
+                    return ERROR;
+                }
             }
         } else if let Some(message) =
             runtime.set_playback(crate::PlaybackState::Playing, game::Capture::default())
         {
             eprintln!("runtime: failed to start scripts: {message}");
+            let _ = runtime.set_playback(crate::PlaybackState::Stopped, game::Capture::default());
             return ERROR;
         }
         #[cfg(feature = "render")]
@@ -1860,6 +1959,7 @@ unsafe extern "C" fn entry_start(
         let resolver = state.resolver;
         let scope = state.scope;
         runtime.metrics.mark_entry_initialized();
+        let editor_opened = editor_guard.is_some();
         let handle = Box::new(Headless {
             runtime,
             max_frames: options.max_frames,
@@ -1883,29 +1983,25 @@ unsafe extern "C" fn entry_start(
             edit_created: Vec::new(),
             editor_binding,
             editor_mode,
-            editor_opened: editor_mode,
+            editor_opened,
             editor_scratch: EditorScratch::new(),
             input_events: Vec::new(),
             input_text: String::new(),
         });
-        state.handle = Box::into_raw(handle);
-        OK
-    }));
-    match result {
-        Ok(status) => status,
-        Err(_) => {
-            eprintln!("runtime: panic during start");
-            ERROR
+        state.handle = Box::into_raw(handle).cast::<c_void>();
+        if let Some(mut guard) = editor_guard {
+            guard.disarm();
         }
-    }
+        OK
+    })
 }
 
-unsafe extern "C" fn entry_frame(
+pub unsafe extern "C" fn entry_frame<P: game::Project + 'static>(
     opaque: *mut c_void,
     input: *const LauncherFrameInput,
     out: *mut LauncherFrameRequest,
 ) -> Status {
-    let result = catch_unwind(AssertUnwindSafe(|| {
+    boundary(opaque, "frame", ERROR, || {
         if input.is_null() || out.is_null() {
             return INVALID;
         }
@@ -1923,7 +2019,7 @@ unsafe extern "C" fn entry_frame(
             exit_code: 0,
             reserved: 0,
         };
-        let handle = match handle_from(opaque) {
+        let handle = match handle_from::<P>(opaque) {
             Ok(handle) => handle,
             Err(status) => return status,
         };
@@ -2124,187 +2220,214 @@ unsafe extern "C" fn entry_frame(
         handle.input_events = events;
         handle.input_text = input_text;
         status
-    }));
-    match result {
-        Ok(status) => status,
-        Err(_) => {
-            eprintln!("runtime: panic during frame");
-            ERROR
-        }
+    })
+}
+
+fn take_handle<P: game::Project + 'static>(state: &mut PluginState) -> Option<Box<Headless<P>>> {
+    if state.handle.is_null() {
+        return None;
+    }
+    let raw = state.handle;
+    state.handle = null_mut();
+    // SAFETY: handle was allocated with Box::into_raw in start for this concrete project type
+    // and is cleared here once.
+    Some(unsafe { Box::from_raw(raw.cast::<Headless<P>>()) })
+}
+
+fn emit_reports<P: game::Project + 'static>(handle: &Headless<P>) {
+    if handle.state_hash && handle.replay.is_none() {
+        let report = crate::diagnostics::frame_state_hash(&handle.runtime);
+        println!("{}", report.line());
+    }
+    if handle.asset_report {
+        println!(
+            "runtime assets: {} loaded, {} failed",
+            handle.runtime.asset_ready, handle.runtime.asset_failed
+        );
+    }
+    if let Some(path) = handle.metrics_path.as_deref()
+        && let Err(err) = handle.runtime.metrics.write_json(path)
+    {
+        eprintln!("runtime: metrics report: {err}");
+    }
+    #[cfg(feature = "render")]
+    if handle.render_report
+        && let Some(report) = handle.runtime.render_report()
+    {
+        println!(
+            "runtime render: frames {} draws {} batches {} streaming {} textures {} meshes {} materials {} prep_jobs {} prep_serial {} queued {}",
+            report.frames,
+            report.draws,
+            report.batches,
+            report.streaming,
+            report.textures,
+            report.meshes,
+            report.materials,
+            report.prep_jobs_frames,
+            report.prep_serial_frames,
+            report.queued_completions,
+        );
     }
 }
 
-unsafe extern "C" fn entry_stop(opaque: *mut c_void) {
-    let result = catch_unwind(AssertUnwindSafe(|| {
+fn finish_session<P: game::Project + 'static>(state: &mut PluginState, report: bool) {
+    let Some(handle) = take_handle::<P>(state) else {
+        return;
+    };
+    let was_poisoned = state.poisoned();
+    if handle.editor_mode && handle.editor_opened {
+        let closed = catch_unwind(AssertUnwindSafe(|| unsafe {
+            close_editor_service(handle.resolver, handle.scope, handle.editor_binding);
+        }));
+        if closed.is_err() {
+            state.poison();
+            eprintln!("runtime: panic while closing editor service");
+        }
+    }
+    if report && !was_poisoned && !state.poisoned() {
+        let reported = catch_unwind(AssertUnwindSafe(|| emit_reports(&handle)));
+        if reported.is_err() {
+            state.poison();
+            eprintln!("runtime: panic during stop; session poisoned");
+        }
+    }
+    let dropped = catch_unwind(AssertUnwindSafe(move || drop(handle)));
+    if dropped.is_err() {
+        state.poison();
+        eprintln!("runtime: panic while stopping session; session poisoned");
+    }
+}
+
+pub unsafe extern "C" fn entry_stop<P: game::Project + 'static>(opaque: *mut c_void) {
+    boundary(opaque, "stop", (), || {
         let Ok(state) = state_from(opaque) else {
             return;
         };
-        if !state.handle.is_null() {
-            // SAFETY: handle was allocated with Box::into_raw in start and is cleared here.
-            let handle = unsafe { Box::from_raw(state.handle) };
-            if handle.editor_mode
-                && handle.editor_opened
-                && let Ok((table, editor_state)) =
-                    unsafe { resolve_editor(handle.resolver, handle.scope, handle.editor_binding) }
-            {
-                // SAFETY: provider stays loaded until modules_unload after entry stop.
-                let _ = unsafe { ((*table).close)(editor_state) };
-            }
-            if handle.state_hash && handle.replay.is_none() {
-                let report = crate::diagnostics::frame_state_hash(&handle.runtime);
-                println!("{}", report.line());
-            }
-            if handle.asset_report {
-                println!(
-                    "runtime assets: {} loaded, {} failed",
-                    handle.runtime.asset_ready, handle.runtime.asset_failed
-                );
-            }
-            if let Some(path) = handle.metrics_path.as_deref()
-                && let Err(err) = handle.runtime.metrics.write_json(path)
-            {
-                eprintln!("runtime: metrics report: {err}");
-            }
-            #[cfg(feature = "render")]
-            if handle.render_report
-                && let Some(report) = handle.runtime.render_report()
-            {
-                println!(
-                    "runtime render: frames {} draws {} batches {} streaming {} textures {} meshes {} materials {} prep_jobs {} prep_serial {} queued {}",
-                    report.frames,
-                    report.draws,
-                    report.batches,
-                    report.streaming,
-                    report.textures,
-                    report.meshes,
-                    report.materials,
-                    report.prep_jobs_frames,
-                    report.prep_serial_frames,
-                    report.queued_completions,
-                );
-            }
-            drop(handle);
-            state.handle = null_mut();
-        }
-    }));
-    if result.is_err() {
-        eprintln!("runtime: panic during stop");
-    }
+        finish_session::<P>(state, true);
+    });
 }
 
-static ENTRY: LauncherEntry = LauncherEntry {
-    abi: LauncherAbi {
-        struct_size: size_of::<LauncherEntry>() as u32,
-        version: ABI_VERSION,
-    },
-    start: entry_start,
-    frame: entry_frame,
-    stop: entry_stop,
-};
-
-unsafe extern "C" fn scene_open(opaque: *mut c_void, source: LauncherString) -> Status {
-    let Ok(handle) = handle_from(opaque) else {
-        return UNAVAILABLE;
-    };
-    let Ok(path) = (unsafe { source.path() }) else {
-        return INVALID;
-    };
-    match handle.runtime.open_scene_at(path) {
-        Ok(_) => OK,
-        Err(err) => {
-            eprintln!("runtime: open scene failed: {err}");
-            ERROR
+pub unsafe extern "C" fn scene_open<P: game::Project + 'static>(
+    opaque: *mut c_void,
+    source: LauncherString,
+) -> Status {
+    boundary(opaque, "scene open", ERROR, || {
+        let handle = match handle_from::<P>(opaque) {
+            Ok(handle) => handle,
+            Err(status) => return status,
+        };
+        let Ok(path) = (unsafe { source.path() }) else {
+            return INVALID;
+        };
+        match handle.runtime.open_scene_at(path) {
+            Ok(_) => OK,
+            Err(err) => {
+                eprintln!("runtime: open scene failed: {err}");
+                ERROR
+            }
         }
-    }
+    })
 }
 
-unsafe extern "C" fn scene_save(opaque: *mut c_void, target: LauncherString) -> Status {
-    let Ok(handle) = handle_from(opaque) else {
-        return UNAVAILABLE;
-    };
-    let Ok(path) = (unsafe { target.path() }) else {
-        return INVALID;
-    };
-    let runtime = &handle.runtime;
-    let materials: Vec<_> = runtime
-        .material_paths
-        .iter()
-        .map(|(id, path)| (*id, path.clone()))
-        .collect();
-    let meshes: Vec<_> = runtime
-        .mesh_paths
-        .iter()
-        .map(|(id, path)| (*id, path.clone()))
-        .collect();
-    match scene_io::write(
-        &runtime.scene,
-        &runtime.scene_guid,
-        &path,
-        &materials,
-        &meshes,
-        &runtime.skyboxes,
-        runtime.game_camera,
-        runtime.loaded_document.as_ref(),
-    ) {
-        Ok(_) => OK,
-        Err(err) => {
-            eprintln!("runtime: save scene failed: {err}");
-            ERROR
+pub unsafe extern "C" fn scene_save<P: game::Project + 'static>(
+    opaque: *mut c_void,
+    target: LauncherString,
+) -> Status {
+    boundary(opaque, "scene save", ERROR, || {
+        let handle = match handle_from::<P>(opaque) {
+            Ok(handle) => handle,
+            Err(status) => return status,
+        };
+        let Ok(path) = (unsafe { target.path() }) else {
+            return INVALID;
+        };
+        let runtime = &handle.runtime;
+        let materials: Vec<_> = runtime
+            .material_paths
+            .iter()
+            .map(|(id, path)| (*id, path.clone()))
+            .collect();
+        let meshes: Vec<_> = runtime
+            .mesh_paths
+            .iter()
+            .map(|(id, path)| (*id, path.clone()))
+            .collect();
+        match scene_io::write(
+            &runtime.scene,
+            &runtime.scene_guid,
+            &path,
+            &materials,
+            &meshes,
+            &runtime.skyboxes,
+            runtime.game_camera,
+            runtime.loaded_document.as_ref(),
+        ) {
+            Ok(_) => OK,
+            Err(err) => {
+                eprintln!("runtime: save scene failed: {err}");
+                ERROR
+            }
         }
-    }
+    })
 }
 
-unsafe extern "C" fn scene_read_snapshot(
+pub unsafe extern "C" fn scene_read_snapshot<P: game::Project + 'static>(
     opaque: *mut c_void,
     request: *const c_void,
     out: *mut c_void,
 ) -> Status {
-    if out.is_null() {
-        return INVALID;
-    }
-    if !request.is_null() {
-        // SAFETY: request is an optional caller-owned struct whose first field is struct_size.
-        let size = unsafe { *(request.cast::<u32>()) };
-        if size < 4 {
+    boundary(opaque, "scene read snapshot", ERROR, || {
+        if out.is_null() {
             return INVALID;
         }
-    }
-    let Ok(handle) = handle_from(opaque) else {
-        return UNAVAILABLE;
-    };
-    let Headless {
-        runtime,
-        scene_arena,
-        ..
-    } = handle;
-    let model = runtime.scene_model();
-    let snapshot = scene_arena.fill_snapshot(&model);
-    // SAFETY: out is caller-writable and layout matches AnchorSceneSnapshot.
-    unsafe { *out.cast::<AnchorSceneSnapshot>() = snapshot };
-    OK
+        if !request.is_null() {
+            // SAFETY: request is an optional caller-owned struct whose first field is struct_size.
+            let size = unsafe { *(request.cast::<u32>()) };
+            if size < 4 {
+                return INVALID;
+            }
+        }
+        let handle = match handle_from::<P>(opaque) {
+            Ok(handle) => handle,
+            Err(status) => return status,
+        };
+        let Headless {
+            runtime,
+            scene_arena,
+            ..
+        } = handle;
+        let model = runtime.scene_model();
+        let snapshot = scene_arena.fill_snapshot(&model);
+        // SAFETY: out is caller-writable and layout matches AnchorSceneSnapshot.
+        unsafe { *out.cast::<AnchorSceneSnapshot>() = snapshot };
+        OK
+    })
 }
 
-unsafe extern "C" fn scene_read_changes(
+pub unsafe extern "C" fn scene_read_changes<P: game::Project + 'static>(
     opaque: *mut c_void,
     since_revision: u64,
     out: *mut c_void,
 ) -> Status {
-    if out.is_null() {
-        return INVALID;
-    }
-    let Ok(handle) = handle_from(opaque) else {
-        return UNAVAILABLE;
-    };
-    let Headless {
-        runtime,
-        scene_arena,
-        ..
-    } = handle;
-    let changes = runtime.scene_changes(since_revision);
-    let packet = scene_arena.fill_changes(&changes);
-    // SAFETY: out is caller-writable and layout matches AnchorSceneChanges.
-    unsafe { *out.cast::<AnchorSceneChanges>() = packet };
-    OK
+    boundary(opaque, "scene read changes", ERROR, || {
+        if out.is_null() {
+            return INVALID;
+        }
+        let handle = match handle_from::<P>(opaque) {
+            Ok(handle) => handle,
+            Err(status) => return status,
+        };
+        let Headless {
+            runtime,
+            scene_arena,
+            ..
+        } = handle;
+        let changes = runtime.scene_changes(since_revision);
+        let packet = scene_arena.fill_changes(&changes);
+        // SAFETY: out is caller-writable and layout matches AnchorSceneChanges.
+        unsafe { *out.cast::<AnchorSceneChanges>() = packet };
+        OK
+    })
 }
 
 unsafe fn decode_edit(edit: &AnchorSceneEdit) -> Result<EditCommand, ()> {
@@ -2394,220 +2517,1119 @@ unsafe fn decode_edit(edit: &AnchorSceneEdit) -> Result<EditCommand, ()> {
     })
 }
 
-unsafe extern "C" fn scene_apply_edits(
+pub unsafe extern "C" fn scene_apply_edits<P: game::Project + 'static>(
     opaque: *mut c_void,
     expected_revision: u64,
     commands: *const c_void,
     len: u64,
     out_result: *mut c_void,
 ) -> Status {
-    if out_result.is_null() || (len != 0 && commands.is_null()) {
-        return INVALID;
-    }
-    let Ok(handle) = handle_from(opaque) else {
-        return UNAVAILABLE;
-    };
-    let Headless {
-        runtime,
-        edit_created,
-        ..
-    } = handle;
-    let mut decoded = Vec::new();
-    if len != 0 {
-        if len > u32::MAX as u64 {
+    boundary(opaque, "scene apply edits", ERROR, || {
+        if out_result.is_null() || (len != 0 && commands.is_null()) {
             return INVALID;
         }
-        // SAFETY: the caller supplied len descriptors for this call.
-        let raw = unsafe { std::slice::from_raw_parts(commands.cast::<AnchorSceneEdit>(), len as usize) };
-        decoded.reserve(raw.len());
-        for edit in raw {
-            // SAFETY: each descriptor is decoded only for this call.
-            match unsafe { decode_edit(edit) } {
-                Ok(command) => decoded.push(command),
-                Err(()) => return INVALID,
+        let handle = match handle_from::<P>(opaque) {
+            Ok(handle) => handle,
+            Err(status) => return status,
+        };
+        let Headless {
+            runtime,
+            edit_created,
+            ..
+        } = handle;
+        let mut decoded = Vec::new();
+        if len != 0 {
+            if len > u32::MAX as u64 {
+                return INVALID;
+            }
+            // SAFETY: the caller supplied len descriptors for this call.
+            let raw = unsafe { std::slice::from_raw_parts(commands.cast::<AnchorSceneEdit>(), len as usize) };
+            decoded.reserve(raw.len());
+            for edit in raw {
+                // SAFETY: each descriptor is decoded only for this call.
+                match unsafe { decode_edit(edit) } {
+                    Ok(command) => decoded.push(command),
+                    Err(()) => return INVALID,
+                }
             }
         }
-    }
-    let mut result = AnchorSceneEditResult::default();
-    match runtime.apply_edit_commands(expected_revision, &decoded) {
-        Ok(outcome) => {
-            edit_created.clear();
-            edit_created.extend(outcome.created.iter().map(|entity| entity.packed()));
-            result.status = OK;
-            result.changed = u32::from(outcome.changed);
-            result.revision = outcome.revision;
-            result.world = outcome.world;
-            result.undo_token = outcome.undo_token;
-            result.created = if edit_created.is_empty() {
-                null()
-            } else {
-                edit_created.as_ptr()
-            };
-            result.created_count = edit_created.len() as u32;
-        }
-        Err(err) => {
-            result.status = match err {
-                EditError::Playing => ERROR,
-                _ => INVALID,
-            };
-            result.revision = runtime.edit_state.revision;
-            result.world = runtime.edit_state.world;
-            result.changed = 0;
-            // SAFETY: out_result is writable.
-            unsafe { *out_result.cast::<AnchorSceneEditResult>() = result };
-            if let EditError::Playing = err {
-                eprintln!("runtime: {err}");
+        let mut result = AnchorSceneEditResult::default();
+        match runtime.apply_edit_commands(expected_revision, &decoded) {
+            Ok(outcome) => {
+                edit_created.clear();
+                edit_created.extend(outcome.created.iter().map(|entity| entity.packed()));
+                result.status = OK;
+                result.changed = u32::from(outcome.changed);
+                result.revision = outcome.revision;
+                result.world = outcome.world;
+                result.undo_token = outcome.undo_token;
+                result.created = if edit_created.is_empty() {
+                    null()
+                } else {
+                    edit_created.as_ptr()
+                };
+                result.created_count = edit_created.len() as u32;
             }
-            return result.status;
+            Err(err) => {
+                result.status = match err {
+                    EditError::Playing => ERROR,
+                    _ => INVALID,
+                };
+                result.revision = runtime.edit_state.revision;
+                result.world = runtime.edit_state.world;
+                result.changed = 0;
+                // SAFETY: out_result is writable.
+                unsafe { *out_result.cast::<AnchorSceneEditResult>() = result };
+                if let EditError::Playing = err {
+                    eprintln!("runtime: {err}");
+                }
+                return result.status;
+            }
         }
-    }
-    // SAFETY: out_result is caller-writable and layout matches AnchorSceneEditResult.
-    unsafe { *out_result.cast::<AnchorSceneEditResult>() = result };
-    OK
+        // SAFETY: out_result is caller-writable and layout matches AnchorSceneEditResult.
+        unsafe { *out_result.cast::<AnchorSceneEditResult>() = result };
+        OK
+    })
 }
 
-unsafe extern "C" fn scene_pick_ray(
+pub unsafe extern "C" fn scene_pick_ray<P: game::Project + 'static>(
     opaque: *mut c_void,
     ray: *const AnchorRay,
     out_hit: *mut AnchorRayHit,
 ) -> Status {
-    if ray.is_null() || out_hit.is_null() {
-        return INVALID;
-    }
-    // SAFETY: ray and out_hit are borrowed/writable for this call.
-    let ray = unsafe { &*ray };
-    if ray.struct_size < std::mem::size_of::<AnchorRay>() as u32 {
-        return INVALID;
-    }
-    let origin = scene::Vec3::new(ray.origin[0], ray.origin[1], ray.origin[2]);
-    let direction = scene::Vec3::new(ray.direction[0], ray.direction[1], ray.direction[2]);
-    let Ok(handle) = handle_from(opaque) else {
-        return UNAVAILABLE;
-    };
-    let hit = handle
-        .runtime
-        .pick_ray(origin, direction, ray.max_distance);
-    let mut out = AnchorRayHit {
-        struct_size: std::mem::size_of::<AnchorRayHit>() as u32,
-        entity_index: 0,
-        entity_generation: 0,
-        distance: 0.0,
-    };
-    if let Some((entity, distance)) = hit {
-        out.entity_index = entity.index();
-        out.entity_generation = (entity.packed() >> 32) as u32;
-        out.distance = distance;
-    }
-    // SAFETY: out_hit is caller-writable.
-    unsafe { *out_hit = out };
-    OK
+    boundary(opaque, "scene pick ray", ERROR, || {
+        if ray.is_null() || out_hit.is_null() {
+            return INVALID;
+        }
+        // SAFETY: ray and out_hit are borrowed/writable for this call.
+        let ray = unsafe { &*ray };
+        if ray.struct_size < std::mem::size_of::<AnchorRay>() as u32 {
+            return INVALID;
+        }
+        let origin = scene::Vec3::new(ray.origin[0], ray.origin[1], ray.origin[2]);
+        let direction = scene::Vec3::new(ray.direction[0], ray.direction[1], ray.direction[2]);
+        let handle = match handle_from::<P>(opaque) {
+            Ok(handle) => handle,
+            Err(status) => return status,
+        };
+        let hit = handle
+            .runtime
+            .pick_ray(origin, direction, ray.max_distance);
+        let mut out = AnchorRayHit {
+            struct_size: std::mem::size_of::<AnchorRayHit>() as u32,
+            entity_index: 0,
+            entity_generation: 0,
+            distance: 0.0,
+        };
+        if let Some((entity, distance)) = hit {
+            out.entity_index = entity.index();
+            out.entity_generation = (entity.packed() >> 32) as u32;
+            out.distance = distance;
+        }
+        // SAFETY: out_hit is caller-writable.
+        unsafe { *out_hit = out };
+        OK
+    })
 }
 
-unsafe extern "C" fn scene_set_playback(opaque: *mut c_void, mode: u32) -> Status {
-    let Ok(handle) = handle_from(opaque) else {
-        return UNAVAILABLE;
+pub unsafe extern "C" fn scene_set_playback<P: game::Project + 'static>(
+    opaque: *mut c_void,
+    mode: u32,
+) -> Status {
+    boundary(opaque, "scene set playback", ERROR, || {
+        let handle = match handle_from::<P>(opaque) {
+            Ok(handle) => handle,
+            Err(status) => return status,
+        };
+        let state = match mode {
+            0 => crate::PlaybackState::Stopped,
+            1 => crate::PlaybackState::Playing,
+            2 => crate::PlaybackState::Paused,
+            _ => return INVALID,
+        };
+        match handle
+            .runtime
+            .set_playback(state, game::Capture::default())
+        {
+            None => OK,
+            Some(err) => {
+                eprintln!("runtime: playback failed: {err}");
+                ERROR
+            }
+        }
+    })
+}
+
+pub const fn launcher_entry(
+    start: unsafe extern "C" fn(*mut c_void, *const LauncherContext) -> Status,
+    frame: unsafe extern "C" fn(
+        *mut c_void,
+        *const LauncherFrameInput,
+        *mut LauncherFrameRequest,
+    ) -> Status,
+    stop: unsafe extern "C" fn(*mut c_void),
+) -> LauncherEntry {
+    LauncherEntry {
+        abi: LauncherAbi {
+            struct_size: size_of::<LauncherEntry>() as u32,
+            version: ABI_VERSION,
+        },
+        start,
+        frame,
+        stop,
+    }
+}
+
+pub const fn scene_vtable(
+    open_scene: unsafe extern "C" fn(*mut c_void, LauncherString) -> Status,
+    save_scene: unsafe extern "C" fn(*mut c_void, LauncherString) -> Status,
+    read_snapshot: unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void) -> Status,
+    read_changes: unsafe extern "C" fn(*mut c_void, u64, *mut c_void) -> Status,
+    apply_edits: unsafe extern "C" fn(
+        *mut c_void,
+        u64,
+        *const c_void,
+        u64,
+        *mut c_void,
+    ) -> Status,
+    pick_ray: unsafe extern "C" fn(*mut c_void, *const AnchorRay, *mut AnchorRayHit) -> Status,
+    set_playback: unsafe extern "C" fn(*mut c_void, u32) -> Status,
+) -> AnchorSceneVtable {
+    AnchorSceneVtable {
+        struct_size: size_of::<AnchorSceneVtable>() as u32,
+        version: ABI_VERSION,
+        open_scene,
+        save_scene,
+        read_snapshot,
+        read_changes,
+        apply_edits,
+        pick_ray,
+        set_playback,
+    }
+}
+
+pub const fn plugin_desc(
+    name: *const c_char,
+    init: unsafe extern "C" fn(*mut EngineApi, *mut c_void) -> i32,
+    update: unsafe extern "C" fn(*mut c_void, *mut c_void, f32) -> i32,
+    shutdown: unsafe extern "C" fn(*mut c_void),
+) -> PluginDesc {
+    PluginDesc {
+        api_version: ABI_VERSION,
+        struct_size: size_of::<PluginDesc>() as u32,
+        name,
+        version: 1,
+        state_size: size_of::<PluginState>(),
+        deps: [null(); 8],
+        init,
+        update,
+        shutdown,
+        on_reload: None,
+        migrate: None,
+    }
+}
+
+pub unsafe fn plugin_init<P: game::Project + 'static>(
+    api: *mut EngineApi,
+    state: *mut c_void,
+    entry: &'static LauncherEntry,
+    scene: &'static AnchorSceneVtable,
+) -> i32 {
+    boundary(state, "plugin init", 0, || {
+        if api.is_null() || state.is_null() {
+            return 0;
+        }
+        // SAFETY: c-engine passes the versioned API table and zeroed host state.
+        let api_ref = unsafe { &*api };
+        if api_ref.api_version != ABI_VERSION
+            || api_ref.struct_size < size_of::<EngineApi>() as u32
+        {
+            return 0;
+        }
+        // SAFETY: the host zeroed state_size bytes for this plugin's root layout.
+        let state_ref = unsafe { &mut *state.cast::<PluginState>() };
+        if !state_ref.api.is_null() || !state_ref.handle.is_null() {
+            return 0;
+        }
+        state_ref.api = api;
+        // SAFETY: both vtable pointers designate immutable static tables.
+        let entry_ok = unsafe {
+            (api_ref.service_register)(
+                api,
+                c"launcher.entry".as_ptr(),
+                ABI_VERSION,
+                ptr::from_ref(entry).cast_mut().cast(),
+            )
+        };
+        if entry_ok == 0 {
+            state_ref.api = null_mut();
+            return 0;
+        }
+        let scene_ok = unsafe {
+            (api_ref.service_register)(
+                api,
+                c"anchor.scene".as_ptr(),
+                ABI_VERSION,
+                ptr::from_ref(scene).cast_mut().cast(),
+            )
+        };
+        if scene_ok == 0 {
+            state_ref.api = null_mut();
+            return 0;
+        }
+        1
+    })
+}
+
+pub unsafe fn plugin_update<P: game::Project + 'static>(
+    _ctx: *mut c_void,
+    state: *mut c_void,
+    _dt: f32,
+) -> i32 {
+    boundary(state, "plugin update", 0, || {
+        if state.is_null() {
+            return 0;
+        }
+        // SAFETY: state is the provider root allocated by c-engine.
+        let state_ref = unsafe { &*state.cast::<PluginState>() };
+        if state_ref.poisoned() {
+            return 0;
+        }
+        1
+    })
+}
+
+pub unsafe fn plugin_shutdown<P: game::Project + 'static>(state: *mut c_void) {
+    boundary(state, "plugin shutdown", (), || {
+        if state.is_null() {
+            return;
+        }
+        // SAFETY: state is the host-allocated provider root; any live handle is owned here.
+        let state_ref = unsafe { &mut *state.cast::<PluginState>() };
+        finish_session::<P>(state_ref, false);
+        state_ref.api = null_mut();
+        state_ref.jobs_binding = 0;
+        state_ref.resolver = null();
+        state_ref.scope = null_mut();
+        #[cfg(feature = "alloc-metrics")]
+        profile::write_plugin_allocation_report("runtime");
+    });
+}
+
+#[macro_export]
+macro_rules! export_runtime_plugin {
+    ($project:ty $(,)?) => {
+        $crate::export_runtime_plugin!(
+            @emit $project,
+            <$project as ::std::default::Default>::default(),
+            "plugin_get_desc_runtime"
+        );
     };
-    let state = match mode {
-        0 => crate::PlaybackState::Stopped,
-        1 => crate::PlaybackState::Playing,
-        2 => crate::PlaybackState::Paused,
-        _ => return INVALID,
+    ($project:ty, $create:expr $(,)?) => {
+        $crate::export_runtime_plugin!(@emit $project, $create, "plugin_get_desc_runtime");
     };
-    match handle
-        .runtime
-        .set_playback(state, game::Capture::default())
-    {
-        None => OK,
-        Some(err) => {
-            eprintln!("runtime: playback failed: {err}");
-            ERROR
+    (@emit $project:ty, $create:expr, $symbol:literal) => {
+        const _: () = {
+            #[cfg(panic = "abort")]
+            compile_error!(
+                "runtime plugin requires panic=unwind so exported callbacks can contain project panics"
+            );
+            fn __anchor_runtime_create() -> $project {
+                $create
+            }
+            unsafe extern "C" fn __anchor_runtime_start(
+                opaque: *mut ::std::ffi::c_void,
+                context: *const $crate::plugin::LauncherContext,
+            ) -> $crate::plugin::Status {
+                unsafe {
+                    $crate::plugin::entry_start::<$project>(
+                        opaque,
+                        context,
+                        __anchor_runtime_create,
+                    )
+                }
+            }
+            static ENTRY: $crate::plugin::LauncherEntry = $crate::plugin::launcher_entry(
+                __anchor_runtime_start,
+                $crate::plugin::entry_frame::<$project>,
+                $crate::plugin::entry_stop::<$project>,
+            );
+            static SCENE: $crate::plugin::AnchorSceneVtable = $crate::plugin::scene_vtable(
+                $crate::plugin::scene_open::<$project>,
+                $crate::plugin::scene_save::<$project>,
+                $crate::plugin::scene_read_snapshot::<$project>,
+                $crate::plugin::scene_read_changes::<$project>,
+                $crate::plugin::scene_apply_edits::<$project>,
+                $crate::plugin::scene_pick_ray::<$project>,
+                $crate::plugin::scene_set_playback::<$project>,
+            );
+            unsafe extern "C" fn __anchor_runtime_init(
+                api: *mut $crate::plugin::EngineApi,
+                state: *mut ::std::ffi::c_void,
+            ) -> i32 {
+                unsafe {
+                    $crate::plugin::plugin_init::<$project>(api, state, &ENTRY, &SCENE)
+                }
+            }
+            unsafe extern "C" fn __anchor_runtime_update(
+                ctx: *mut ::std::ffi::c_void,
+                state: *mut ::std::ffi::c_void,
+                dt: f32,
+            ) -> i32 {
+                unsafe { $crate::plugin::plugin_update::<$project>(ctx, state, dt) }
+            }
+            unsafe extern "C" fn __anchor_runtime_shutdown(state: *mut ::std::ffi::c_void) {
+                unsafe { $crate::plugin::plugin_shutdown::<$project>(state) }
+            }
+            static DESC: $crate::plugin::PluginDesc = $crate::plugin::plugin_desc(
+                c"runtime".as_ptr(),
+                __anchor_runtime_init,
+                __anchor_runtime_update,
+                __anchor_runtime_shutdown,
+            );
+            #[unsafe(export_name = $symbol)]
+            pub extern "C" fn plugin_get_desc() -> *const $crate::plugin::PluginDesc {
+                &DESC
+            }
+        };
+    };
+}
+
+#[cfg(feature = "empty-plugin")]
+crate::export_runtime_plugin!(@emit game::Empty, game::Empty, "plugin_get_desc_runtime");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use game::{GameSettings, StateCoverage};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PanicAt {
+        Never,
+        Update,
+        Tick,
+        Diagnostics,
+    }
+
+    #[derive(Default)]
+    struct Probe {
+        updates: AtomicUsize,
+        ticks: AtomicUsize,
+        diagnostics: AtomicUsize,
+        drops: AtomicUsize,
+    }
+
+    struct ProbeProject {
+        probe: Arc<Probe>,
+        panic_at: PanicAt,
+    }
+
+    impl ProbeProject {
+        fn new(panic_at: PanicAt) -> (Self, Arc<Probe>) {
+            let probe = Arc::new(Probe::default());
+            (
+                Self {
+                    probe: Arc::clone(&probe),
+                    panic_at,
+                },
+                probe,
+            )
         }
     }
-}
 
-static SCENE: AnchorSceneVtable = AnchorSceneVtable {
-    struct_size: size_of::<AnchorSceneVtable>() as u32,
-    version: ABI_VERSION,
-    open_scene: scene_open,
-    save_scene: scene_save,
-    read_snapshot: scene_read_snapshot,
-    read_changes: scene_read_changes,
-    apply_edits: scene_apply_edits,
-    pick_ray: scene_pick_ray,
-    set_playback: scene_set_playback,
-};
+    impl game::Project for ProbeProject {
+        const CONTENT_ONLY: bool = false;
 
-unsafe extern "C" fn plugin_init(api: *mut EngineApi, state: *mut c_void) -> i32 {
-    if api.is_null() || state.is_null() {
-        return 0;
+        fn settings(&self) -> GameSettings {
+            GameSettings {
+                scripts_enabled: false,
+                ..GameSettings::default()
+            }
+        }
+
+        fn update(&mut self, _ctx: &mut game::Context<'_>, _dt: f32) {
+            self.probe.updates.fetch_add(1, Ordering::SeqCst);
+            if self.panic_at == PanicAt::Update {
+                panic!("probe update panic");
+            }
+        }
+
+        fn tick(&mut self, _ctx: &mut game::TickContext<'_>) {
+            self.probe.ticks.fetch_add(1, Ordering::SeqCst);
+            if self.panic_at == PanicAt::Tick {
+                panic!("probe tick panic");
+            }
+        }
+
+        fn write_diagnostics(
+            &self,
+            _ctx: &game::DiagnosticsContext<'_>,
+            out: &mut Vec<u8>,
+        ) -> Result<StateCoverage, &'static str> {
+            self.probe.diagnostics.fetch_add(1, Ordering::SeqCst);
+            if self.panic_at == PanicAt::Diagnostics {
+                panic!("probe diagnostics panic");
+            }
+            out.extend_from_slice(b"probe");
+            Ok(StateCoverage::Covered)
+        }
     }
-    // SAFETY: c-engine passes the versioned API table and zeroed host state.
-    let api_ref = unsafe { &*api };
-    if api_ref.api_version != ABI_VERSION
-        || api_ref.struct_size < size_of::<EngineApi>() as u32
-    {
-        return 0;
+
+    impl Drop for ProbeProject {
+        fn drop(&mut self) {
+            self.probe.drops.fetch_add(1, Ordering::SeqCst);
+        }
     }
-    // SAFETY: the host zeroed state_size bytes for this plugin's root layout.
-    let state_ref = unsafe { &mut *state.cast::<PluginState>() };
-    state_ref.api = api;
-    // SAFETY: both vtable pointers designate immutable static tables.
-    let entry_ok = unsafe {
-        (api_ref.service_register)(
-            api,
-            c"launcher.entry".as_ptr(),
-            ABI_VERSION,
-            ptr::from_ref(&ENTRY).cast_mut().cast(),
-        )
+
+    fn test_state() -> Box<PluginState> {
+        Box::new(PluginState {
+            api: null_mut(),
+            handle: null_mut(),
+            jobs_binding: 0,
+            flags: 0,
+            resolver: null(),
+            scope: null_mut(),
+        })
+    }
+
+    fn headless<P: game::Project>(runtime: Runtime<P>) -> Headless<P> {
+        Headless {
+            runtime,
+            max_frames: None,
+            max_ticks: None,
+            frames: 0,
+            ticks: 0,
+            last_now_ns: None,
+            project: String::new(),
+            state_hash: false,
+            deterministic: false,
+            replay: None,
+            asset_report: false,
+            render_report: false,
+            metrics_path: None,
+            fixed_dt_ns: None,
+            resolver: null(),
+            scope: null_mut(),
+            platform_binding: 0,
+            input_dropped_reported: false,
+            scene_arena: SceneArena::new(),
+            edit_created: Vec::new(),
+            editor_binding: 0,
+            editor_mode: false,
+            editor_opened: false,
+            editor_scratch: EditorScratch::new(),
+            input_events: Vec::new(),
+            input_text: String::new(),
+        }
+    }
+
+    fn install<P: game::Project>(state: &mut PluginState, handle: Headless<P>) {
+        state.handle = Box::into_raw(Box::new(handle)).cast::<c_void>();
+    }
+
+    fn frame_input(now_ns: u64) -> LauncherFrameInput {
+        LauncherFrameInput {
+            struct_size: size_of::<LauncherFrameInput>() as u32,
+            reserved: 0,
+            now_ns,
+            frame_index: 0,
+            input: null(),
+            window: null(),
+        }
+    }
+
+    fn frame_request() -> LauncherFrameRequest {
+        LauncherFrameRequest {
+            struct_size: size_of::<LauncherFrameRequest>() as u32,
+            action: FRAME_NEXT,
+            wake_ns: 0,
+            exit_code: 0,
+            reserved: 0,
+        }
+    }
+
+    #[test]
+    fn update_panic_poisons_session_and_blocks_further_callbacks() {
+        let (project, probe) = ProbeProject::new(PanicAt::Update);
+        let mut runtime = Runtime::without_physics(project, true);
+        runtime.init_project().unwrap();
+        runtime.set_playback(crate::PlaybackState::Playing, game::Capture::default());
+        let mut handle = headless(runtime);
+        handle.fixed_dt_ns = Some(0);
+        let mut state = test_state();
+        install(&mut state, handle);
+        let state_ptr = (&mut *state) as *mut PluginState as *mut c_void;
+
+        let input = frame_input(1);
+        let mut out = frame_request();
+        let status = unsafe { entry_frame::<ProbeProject>(state_ptr, &input, &mut out) };
+        assert_eq!(status, ERROR);
+        assert!(state.poisoned());
+        assert_eq!(probe.updates.load(Ordering::SeqCst), 1);
+
+        let again = unsafe { entry_frame::<ProbeProject>(state_ptr, &input, &mut out) };
+        assert_eq!(again, ERROR);
+        assert_eq!(probe.updates.load(Ordering::SeqCst), 1);
+        let mut snapshot = AnchorSceneSnapshot::default();
+        let scene = unsafe {
+            scene_read_snapshot::<ProbeProject>(
+                state_ptr,
+                null(),
+                (&mut snapshot as *mut AnchorSceneSnapshot).cast(),
+            )
+        };
+        assert_eq!(scene, ERROR);
+        assert_eq!(probe.updates.load(Ordering::SeqCst), 1);
+
+        unsafe { entry_stop::<ProbeProject>(state_ptr) };
+        assert!(state.handle.is_null());
+        assert_eq!(probe.drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn tick_panic_poisons_and_plugin_shutdown_drops_without_callbacks() {
+        let (project, probe) = ProbeProject::new(PanicAt::Tick);
+        let mut runtime = Runtime::in_process(project, true).unwrap();
+        runtime.init_project().unwrap();
+        runtime.set_playback(crate::PlaybackState::Playing, game::Capture::default());
+        let mut handle = headless(runtime);
+        handle.fixed_dt_ns = Some(crate::TICK_INTERVAL_NS);
+        let mut state = test_state();
+        install(&mut state, handle);
+        let state_ptr = (&mut *state) as *mut PluginState as *mut c_void;
+
+        let input = frame_input(1);
+        let mut out = frame_request();
+        let status = unsafe { entry_frame::<ProbeProject>(state_ptr, &input, &mut out) };
+        assert_eq!(status, ERROR);
+        assert!(state.poisoned());
+        assert_eq!(probe.updates.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.ticks.load(Ordering::SeqCst), 1);
+        let updates = probe.updates.load(Ordering::SeqCst);
+        let ticks = probe.ticks.load(Ordering::SeqCst);
+
+        unsafe { plugin_shutdown::<ProbeProject>(state_ptr) };
+        assert!(state.handle.is_null());
+        assert_eq!(probe.drops.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.updates.load(Ordering::SeqCst), updates);
+        assert_eq!(probe.ticks.load(Ordering::SeqCst), ticks);
+    }
+
+    #[test]
+    fn stop_catches_diagnostics_panic_and_still_releases_the_session() {
+        let (project, probe) = ProbeProject::new(PanicAt::Diagnostics);
+        let mut runtime = Runtime::without_physics(project, true);
+        runtime.init_project().unwrap();
+        let mut handle = headless(runtime);
+        handle.state_hash = true;
+        let mut state = test_state();
+        install(&mut state, handle);
+        let state_ptr = (&mut *state) as *mut PluginState as *mut c_void;
+
+        unsafe { entry_stop::<ProbeProject>(state_ptr) };
+        assert!(state.handle.is_null());
+        assert!(state.poisoned());
+        assert_eq!(probe.diagnostics.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn boundary_marks_state_poisoned_and_returns_fallback() {
+        let mut state = test_state();
+        let state_ptr = (&mut *state) as *mut PluginState as *mut c_void;
+        let value = boundary(state_ptr, "test", ERROR, || -> Status {
+            panic!("test boundary panic");
+        });
+        assert_eq!(value, ERROR);
+        assert!(state.poisoned());
+    }
+
+    static EDITOR_OPENS: AtomicUsize = AtomicUsize::new(0);
+    static EDITOR_CLOSES: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn fake_editor_open(
+        _state: *mut c_void,
+        config: *const AnchorEditorConfig,
+    ) -> Status {
+        assert!(!config.is_null());
+        EDITOR_OPENS.fetch_add(1, Ordering::SeqCst);
+        OK
+    }
+
+    unsafe extern "C" fn fake_editor_close(_state: *mut c_void) -> Status {
+        EDITOR_CLOSES.fetch_add(1, Ordering::SeqCst);
+        OK
+    }
+
+    unsafe extern "C" fn fake_editor_begin_frame(
+        _state: *mut c_void,
+        _input: *const EditorInputPacket,
+        _snapshot: *const crate::scene_abi::AnchorSceneSnapshot,
+        _assets: *const editor_abi::AnchorEditorAssetView,
+        _diagnostics: *const editor_abi::AnchorEditorDiagnostics,
+        _out: *mut editor_abi::AnchorEditorFrame,
+    ) -> Status {
+        UNAVAILABLE
+    }
+
+    unsafe extern "C" fn fake_editor_report(
+        _state: *mut c_void,
+        _report: *const editor_abi::AnchorEditorReport,
+    ) -> Status {
+        UNAVAILABLE
+    }
+
+    unsafe extern "C" fn fake_editor_invalidate(
+        _state: *mut c_void,
+        _changes: *const asset::abi::AnchorAssetChange,
+        _count: u32,
+    ) -> Status {
+        UNAVAILABLE
+    }
+
+    static FAKE_EDITOR: editor_abi::AnchorEditor = editor_abi::AnchorEditor {
+        struct_size: size_of::<editor_abi::AnchorEditor>() as u32,
+        version: editor_abi::VERSION,
+        open: fake_editor_open,
+        close: fake_editor_close,
+        begin_frame: fake_editor_begin_frame,
+        report_results: fake_editor_report,
+        invalidate_assets: fake_editor_invalidate,
     };
-    let scene_ok = unsafe {
-        (api_ref.service_register)(
-            api,
-            c"anchor.scene".as_ptr(),
-            ABI_VERSION,
-            ptr::from_ref(&SCENE).cast_mut().cast(),
-        )
+
+    unsafe extern "C" fn fake_find(
+        _state: *mut c_void,
+        _role: LauncherString,
+        _out: *mut u32,
+    ) -> Status {
+        UNAVAILABLE
+    }
+
+    unsafe extern "C" fn fake_resolve(
+        _state: *mut c_void,
+        _binding: u32,
+        out: *mut LauncherService,
+    ) -> Status {
+        if out.is_null() {
+            return INVALID;
+        }
+        unsafe {
+            *out = LauncherService {
+                ops: (&FAKE_EDITOR as *const editor_abi::AnchorEditor).cast(),
+                state: 1 as *mut c_void,
+                scope: null_mut(),
+            };
+        }
+        OK
+    }
+
+    static FAKE_RESOLVER: LauncherResolver = LauncherResolver {
+        abi: LauncherAbi {
+            struct_size: size_of::<LauncherResolver>() as u32,
+            version: ABI_VERSION,
+        },
+        find: fake_find,
+        resolve: fake_resolve,
     };
-    if entry_ok == 0 || scene_ok == 0 {
-        return 0;
+
+    #[test]
+    fn editor_guard_closes_opened_provider_on_drop() {
+        EDITOR_OPENS.store(0, Ordering::SeqCst);
+        EDITOR_CLOSES.store(0, Ordering::SeqCst);
+        let (project, _) = ProbeProject::new(PanicAt::Never);
+        let runtime = Runtime::without_physics(project, false);
+        let scope = 1 as *mut c_void;
+        let guard = unsafe {
+            open_editor_service(&FAKE_RESOLVER, scope, 1, &runtime)
+        }
+        .unwrap();
+        assert_eq!(EDITOR_OPENS.load(Ordering::SeqCst), 1);
+        assert_eq!(EDITOR_CLOSES.load(Ordering::SeqCst), 0);
+        drop(guard);
+        assert_eq!(EDITOR_CLOSES.load(Ordering::SeqCst), 1);
+
+        let runtime = Runtime::without_physics(ProbeProject::new(PanicAt::Never).0, false);
+        let mut guard = unsafe {
+            open_editor_service(&FAKE_RESOLVER, scope, 1, &runtime)
+        }
+        .unwrap();
+        guard.disarm();
+        drop(guard);
+        assert_eq!(EDITOR_CLOSES.load(Ordering::SeqCst), 1);
     }
-    1
-}
 
-unsafe extern "C" fn plugin_update(_: *mut c_void, _: *mut c_void, _: f32) -> i32 {
-    1
-}
+    static FAKE_JOBS_ABI: LauncherAbi = LauncherAbi {
+        struct_size: size_of::<LauncherAbi>() as u32,
+        version: ABI_VERSION,
+    };
 
-unsafe extern "C" fn plugin_shutdown(state: *mut c_void) {
-    if state.is_null() {
-        return;
+    unsafe extern "C" fn jobs_only_find(
+        _state: *mut c_void,
+        role: LauncherString,
+        out: *mut u32,
+    ) -> Status {
+        if out.is_null() {
+            return INVALID;
+        }
+        // SAFETY: role bytes are borrowed for this callback.
+        let Ok(bytes) = (unsafe { role.as_bytes() }) else {
+            return INVALID;
+        };
+        if bytes == b"launcher.jobs" {
+            unsafe { *out = 1 };
+            OK
+        } else {
+            UNAVAILABLE
+        }
     }
-    // SAFETY: state is the host-allocated provider root; any live handle is owned here.
-    let state_ref = unsafe { &mut *state.cast::<PluginState>() };
-    if !state_ref.handle.is_null() {
-        // SAFETY: handle was allocated with Box::into_raw and not yet freed.
-        unsafe { drop(Box::from_raw(state_ref.handle)) };
-        state_ref.handle = null_mut();
+
+    unsafe extern "C" fn jobs_only_resolve(
+        _state: *mut c_void,
+        binding: u32,
+        out: *mut LauncherService,
+    ) -> Status {
+        if binding != 1 || out.is_null() {
+            return INVALID;
+        }
+        unsafe {
+            *out = LauncherService {
+                ops: (&FAKE_JOBS_ABI as *const LauncherAbi).cast(),
+                state: 1 as *mut c_void,
+                scope: null_mut(),
+            };
+        }
+        OK
     }
-    #[cfg(feature = "alloc-metrics")]
-    profile::write_plugin_allocation_report("runtime");
-}
 
-static DESC: PluginDesc = PluginDesc {
-    api_version: ABI_VERSION,
-    struct_size: size_of::<PluginDesc>() as u32,
-    name: c"runtime".as_ptr(),
-    version: 1,
-    state_size: size_of::<PluginState>(),
-    deps: [null(); 8],
-    init: plugin_init,
-    update: plugin_update,
-    shutdown: plugin_shutdown,
-    on_reload: None,
-    migrate: None,
-};
+    static JOBS_ONLY_RESOLVER: LauncherResolver = LauncherResolver {
+        abi: LauncherAbi {
+            struct_size: size_of::<LauncherResolver>() as u32,
+            version: ABI_VERSION,
+        },
+        find: jobs_only_find,
+        resolve: jobs_only_resolve,
+    };
 
-#[unsafe(export_name = "plugin_get_desc_runtime")]
-pub extern "C" fn plugin_get_desc() -> *const PluginDesc {
-    &DESC
+    fn create_probe() -> ProbeProject {
+        ProbeProject::new(PanicAt::Never).0
+    }
+
+    #[test]
+    fn missing_physics_role_is_a_start_error_not_in_process_fallback() {
+        let mut state = test_state();
+        let context = LauncherContext {
+            struct_size: size_of::<LauncherContext>() as u32,
+            reserved: 0,
+            args: LauncherString {
+                data: null(),
+                len: 0,
+            },
+            initial_window: null(),
+            services: &JOBS_ONLY_RESOLVER,
+            scope: 1 as *mut c_void,
+        };
+        let state_ptr = (&mut *state) as *mut PluginState as *mut c_void;
+        let status = unsafe { entry_start::<ProbeProject>(state_ptr, &context, create_probe) };
+        assert_eq!(status, ERROR);
+        assert!(!state.poisoned());
+        assert!(state.handle.is_null());
+    }
+
+    #[cfg(feature = "render")]
+    mod render_cleanup {
+        use super::*;
+
+        static RENDER_OPENS: AtomicUsize = AtomicUsize::new(0);
+        static RENDER_CLOSES: AtomicUsize = AtomicUsize::new(0);
+        static PHYSICS_CLOSES: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn physics_open(
+            _state: *mut c_void,
+            config: *const physics::abi::AnchorPhysicsWorldConfig,
+            capacity: *const physics::abi::AnchorPhysicsCapacity,
+        ) -> Status {
+            if config.is_null() || capacity.is_null() {
+                return INVALID;
+            }
+            OK
+        }
+
+        unsafe extern "C" fn physics_close(_state: *mut c_void) -> Status {
+            PHYSICS_CLOSES.fetch_add(1, Ordering::SeqCst);
+            OK
+        }
+
+        unsafe extern "C" fn physics_reset(_state: *mut c_void) -> Status {
+            UNAVAILABLE
+        }
+
+        unsafe extern "C" fn physics_configure(
+            _state: *mut c_void,
+            _settings: *const physics::abi::AnchorPhysicsSettings,
+        ) -> Status {
+            UNAVAILABLE
+        }
+
+        unsafe extern "C" fn physics_stats(
+            _state: *mut c_void,
+            _out: *mut physics::abi::AnchorPhysicsStats,
+        ) -> Status {
+            UNAVAILABLE
+        }
+
+        unsafe extern "C" fn physics_delta(
+            _state: *mut c_void,
+            _removals: *const u64,
+            _removal_count: u32,
+            _upserts: *const physics::abi::AnchorPhysicsBody,
+            _upsert_count: u32,
+        ) -> Status {
+            UNAVAILABLE
+        }
+
+        unsafe extern "C" fn physics_query(
+            _state: *mut c_void,
+            _queries: *const physics::abi::AnchorPhysicsQuery,
+            _query_count: u32,
+            _hits: *mut physics::abi::AnchorPhysicsHit,
+            _hit_capacity: u32,
+            _hit_count: *mut u32,
+        ) -> Status {
+            UNAVAILABLE
+        }
+
+        unsafe extern "C" fn physics_step(
+            _state: *mut c_void,
+            _tick: u64,
+            _commands: *const physics::abi::AnchorPhysicsCommand,
+            _command_count: u32,
+            _poses: *mut physics::abi::AnchorPhysicsPose,
+            _pose_capacity: u32,
+            _pose_count: *mut u32,
+            _contacts: *mut physics::abi::AnchorPhysicsContact,
+            _contact_capacity: u32,
+            _contact_count: *mut u32,
+        ) -> Status {
+            UNAVAILABLE
+        }
+
+        static FAKE_PHYSICS: physics::abi::AnchorPhysics = physics::abi::AnchorPhysics {
+            struct_size: size_of::<physics::abi::AnchorPhysics>() as u32,
+            version: physics::abi::VERSION,
+            open_world: physics_open,
+            reset_world: physics_reset,
+            close_world: physics_close,
+            configure: physics_configure,
+            get_stats: physics_stats,
+            apply_body_delta: physics_delta,
+            query_batch: physics_query,
+            step: physics_step,
+        };
+
+        unsafe extern "C" fn render_open(
+            _state: *mut c_void,
+            surface: *const render::AnchorRenderSurface,
+            _settings: *const render::abi::AnchorRenderSettings,
+        ) -> Status {
+            if surface.is_null() {
+                return INVALID;
+            }
+            RENDER_OPENS.fetch_add(1, Ordering::SeqCst);
+            OK
+        }
+
+        unsafe extern "C" fn render_close(_state: *mut c_void) -> Status {
+            RENDER_CLOSES.fetch_add(1, Ordering::SeqCst);
+            OK
+        }
+
+        unsafe extern "C" fn render_resize(
+            _state: *mut c_void,
+            _extent: *const render::abi::AnchorRenderExtent,
+        ) -> Status {
+            UNAVAILABLE
+        }
+
+        unsafe extern "C" fn render_configure(
+            _state: *mut c_void,
+            _settings: *const render::abi::AnchorRenderSettings,
+        ) -> Status {
+            UNAVAILABLE
+        }
+
+        unsafe extern "C" fn render_submit(
+            _state: *mut c_void,
+            _resources: *const render::abi::AnchorRenderResources,
+        ) -> Status {
+            UNAVAILABLE
+        }
+
+        unsafe extern "C" fn render_draw(
+            _state: *mut c_void,
+            _frame: *const render::abi::AnchorRenderFrame,
+            _ui: *const render::abi::AnchorRenderUiPacket,
+            _out: *mut render::abi::AnchorRenderResult,
+        ) -> Status {
+            UNAVAILABLE
+        }
+
+        unsafe extern "C" fn render_caps(
+            _state: *mut c_void,
+            _out: *mut render::abi::AnchorRenderCaps,
+        ) -> Status {
+            UNAVAILABLE
+        }
+
+        unsafe extern "C" fn render_stats(
+            _state: *mut c_void,
+            _out: *mut render::abi::AnchorRenderStats,
+        ) -> Status {
+            UNAVAILABLE
+        }
+
+        unsafe extern "C" fn render_poll(
+            _state: *mut c_void,
+            _out: *mut render::abi::AnchorRenderResourceResult,
+            _capacity: u32,
+            _out_count: *mut u32,
+        ) -> Status {
+            UNAVAILABLE
+        }
+
+        static FAKE_RENDER: render::abi::AnchorRender = render::abi::AnchorRender {
+            struct_size: size_of::<render::abi::AnchorRender>() as u32,
+            version: render::abi::VERSION,
+            open: render_open,
+            resize: render_resize,
+            configure: render_configure,
+            close: render_close,
+            submit_resources: render_submit,
+            draw_frame: render_draw,
+            get_caps: render_caps,
+            get_stats: render_stats,
+            poll_resource_completions: render_poll,
+        };
+
+        unsafe extern "C" fn find(
+            _state: *mut c_void,
+            role: LauncherString,
+            out: *mut u32,
+        ) -> Status {
+            if out.is_null() {
+                return INVALID;
+            }
+            // SAFETY: role bytes are borrowed for this callback.
+            let Ok(bytes) = (unsafe { role.as_bytes() }) else {
+                return INVALID;
+            };
+            let binding = match bytes {
+                b"launcher.jobs" => 1,
+                b"physics" => 2,
+                b"render" => 3,
+                _ => return UNAVAILABLE,
+            };
+            unsafe { *out = binding };
+            OK
+        }
+
+        unsafe extern "C" fn resolve(
+            _state: *mut c_void,
+            binding: u32,
+            out: *mut LauncherService,
+        ) -> Status {
+            if out.is_null() {
+                return INVALID;
+            }
+            let (ops, state): (*const c_void, *mut c_void) = match binding {
+                1 => (
+                    (&FAKE_JOBS_ABI as *const LauncherAbi).cast(),
+                    1 as *mut c_void,
+                ),
+                2 => (
+                    (&FAKE_PHYSICS as *const physics::abi::AnchorPhysics).cast(),
+                    2 as *mut c_void,
+                ),
+                3 => (
+                    (&FAKE_RENDER as *const render::abi::AnchorRender).cast(),
+                    3 as *mut c_void,
+                ),
+                _ => return INVALID,
+            };
+            unsafe {
+                *out = LauncherService {
+                    ops,
+                    state,
+                    scope: null_mut(),
+                };
+            }
+            OK
+        }
+
+        static RESOLVER: LauncherResolver = LauncherResolver {
+            abi: LauncherAbi {
+                struct_size: size_of::<LauncherResolver>() as u32,
+                version: ABI_VERSION,
+            },
+            find,
+            resolve,
+        };
+
+        #[test]
+        fn start_error_after_render_open_closes_provider_and_physics_world() {
+            RENDER_OPENS.store(0, Ordering::SeqCst);
+            RENDER_CLOSES.store(0, Ordering::SeqCst);
+            PHYSICS_CLOSES.store(0, Ordering::SeqCst);
+            let mut state = test_state();
+            let window = LauncherWindow {
+                struct_size: size_of::<LauncherWindow>() as u32,
+                surface_kind: 1,
+                width_px: 128,
+                height_px: 64,
+                dpi: 96,
+                flags: 1,
+                generation: 1,
+                window: 1 as *mut c_void,
+                instance: null_mut(),
+            };
+            let args = b"--project missing-project.ron";
+            let context = LauncherContext {
+                struct_size: size_of::<LauncherContext>() as u32,
+                reserved: 0,
+                args: LauncherString {
+                    data: args.as_ptr(),
+                    len: args.len() as u64,
+                },
+                initial_window: &window,
+                services: &RESOLVER,
+                scope: 1 as *mut c_void,
+            };
+            let state_ptr = (&mut *state) as *mut PluginState as *mut c_void;
+            let status =
+                unsafe { entry_start::<ProbeProject>(state_ptr, &context, create_probe) };
+            assert_eq!(status, ERROR);
+            assert!(!state.poisoned());
+            assert!(state.handle.is_null());
+            assert_eq!(RENDER_OPENS.load(Ordering::SeqCst), 1);
+            assert_eq!(RENDER_CLOSES.load(Ordering::SeqCst), 1);
+            assert_eq!(PHYSICS_CLOSES.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn constructors_are_explicit_about_physics() {
+        let none = Runtime::without_physics(ProbeProject::new(PanicAt::Never).0, true);
+        assert!(none.physics.is_none());
+        let in_process = Runtime::in_process(ProbeProject::new(PanicAt::Never).0, true).unwrap();
+        assert!(in_process.physics.is_some());
+        let backend = physics::Physics::new(&physics::PhysicsSettings::default()).unwrap();
+        let resolved = Runtime::with_resolved_physics(
+            ProbeProject::new(PanicAt::Never).0,
+            true,
+            backend,
+        );
+        assert!(resolved.physics.is_some());
+    }
 }

@@ -75,6 +75,11 @@ pub struct Context<'a> {
 /// in the scene (the engine's own plus the project's registered ones); resources, systems and
 /// per-process state live in the project.
 pub trait Project: Sized + 'static {
+    /// True only for the engine's content-only [`Empty`] project. A content-only runtime refuses
+    /// a `project.ron` that names a Rust package, unless a project-linked runtime supplies `P`.
+    #[doc(hidden)]
+    const CONTENT_ONLY: bool = false;
+
     /// Gameplay settings this project starts with. A `project.ron` overrides them.
     fn settings(&self) -> GameSettings {
         GameSettings::default()
@@ -184,6 +189,8 @@ impl From<crate::Error> for Error {
 pub struct Empty;
 
 impl Project for Empty {
+    const CONTENT_ONLY: bool = true;
+
     fn write_diagnostics(
         &self,
         _ctx: &DiagnosticsContext<'_>,

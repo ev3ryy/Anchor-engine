@@ -24,7 +24,7 @@ fn temp_project(name: &str) -> PathBuf {
             start_scene: "scenes/main.ron",
             scripts: "scripts",
             assets: "assets",
-            rust: (package: "headless-test", bin: "headless-test"),
+            rust: (package: "", bin: ""),
             game: Some((scripts_enabled: true, max_step_ms: 8.0, memory_limit_mb: 64, seed: 1)),
             editor: "editor.ron",
             engine: "engine.ron",
@@ -76,7 +76,7 @@ fn temp_project(name: &str) -> PathBuf {
 #[test]
 fn project_descriptor_runs_headless_with_scripts_and_fixed_ticks() {
     let root = temp_project("project");
-    let mut runtime = Runtime::new(game::Empty, true);
+    let mut runtime = Runtime::in_process(game::Empty, true).unwrap();
     runtime.init_project().unwrap();
     let activated = runtime.open_project_file(&root).unwrap();
     assert_eq!(activated.name, "headless-test");
@@ -110,10 +110,28 @@ fn project_descriptor_runs_headless_with_scripts_and_fixed_ticks() {
 }
 
 #[test]
+fn content_only_empty_runtime_rejects_a_rust_package_descriptor() {
+    let root = temp_project("rust-package");
+    let project = root.join("project.ron");
+    let text = fs::read_to_string(&project).unwrap().replace(
+        "rust: (package: \"\", bin: \"\"),",
+        "rust: (package: \"headless-test\", bin: \"headless-test\"),",
+    );
+    fs::write(&project, text).unwrap();
+    let mut runtime = Runtime::without_physics(game::Empty, false);
+    let error = match runtime.open_project_file(&root) {
+        Ok(_) => panic!("content-only runtime accepted a rust.package project"),
+        Err(error) => error,
+    };
+    assert!(error.contains("project-linked runtime"), "{error}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn invalid_project_file_is_reported_without_panicking() {
     let root = temp_project("invalid");
     fs::write(root.join("project.ron"), "(version: 99)").unwrap();
-    let mut runtime = Runtime::new(game::Empty, false);
+    let mut runtime = Runtime::in_process(game::Empty, false).unwrap();
     assert!(runtime.open_project_file(&root).is_err());
     let _ = fs::remove_dir_all(&root);
 }

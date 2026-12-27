@@ -9,7 +9,7 @@ crate-type = ["staticlib"]
 
 [features]
 default = []
-base = ["dep:asset", "dep:physics", "dep:runtime"]
+base = ["dep:asset", "dep:physics", "dep:runtime", "runtime/empty-plugin"]
 headless = ["base", "physics/plugin"]
 headless-cpp = ["base"]
 game = ["headless", "runtime/render", "dep:render"]

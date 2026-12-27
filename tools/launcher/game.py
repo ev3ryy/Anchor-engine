@@ -50,7 +50,8 @@ def main():
         if not launcher.is_file() or not modules["window"].is_file() or not modules["physics_cpp"].is_file():
             run(sys.executable, ROOT / "tools" / "launcher" / "build.py")
         if not all(path.is_file() for path in modules.values()):
-            run("cargo", "build", "-p", "runtime", "-p", "physics", "-p", "asset", "-p", "render")
+            run("cargo", "build", "-p", "runtime", "--features", "empty-plugin")
+            run("cargo", "build", "-p", "physics", "-p", "asset", "-p", "render")
 
     out = args.out.resolve()
     if out.exists():
@@ -69,7 +70,7 @@ def main():
         out / "project.ron",
         """(version: 1, name: "game-smoke", start_scene: "scenes/main.ron",
             scripts: "scripts", assets: "assets",
-            rust: (package: "game-smoke", bin: "game-smoke"),
+            rust: (package: "", bin: ""),
             game: Some((scripts_enabled: true, max_step_ms: 8.0, memory_limit_mb: 64, seed: 1)),
             editor: "editor.ron", engine: "engine.ron")
 """,

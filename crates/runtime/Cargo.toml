@@ -9,6 +9,7 @@ crate-type = ["rlib", "cdylib"]
 [features]
 alloc-metrics = []
 default = ["render"]
+empty-plugin = []
 render = ["dep:render"]
 tracy = [
     "asset/tracy",

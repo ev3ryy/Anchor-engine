@@ -35,7 +35,8 @@ def main():
         if not launcher.is_file():
             run(sys.executable, ROOT / "tools" / "launcher" / "build.py")
         if not runtime_dll.is_file() or not physics_dll.is_file() or not asset_dll.is_file():
-            run("cargo", "build", "-p", "runtime", "-p", "physics", "-p", "asset")
+            run("cargo", "build", "-p", "runtime", "--features", "empty-plugin")
+            run("cargo", "build", "-p", "physics", "-p", "asset")
 
     out = args.out.resolve()
     if out.exists():
@@ -53,7 +54,7 @@ def main():
     (out / "project.ron").write_text(
         """(version: 1, name: "headless-smoke", start_scene: "scenes/main.ron",
             scripts: "scripts", assets: "assets",
-            rust: (package: "headless-smoke", bin: "headless-smoke"),
+            rust: (package: "", bin: ""),
             game: Some((scripts_enabled: true, max_step_ms: 8.0, memory_limit_mb: 64, seed: 1)),
             editor: "editor.ron", engine: "engine.ron")
 """,
@@ -106,8 +107,10 @@ def main():
     manifest.write_text(
         f"""launcher 1
 module runtime runtime{MODULE}
+module {physics_module} {physics_module}{MODULE}
 require session launcher.entry 1 runtime
 require scene anchor.scene 1 runtime
+require physics anchor.physics 1 {physics_module}
 entry session
 platform headless
 args --game --project "{project}" --frames 12
@@ -139,8 +142,10 @@ args --game --project "{project}" --frames 12
     rust_replay = run_manifest(
         f"""launcher 1
 module runtime runtime{MODULE}
+module {physics_module} {physics_module}{MODULE}
 require session launcher.entry 1 runtime
 require scene anchor.scene 1 runtime
+require physics anchor.physics 1 {physics_module}
 entry session
 platform headless
 args --game --project "{project}" --ticks 30 --deterministic --state-hash
@@ -209,7 +214,9 @@ args --game --project "{project}" --ticks 30 --deterministic --state-hash --asse
     manifest.write_text(
         f"""launcher 1
 module runtime runtime{MODULE}
+module {physics_module} {physics_module}{MODULE}
 require session launcher.entry 1 runtime
+require physics anchor.physics 1 {physics_module}
 entry session
 platform headless
 args --game --project "{project}" --ticks 2
@@ -230,7 +237,9 @@ args --game --project "{project}" --ticks 2
     manifest.write_text(
         f"""launcher 1
 module runtime runtime{MODULE}
+module {physics_module} {physics_module}{MODULE}
 require session launcher.entry 1 runtime
+require physics anchor.physics 1 {physics_module}
 entry session
 platform headless
 args --game
@@ -247,6 +256,29 @@ args --game
     details = f"headless invalid args: exit {result.returncode}\n{result.stdout}{result.stderr}"
     assert result.returncode == 1, details
     assert "a project path is required" in result.stderr, details
+    assert "entry start failed" in result.stderr, details
+
+    manifest.write_text(
+        f"""launcher 1
+module runtime runtime{MODULE}
+require session launcher.entry 1 runtime
+require scene anchor.scene 1 runtime
+entry session
+platform headless
+args --game --project "{project}"
+""",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [str(launcher), str(manifest)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    details = f"headless missing physics: exit {result.returncode}\n{result.stdout}{result.stderr}"
+    assert result.returncode == 1, details
+    assert "physics role is required" in result.stderr, details
     assert "entry start failed" in result.stderr, details
     print("headless: runtime plugin acceptance tests passed", flush=True)
 

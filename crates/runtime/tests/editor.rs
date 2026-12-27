@@ -28,7 +28,7 @@ fn temp_project(name: &str) -> PathBuf {
         root.join("project.ron"),
         r#"(version: 1, name: "editor-test", start_scene: "scenes/main.ron",
             scripts: "scripts", assets: "assets",
-            rust: (package: "editor-test", bin: "editor-test"),
+            rust: (package: "", bin: ""),
             game: Some((scripts_enabled: true, max_step_ms: 8.0, memory_limit_mb: 64, seed: 1)),
             editor: "editor.ron", engine: "engine.ron")"#,
     )
@@ -66,7 +66,7 @@ fn temp_project(name: &str) -> PathBuf {
 #[test]
 fn editor_edits_are_transactional_and_undoable() {
     let root = temp_project("edits");
-    let mut runtime = Runtime::new(game::Empty, false);
+    let mut runtime = Runtime::in_process(game::Empty, false).unwrap();
     runtime.init_project().unwrap();
     runtime.open_project_file(&root).unwrap();
     let model = runtime.scene_model();
@@ -173,7 +173,7 @@ fn editor_edits_are_transactional_and_undoable() {
 #[test]
 fn play_stop_restores_edits_and_changes_world_identity() {
     let root = temp_project("playstop");
-    let mut runtime = Runtime::new(game::Empty, false);
+    let mut runtime = Runtime::in_process(game::Empty, false).unwrap();
     runtime.init_project().unwrap();
     runtime.open_project_file(&root).unwrap();
     let model = runtime.scene_model();
@@ -207,7 +207,7 @@ fn play_stop_restores_edits_and_changes_world_identity() {
 #[test]
 fn picking_tests_primitive_geometry_and_scene_files_roundtrip() {
     let root = temp_project("pick");
-    let mut runtime = Runtime::new(game::Empty, false);
+    let mut runtime = Runtime::in_process(game::Empty, false).unwrap();
     runtime.init_project().unwrap();
     runtime.open_project_file(&root).unwrap();
     let prop = runtime.scene.find_named("Prop").unwrap();
@@ -359,7 +359,7 @@ fn imported_model_opens_in_the_runtime_and_picks_through_its_cpu_mesh() {
     let output = root.join("imported");
     let report = asset::tools::import_model(&source, &output).unwrap();
     assert!(report.scene.is_file());
-    let mut runtime = Runtime::new(game::Empty, false);
+    let mut runtime = Runtime::in_process(game::Empty, false).unwrap();
     runtime.init_project().unwrap();
     runtime.open_project_file(&root).unwrap();
     runtime.open_scene_at(report.scene.clone()).unwrap();

@@ -62,13 +62,16 @@ Right-click a tile for **Open**, **Rename**, **Delete**, **Reveal in Explorer** 
 
 A tile is a drag source. The payload carries the file path and its kind.
 
-| Drop target | Material | Mesh | Texture |
-|---|---|---|---|
-| Hierarchy row | Assigned to the entity | Sets the entity's model | — |
-| Inspector Material field | Assigned to the entity | — | — |
-| Inspector model field | — | Sets the entity's model | — |
-| Inspector Albedo / Normal / ORM row | — | — | Sets that map |
-| Viewport | — | Spawns an entity two metres in front of the eye | — |
+| Drop target | Material | Mesh | Texture | Script |
+|---|---|---|---|---|
+| Hierarchy row | Assigned to the entity | Sets the entity's model | — | Adds or replaces the entity's Script component |
+| Inspector Material field | Assigned to the entity | — | — | — |
+| Inspector model field | — | Sets the entity's model | — | — |
+| Inspector Albedo / Normal / ORM row | — | — | Sets that map | — |
+| Inspector Script module field | — | — | — | Sets the module |
+| Viewport | — | Spawns an entity two metres in front of the eye | — | Spawns an entity with the script |
+
+A script module dropped from the browser is stored relative to the project's scripts folder. A `.luau` file outside that folder is rejected with a status message.
 
 A texture dropped on Albedo, Normal or ORM is cooked with that row's `TextureUsage` and stored relative to the material's file.
 

@@ -166,6 +166,7 @@ impl TabViewer for Panels<'_> {
                     self.selection,
                     self.history,
                     self.materials,
+                    self.roots.as_ref(),
                     action,
                     self.actions,
                 );
@@ -237,19 +238,30 @@ impl TabViewer for Panels<'_> {
                     .interact(rect, egui::Id::new("viewport-asset-drop"), egui::Sense::hover())
                     .dnd_hover_payload::<crate::browser::AssetDrag>()
                     .map(|payload| (*payload).clone());
-                if let Some(asset) = drop
-                    && asset.kind == crate::browser::AssetKind::Mesh
-                {
-                    spawn_mesh_at(
-                        self.world,
-                        self.selection,
-                        self.history,
-                        self.materials,
-                        self.camera,
-                        &asset,
-                        self.default_material,
-                        self.actions,
-                    );
+                if let Some(asset) = drop {
+                    match asset.kind {
+                        crate::browser::AssetKind::Mesh => spawn_mesh_at(
+                            self.world,
+                            self.selection,
+                            self.history,
+                            self.materials,
+                            self.camera,
+                            &asset,
+                            self.default_material,
+                            self.actions,
+                        ),
+                        crate::browser::AssetKind::Script => spawn_script_at(
+                            self.world,
+                            self.selection,
+                            self.history,
+                            self.materials,
+                            self.camera,
+                            &asset,
+                            self.roots.as_ref(),
+                            self.actions,
+                        ),
+                        _ => {}
+                    }
                 }
             }
             Tab::Inspector => {
@@ -264,6 +276,7 @@ impl TabViewer for Panels<'_> {
                     self.actions,
                     self.window,
                     self.game_camera,
+                    self.roots.as_ref(),
                     catalog,
                     thumbs,
                 );
@@ -494,6 +507,32 @@ fn hierarchy_row(
 
 /// Spawns an entity carrying `asset` two metres in front of the eye, selecting it.
 #[allow(clippy::too_many_arguments)]
+fn spawn_script_at(
+    world: &mut scene::Scene,
+    selection: &mut Selection,
+    history: &mut History,
+    materials: &[MaterialBinding],
+    camera: &render::Camera,
+    asset: &crate::browser::AssetDrag,
+    roots: Option<&crate::browser::Roots>,
+    actions: &mut Vec<EditorAction>,
+) {
+    let module = match script_module_path(&asset.path, roots) {
+        Ok(module) => module,
+        Err(err) => {
+            actions.push(EditorAction::Status(err));
+            return;
+        }
+    };
+    let position = camera.position() + camera.forward() * 2.0;
+    history.record(world, selection, materials, None);
+    let entity = world.spawn();
+    let _ = world.set_local_position(entity, position);
+    let _ = world.insert(entity, scene::Script { module });
+    selection.select_only(entity);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_mesh_at(
     world: &mut scene::Scene,
     selection: &mut Selection,
@@ -575,13 +614,16 @@ fn apply_hierarchy(
     selection: &mut Selection,
     history: &mut History,
     materials: &[MaterialBinding],
+    roots: Option<&crate::browser::Roots>,
     action: Option<HierarchyAction>,
     actions: &mut Vec<EditorAction>,
 ) {
     let Some(action) = action else {
         return;
     };
-    history.record(world, selection, materials, None);
+    if !matches!(action, HierarchyAction::DropAsset { .. }) {
+        history.record(world, selection, materials, None);
+    }
     match action {
         HierarchyAction::CreateRoot => {
             let entity = world.spawn();
@@ -614,31 +656,36 @@ fn apply_hierarchy(
             }
         }
         HierarchyAction::DropAsset { entity, asset } => {
-            drop_asset(world, history, selection, materials, entity, &asset, actions);
+            drop_asset(
+                world, history, selection, materials, roots, entity, &asset, actions,
+            );
         }
     }
 }
 
-/// Applies a browser drop: a mesh sets the model, a material is assigned, a texture is ignored.
+/// Applies a browser drop: a mesh sets the model, a material is assigned, a script is attached,
+/// a texture is ignored on a hierarchy row.
+#[allow(clippy::too_many_arguments)]
 fn drop_asset(
     world: &mut scene::Scene,
     history: &mut History,
     selection: &Selection,
     materials: &[MaterialBinding],
+    roots: Option<&crate::browser::Roots>,
     entity: scene::Entity,
     asset: &crate::browser::AssetDrag,
     actions: &mut Vec<EditorAction>,
 ) {
-    let Some(current) = world
-        .get::<scene::MeshRenderer>(entity)
-        .ok()
-        .flatten()
-        .copied()
-    else {
-        return;
-    };
     match asset.kind {
         crate::browser::AssetKind::Material => {
+            let Some(current) = world
+                .get::<scene::MeshRenderer>(entity)
+                .ok()
+                .flatten()
+                .copied()
+            else {
+                return;
+            };
             let Ok(document) = asset::load_material(&asset.path) else {
                 actions.push(EditorAction::Status(format!(
                     "material: {}",
@@ -664,6 +711,14 @@ fn drop_asset(
             });
         }
         crate::browser::AssetKind::Mesh => {
+            let Some(current) = world
+                .get::<scene::MeshRenderer>(entity)
+                .ok()
+                .flatten()
+                .copied()
+            else {
+                return;
+            };
             let Some(id) = asset
                 .path
                 .file_stem()
@@ -690,8 +745,43 @@ fn drop_asset(
                 path: asset.path.clone(),
             });
         }
-        _ => {}
+        crate::browser::AssetKind::Script => match script_module_path(&asset.path, roots) {
+            Ok(module) => {
+                history.record(world, selection, materials, None);
+                let _ = world.insert(entity, scene::Script { module });
+            }
+            Err(err) => actions.push(EditorAction::Status(err)),
+        },
+        crate::browser::AssetKind::Texture
+        | crate::browser::AssetKind::Hdri
+        | crate::browser::AssetKind::Scene
+        | crate::browser::AssetKind::Model => {}
     }
+}
+
+/// Resolves a dragged `.luau` file to the module path the script host accepts.
+fn script_module_path(
+    path: &Path,
+    roots: Option<&crate::browser::Roots>,
+) -> Result<String, String> {
+    let Some(roots) = roots else {
+        return Err("script: no project is open".to_string());
+    };
+    if path.extension().and_then(|extension| extension.to_str()) != Some("luau") {
+        return Err(format!("script: {} is not a .luau file", path.display()));
+    }
+    let relative = asset::relative_to(path, &roots.scripts);
+    if relative == "."
+        || relative.starts_with("../")
+        || Path::new(&relative).is_absolute()
+        || (relative.len() >= 2 && relative.as_bytes()[1] == b':')
+    {
+        return Err(format!(
+            "script: {} is outside the scripts folder",
+            path.display()
+        ));
+    }
+    Ok(relative)
 }
 
 fn topmost(world: &scene::Scene, entities: &[scene::Entity]) -> Vec<scene::Entity> {
@@ -843,6 +933,7 @@ pub(crate) fn inspector(
     actions: &mut Vec<EditorAction>,
     window: &Window,
     game_camera: Option<scene::Entity>,
+    roots: Option<&crate::browser::Roots>,
     catalog: &crate::browser::Catalog,
     thumbs: &mut crate::browser::thumbs::Cache,
 ) {
@@ -887,6 +978,7 @@ pub(crate) fn inspector(
             actions,
             window,
             game_camera,
+            roots,
             catalog,
             thumbs,
         );
@@ -986,6 +1078,7 @@ fn edit_component(
     actions: &mut Vec<EditorAction>,
     window: &Window,
     game_camera: Option<scene::Entity>,
+    roots: Option<&crate::browser::Roots>,
     catalog: &crate::browser::Catalog,
     thumbs: &mut crate::browser::thumbs::Cache,
 ) {
@@ -1075,7 +1168,7 @@ fn edit_component(
             edit_character(ui, history, world, selection, materials, entity)
         }
         scene::ComponentId::Script => {
-            edit_script(ui, history, world, selection, materials, entity)
+            edit_script(ui, history, world, selection, materials, roots, entity, actions)
         }
         other => edit_schema_component(ui, history, world, selection, materials, entity, other),
     }
@@ -1254,15 +1347,36 @@ fn edit_script(
     world: &mut scene::Scene,
     selection: &Selection,
     materials: &[MaterialBinding],
+    roots: Option<&crate::browser::Roots>,
     entity: scene::Entity,
+    actions: &mut Vec<EditorAction>,
 ) {
     let Some(script) = world.get::<scene::Script>(entity).ok().flatten() else {
         return;
     };
     let stored = script.module.clone();
     let mut text = stored.clone();
-    ui.label("Module (.luau, relative to the scene)");
+    ui.label("Module (.luau; drop a script from Assets or edit the path)");
     let response = ui.text_edit_singleline(&mut text);
+    let drop_zone = ui.interact(
+        response.rect,
+        egui::Id::new(("script-drop", entity)),
+        egui::Sense::hover(),
+    );
+    let dropped = drop_zone
+        .dnd_hover_payload::<crate::browser::AssetDrag>()
+        .filter(|asset| asset.kind == crate::browser::AssetKind::Script)
+        .map(|asset| (*asset).clone());
+    if let Some(asset) = dropped {
+        match script_module_path(&asset.path, roots) {
+            Ok(module) => {
+                history.record(world, selection, materials, None);
+                let _ = world.insert(entity, scene::Script { module });
+            }
+            Err(err) => actions.push(EditorAction::Status(err)),
+        }
+        return;
+    }
     if text != stored {
         history.record(
             world,
@@ -2786,5 +2900,87 @@ mod tests {
         let mut lines: Vec<String> = vec!["first".to_string(), "second".to_string()];
         egui::__run_test_ui(|ui| console_panel(ui, &mut lines));
         assert_eq!(lines.len(), 2, "rendering does not drain the history");
+    }
+
+    #[test]
+    fn dropping_a_script_sets_the_module_relative_to_the_scripts_root() {
+        let root = std::env::temp_dir().join(format!("engine-script-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let scripts = root.join("scripts");
+        std::fs::create_dir_all(scripts.join("sub")).unwrap();
+        let path = scripts.join("sub").join("door.luau");
+        std::fs::write(&path, b"return {}").unwrap();
+        let roots = crate::browser::Roots {
+            project: root.clone(),
+            assets: root.join("assets"),
+            scripts,
+        };
+        let mut world = scene::Scene::new();
+        let entity = world.spawn();
+        let mut history = History::default();
+        let selection = Selection::default();
+        let materials = Vec::new();
+        let mut actions = Vec::new();
+        let asset = crate::browser::AssetDrag {
+            path,
+            kind: crate::browser::AssetKind::Script,
+        };
+        drop_asset(
+            &mut world,
+            &mut history,
+            &selection,
+            &materials,
+            Some(&roots),
+            entity,
+            &asset,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+        let script = world
+            .get::<scene::Script>(entity)
+            .unwrap()
+            .expect("the drop adds a Script component");
+        assert_eq!(script.module, "sub/door.luau");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_script_outside_the_scripts_root_is_rejected() {
+        let root = std::env::temp_dir().join(format!("engine-script-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        let path = root.join("assets").join("stray.luau");
+        std::fs::write(&path, b"return {}").unwrap();
+        let roots = crate::browser::Roots {
+            project: root.clone(),
+            assets: root.join("assets"),
+            scripts: root.join("scripts"),
+        };
+        let mut world = scene::Scene::new();
+        let entity = world.spawn();
+        let mut history = History::default();
+        let selection = Selection::default();
+        let materials = Vec::new();
+        let mut actions = Vec::new();
+        let asset = crate::browser::AssetDrag {
+            path,
+            kind: crate::browser::AssetKind::Script,
+        };
+        drop_asset(
+            &mut world,
+            &mut history,
+            &selection,
+            &materials,
+            Some(&roots),
+            entity,
+            &asset,
+            &mut actions,
+        );
+        assert!(world.get::<scene::Script>(entity).unwrap().is_none());
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            EditorAction::Status(message) if message.contains("outside the scripts folder")
+        )));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

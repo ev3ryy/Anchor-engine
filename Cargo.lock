@@ -3090,6 +3090,7 @@ dependencies = [
  "ash",
  "ash-window",
  "asset",
+ "bytemuck",
  "glam 0.30.10",
  "notify",
  "particles",

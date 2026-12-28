@@ -3,7 +3,7 @@ use std::sync::Arc;
 use glam::{Mat4, Vec3};
 use particles::{
     Backend, ColliderSnapshot, CpuInstanceDesc, CpuRuntime, InstanceParams, MAX_EVENTS_PER_TICK,
-    ParticleCommand, ParticleCommandBuffer, ParticleEventKind, cook_text,
+    ParticleBudget, ParticleCommand, ParticleCommandBuffer, ParticleEventKind, cook_text,
 };
 
 fn effect_ron(events: &str, modules: &str, lifetime: &str, extra_burst: &str) -> String {
@@ -56,6 +56,76 @@ fn run_effect(ron: &str, seed: u32, ticks: u64) -> (CpuRuntime, u64) {
     // Keep the instance alive in the returned state for inspection.
     let _ = id;
     (runtime, hash)
+}
+
+fn gpu_effect_ron() -> String {
+    r#"(
+        version: 1,
+        guid: "11111111-1111-4111-8111-111111111111",
+        simulation: gpu,
+        deterministic: false,
+        budget: (priority: 0),
+        blend: alpha,
+        render: billboard,
+        lighting: unlit,
+        texture: "textures/smoke.png",
+        atlas: (columns: 1, rows: 1, count: 1),
+        soft_distance: 0.0,
+        collision_layers: [],
+        emitters: [(
+            name: "smoke",
+            max_particles: 64,
+            spawn: (rate: 0.0, bursts: [(time: 0.0, count: 4)], duration: 1.0, loop: false, delay: 0.0),
+            shape: (kind: point),
+            velocity: (kind: cone, direction: [0, 1, 0], angle_deg: 0.0, speed: [1.0, 1.0]),
+            lifetime: (1.0, 1.0),
+            size: [(0.0, 0.5)],
+            color: [(0.0, [1.0, 1.0, 1.0, 1.0])],
+            rotation: (0.0, 0.0),
+            frame: random,
+            modules: [],
+            events: []
+        )]
+    )"#
+    .to_string()
+}
+
+#[test]
+fn gpu_admissions_keep_a_slice_but_stay_out_of_cpu_simulation_and_hash() {
+    let cooked = Arc::new(cook_text(&gpu_effect_ron()).unwrap());
+    let mut with_gpu = CpuRuntime::with_budget(ParticleBudget::default());
+    let mut desc = CpuInstanceDesc::new(cooked.clone());
+    desc.seed = 9;
+    desc.component_seed = 9;
+    let id = with_gpu.activate(desc.clone()).expect("gpu admission");
+    let instance = with_gpu.instance(id).expect("instance");
+    assert_eq!(instance.backend, Backend::Gpu);
+    assert_eq!(instance.slot_start(), 0);
+    assert_eq!(instance.slot_capacity(), 256);
+    assert_eq!(with_gpu.budget().gpu_used(), 256);
+    assert_eq!(with_gpu.budget().cpu_used(), 0);
+    let mut commands = ParticleCommandBuffer::new();
+    with_gpu.step(0, &ColliderSnapshot::default(), &mut commands);
+    assert_eq!(with_gpu.alive_count(), 0);
+    assert!(with_gpu.events().is_empty());
+    assert!(with_gpu.pack_particles(1.0, &[0]).is_empty());
+    with_gpu.remove(id);
+    assert_eq!(with_gpu.budget().gpu_used(), 0);
+
+    let mut fallback = CpuRuntime::with_budget(ParticleBudget::default());
+    fallback.configure_gpu_backend(false, 0);
+    let fallback_id = fallback.activate(desc).expect("cpu fallback");
+    let instance = fallback.instance(fallback_id).unwrap();
+    assert_eq!(instance.backend, Backend::CpuVisual);
+    assert_eq!(instance.admission.fallback_reason, Some("gpu_unavailable"));
+    assert_eq!(fallback.budget().cpu_used(), 64);
+    fallback.step(0, &ColliderSnapshot::default(), &mut commands);
+    assert_eq!(fallback.pack_particles(1.0, &[0]).len(), 4);
+
+    let mut integrated = ParticleBudget::integrated();
+    assert_eq!(integrated.gpu_capacity(), 65_536);
+    integrated.set_gpu_capacity(1024);
+    assert_eq!(integrated.gpu_capacity(), 1024);
 }
 
 #[test]

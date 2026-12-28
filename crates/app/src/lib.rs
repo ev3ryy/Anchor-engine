@@ -1023,9 +1023,11 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 };
                 self.particles.build_frame_into(
                     &mut self.particle_frame,
+                    &self.scene,
                     self.game.particles(),
                     frame_alpha,
                     paused,
+                    dt,
                 );
                 // Without the editor the scene fills the window: game mode has no dock, so there is
                 // no viewport rectangle to render into.

@@ -254,7 +254,7 @@ pub fn validate_particle(interface: &Interface) -> Result<(), String> {
 
 fn particle_binding(binding: &Binding) -> Result<(), String> {
     let expected = match binding.binding {
-        0..=10 => vk::DescriptorType::STORAGE_BUFFER,
+        0..=10 | 14..=27 => vk::DescriptorType::STORAGE_BUFFER,
         11 => vk::DescriptorType::STORAGE_IMAGE,
         12 | 13 => vk::DescriptorType::SAMPLED_IMAGE,
         other => {

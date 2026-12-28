@@ -543,6 +543,23 @@ impl Context {
         self.meshes.clear();
     }
 
+    /// Whether the GPU particle backend can accept instances. It is fixed for the lifetime of the
+    /// render context; callers resolve `gpu`/`auto` against it at activation time.
+    pub fn particle_gpu_available(&self) -> bool {
+        self.particle_supported && self.particles.gpu_enabled()
+    }
+
+    /// Slot capacity of the GPU pool. Zero when the GPU particle backend is unavailable.
+    pub fn particle_gpu_capacity(&self) -> u32 {
+        if self.particle_gpu_available() {
+            self.particles.gpu_capacity()
+        } else {
+            0
+        }
+    }
+
+
+
     /// `selection` marks draws [`Outline`] should surround; an empty slice draws no outline.
     pub fn draw(
         &mut self,

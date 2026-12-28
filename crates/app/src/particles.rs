@@ -35,6 +35,7 @@ pub(crate) struct ParticleTable {
     scratch_entities: Vec<(Entity, ParticleEmitter)>,
     scratch_effect_indices: Vec<u32>,
     scratch_stale: Vec<Entity>,
+    gpu_colliders: particles::ColliderSnapshot,
 }
 
 impl ParticleTable {
@@ -92,6 +93,14 @@ impl ParticleTable {
         if !playing {
             return;
         }
+        let (gpu_available, gpu_capacity) = match render.as_deref() {
+            Some(render) => (
+                render.particle_gpu_available(),
+                render.particle_gpu_capacity(),
+            ),
+            None => (false, 0),
+        };
+        runtime.configure_gpu_backend(gpu_available, gpu_capacity);
         self.scratch_entities.clear();
         for (entity, component) in scene.iter::<ParticleEmitter>() {
             self.scratch_entities.push((entity, *component));
@@ -343,16 +352,24 @@ impl ParticleTable {
     pub fn build_frame_into(
         &mut self,
         frame: &mut ParticleFrame,
+        scene: &Scene,
         runtime: &game::ParticleRuntime,
         alpha: f32,
         paused: bool,
+        gpu_dt: f32,
     ) {
-        frame.gpu_dt = 0.0;
+        frame.gpu_dt = if paused {
+            0.0
+        } else if gpu_dt.is_finite() {
+            gpu_dt.clamp(0.0, 1.0 / 30.0)
+        } else {
+            0.0
+        };
         frame.paused = paused;
         frame.effects.clear();
         frame.instances.clear();
         frame.cpu_particles.clear();
-        frame.colliders = particles::ColliderSnapshot::default();
+        frame.colliders.clear();
         frame.reports.clear();
         frame.reports.extend_from_slice(&self.reports);
         self.scratch_effect_indices.clear();
@@ -407,7 +424,15 @@ impl ParticleTable {
             &mut frame.cpu_particles,
         );
         if frame.has_gpu_instances() {
-            frame.colliders = runtime.snapshot().clone();
+            let mut layers = 0u32;
+            for instance in runtime.instances() {
+                if instance.backend.is_gpu() {
+                    layers |= instance.effect.params.collision_layers;
+                }
+            }
+            if layers != 0 && self.gpu_colliders.rebuild_from_scene(scene, layers).is_ok() {
+                std::mem::swap(&mut frame.colliders, &mut self.gpu_colliders);
+            }
         }
     }
 }
@@ -521,7 +546,7 @@ mod tests {
             runtime.step_tick(0, &access);
         }
         let mut frame = ParticleFrame::default();
-        table.build_frame_into(&mut frame, &runtime, 1.0, false);
+        table.build_frame_into(&mut frame, &scene, &runtime, 1.0, false, 1.0 / 64.0);
         assert_eq!(frame.effects.len(), 1);
         assert_eq!(frame.effects[0].texture, ParticleTextureId::INVALID);
         assert_eq!(frame.instances.len(), 1);
@@ -539,7 +564,7 @@ mod tests {
             let access = scene.tick_access();
             runtime.step_tick(1, &access);
         }
-        table.build_frame_into(&mut frame, &runtime, 1.0, false);
+        table.build_frame_into(&mut frame, &scene, &runtime, 1.0, false, 1.0 / 64.0);
         assert_eq!(frame.cpu_particles, before);
 
         // An effect that fails to parse leaves the emitter inert with a diagnostic status.

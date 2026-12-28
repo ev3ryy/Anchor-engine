@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use ash::vk;
 use glam::{Mat4, Quat, Vec3};
-use particles::{CookedEffect, EffectFrame, ParticleFrame, ParticleTextureId, RenderParticle};
+use particles::{
+    Backend, CookedEffect, EffectFrame, ParticleFrame, ParticleInstanceFrame, ParticleTextureId,
+    RenderParticle,
+};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -587,6 +590,250 @@ fn run_checks(window: &Window) -> Result<(), String> {
     if stretched[1] < 0.7 || !near(narrow, background, 0.08) {
         return Err(format!(
             "stretch billboard horizontal {stretched:?}, vertical {narrow:?}"
+        ));
+    }
+
+    let gpu_ron = effect_ron("alpha", "billboard", "unlit", 0.0)
+        .replace("max_particles: 64", "max_particles: 1024")
+        .replace(
+            "bursts: []",
+            "bursts: [(time: 0.0, count: 1024)]",
+        );
+    let gpu_effect = Arc::new(particles::cook_text(&gpu_ron).expect("cooked gpu effect"));
+    let gpu_frame = ParticleFrame {
+        gpu_dt: 1.0 / 60.0,
+        paused: false,
+        sort_enabled: true,
+        effects: vec![EffectFrame {
+            effect: Arc::clone(&gpu_effect),
+            texture: ParticleTextureId(texture_index),
+        }],
+        instances: vec![ParticleInstanceFrame {
+            id: 1,
+            effect_index: 0,
+            backend: Backend::Gpu,
+            playing: true,
+            world: Mat4::IDENTITY,
+            seed: 7,
+            tint: [1.0; 4],
+            rate_scale: 1.0,
+            time_scale: 1.0,
+            size_scale: 1.0,
+            slot_start: 0,
+            slot_capacity: 1024,
+        }],
+        ..ParticleFrame::default()
+    };
+    render(&mut context, &camera, &gpu_frame, &[], &[], &[], None)?;
+    let (gpu_pixels, srgb) = read_viewport(&mut context)?;
+    let gpu_center = pixel(&gpu_pixels, WIDTH / 2, HEIGHT / 2, srgb);
+    if gpu_center[1] < 0.7 {
+        return Err(format!(
+            "GPU-simulated burst did not reach the center: {gpu_center:?}"
+        ));
+    }
+    // The second frame simulates the existing particle and compacts it into the other live list.
+    render(&mut context, &camera, &gpu_frame, &[], &[], &[], None)?;
+    let (gpu_pixels, srgb) = read_viewport(&mut context)?;
+    let gpu_second = pixel(&gpu_pixels, WIDTH / 2, HEIGHT / 2, srgb);
+    if gpu_second[1] < 0.7 {
+        return Err(format!(
+            "GPU-simulated burst disappeared on the second frame: {gpu_second:?}"
+        ));
+    }
+    // Pausing keeps the last simulated state visible without advancing the emitter.
+    let paused_frame = ParticleFrame {
+        paused: true,
+        gpu_dt: 1.0 / 60.0,
+        ..gpu_frame.clone()
+    };
+    render(&mut context, &camera, &paused_frame, &[], &[], &[], None)?;
+    let (gpu_pixels, srgb) = read_viewport(&mut context)?;
+    let gpu_paused = pixel(&gpu_pixels, WIDTH / 2, HEIGHT / 2, srgb);
+    if gpu_paused[1] < 0.7 {
+        return Err(format!(
+            "paused GPU particle was not kept visible: {gpu_paused:?}"
+        ));
+    }
+    // Removing the instance and activating a fresh one with the same id restarts lazily.
+    render(&mut context, &camera, &empty, &[], &[], &[], None)?;
+    let restarted = ParticleFrame {
+        instances: vec![ParticleInstanceFrame {
+            id: 2,
+            seed: 11,
+            ..gpu_frame.instances[0].clone()
+        }],
+        ..gpu_frame.clone()
+    };
+    render(&mut context, &camera, &restarted, &[], &[], &[], None)?;
+    let (gpu_pixels, srgb) = read_viewport(&mut context)?;
+    let gpu_restart = pixel(&gpu_pixels, WIDTH / 2, HEIGHT / 2, srgb);
+    if gpu_restart[1] < 0.7 {
+        return Err(format!(
+            "GPU particle did not restart after removal: {gpu_restart:?}"
+        ));
+    }
+    // A paused fresh instance must not emit its time-0 burst.
+    let paused_fresh = ParticleFrame {
+        paused: true,
+        instances: vec![ParticleInstanceFrame {
+            id: 3,
+            seed: 12,
+            ..gpu_frame.instances[0].clone()
+        }],
+        ..gpu_frame.clone()
+    };
+    render(&mut context, &camera, &paused_fresh, &[], &[], &[], None)?;
+    let (fresh_pixels, srgb) = read_viewport(&mut context)?;
+    let fresh_center = pixel(&fresh_pixels, WIDTH / 2, HEIGHT / 2, srgb);
+    if !near(fresh_center, background, 0.08) {
+        return Err(format!(
+            "paused fresh GPU instance emitted particles: {fresh_center:?}"
+        ));
+    }
+
+    // Analytic collision on the GPU grid: a kill-mode box at the origin removes the particle on
+    // its first integrated frame.
+    let mut collider_scene = scene::Scene::new();
+    let collider_entity = collider_scene.spawn();
+    collider_scene
+        .insert(
+            collider_entity,
+            scene::Collider {
+                shape: scene::ColliderShape::Box {
+                    half_extent: Vec3::splat(1.0),
+                },
+                layer: scene::CollisionLayer::World,
+                ..scene::Collider::default()
+            },
+        )
+        .unwrap();
+    collider_scene.update();
+    let colliders = particles::ColliderSnapshot::from_scene(&collider_scene, 1).unwrap();
+    let collision_ron = effect_ron("alpha", "billboard", "unlit", 0.0)
+        .replace("max_particles: 64", "max_particles: 16")
+        .replace("bursts: []", "bursts: [(time: 0.0, count: 1)]")
+        .replace("collision_layers: []", "collision_layers: [world]")
+        .replace(
+            "modules: []",
+            "modules: [collision(mode: kill, restitution: 0.0, friction: 0.0, max_contacts: 1)]",
+        );
+    let collision_effect = Arc::new(particles::cook_text(&collision_ron).expect("collision"));
+    let collision_frame = ParticleFrame {
+        gpu_dt: 1.0 / 60.0,
+        paused: false,
+        sort_enabled: true,
+        effects: vec![EffectFrame {
+            effect: collision_effect,
+            texture: ParticleTextureId(texture_index),
+        }],
+        instances: vec![ParticleInstanceFrame {
+            id: 4,
+            effect_index: 0,
+            backend: Backend::Gpu,
+            playing: true,
+            world: Mat4::IDENTITY,
+            seed: 5,
+            tint: [1.0; 4],
+            rate_scale: 1.0,
+            time_scale: 1.0,
+            size_scale: 1.0,
+            slot_start: 0,
+            slot_capacity: 256,
+        }],
+        colliders,
+        ..ParticleFrame::default()
+    };
+    render(
+        &mut context,
+        &camera,
+        &collision_frame,
+        &[],
+        &[],
+        &[],
+        None,
+    )?;
+    let (spawned_pixels, srgb) = read_viewport(&mut context)?;
+    let spawned_center = pixel(&spawned_pixels, WIDTH / 2, HEIGHT / 2, srgb);
+    if spawned_center[1] < 0.7 {
+        return Err(format!(
+            "collision test particle did not spawn: {spawned_center:?}"
+        ));
+    }
+    render(
+        &mut context,
+        &camera,
+        &collision_frame,
+        &[],
+        &[],
+        &[],
+        None,
+    )?;
+    let (killed_pixels, srgb) = read_viewport(&mut context)?;
+    let killed_center = pixel(&killed_pixels, WIDTH / 2, HEIGHT / 2, srgb);
+    if !near(killed_center, background, 0.08) {
+        return Err(format!(
+            "kill-mode GPU collision did not remove the particle: {killed_center:?}"
+        ));
+    }
+    // The GPU expansion and the CPU packing path produce the same image for the same particle.
+    let parity_frame = ParticleFrame {
+        sort_enabled: true,
+        effects: vec![EffectFrame {
+            effect: Arc::clone(&collision_frame.effects[0].effect),
+            texture: ParticleTextureId(texture_index),
+        }],
+        cpu_particles: vec![particle([0.0, 0.0, 0.0], 1.0, [1.0, 1.0, 1.0, 1.0], 0)],
+        ..ParticleFrame::default()
+    };
+    render(&mut context, &camera, &parity_frame, &[], &[], &[], None)?;
+    let (parity_pixels, srgb) = read_viewport(&mut context)?;
+    let parity_center = pixel(&parity_pixels, WIDTH / 2, HEIGHT / 2, srgb);
+    if !near(parity_center, spawned_center, 0.05) {
+        return Err(format!(
+            "CPU/GPU expansion differ: cpu {parity_center:?}, gpu {spawned_center:?}"
+        ));
+    }
+
+    // Continuous rate emission with a short lifetime recycles dead GPU slots through the free
+    // stack across many frames.
+    let rate_ron = effect_ron("alpha", "billboard", "unlit", 0.0)
+        .replace("max_particles: 64", "max_particles: 8")
+        .replace("rate: 0.0", "rate: 120.0")
+        .replace("lifetime: (1.0, 1.0)", "lifetime: (0.05, 0.05)");
+    let rate_effect = Arc::new(particles::cook_text(&rate_ron).expect("rate effect"));
+    let rate_frame = ParticleFrame {
+        gpu_dt: 1.0 / 30.0,
+        paused: false,
+        sort_enabled: true,
+        effects: vec![EffectFrame {
+            effect: rate_effect,
+            texture: ParticleTextureId(texture_index),
+        }],
+        instances: vec![ParticleInstanceFrame {
+            id: 5,
+            effect_index: 0,
+            backend: Backend::Gpu,
+            playing: true,
+            world: Mat4::IDENTITY,
+            seed: 3,
+            tint: [1.0; 4],
+            rate_scale: 1.0,
+            time_scale: 1.0,
+            size_scale: 1.0,
+            slot_start: 0,
+            slot_capacity: 256,
+        }],
+        ..ParticleFrame::default()
+    };
+    for _ in 0..12 {
+        render(&mut context, &camera, &rate_frame, &[], &[], &[], None)?;
+    }
+    let (rate_pixels, srgb) = read_viewport(&mut context)?;
+    let rate_center = pixel(&rate_pixels, WIDTH / 2, HEIGHT / 2, srgb);
+    if rate_center[1] < 0.7 {
+        return Err(format!(
+            "rate emission / slot recycling stopped drawing: {rate_center:?}"
         ));
     }
 

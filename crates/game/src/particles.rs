@@ -39,6 +39,12 @@ impl ParticleRuntime {
         self.cpu.set_gpu_available(available);
     }
 
+    /// Mirrors the renderer's GPU capability into the activation budget before a scene sync.
+    /// The capacity only changes while no GPU slice is live, so active instances keep their pool.
+    pub fn configure_gpu_backend(&mut self, available: bool, capacity: u32) {
+        self.cpu.configure_gpu_backend(available, capacity);
+    }
+
     pub fn register_effect(&mut self, id: AssetId, effect: Arc<CookedEffect>) {
         self.effects.insert(id, effect);
     }
@@ -99,7 +105,9 @@ impl ParticleRuntime {
     pub fn step_tick(&mut self, tick: u64, scene: &TickAccess<'_>) {
         let mut layers = 0u32;
         for instance in self.cpu.instances() {
-            layers |= instance.effect.params.collision_layers;
+            if !instance.backend.is_gpu() {
+                layers |= instance.effect.params.collision_layers;
+            }
         }
         if layers == 0 || self.cpu.instances().is_empty() {
             self.snapshot.clear();

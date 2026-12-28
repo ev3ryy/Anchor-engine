@@ -8,6 +8,7 @@ tracy = ["profile/tracy"]
 
 [dependencies]
 ash = "0.38.0"
+bytemuck = { version = "1.21", features = ["derive"] }
 profile = { path = "../profile" }
 ash-window = "0.13"
 glam = "0.30"

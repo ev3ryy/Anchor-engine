@@ -35,5 +35,47 @@ RWStructuredBuffer<uint> particle_counters;
 [[vk::binding(10, 2)]]
 RWStructuredBuffer<uint> particle_draw_args;
 
+[[vk::binding(14, 2)]]
+RWStructuredBuffer<SimParticle> particle_sim;
+
+[[vk::binding(15, 2)]]
+StructuredBuffer<ParticleInstancePod> particle_instances;
+
+[[vk::binding(16, 2)]]
+StructuredBuffer<EmitterPod> particle_emitters;
+
+[[vk::binding(17, 2)]]
+StructuredBuffer<ModulePod> particle_modules;
+
+[[vk::binding(18, 2)]]
+StructuredBuffer<EmitterLutPod> particle_luts;
+
+[[vk::binding(19, 2)]]
+StructuredBuffer<ColliderGridPod> particle_collider_grid;
+
+[[vk::binding(20, 2)]]
+StructuredBuffer<ColliderCellPod> particle_collider_cells;
+
+[[vk::binding(21, 2)]]
+StructuredBuffer<uint> particle_collider_indices;
+
+[[vk::binding(22, 2)]]
+StructuredBuffer<ColliderPod> particle_colliders;
+
+[[vk::binding(23, 2)]]
+RWStructuredBuffer<EmitterStatePod> particle_emitter_states;
+
+[[vk::binding(24, 2)]]
+RWStructuredBuffer<uint> particle_persistent;
+
+[[vk::binding(25, 2)]]
+RWStructuredBuffer<uint> particle_free_next;
+
+[[vk::binding(26, 2)]]
+RWStructuredBuffer<uint> particle_live_a;
+
+[[vk::binding(27, 2)]]
+RWStructuredBuffer<uint> particle_live_b;
+
 [[vk::push_constant]]
 ParticlePush particle_push;

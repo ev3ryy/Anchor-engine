@@ -196,7 +196,13 @@ pub fn fixed_bytes<const N: usize>(text: &str, what: &str) -> Result<[u8; N], Er
 
 const _: () = assert!(std::mem::size_of::<EffectParamsPod>() == 64);
 const _: () = assert!(std::mem::size_of::<EmitterPod>() == 256);
+const _: () = assert!(std::mem::offset_of!(EmitterPod, shape_kind) == 84);
+const _: () = assert!(std::mem::offset_of!(EmitterPod, module_start) == 164);
+const _: () = assert!(std::mem::offset_of!(EmitterPod, burst_times) == 180);
+const _: () = assert!(std::mem::offset_of!(EmitterPod, burst_counts) == 212);
 const _: () = assert!(std::mem::size_of::<ModulePod>() == 48);
+const _: () = assert!(std::mem::offset_of!(ModulePod, vector) == 24);
 const _: () = assert!(std::mem::size_of::<EmitterLutPod>() == 1280);
+const _: () = assert!(std::mem::offset_of!(EmitterLutPod, color) == 256);
 const _: () = assert!(std::mem::size_of::<AtlasFramePod>() == 16);
 const _: () = assert!(std::mem::size_of::<TextureRefPod>() == 256);

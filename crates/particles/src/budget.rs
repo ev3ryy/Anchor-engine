@@ -182,6 +182,15 @@ impl ParticleBudget {
         self.gpu_available = available;
     }
 
+    /// Replaces the GPU pool size while no GPU slice is live. An active admission keeps the old
+    /// pool until the next activation, matching the backend-fixed-at-activation rule.
+    pub fn set_gpu_capacity(&mut self, capacity: u32) {
+        if capacity == 0 || self.gpu.used() != 0 || capacity == self.gpu.capacity {
+            return;
+        }
+        self.gpu = SlotPool::new(capacity);
+    }
+
     pub fn reserve(&mut self, effect: &CookedEffect) -> Result<Admission, AdmissionRejection> {
         let simulation = effect
             .params

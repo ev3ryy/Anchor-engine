@@ -159,11 +159,19 @@ pub struct CpuInstance {
 
 impl CpuInstance {
     pub fn slot_start(&self) -> u32 {
-        self.admission.cpu.map(|slice| slice.start).unwrap_or(0)
+        if self.backend.is_gpu() {
+            self.admission.gpu.map(|slice| slice.start).unwrap_or(0)
+        } else {
+            self.admission.cpu.map(|slice| slice.start).unwrap_or(0)
+        }
     }
 
     pub fn slot_capacity(&self) -> u32 {
-        self.admission.cpu.map(|slice| slice.count).unwrap_or(0)
+        if self.backend.is_gpu() {
+            self.admission.gpu.map(|slice| slice.count).unwrap_or(0)
+        } else {
+            self.admission.cpu.map(|slice| slice.count).unwrap_or(0)
+        }
     }
 
     pub fn live_count(&self) -> u32 {
@@ -249,6 +257,14 @@ impl CpuRuntime {
         self.budget.set_gpu_available(available);
     }
 
+    /// Configures the GPU backend reported by the renderer while no GPU slice is live.
+    pub fn configure_gpu_backend(&mut self, available: bool, capacity: u32) {
+        self.budget.set_gpu_available(available);
+        if available {
+            self.budget.set_gpu_capacity(capacity);
+        }
+    }
+
     pub fn capacity(&self) -> u32 {
         self.budget.cpu_capacity()
     }
@@ -303,54 +319,66 @@ impl CpuRuntime {
         self.budget.release(admission);
     }
 
-    /// Activates an instance, reserving its CPU slice from the shared budget. GPU admissions are
-    /// rejected by the CPU runtime until the GPU backend consumes them.
+    /// Activates an instance, reserving its slice from the shared budget. CPU admissions get CPU
+    /// slots and are integrated by this runtime; GPU admissions only keep the descriptor and
+    /// budget slice so `app`/`render` can drive the GPU backend without a CPU mirror.
     pub fn activate(&mut self, mut desc: CpuInstanceDesc) -> Result<u64, AdmissionRejection> {
         desc.sanitize();
         let admission = self.budget.reserve(&desc.effect)?;
-        if admission.backend.is_gpu() {
-            self.budget.release(admission);
-            return Err(AdmissionRejection::Unsupported);
-        }
         self.activate_admitted(desc, admission, 0)
     }
 
-    /// Activates an instance with an already-issued CPU admission.
+    /// Activates an instance with an already-issued admission.
     pub fn activate_admitted(
         &mut self,
         mut desc: CpuInstanceDesc,
         admission: Admission,
         requested_id: u64,
     ) -> Result<u64, AdmissionRejection> {
-        if admission.backend.is_gpu() {
-            self.budget.release(admission);
-            return Err(AdmissionRejection::Unsupported);
-        }
-        let Some(slice) = admission.cpu else {
-            self.budget.release(admission);
-            return Err(AdmissionRejection::Unsupported);
-        };
         if self.instances.len() >= MAX_RUNTIME_INSTANCES {
             self.budget.release(admission);
             return Err(AdmissionRejection::BudgetExhausted);
         }
-        if slice.count != desc.effect.total_max_particles() {
-            self.budget.release(admission);
-            return Err(AdmissionRejection::Unsupported);
-        }
-        let start = slice.start as usize;
-        let end = start + slice.count as usize;
-        if end > self.slots.len() {
-            self.budget.release(admission);
-            return Err(AdmissionRejection::Unsupported);
-        }
-        if self.slot_owner[start..end]
-            .iter()
-            .any(|owner| *owner != NO_INSTANCE)
-        {
-            self.budget.release(admission);
-            return Err(AdmissionRejection::Unsupported);
-        }
+        let gpu = admission.backend.is_gpu();
+        let slice = if gpu {
+            let Some(slice) = admission.gpu else {
+                self.budget.release(admission);
+                return Err(AdmissionRejection::Unsupported);
+            };
+            if u64::from(slice.count) < u64::from(desc.effect.total_max_particles()) {
+                self.budget.release(admission);
+                return Err(AdmissionRejection::Unsupported);
+            }
+            slice.start
+        } else {
+            let Some(slice) = admission.cpu else {
+                self.budget.release(admission);
+                return Err(AdmissionRejection::Unsupported);
+            };
+            if slice.count != desc.effect.total_max_particles() {
+                self.budget.release(admission);
+                return Err(AdmissionRejection::Unsupported);
+            }
+            slice.start
+        };
+        let (start, end) = if gpu {
+            (0usize, 0usize)
+        } else {
+            let start = slice as usize;
+            let end = start + desc.effect.total_max_particles() as usize;
+            if end > self.slots.len() {
+                self.budget.release(admission);
+                return Err(AdmissionRejection::Unsupported);
+            }
+            if self.slot_owner[start..end]
+                .iter()
+                .any(|owner| *owner != NO_INSTANCE)
+            {
+                self.budget.release(admission);
+                return Err(AdmissionRejection::Unsupported);
+            }
+            (start, end)
+        };
         desc.sanitize();
         let id = if requested_id == 0 {
             while self
@@ -377,27 +405,33 @@ impl CpuRuntime {
         };
         let emitter_count = desc.effect.emitters.len().min(MAX_EMITTERS);
         let mut emitters = [EmitterState::default(); MAX_EMITTERS];
-        let mut base = slice.start;
-        for (emitter_index, emitter) in desc.effect.emitters.iter().take(emitter_count).enumerate()
-        {
-            emitters[emitter_index].base = base;
-            emitters[emitter_index].capacity = emitter.max_particles;
-            emitters[emitter_index].next_unalloc = base;
-            base = base.saturating_add(emitter.max_particles);
+        if !gpu {
+            let mut base = slice;
+            for (emitter_index, emitter) in
+                desc.effect.emitters.iter().take(emitter_count).enumerate()
+            {
+                emitters[emitter_index].base = base;
+                emitters[emitter_index].capacity = emitter.max_particles;
+                emitters[emitter_index].next_unalloc = base;
+                base = base.saturating_add(emitter.max_particles);
+            }
+            if base > slice + desc.effect.total_max_particles() {
+                self.budget.release(admission);
+                return Err(AdmissionRejection::Unsupported);
+            }
         }
-        if base > slice.start + slice.count {
-            self.budget.release(admission);
-            return Err(AdmissionRejection::Unsupported);
-        }
-        for owner in &mut self.slot_owner[start..end] {
-            *owner = id;
-        }
-        for slot in &mut self.slots[start..end] {
-            slot.alive = false;
-            slot.free_next = NO_SLOT;
+        if !gpu {
+            for owner in &mut self.slot_owner[start..end] {
+                *owner = id;
+            }
+            for slot in &mut self.slots[start..end] {
+                slot.alive = false;
+                slot.free_next = NO_SLOT;
+            }
         }
         desc.backend = admission.backend;
         let seed = effective_seed(&desc);
+        // GPU `slot_start/slot_capacity` live in the admission; CPU slots in the arrays above.
         let instance = CpuInstance {
             id,
             effect: desc.effect,
@@ -431,17 +465,19 @@ impl CpuRuntime {
 
     fn remove_instance_at(&mut self, index: usize) {
         let instance = self.instances.remove(index);
-        let start = instance.slot_start() as usize;
-        let end = start + instance.slot_capacity() as usize;
-        if let Some(slots) = self.slots.get_mut(start..end) {
-            for slot in slots {
-                slot.alive = false;
-                slot.free_next = NO_SLOT;
+        if !instance.backend.is_gpu() {
+            let start = instance.slot_start() as usize;
+            let end = start + instance.slot_capacity() as usize;
+            if let Some(slots) = self.slots.get_mut(start..end) {
+                for slot in slots {
+                    slot.alive = false;
+                    slot.free_next = NO_SLOT;
+                }
             }
-        }
-        if let Some(owners) = self.slot_owner.get_mut(start..end) {
-            for owner in owners {
-                *owner = NO_INSTANCE;
+            if let Some(owners) = self.slot_owner.get_mut(start..end) {
+                for owner in owners {
+                    *owner = NO_INSTANCE;
+                }
             }
         }
         self.budget.release(instance.admission);
@@ -491,6 +527,12 @@ impl CpuRuntime {
             return false;
         };
         if self.instances[index].component_seed == component_seed {
+            return true;
+        }
+        if self.instances[index].backend.is_gpu() {
+            let instance = &mut self.instances[index];
+            instance.component_seed = component_seed;
+            instance.seed = component_seed;
             return true;
         }
         let start = self.instances[index].slot_start() as usize;
@@ -600,6 +642,13 @@ impl CpuRuntime {
                     self.instances[index].world = world;
                 }
                 if self.instances[index].component_seed != component.seed {
+                    if self.instances[index].backend.is_gpu() {
+                        let instance = &mut self.instances[index];
+                        instance.component_seed = component.seed;
+                        instance.seed = component.seed;
+                        index += 1;
+                        continue;
+                    }
                     let start = self.instances[index].slot_start() as usize;
                     let capacity = self.instances[index].slot_capacity() as usize;
                     let instance = &mut self.instances[index];
@@ -653,6 +702,9 @@ impl CpuRuntime {
     }
 
     fn step_instance(&mut self, index: usize, snapshot: &ColliderSnapshot) {
+        if self.instances[index].backend.is_gpu() {
+            return;
+        }
         let effect = self.instances[index].effect.clone();
         let deterministic = self.instances[index].backend.is_deterministic();
         let playing = self.instances[index].playing;
@@ -747,6 +799,9 @@ impl CpuRuntime {
             1.0
         };
         for (instance_index, instance) in self.instances.iter().enumerate() {
+            if instance.backend.is_gpu() {
+                continue;
+            }
             let effect = &instance.effect;
             let effect_index = effect_indices.get(instance_index).copied().unwrap_or(0);
             let start = instance.slot_start() as usize;

@@ -7,6 +7,18 @@ pub const INTEGRATED_GPU_SLOTS: u32 = 65_536;
 pub const MAX_CPU_SLOTS: u32 = 16_384;
 pub const GPU_SLICE_GRANULARITY: u32 = 256;
 pub const MAX_PARTICLES_PER_EFFECT: u32 = 65_536;
+pub const MAX_GPU_INSTANCES: u32 = 256;
+pub const MAX_GPU_EMITTERS: u32 = MAX_GPU_INSTANCES * 16;
+pub const MAX_GPU_MODULES: u32 = 16_384;
+pub const MAX_GPU_LUTS: u32 = MAX_GPU_EMITTERS;
+pub const MAX_GPU_COLLIDERS: u32 = 2_048;
+pub const MAX_GPU_COLLIDER_CELLS: u32 = 16_384;
+pub const MAX_GPU_COLLIDER_INDICES: u32 = 65_536;
+
+/// Instance and simulation flags shared by the host-side data model and the Slang shaders.
+pub const INSTANCE_FLAG_PLAYING: u32 = 1 << 0;
+pub const INSTANCE_FLAG_ACTIVE: u32 = 1 << 1;
+pub const SIM_FLAG_ALIVE: u32 = 1 << 8;
 
 pub const PARTICLE_FLAG_STRETCH: u32 = 1 << 0;
 pub const PARTICLE_FLAG_ADDITIVE: u32 = 1 << 1;
@@ -98,6 +110,10 @@ impl EffectRenderData {
 }
 
 /// One active effect instance uploaded for a frame. `world` is column-major like `glam::Mat4`.
+///
+/// `slot_start`/`slot_capacity` are the GPU slice reserved by the CPU-side budget mirror.
+/// `generation` changes whenever the render slot is assigned to a new instance or reset, so the
+/// GPU drops stale particles without any host readback.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct ParticleInstancePod {
@@ -105,14 +121,36 @@ pub struct ParticleInstancePod {
     pub tint: [f32; 4],
     pub seed: u32,
     pub effect_index: u32,
-    pub emitter_start: u32,
-    pub emitter_count: u32,
+    pub slot_start: u32,
+    pub slot_capacity: u32,
     pub rate_scale: f32,
     pub time_scale: f32,
     pub size_scale: f32,
-    pub age: f32,
     pub flags: u32,
-    pub lut_start: u32,
+    pub generation: u32,
+    pub reserved: [u32; 3],
+}
+
+/// Persistent per-emitter state of one GPU instance slot. The host erases the block with
+/// `vkCmdFillBuffer` when an instance is activated or reset; the emit prepass initializes the
+/// bounds from the effect and the slice.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct EmitterStatePod {
+    pub base: u32,
+    pub capacity: u32,
+    pub next_unalloc: u32,
+    pub free_head: u32,
+    pub live: u32,
+    pub next_serial: u32,
+    pub pending_count: u32,
+    pub pending_serial: u32,
+    pub time: f32,
+    pub carry: f32,
+    pub cycle: u32,
+    pub burst_mask: u32,
+    pub initialized: u32,
+    pub dropped: u32,
     pub reserved: [u32; 2],
 }
 
@@ -180,9 +218,20 @@ pub struct EffectGpuData {
 }
 
 const _: () = assert!(std::mem::size_of::<RenderParticle>() == 64);
+const _: () = assert!(std::mem::offset_of!(RenderParticle, color) == 16);
+const _: () = assert!(std::mem::offset_of!(RenderParticle, velocity) == 32);
+const _: () = assert!(std::mem::offset_of!(RenderParticle, depth) == 60);
 const _: () = assert!(std::mem::size_of::<SimParticle>() == 96);
+const _: () = assert!(std::mem::offset_of!(SimParticle, previous) == 16);
+const _: () = assert!(std::mem::offset_of!(SimParticle, tint) == 48);
+const _: () = assert!(std::mem::offset_of!(SimParticle, instance_index) == 72);
+const _: () = assert!(std::mem::offset_of!(SimParticle, reserved) == 92);
 const _: () = assert!(std::mem::size_of::<EffectRenderData>() == 64);
 const _: () = assert!(std::mem::size_of::<ParticleInstancePod>() == 128);
+const _: () = assert!(std::mem::offset_of!(ParticleInstancePod, slot_start) == 88);
+const _: () = assert!(std::mem::offset_of!(ParticleInstancePod, generation) == 112);
+const _: () = assert!(std::mem::size_of::<EmitterStatePod>() == 64);
+const _: () = assert!(std::mem::offset_of!(EmitterStatePod, time) == 32);
 const _: () = assert!(std::mem::size_of::<ColliderPod>() == 64);
 const _: () = assert!(std::mem::size_of::<ColliderCellPod>() == 32);
 const _: () = assert!(std::mem::size_of::<ColliderGridPod>() == 48);

@@ -1,0 +1,16 @@
+[package]
+name = "audio"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["device"]
+device = ["dep:cpal"]
+tracy = ["profile/tracy"]
+
+[dependencies]
+asset = { path = "../asset" }
+cpal = { version = "0.18", optional = true }
+profile = { path = "../profile" }
+rtrb = "0.4"
+scene = { path = "../scene" }

@@ -325,6 +325,66 @@ impl Field for CollisionLayer {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AudioBus {
+    Master,
+    Music,
+    Sfx,
+    Ui,
+}
+
+impl AudioBus {
+    pub const ALL: [Self; 4] = [Self::Master, Self::Music, Self::Sfx, Self::Ui];
+
+    pub const fn index(self) -> u32 {
+        match self {
+            Self::Master => 0,
+            Self::Music => 1,
+            Self::Sfx => 2,
+            Self::Ui => 3,
+        }
+    }
+
+    pub const fn from_index(index: u32) -> Option<Self> {
+        match index {
+            0 => Some(Self::Master),
+            1 => Some(Self::Music),
+            2 => Some(Self::Sfx),
+            3 => Some(Self::Ui),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Master => "master",
+            Self::Music => "music",
+            Self::Sfx => "sfx",
+            Self::Ui => "ui",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|bus| bus.name() == name)
+    }
+}
+
+impl Field for AudioBus {
+    const KIND: FieldKind = FieldKind::Enum;
+    const VARIANTS: &'static [&'static str] = &["master", "music", "sfx", "ui"];
+
+    fn to_value(&self) -> FieldValue {
+        FieldValue::Enum(self.index())
+    }
+
+    fn from_value(value: &FieldValue) -> Option<Self> {
+        let FieldValue::Enum(index) = value else {
+            return None;
+        };
+        Self::from_index(*index)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MotionType {
     Static,
     Kinematic,

@@ -13,6 +13,7 @@ members = [
     "crates/game",
     "crates/script",
     "crates/anchor",
+    "crates/audio",
 ]
 resolver = "3"
 

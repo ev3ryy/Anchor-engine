@@ -26,6 +26,13 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// On Windows `fs::rename` cannot replace an existing file, so the old file is first moved to a
 /// sibling backup and restored if the replacement fails.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_stream(path, |file| file.write_all(bytes))
+}
+
+pub(crate) fn write_atomic_stream<F>(path: &Path, write: F) -> io::Result<()>
+where
+    F: FnOnce(&mut fs::File) -> io::Result<()>,
+{
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -49,7 +56,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let result = (|| -> io::Result<()> {
         {
             let mut file = fs::File::create(&temp)?;
-            file.write_all(bytes)?;
+            write(&mut file)?;
             file.sync_all()?;
         }
         if path.exists() {

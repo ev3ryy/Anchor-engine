@@ -17,6 +17,7 @@ pub enum Kind {
     Scene = 1,
     Prefab = 2,
     Texture = 3,
+    Audio = 4,
 }
 
 impl Kind {
@@ -25,6 +26,7 @@ impl Kind {
             1 => Ok(Self::Scene),
             2 => Ok(Self::Prefab),
             3 => Ok(Self::Texture),
+            4 => Ok(Self::Audio),
             _ => Err(Error::Pak("unknown asset kind")),
         }
     }

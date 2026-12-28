@@ -8,7 +8,7 @@ The editor is a dock of panels over one scene. `editor.ron` beside `project.ron`
 | Assets | The project's files, with previews |
 | Viewport | The scene, drawn from the free camera |
 | Inspector | The selected entity's components |
-| Stats | Frame time, camera pose, script failures |
+| Stats | Frame time, camera pose, script failures, particle pools/backends/rejections and cooked format version |
 | Console | `print` output from scripts |
 
 ## Assets
@@ -160,7 +160,7 @@ The Inspector edits `AudioSource` and `AudioListener` fields through their compo
 - a CPU-visual preview with its own instance, camera and clock, Play/Pause/Restart, camera-facing/stretch mode switch and atlas frame grid. If the GPU path is unavailable for preview the pane states that it is using CPU-visual software preview;
 - **Save and recook** writes the document atomically, recooks `.ptcl` and restarts the preview instance; active scene instances keep their old effect and report `restart_play_required` until Play restarts (the Inspector offers **Restart Play**).
 
-The Inspector edits `ParticleEmitter` with an effect chooser (from the project particle catalog), seed, tint, playing, rate/time/size scale, the effect's working limit and estimated backend, the instance status (`active`, `paused`, `budget_exhausted`, `unsupported`, `missing_effect`, `restart_play_required`, `fallback_cpu`) and CPU/GPU pool usage. Dropping a particle asset on a hierarchy row assigns its effect to a `ParticleEmitter` (adding the component when missing); dropping it on the viewport spawns a new emitter entity two metres in front of the camera.
+The Inspector edits `ParticleEmitter` with an effect chooser (from the project particle catalog), seed, tint, playing, rate/time/size scale, the effect's working limit and estimated backend, the cooked format version, the instance status (`active`, `paused`, `budget_exhausted`, `unsupported`, `missing_effect`, `restart_play_required`, `fallback_cpu`), the resolved backend with reserved slots and CPU/GPU pool usage. The Stats tab shows the GPU backend status, CPU/GPU pool limits and occupancy, GPU pool memory, active-instance breakdown by backend, budget rejections, spawn drops, rejection/fallback reasons and `PTCL v1`. Dropping a particle asset on a hierarchy row assigns its effect to a `ParticleEmitter` (adding the component when missing); dropping it on the viewport spawns a new emitter entity two metres in front of the camera.
 
 Renaming, moving, duplicating and deleting particle assets follow the same rules as materials: references in scenes and effect texture paths are rewritten atomically, duplicate gets a fresh GUID, and delete removes cooked `<guid>.ptcl` and `<guid>.rev` outputs.
 

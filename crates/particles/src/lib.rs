@@ -11,6 +11,7 @@ mod error;
 mod frame;
 mod gpu;
 mod math;
+mod metrics;
 mod pod;
 mod ptcl;
 mod rng;
@@ -24,15 +25,15 @@ pub use collision::{
     AnalyticCollider, AnalyticShape, COLLISION_SUBSTEP, ColliderSnapshot, CollisionOutcome,
     CollisionParams, CollisionScratch, Contact, ContactReason, DEFAULT_COLLISION_CELL_SIZE,
     KillPlane, MAX_COLLISION_SUBSTEPS, MAX_CONTACTS, collide_particle, collision_layer_bit,
-    resolve_contacts, substep_plan,
+    resolve_contacts, resolve_contacts_into, substep_plan,
 };
 pub use command::{
     CpuInstanceDesc, InstanceParams, MAX_PENDING_COMMANDS, ParticleCommand, ParticleCommandBuffer,
     QueuedCommand,
 };
 pub use cpu::{
-    CpuInstance, CpuRuntime, DeathReason, GRAVITY, MAX_EVENTS_PER_TICK, MAX_RUNTIME_INSTANCES,
-    ParticleEvent, ParticleEventKind, SIM_TICK,
+    CPU_RUNTIME_MEMORY_BUDGET, CpuInstance, CpuRuntime, DeathReason, GRAVITY, MAX_EVENTS_PER_TICK,
+    MAX_RUNTIME_INSTANCES, ParticleEvent, ParticleEventKind, SIM_TICK,
 };
 pub use curve::{
     ColorLut, LUT_SAMPLES, MAX_CURVE_POINTS, ScalarLut, bake_color_curve, bake_scalar_curve,
@@ -51,6 +52,7 @@ pub use frame::{
     EffectFrame, InstanceReport, InstanceStatus, ParticleFrame, ParticleInstanceFrame,
     ParticleTextureId,
 };
+pub use metrics::ParticleMetrics;
 pub use gpu::{
     COLLIDER_BOX, COLLIDER_CAPSULE, COLLIDER_CYLINDER, COLLIDER_PLANE, COLLIDER_SPHERE,
     ColliderCellPod, ColliderGpuData, ColliderGridPod, ColliderPod, EffectGpuData,

@@ -109,6 +109,14 @@ impl ParticleRuntime {
         self.cpu.events_dropped()
     }
 
+    pub fn metrics(&self) -> particles::ParticleMetrics {
+        self.cpu.metrics()
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.cpu.memory_bytes()
+    }
+
     pub fn queue_command(&mut self, command: ParticleCommand, tick: u64) -> bool {
         self.commands.push_at(tick, command)
     }

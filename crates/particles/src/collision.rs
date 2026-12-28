@@ -519,13 +519,20 @@ fn cell_of(value: Vec3, cell_size: f32) -> [i32; 3] {
 #[derive(Clone, Debug, Default)]
 pub struct CollisionScratch {
     candidates: Vec<u32>,
+    outcome: CollisionOutcome,
 }
 
 impl CollisionScratch {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             candidates: Vec::with_capacity(capacity),
+            outcome: CollisionOutcome::default(),
         }
+    }
+
+    pub(crate) fn memory_bytes(&self) -> usize {
+        self.candidates.capacity() * std::mem::size_of::<u32>()
+            + std::mem::size_of::<CollisionOutcome>()
     }
 }
 
@@ -581,6 +588,12 @@ pub struct CollisionOutcome {
     contacts: [Contact; MAX_CONTACTS],
 }
 
+impl Default for CollisionOutcome {
+    fn default() -> Self {
+        Self::empty(Vec3::ZERO, Vec3::ZERO)
+    }
+}
+
 impl CollisionOutcome {
     fn empty(position: Vec3, velocity: Vec3) -> Self {
         Self {
@@ -590,6 +603,13 @@ impl CollisionOutcome {
             contact_count: 0,
             contacts: [EMPTY_CONTACT; MAX_CONTACTS],
         }
+    }
+
+    fn reset(&mut self, position: Vec3, velocity: Vec3) {
+        self.position = position;
+        self.velocity = velocity;
+        self.killed = false;
+        self.contact_count = 0;
     }
 
     pub fn contacts(&self) -> &[Contact] {
@@ -695,11 +715,37 @@ pub fn resolve_contacts(
     scratch: &mut CollisionScratch,
     collision_layers: u32,
     params: &CollisionParams,
+    position: Vec3,
+    velocity: Vec3,
+    radius: f32,
+) -> CollisionOutcome {
+    *resolve_contacts_into(
+        snapshot,
+        scratch,
+        collision_layers,
+        params,
+        position,
+        velocity,
+        radius,
+    )
+}
+
+/// Same as [`resolve_contacts`], reusing the outcome storage in `scratch`.
+#[inline(always)]
+pub fn resolve_contacts_into<'a>(
+    snapshot: &ColliderSnapshot,
+    scratch: &'a mut CollisionScratch,
+    collision_layers: u32,
+    params: &CollisionParams,
     mut position: Vec3,
     mut velocity: Vec3,
     radius: f32,
-) -> CollisionOutcome {
-    let mut outcome = CollisionOutcome::empty(position, velocity);
+) -> &'a CollisionOutcome {
+    let CollisionScratch {
+        candidates,
+        outcome,
+    } = scratch;
+    outcome.reset(position, velocity);
     let radius = if radius.is_finite() {
         radius.max(0.0)
     } else {
@@ -747,9 +793,9 @@ pub fn resolve_contacts(
         });
         contacts += 1;
     }
-    if contacts < max_contacts {
-        query_candidates(snapshot, scratch, position, radius);
-        for index in &scratch.candidates {
+    if contacts < max_contacts && !snapshot.colliders.is_empty() {
+        query_candidates(snapshot, candidates, position, radius);
+        for index in candidates.iter() {
             if contacts >= max_contacts {
                 break;
             }
@@ -793,13 +839,14 @@ pub fn resolve_contacts(
     outcome
 }
 
+#[inline]
 fn query_candidates(
     snapshot: &ColliderSnapshot,
-    scratch: &mut CollisionScratch,
+    candidates: &mut Vec<u32>,
     position: Vec3,
     radius: f32,
 ) {
-    scratch.candidates.clear();
+    candidates.clear();
     let low = cell_of(position - Vec3::splat(radius), snapshot.cell_size);
     let high = cell_of(position + Vec3::splat(radius), snapshot.cell_size);
     for x in low[0]..=high[0] {
@@ -811,18 +858,19 @@ fn query_candidates(
                     let start = cell.start as usize;
                     let end = start + cell.count as usize;
                     if let Some(indices) = snapshot.cell_indices.get(start..end) {
-                        scratch.candidates.extend_from_slice(indices);
+                        candidates.extend_from_slice(indices);
                     }
                 }
             }
         }
     }
-    if scratch.candidates.len() > 1 {
-        scratch.candidates.sort_unstable();
-        scratch.candidates.dedup();
+    if candidates.len() > 1 {
+        candidates.sort_unstable();
+        candidates.dedup();
     }
 }
 
+#[inline(always)]
 fn bounce(velocity: Vec3, normal: Vec3, restitution: f32, friction: f32) -> Vec3 {
     let normal_speed = velocity.dot(normal);
     if normal_speed >= 0.0 {
@@ -838,6 +886,7 @@ struct Hit {
     point: Vec3,
 }
 
+#[inline(always)]
 fn detect_plane(position: Vec3, radius: f32, plane: &PlaneCollider) -> Option<Hit> {
     let signed = plane.normal.dot(position) + plane.constant;
     if signed >= radius {

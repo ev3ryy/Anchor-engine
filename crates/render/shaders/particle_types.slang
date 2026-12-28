@@ -172,12 +172,12 @@ struct ParticlePush {
     uint live_source;
     float dt;
     uint gpu_active;
+    uint diagnostics;
     uint pad0;
     uint pad1;
     uint pad2;
     uint pad3;
     uint pad4;
-    uint pad5;
 };
 
 static const uint PARTICLE_FLAG_STRETCH = 1u;

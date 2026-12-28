@@ -3,8 +3,9 @@ use std::sync::Arc;
 use ash::vk;
 use glam::{Mat4, Quat, Vec3};
 use particles::{
-    Backend, CookedEffect, EffectFrame, ParticleFrame, ParticleInstanceFrame, ParticleTextureId,
-    RenderParticle,
+    AnalyticCollider, AnalyticShape, Backend, ColliderSnapshot, CookedEffect, CpuInstanceDesc,
+    CpuRuntime, EffectFrame, ParticleCommandBuffer, ParticleFrame, ParticleInstanceFrame,
+    ParticleTextureId, RenderParticle,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -136,6 +137,31 @@ fn render(
     lights: &[scene::ExtractedLight],
     environment: Option<scene::ExtractedEnvironment>,
 ) -> Result<(), String> {
+    render_viewport(
+        context,
+        camera,
+        frame,
+        draws,
+        selection,
+        lights,
+        environment,
+        WIDTH,
+        HEIGHT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_viewport(
+    context: &mut Context,
+    camera: &Camera,
+    frame: &ParticleFrame,
+    draws: &[scene::Draw],
+    selection: &[scene::Entity],
+    lights: &[scene::ExtractedLight],
+    environment: Option<scene::ExtractedEnvironment>,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
     let status = context
         .draw(
             camera,
@@ -145,7 +171,7 @@ fn render(
             environment,
             u32::MAX,
             frame,
-            RenderTarget::Viewport([WIDTH, HEIGHT]),
+            RenderTarget::Viewport([width, height]),
             |_| Ok(()),
             |_| Ok(()),
         )
@@ -157,6 +183,10 @@ fn render(
 }
 
 fn read_viewport(context: &mut Context) -> Result<(Vec<u8>, bool), String> {
+    read_viewport_size(context, WIDTH, HEIGHT)
+}
+
+fn read_viewport_size(context: &mut Context, width: u32, height: u32) -> Result<(Vec<u8>, bool), String> {
     context
         .wait_frame()
         .map_err(|error| format!("wait: {error}"))?;
@@ -169,7 +199,7 @@ fn read_viewport(context: &mut Context) -> Result<(Vec<u8>, bool), String> {
     }
     let image = viewport.image();
     let format = viewport.format;
-    let bytes = (WIDTH * HEIGHT * 4) as vk::DeviceSize;
+    let bytes = (width * height * 4) as vk::DeviceSize;
     let staging = GpuBuffer::host_visible(
         &context.instance.instance,
         context.device.physical_device,
@@ -205,8 +235,8 @@ fn read_viewport(context: &mut Context) -> Result<(Vec<u8>, bool), String> {
                 })
                 .image_offset(vk::Offset3D::default())
                 .image_extent(vk::Extent3D {
-                    width: WIDTH,
-                    height: HEIGHT,
+                    width,
+                    height,
                     depth: 1,
                 });
             unsafe {
@@ -256,7 +286,11 @@ fn unswizzle(raw: &[u8], format: vk::Format) -> Vec<u8> {
 }
 
 fn pixel(pixels: &[u8], x: u32, y: u32, srgb: bool) -> [f32; 3] {
-    let offset = ((y * WIDTH + x) * 4) as usize;
+    pixel_at(pixels, WIDTH, x, y, srgb)
+}
+
+fn pixel_at(pixels: &[u8], width: u32, x: u32, y: u32, srgb: bool) -> [f32; 3] {
+    let offset = ((y * width + x) * 4) as usize;
     let mut out = [0.0; 3];
     for channel in 0..3 {
         let value = f32::from(pixels[offset + channel]) / 255.0;
@@ -850,4 +884,483 @@ fn run_checks(window: &Window) -> Result<(), String> {
 #[test]
 fn particle_pipeline_draws_through_offscreen_viewport() {
     run_hardware(run_checks).unwrap();
+}
+
+fn setup_particle_context(context: &mut Context) -> Result<(Camera, u32), String> {
+    let mut settings = RenderSettings::default();
+    settings.tonemap = TonemapMode::None;
+    settings.bloom_enabled = false;
+    settings.fxaa_enabled = false;
+    settings.vignette_enabled = false;
+    settings.gamma_correct = false;
+    context
+        .set_settings(settings)
+        .map_err(|error| format!("settings: {error}"))?;
+    context.outline = Outline {
+        color: [0.0; 4],
+        width: 0,
+    };
+    let white = vec![255u8; 4 * 4 * 4];
+    let texture = context
+        .create_texture(4, 4, &white)
+        .map_err(|error| format!("texture: {error}"))?;
+    let texture_index = context
+        .texture_index(texture)
+        .map_err(|error| format!("texture index: {error}"))?;
+    let mut camera = Camera::new();
+    camera.set_pose(Vec3::new(0.0, 0.0, 3.0), 0.0, 0.0);
+    camera.set_lens(60.0_f32.to_radians(), 0.1, 100.0);
+    Ok((camera, texture_index))
+}
+
+fn diagnostics_checks(window: &Window) -> Result<(), String> {
+    let mut context =
+        Context::new(window, 64, 64).map_err(|error| format!("context: {error}"))?;
+    let (camera, texture_index) = setup_particle_context(&mut context)?;
+    if context.particle_diagnostics().map_err(|e| e.to_string())?.is_some() {
+        return Err("diagnostics must be off by default".to_string());
+    }
+    context.set_particle_diagnostics(true);
+    let ron = effect_ron("alpha", "billboard", "unlit", 0.0)
+        .replace("max_particles: 64", "max_particles: 8")
+        .replace("bursts: []", "bursts: [(time: 0.0, count: 100)]");
+    let effect = Arc::new(particles::cook_text(&ron).expect("cooked effect"));
+    let frame = ParticleFrame {
+        gpu_dt: 1.0 / 60.0,
+        paused: false,
+        sort_enabled: true,
+        effects: vec![EffectFrame {
+            effect,
+            texture: ParticleTextureId(texture_index),
+        }],
+        instances: vec![ParticleInstanceFrame {
+            id: 1,
+            effect_index: 0,
+            backend: Backend::Gpu,
+            playing: true,
+            world: Mat4::IDENTITY,
+            seed: 7,
+            tint: [1.0; 4],
+            rate_scale: 1.0,
+            time_scale: 1.0,
+            size_scale: 1.0,
+            slot_start: 0,
+            slot_capacity: 256,
+        }],
+        ..ParticleFrame::default()
+    };
+    render(&mut context, &camera, &frame, &[], &[], &[], None)?;
+    let diagnostics = context
+        .particle_diagnostics()
+        .map_err(|error| format!("diagnostics: {error}"))?
+        .ok_or_else(|| "diagnostics did not return data".to_string())?;
+    if diagnostics.live_particles != 8 {
+        return Err(format!(
+            "live particle counter {} expected 8",
+            diagnostics.live_particles
+        ));
+    }
+    if diagnostics.dropped_spawns < 92 {
+        return Err(format!(
+            "dropped spawn counter {} expected at least 92",
+            diagnostics.dropped_spawns
+        ));
+    }
+    if diagnostics.queued_particles == 0 || diagnostics.active_instances != 1 {
+        return Err(format!("unexpected diagnostics {diagnostics:?}"));
+    }
+    context.set_particle_diagnostics(false);
+    if context
+        .particle_diagnostics()
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        return Err("diagnostics should stop when disabled".to_string());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "opt-in GPU diagnostics test (requires Vulkan device)"]
+fn particle_gpu_diagnostics_counts_live_and_dropped() {
+    run_hardware(diagnostics_checks).unwrap();
+}
+
+fn percentile(sorted: &[f64], fraction: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let index = ((sorted.len() - 1) as f64 * fraction).round() as usize;
+    sorted[index.min(sorted.len() - 1)]
+}
+
+fn stress_checks(window: &Window) -> Result<(), String> {
+    let mut context =
+        Context::new(window, 64, 64).map_err(|error| format!("context: {error}"))?;
+    let (camera, texture_index) = setup_particle_context(&mut context)?;
+    let capacity = context.particle_gpu_capacity();
+    if capacity == 0 {
+        return Err(format!(
+            "GPU particle backend unavailable: {}",
+            context.particle_gpu_status()
+        ));
+    }
+    let per_instance = if capacity >= 60 * 4096 {
+        4096
+    } else {
+        ((capacity / 60) / 64 * 64).max(64)
+    };
+    let instances = 60u32;
+    let total_slots = per_instance * instances;
+    if total_slots > capacity {
+        return Err(format!(
+            "test scene requests {total_slots} slots, pool has {capacity}"
+        ));
+    }
+    let ron = format!(
+        r#"(
+            version: 1,
+            guid: "11111111-1111-4111-8111-111111111111",
+            simulation: gpu,
+            deterministic: false,
+            budget: (priority: 0),
+            blend: alpha,
+            render: billboard,
+            lighting: lit,
+            texture: "white.png",
+            atlas: (columns: 1, rows: 1, count: 1),
+            soft_distance: 0.0,
+            collision_layers: [world],
+            emitters: [(
+                name: "stress",
+                max_particles: {per_instance},
+                spawn: (rate: 0.0, bursts: [(time: 0.0, count: {per_instance})], duration: 1.0, loop: false, delay: 0.0),
+                shape: (kind: sphere, radius: 0.18, surface: false),
+                velocity: (kind: cone, direction: [0, 1, 0], angle_deg: 180.0, speed: [0.1, 0.4]),
+                lifetime: (20.0, 20.0),
+                size: [(0.0, 0.03), (1.0, 0.03)],
+                color: [(0.0, [0.8, 0.85, 1.0, 0.35]), (1.0, [0.8, 0.85, 1.0, 0.35])],
+                rotation: (0.0, 0.0),
+                frame: random,
+                modules: [
+                    gravity(scale: 0.1),
+                    drag(linear: 0.2),
+                    turbulence(strength: 0.1, frequency: 0.5, octaves: 2),
+                    collision(mode: bounce, restitution: 0.2, friction: 0.1, max_contacts: 1),
+                    kill_planes([(normal: [0, -1, 0], offset: -2.0)])
+                ],
+                events: []
+            )]
+        )"#
+    );
+    let effect = Arc::new(particles::cook_text(&ron).expect("cooked stress effect"));
+    let floor = particles::ColliderSnapshot::from_colliders(
+        2.0,
+        [particles::AnalyticCollider {
+            shape: particles::AnalyticShape::Plane {
+                normal: Vec3::Y,
+                constant: 1.0,
+            },
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            layer: 1,
+            entity: None,
+        }],
+    );
+    let columns = 10u32;
+    let rows = 6u32;
+    let mut frames = Vec::new();
+    for row in 0..rows {
+        for column in 0..columns {
+            let index = row * columns + column;
+            let x = (column as f32 - 4.5) * 0.58;
+            let y = (2.5 - row as f32) * 0.45;
+            frames.push(ParticleInstanceFrame {
+                id: u64::from(index) + 1,
+                effect_index: 0,
+                backend: Backend::Gpu,
+                playing: true,
+                world: Mat4::from_translation(Vec3::new(x, y, 0.0)),
+                seed: 100 + index,
+                tint: [0.8 + (index % 3) as f32 * 0.1, 0.8, 1.0, 1.0],
+                rate_scale: 1.0,
+                time_scale: 1.0,
+                size_scale: 1.0,
+                slot_start: index * per_instance,
+                slot_capacity: per_instance,
+            });
+        }
+    }
+    let frame = ParticleFrame {
+        gpu_dt: 1.0 / 60.0,
+        paused: false,
+        sort_enabled: true,
+        effects: vec![EffectFrame {
+            effect,
+            texture: ParticleTextureId(texture_index),
+        }],
+        instances: frames,
+        colliders: floor,
+        ..ParticleFrame::default()
+    };
+    context.set_particle_diagnostics(true);
+    for _ in 0..10 {
+        render_viewport(
+            &mut context,
+            &camera,
+            &frame,
+            &[],
+            &[],
+            &[],
+            None,
+            1920,
+            1080,
+        )?;
+    }
+    let diagnostics = context
+        .particle_diagnostics()
+        .map_err(|error| format!("diagnostics: {error}"))?
+        .ok_or_else(|| "diagnostics missing".to_string())?;
+    if diagnostics.live_particles != total_slots || diagnostics.dropped_spawns != 0 {
+        return Err(format!(
+            "stress scene live={} dropped={} expected {total_slots} live and no drops",
+            diagnostics.live_particles, diagnostics.dropped_spawns
+        ));
+    }
+    context.set_particle_diagnostics(false);
+    let mut times = Vec::with_capacity(60);
+    for _ in 0..60 {
+        let start = std::time::Instant::now();
+        render_viewport(
+            &mut context,
+            &camera,
+            &frame,
+            &[],
+            &[],
+            &[],
+            None,
+            1920,
+            1080,
+        )?;
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    context.wait_frame().map_err(|error| format!("wait: {error}"))?;
+    let mut empty_times = Vec::with_capacity(60);
+    let empty = ParticleFrame::default();
+    for _ in 0..60 {
+        let start = std::time::Instant::now();
+        render_viewport(
+            &mut context,
+            &camera,
+            &empty,
+            &[],
+            &[],
+            &[],
+            None,
+            1920,
+            1080,
+        )?;
+        empty_times.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    context.wait_frame().map_err(|error| format!("wait: {error}"))?;
+    times.sort_by(f64::total_cmp);
+    empty_times.sort_by(f64::total_cmp);
+    println!(
+        "particle GPU stress: pool={capacity} pool_bytes={} instances={instances} slots/instance={per_instance} live={} queue={} dropped={} frame_ms p50={:.3} p95={:.3} p99={:.3}; empty p50={:.3} p95={:.3} p99={:.3}",
+        context.particle_pool_memory(),
+        diagnostics.live_particles,
+        diagnostics.queued_particles,
+        diagnostics.dropped_spawns,
+        percentile(&times, 0.50),
+        percentile(&times, 0.95),
+        percentile(&times, 0.99),
+        percentile(&empty_times, 0.50),
+        percentile(&empty_times, 0.95),
+        percentile(&empty_times, 0.99),
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "opt-in GPU stress/measurement test (requires Vulkan device)"]
+fn particle_gpu_stress_60_instances_measurement() {
+    run_hardware(stress_checks).unwrap();
+}
+
+const PARITY_SIZE: u32 = 64;
+
+fn parity_checks(window: &Window) -> Result<(), String> {
+    let mut context =
+        Context::new(window, 64, 64).map_err(|error| format!("context: {error}"))?;
+    let (camera, texture_index) = setup_particle_context(&mut context)?;
+    let ron = r#"(
+        version: 1,
+        guid: "11111111-1111-4111-8111-111111111111",
+        simulation: cpu,
+        deterministic: false,
+        budget: (priority: 0),
+        blend: alpha,
+        render: billboard,
+        lighting: unlit,
+        texture: "white.png",
+        atlas: (columns: 2, rows: 2, count: 4),
+        soft_distance: 0.0,
+        collision_layers: [world],
+        emitters: [(
+            name: "parity",
+            max_particles: 64,
+            spawn: (rate: 0.0, bursts: [(time: 0.0, count: 24)], duration: 1.0, loop: false, delay: 0.0),
+            shape: (kind: sphere, radius: 0.3, surface: false),
+            velocity: (kind: cone, direction: [0, 1, 0], angle_deg: 45.0, speed: [0.5, 1.5], radial: 0.1),
+            lifetime: (2.0, 3.0),
+            size: [(0.0, 0.25), (0.5, 0.4), (1.0, 0.15)],
+            color: [(0.0, [1.0, 0.8, 0.4, 1.0]), (1.0, [0.4, 0.2, 0.1, 0.0])],
+            rotation: (0.0, 2.0),
+            frame: sequence,
+            modules: [
+                gravity(scale: 0.5),
+                drag(linear: 0.2),
+                wind(vector: [0.2, 0.0, 0.0]),
+                turbulence(strength: 0.5, frequency: 1.0, octaves: 2),
+                collision(mode: bounce, restitution: 0.3, friction: 0.2, max_contacts: 2),
+                kill_planes([(normal: [0, -1, 0], offset: -2.5)])
+            ],
+            events: []
+        )]
+    )"#;
+    let effect = Arc::new(particles::cook_text(ron).expect("cooked parity effect"));
+    let colliders = ColliderSnapshot::from_colliders(
+        1.0,
+        [
+            AnalyticCollider {
+                shape: AnalyticShape::Plane {
+                    normal: Vec3::Y,
+                    constant: 0.5,
+                },
+                position: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+                layer: 1,
+                entity: None,
+            },
+            AnalyticCollider {
+                shape: AnalyticShape::Sphere { radius: 0.2 },
+                position: Vec3::new(0.1, 0.35, 0.0),
+                rotation: Quat::IDENTITY,
+                layer: 1,
+                entity: None,
+            },
+        ],
+    );
+    let dt = particles::SIM_TICK;
+    let mut cpu = CpuRuntime::new();
+    let mut desc = CpuInstanceDesc::new(Arc::clone(&effect));
+    desc.seed = 17;
+    desc.component_seed = 17;
+    desc.stable_order = 1;
+    cpu.activate(desc).map_err(|error| format!("cpu activate: {error:?}"))?;
+    let mut commands = ParticleCommandBuffer::new();
+    for tick in 0..40u64 {
+        cpu.step(tick, &colliders, &mut commands);
+    }
+    let cpu_live = cpu.alive_count();
+    let cpu_frame = ParticleFrame {
+        sort_enabled: true,
+        effects: vec![EffectFrame {
+            effect: Arc::clone(&effect),
+            texture: ParticleTextureId(texture_index),
+        }],
+        cpu_particles: cpu.pack_particles(1.0, &[0]),
+        ..ParticleFrame::default()
+    };
+    render_viewport(
+        &mut context,
+        &camera,
+        &cpu_frame,
+        &[],
+        &[],
+        &[],
+        None,
+        PARITY_SIZE,
+        PARITY_SIZE,
+    )?;
+    let (cpu_pixels, srgb) = read_viewport_size(&mut context, PARITY_SIZE, PARITY_SIZE)?;
+
+    let gpu_frame = ParticleFrame {
+        gpu_dt: dt,
+        paused: false,
+        sort_enabled: true,
+        effects: vec![EffectFrame {
+            effect: Arc::clone(&effect),
+            texture: ParticleTextureId(texture_index),
+        }],
+        instances: vec![ParticleInstanceFrame {
+            id: 1,
+            effect_index: 0,
+            backend: Backend::Gpu,
+            playing: true,
+            world: Mat4::IDENTITY,
+            seed: 17,
+            tint: [1.0; 4],
+            rate_scale: 1.0,
+            time_scale: 1.0,
+            size_scale: 1.0,
+            slot_start: 0,
+            slot_capacity: 256,
+        }],
+        colliders,
+        ..ParticleFrame::default()
+    };
+    for _ in 0..40 {
+        render_viewport(
+            &mut context,
+            &camera,
+            &gpu_frame,
+            &[],
+            &[],
+            &[],
+            None,
+            PARITY_SIZE,
+            PARITY_SIZE,
+        )?;
+    }
+    let (gpu_pixels, _) = read_viewport_size(&mut context, PARITY_SIZE, PARITY_SIZE)?;
+    if cpu_live == 0 {
+        return Err("CPU parity scene produced no live particles".to_string());
+    }
+    let mut sum = 0.0f64;
+    let mut max = 0.0f32;
+    let mut energy = 0.0f64;
+    for y in 0..PARITY_SIZE {
+        for x in 0..PARITY_SIZE {
+            let a = pixel_at(&cpu_pixels, PARITY_SIZE, x, y, srgb);
+            let b = pixel_at(&gpu_pixels, PARITY_SIZE, x, y, srgb);
+            for channel in 0..3 {
+                let diff = (a[channel] - b[channel]).abs();
+                sum += f64::from(diff);
+                max = max.max(diff);
+                energy += f64::from(a[channel]);
+            }
+        }
+    }
+    let count = f64::from(PARITY_SIZE * PARITY_SIZE * 3);
+    let mean = sum / count;
+    let mean_energy = energy / count;
+    println!(
+        "particle parity: cpu_live={cpu_live} mean_abs_diff={mean:.5} max_abs_diff={max:.4} mean_energy={mean_energy:.5}"
+    );
+    if mean_energy <= 0.001 {
+        return Err("parity image is empty".to_string());
+    }
+    if mean > 0.01 || max > 0.25 {
+        return Err(format!(
+            "CPU/GPU parity mismatch: mean {mean:.5}, max {max:.4}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "opt-in GPU parity test (requires Vulkan device)"]
+fn particle_cpu_gpu_visual_parity() {
+    run_hardware(parity_checks).unwrap();
 }

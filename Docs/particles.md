@@ -127,8 +127,18 @@ CPU and GPU collide particles against analytic scene `Collider` shapes (`plane`,
 
 - 16 emitters, 65 536 slots per effect, 16x16 atlas grid, 256 atlas frames, 8 curve points, 8 bursts, 3 turbulence octaves.
 - 16 384 CPU slots, 262 144 GPU slots; 250 000 live GPU particles targeted at 1080p / 60 fps on a mid-range discrete GPU.
+- GPU pool memory is bounded to 64 MiB at the 262 144-slot limit (60.30 MiB accounted); the integrated-GPU default is 65 536 slots (23.55 MiB). CPU simulation memory at 16 384 slots is 1.43 MiB.
 - Unsupported features (mesh particles, ribbons/trails, sub-emitters, particle shadows/lights, Jolt collisions, live backend migration) are outside v1.
 - Inspector status values: `active`, `paused`, `budget_exhausted`, `unsupported`, `missing_effect`, `restart_play_required`, and `fallback_cpu(reason)`.
+
+### Diagnostics
+
+- Tracy zones: `particles.cpu.tick`, `particles.cpu.pack`, `particles.gpu.sim`, `particles.gpu.expand`, `particles.gpu.sort`, `particles.gpu.render`.
+- Tracy plots: `particles.active_instances`, `particles.cpu_slots`, `particles.gpu_slots`, `particles.budget_rejections`, `particles.spawn_drops`, plus `particles.gpu_live` and `particles.gpu_dropped` only while opt-in GPU diagnostics are enabled.
+- CPU counters are atomic snapshots on `CpuRuntime`/`ParticleRuntime` (`metrics()`): active instances by backend, reserved CPU/GPU slots, budget rejections and spawn drops.
+- GPU counters are read back only when diagnostics are explicitly enabled (`ANCHOR_PARTICLE_DIAGNOSTICS=1` in the app, or `Context::set_particle_diagnostics` + `Context::particle_diagnostics` in tests/tools). The normal frame never reads GPU counters; the extra drop counter pass is gated by a push constant.
+- Stats shows the resolved backend status, CPU/GPU pool occupancy and limits, GPU pool memory, active instance breakdown, rejection reasons and cooked format version (`PTCL v1`). The emitter Inspector shows the instance's resolved backend, reserved slot count and status.
+- Stage 5 measurements, validation-layer results and the acceptance matrix are in [`particles-acceptance.md`](particles-acceptance.md).
 
 ## Editor and scripting
 

@@ -913,6 +913,23 @@ impl ParticleTable {
         &self.entity_statuses
     }
 
+    pub fn entity_instances(
+        &self,
+        runtime: &game::ParticleRuntime,
+    ) -> Vec<(Entity, Option<particles::Backend>, u32)> {
+        let mut out = Vec::with_capacity(self.bindings.len());
+        for (entity, binding) in &self.bindings {
+            let (backend, slots) = binding
+                .instance
+                .and_then(|id| runtime.cpu.instance(id))
+                .map(|instance| (Some(instance.backend), instance.slot_capacity()))
+                .unwrap_or((None, 0));
+            out.push((*entity, backend, slots));
+        }
+        out.sort_unstable_by_key(|(entity, _, _)| entity.packed());
+        out
+    }
+
     pub fn build_frame_into(
         &mut self,
         frame: &mut ParticleFrame,
@@ -1232,6 +1249,108 @@ return M
         assert_eq!(game.particles().instances().len(), 1);
         let instance = &game.particles().instances()[0];
         assert_eq!(instance.world.w_axis.truncate(), Vec3::new(1.0, 2.0, 3.0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lifecycle_removes_instances_releases_budget_and_applies_hot_reload_on_restart() {
+        let root = std::env::temp_dir().join(format!(
+            "anchor-app-particle-lifecycle-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let effect_path = root.join("smoke.particle.ron");
+        std::fs::write(&effect_path, EFFECT).unwrap();
+        let id = AssetId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+
+        let mut scene = Scene::new();
+        let entity = scene.spawn();
+        scene
+            .insert(
+                entity,
+                ParticleEmitter {
+                    effect: Some(id),
+                    seed: 3,
+                    ..ParticleEmitter::default()
+                },
+            )
+            .unwrap();
+        scene.update();
+
+        let mut table = ParticleTable::default();
+        table.sources.insert(id, effect_path.clone());
+        let mut game = game::Game::new(&game::GameSettings::default()).unwrap();
+        table.sync(&scene, &mut game, None, true, 7);
+        assert_eq!(game.particles().instances().len(), 1);
+        assert_eq!(game.particles().cpu.budget().cpu_used(), 16);
+        let old_ptr = Arc::as_ptr(&game.particles().instances()[0].effect);
+
+        // Removing the emitter component destroys the instance and releases its slice.
+        scene.remove::<ParticleEmitter>(entity).unwrap();
+        scene.update();
+        table.sync(&scene, &mut game, None, true, 7);
+        assert!(game.particles().instances().is_empty());
+        assert_eq!(game.particles().cpu.budget().cpu_used(), 0);
+        assert_eq!(game.particles().cpu.budget().gpu_used(), 0);
+
+        // Re-adding it activates a fresh instance.
+        scene
+            .insert(
+                entity,
+                ParticleEmitter {
+                    effect: Some(id),
+                    seed: 3,
+                    ..ParticleEmitter::default()
+                },
+            )
+            .unwrap();
+        scene.update();
+        table.sync(&scene, &mut game, None, true, 7);
+        assert_eq!(game.particles().instances().len(), 1);
+
+        // A hot reload swaps the catalog for new activations only.
+        std::fs::write(
+            &effect_path,
+            EFFECT.replace("max_particles: 16", "max_particles: 20"),
+        )
+        .unwrap();
+        table
+            .hot_reload(&effect_path, game.particles_mut(), None)
+            .unwrap();
+        table.sync(&scene, &mut game, None, true, 7);
+        let live = &game.particles().instances()[0];
+        assert_eq!(
+            Arc::as_ptr(&live.effect),
+            old_ptr,
+            "the live instance keeps its old Arc"
+        );
+        assert!(
+            table
+                .entity_statuses()
+                .iter()
+                .any(|(_, status)| *status == InstanceStatus::RestartPlayRequired)
+        );
+        let live_hash = live.effect.source_hash;
+        // Restart Play: Stop clears runtime, Play re-syncs with the newly cooked effect.
+        game.reset_particles();
+        table.clear_instances(None);
+        table.preload_effects(&scene, game.particles_mut(), None);
+        table.sync(&scene, &mut game, None, true, 7);
+        let restarted = &game.particles().instances()[0];
+        assert_ne!(
+            restarted.effect.source_hash, live_hash,
+            "restart activates the new cooked effect"
+        );
+        assert_eq!(game.particles().cpu.budget().cpu_used(), 20);
+
+        // Scene change clears table state and runtime instances cleanly.
+        table.scene_changed(HashMap::new(), None);
+        game.reset_particles();
+        assert!(game.particles().instances().is_empty());
+        assert_eq!(game.particles().cpu.budget().cpu_used(), 0);
+        assert!(table.entity_statuses().is_empty());
+        let _ = std::fs::remove_file(&effect_path);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

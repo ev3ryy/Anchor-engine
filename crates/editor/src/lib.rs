@@ -56,10 +56,12 @@ pub struct FrameView<'a> {
     pub audio_preview: AudioPreviewView<'a>,
     /// Per-entity particle instance status reported by the runtime.
     pub particle_statuses: &'a [(scene::Entity, particles::InstanceStatus)],
+    /// Per-entity resolved backend and reserved slice slots for the inspector.
+    pub particle_instances: &'a [(scene::Entity, Option<particles::Backend>, u32)],
     pub particle_budget: ParticleBudgetView,
 }
 
-/// Read-only copy of the shared particle budget for the inspector.
+/// Read-only copy of the shared particle budget and diagnostics for the inspector and Stats.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ParticleBudgetView {
     pub cpu_capacity: u32,
@@ -67,6 +69,15 @@ pub struct ParticleBudgetView {
     pub gpu_capacity: u32,
     pub gpu_used: u32,
     pub gpu_available: bool,
+    pub gpu_status: &'static str,
+    pub gpu_pool_bytes: u64,
+    pub active_instances: u32,
+    pub deterministic_instances: u32,
+    pub cpu_visual_instances: u32,
+    pub gpu_instances: u32,
+    pub budget_rejections: u64,
+    pub spawn_drops: u64,
+    pub cooked_version: u32,
 }
 
 /// Editor-facing state of the single browser audio preview voice, owned by `app`.
@@ -555,6 +566,7 @@ impl Editor {
                 material_usage: &material_usage,
                 audio_preview: view.audio_preview,
                 particle_statuses: view.particle_statuses,
+                particle_instances: view.particle_instances,
                 particle_budget: view.particle_budget,
             };
             egui::CentralPanel::default()

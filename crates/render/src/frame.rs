@@ -167,15 +167,15 @@ impl FrameTargets {
             | vk::ShaderStageFlags::COMPUTE;
         let bindings = [
             storage(0, stages),
-            storage(1, vk::ShaderStageFlags::COMPUTE),
-            storage(2, vk::ShaderStageFlags::COMPUTE),
-            storage(3, vk::ShaderStageFlags::COMPUTE),
-            sampler_binding(4, vk::ShaderStageFlags::COMPUTE),
-            sampled(5, vk::ShaderStageFlags::COMPUTE),
-            sampled(6, vk::ShaderStageFlags::COMPUTE),
-            sampled(7, vk::ShaderStageFlags::COMPUTE),
-            sampled(8, vk::ShaderStageFlags::COMPUTE),
-            storage_image(9, vk::ShaderStageFlags::COMPUTE),
+            storage(1, stages),
+            storage(2, stages),
+            storage(3, stages),
+            sampler_binding(4, stages),
+            sampled(5, stages),
+            sampled(6, stages),
+            sampled(7, stages),
+            sampled(8, stages),
+            storage_image(9, stages),
         ];
         let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         unsafe {
@@ -186,7 +186,7 @@ impl FrameTargets {
     }
 
     pub fn fullscreen_layout(device: &Device) -> Result<vk::PipelineLayout, Error> {
-        let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
+        let stages = crate::shader::layout::frame_push_stages();
         let bindings = [
             sampled(0, stages),
             sampled(1, stages),
@@ -293,6 +293,7 @@ impl FrameTargets {
             vk::ImageUsageFlags::STORAGE
                 | vk::ImageUsageFlags::SAMPLED
                 | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::TRANSFER_SRC
                 | vk::ImageUsageFlags::COLOR_ATTACHMENT,
             vk::SampleCountFlags::TYPE_1,
             true,
@@ -395,6 +396,7 @@ impl FrameTargets {
                 vk::ImageUsageFlags::STORAGE
                     | vk::ImageUsageFlags::SAMPLED
                     | vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::TRANSFER_SRC
                     | vk::ImageUsageFlags::COLOR_ATTACHMENT,
                 vk::SampleCountFlags::TYPE_1,
                 true,
@@ -611,9 +613,9 @@ impl FrameTargets {
         ];
         let sampler = [vk::DescriptorImageInfo::default().sampler(self.shadow_sampler)];
         let images = [
-            image_info(self.csm.sampled),
-            image_info(self.spot.sampled),
-            image_info(self.point.sampled),
+            image_info_layout(self.csm.sampled, vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL),
+            image_info_layout(self.spot.sampled, vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL),
+            image_info_layout(self.point.sampled, vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL),
             image_info(self.visibility.sampled),
         ];
         let storage = [vk::DescriptorImageInfo::default()
@@ -721,7 +723,7 @@ impl FrameTargets {
 }
 
 fn fullscreen_set_layout(device: &Device) -> Result<vk::DescriptorSetLayout, Error> {
-    let stages = vk::ShaderStageFlags::FRAGMENT;
+    let stages = crate::shader::layout::frame_push_stages();
     let bindings = [
         sampled(0, stages),
         sampled(1, stages),
@@ -887,9 +889,13 @@ fn buffer_info(buffer: vk::Buffer) -> vk::DescriptorBufferInfo {
 }
 
 fn image_info(view: vk::ImageView) -> vk::DescriptorImageInfo {
+    image_info_layout(view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+}
+
+fn image_info_layout(view: vk::ImageView, layout: vk::ImageLayout) -> vk::DescriptorImageInfo {
     vk::DescriptorImageInfo::default()
         .image_view(view)
-        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .image_layout(layout)
 }
 
 fn buffer_write(

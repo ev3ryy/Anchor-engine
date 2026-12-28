@@ -34,6 +34,7 @@ pub fn create(
         .queue_family_index(family)
         .queue_priorities(&queue_priorities);
 
+    let mut vulkan11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
     let mut vulkan12 = vk::PhysicalDeviceVulkan12Features::default()
         .descriptor_indexing(true)
         .runtime_descriptor_array(true)
@@ -45,7 +46,8 @@ pub fn create(
         .buffer_device_address(true);
     let mut vulkan13 = vk::PhysicalDeviceVulkan13Features::default()
         .synchronization2(true)
-        .dynamic_rendering(true);
+        .dynamic_rendering(true)
+        .shader_demote_to_helper_invocation(true);
     let mut maintenance5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
     let extension_names = [
         ash::khr::swapchain::NAME.as_ptr(),
@@ -55,11 +57,16 @@ pub fn create(
         vk::PhysicalDeviceFeatures::default()
             .texture_compression_bc(true)
             .sampler_anisotropy(anisotropy > 1.0)
-            .image_cube_array(true),
+            .image_cube_array(true)
+            .shader_int64(true)
+            .vertex_pipeline_stores_and_atomics(true)
+            .fragment_stores_and_atomics(true)
+            .geometry_shader(true),
     );
     let create_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(std::slice::from_ref(&queue_info))
         .enabled_extension_names(&extension_names)
+        .push_next(&mut vulkan11)
         .push_next(&mut vulkan12)
         .push_next(&mut vulkan13)
         .push_next(&mut maintenance5)
@@ -113,17 +120,35 @@ pub(crate) fn texture_capacity(
 enum CapsError {
     Bindless,
     Compression,
+    Features,
 }
 
 fn device_caps(instance: &Instance, device: vk::PhysicalDevice) -> Result<(u32, f32), CapsError> {
+    let mut features11 = vk::PhysicalDeviceVulkan11Features::default();
     let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
-    let (compression, anisotropy_feature, cube_array) = {
-        let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut features12);
+    let mut features13 = vk::PhysicalDeviceVulkan13Features::default();
+    let (
+        compression,
+        anisotropy_feature,
+        cube_array,
+        int64,
+        vertex_atomics,
+        fragment_atomics,
+        geometry,
+    ) = {
+        let mut features = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut features11)
+            .push_next(&mut features12)
+            .push_next(&mut features13);
         unsafe { instance.get_physical_device_features2(device, &mut features) };
         (
             features.features.texture_compression_bc,
             features.features.sampler_anisotropy,
             features.features.image_cube_array,
+            features.features.shader_int64,
+            features.features.vertex_pipeline_stores_and_atomics,
+            features.features.fragment_stores_and_atomics,
+            features.features.geometry_shader,
         )
     };
     if features12.descriptor_indexing == 0
@@ -137,6 +162,15 @@ fn device_caps(instance: &Instance, device: vk::PhysicalDevice) -> Result<(u32, 
         || cube_array == 0
     {
         return Err(CapsError::Bindless);
+    }
+    if int64 == 0
+        || vertex_atomics == 0
+        || fragment_atomics == 0
+        || geometry == 0
+        || features11.shader_draw_parameters == 0
+        || features13.shader_demote_to_helper_invocation == 0
+    {
+        return Err(CapsError::Features);
     }
     if compression == 0 {
         return Err(CapsError::Compression);
@@ -175,6 +209,7 @@ fn pick_physical_device(
     let mut maintenance5_missing = false;
     let mut bindless_missing = false;
     let mut compression_missing = false;
+    let mut features_missing = false;
 
     for &device in &devices {
         let props = unsafe { instance.get_physical_device_properties(device) };
@@ -209,6 +244,7 @@ fn pick_physical_device(
             }
             Err(CapsError::Bindless) => bindless_missing = true,
             Err(CapsError::Compression) => compression_missing = true,
+            Err(CapsError::Features) => features_missing = true,
         }
     }
 
@@ -219,6 +255,8 @@ fn pick_physical_device(
             Error::NoTextureCompression
         } else if bindless_missing {
             Error::NoBindless
+        } else if features_missing {
+            Error::NoRequiredFeatures
         } else if maintenance5_missing {
             Error::NoMaintenance5
         } else {

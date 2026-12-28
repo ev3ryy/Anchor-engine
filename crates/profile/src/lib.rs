@@ -61,7 +61,35 @@ mod enabled {
             tracy_client::plot_name!("audio.dropped_events"),
             number.clone(),
         );
-        client.plot_config(tracy_client::plot_name!("audio.mix_ms"), number);
+        client.plot_config(tracy_client::plot_name!("audio.mix_ms"), number.clone());
+        client.plot_config(
+            tracy_client::plot_name!("particles.active_instances"),
+            number.clone(),
+        );
+        client.plot_config(
+            tracy_client::plot_name!("particles.cpu_slots"),
+            number.clone(),
+        );
+        client.plot_config(
+            tracy_client::plot_name!("particles.gpu_slots"),
+            number.clone(),
+        );
+        client.plot_config(
+            tracy_client::plot_name!("particles.budget_rejections"),
+            number.clone(),
+        );
+        client.plot_config(
+            tracy_client::plot_name!("particles.spawn_drops"),
+            number.clone(),
+        );
+        client.plot_config(
+            tracy_client::plot_name!("particles.gpu_live"),
+            number.clone(),
+        );
+        client.plot_config(
+            tracy_client::plot_name!("particles.gpu_dropped"),
+            number,
+        );
         client.plot_config(tracy_client::plot_name!("gpu.device_bytes"), memory.clone());
         client.plot_config(tracy_client::plot_name!("gpu.host_bytes"), memory);
     }
@@ -212,6 +240,34 @@ mod enabled {
         plot(tracy_client::plot_name!("audio.mix_ms"), value);
     }
 
+    pub fn plot_particles_active_instances(value: f64) {
+        plot(tracy_client::plot_name!("particles.active_instances"), value);
+    }
+
+    pub fn plot_particles_cpu_slots(value: f64) {
+        plot(tracy_client::plot_name!("particles.cpu_slots"), value);
+    }
+
+    pub fn plot_particles_gpu_slots(value: f64) {
+        plot(tracy_client::plot_name!("particles.gpu_slots"), value);
+    }
+
+    pub fn plot_particles_budget_rejections(value: f64) {
+        plot(tracy_client::plot_name!("particles.budget_rejections"), value);
+    }
+
+    pub fn plot_particles_spawn_drops(value: f64) {
+        plot(tracy_client::plot_name!("particles.spawn_drops"), value);
+    }
+
+    pub fn plot_particles_gpu_live(value: f64) {
+        plot(tracy_client::plot_name!("particles.gpu_live"), value);
+    }
+
+    pub fn plot_particles_gpu_dropped(value: f64) {
+        plot(tracy_client::plot_name!("particles.gpu_dropped"), value);
+    }
+
     pub fn track_gpu_memory(delta: i64, device_local: bool) {
         let cell = if device_local {
             &DEVICE_BYTES
@@ -302,6 +358,20 @@ mod enabled {
     pub fn plot_audio_dropped_events(_value: f64) {}
 
     pub fn plot_audio_mix_ms(_value: f64) {}
+
+    pub fn plot_particles_active_instances(_value: f64) {}
+
+    pub fn plot_particles_cpu_slots(_value: f64) {}
+
+    pub fn plot_particles_gpu_slots(_value: f64) {}
+
+    pub fn plot_particles_budget_rejections(_value: f64) {}
+
+    pub fn plot_particles_spawn_drops(_value: f64) {}
+
+    pub fn plot_particles_gpu_live(_value: f64) {}
+
+    pub fn plot_particles_gpu_dropped(_value: f64) {}
 
     pub fn track_gpu_memory(_delta: i64, _device_local: bool) {}
 

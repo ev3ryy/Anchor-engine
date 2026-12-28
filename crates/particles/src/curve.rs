@@ -152,6 +152,7 @@ pub fn bake_color_curve(points: &[(f32, [f32; 4])]) -> Result<ColorLut, Error> {
     Ok(lut)
 }
 
+#[inline(always)]
 pub fn sample_scalar_lut(lut: &ScalarLut, t: f32) -> f32 {
     let scaled = t.clamp(0.0, 1.0) * (LUT_SAMPLES - 1) as f32;
     let index = scaled.floor() as usize;
@@ -162,6 +163,7 @@ pub fn sample_scalar_lut(lut: &ScalarLut, t: f32) -> f32 {
     lut[index] + (lut[index + 1] - lut[index]) * fraction
 }
 
+#[inline(always)]
 pub fn sample_color_lut(lut: &ColorLut, t: f32) -> [f32; 4] {
     let scaled = t.clamp(0.0, 1.0) * (LUT_SAMPLES - 1) as f32;
     let index = scaled.floor() as usize;

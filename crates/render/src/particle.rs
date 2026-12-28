@@ -2,6 +2,7 @@ use std::mem::size_of;
 
 use ash::{Device, Instance, vk};
 use bytemuck::{Pod, Zeroable};
+use particles::MAX_EMITTERS;
 use particles::{
     BlendMode, ColliderCellPod, ColliderGridPod, ColliderPod, EffectRenderData, EmitterLutPod,
     EmitterPod, EmitterStatePod, GPU_SLICE_GRANULARITY, INSTANCE_FLAG_ACTIVE,
@@ -10,7 +11,6 @@ use particles::{
     MAX_GPU_LUTS, MAX_GPU_MODULES, MAX_GPU_SLOTS, ModulePod, ParticleFrame, ParticleInstancePod,
     ParticleTextureId, RenderParticle, SimParticle,
 };
-use particles::MAX_EMITTERS;
 
 use crate::Error;
 use crate::gpu::{GpuBuffer, GpuImage};
@@ -19,7 +19,86 @@ use crate::shader::layout::{PARTICLE_PUSH_BYTES, frame_push_stages};
 
 pub const MAX_EFFECTS: u32 = 256;
 pub const RADIX_BLOCK: u32 = 256;
+pub const GPU_POOL_MEMORY_BUDGET: u64 = 64 * 1024 * 1024;
 const WORKGROUP: u32 = 64;
+
+/// Host-side accounting of the GPU pool allocations, including host-visible buffers.
+pub const fn pool_memory_bytes(gpu_capacity: u32) -> u64 {
+    let word = size_of::<u32>() as u64;
+    let render = size_of::<RenderParticle>() as u64;
+    let queue_capacity = gpu_capacity as u64 + MAX_CPU_SLOTS as u64;
+    let radix_blocks = (queue_capacity + RADIX_BLOCK as u64 - 1) / RADIX_BLOCK as u64;
+    let gpu_slots = if gpu_capacity == 0 {
+        1
+    } else {
+        gpu_capacity as u64
+    };
+    let input_and_upload = 2 * MAX_CPU_SLOTS as u64 * render;
+    let queue = queue_capacity * render;
+    let effects = MAX_EFFECTS as u64 * size_of::<EffectRenderData>() as u64;
+    let sort = 4 * queue_capacity * word;
+    let radix = 2 * radix_blocks * RADIX_BLOCK as u64 * word;
+    let counters = 2 * 16 * word;
+    let sim = gpu_slots * size_of::<SimParticle>() as u64;
+    let instances = MAX_GPU_INSTANCES as u64 * size_of::<ParticleInstancePod>() as u64;
+    let emitters = MAX_GPU_EMITTERS as u64 * size_of::<EmitterPod>() as u64;
+    let modules = MAX_GPU_MODULES as u64 * size_of::<ModulePod>() as u64;
+    let luts = MAX_GPU_LUTS as u64 * size_of::<EmitterLutPod>() as u64;
+    let collider_grid = size_of::<ColliderGridPod>() as u64;
+    let collider_cells = MAX_GPU_COLLIDER_CELLS as u64 * size_of::<ColliderCellPod>() as u64;
+    let collider_indices = MAX_GPU_COLLIDER_INDICES as u64 * word;
+    let colliders = MAX_GPU_COLLIDERS as u64 * size_of::<ColliderPod>() as u64;
+    let emitter_states = MAX_GPU_INSTANCES as u64
+        * MAX_EMITTERS as u64
+        * size_of::<EmitterStatePod>() as u64;
+    let persistent = 16 * word;
+    let live_and_free = 3 * gpu_slots * word;
+    input_and_upload
+        + queue
+        + effects
+        + sort
+        + radix
+        + counters
+        + sim
+        + instances
+        + emitters
+        + modules
+        + luts
+        + collider_grid
+        + collider_cells
+        + collider_indices
+        + colliders
+        + emitter_states
+        + persistent
+        + live_and_free
+}
+
+const _: () = assert!(pool_memory_bytes(MAX_GPU_SLOTS) <= GPU_POOL_MEMORY_BUDGET);
+
+/// Initial GPU pool capacity from the device type and storage-buffer range limit.
+pub(crate) fn initial_gpu_capacity(integrated: bool, max_storage_range: u64) -> u32 {
+    let desired = if integrated {
+        INTEGRATED_GPU_SLOTS
+    } else {
+        MAX_GPU_SLOTS
+    };
+    let max_by_sim = (max_storage_range / size_of::<SimParticle>() as u64) as u32;
+    let max_by_queue = (max_storage_range / size_of::<RenderParticle>() as u64)
+        .saturating_sub(u64::from(MAX_CPU_SLOTS)) as u32;
+    let mut capacity = desired.min(max_by_sim).min(max_by_queue);
+    capacity -= capacity % GPU_SLICE_GRANULARITY;
+    capacity
+}
+
+/// Opt-in GPU readback of frame counters. Never consumed by the normal frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ParticleGpuDiagnostics {
+    pub active_instances: u32,
+    pub cpu_particles: u32,
+    pub live_particles: u32,
+    pub queued_particles: u32,
+    pub dropped_spawns: u32,
+}
 
 /// Set 2 storage buffers, in binding order. Bindings 11..=13 are the depth images updated
 /// separately.
@@ -40,7 +119,8 @@ struct ParticlePush {
     live_source: u32,
     dt: f32,
     gpu_active: u32,
-    pad: [u32; 6],
+    diagnostics: u32,
+    pad: [u32; 5],
 }
 
 const _: () = assert!(size_of::<ParticlePush>() == PARTICLE_PUSH_BYTES as usize);
@@ -49,6 +129,32 @@ const _: () = assert!(size_of::<SimParticle>() == 96);
 const _: () = assert!(size_of::<EffectRenderData>() == 64);
 const _: () = assert!(size_of::<ParticleInstancePod>() == 128);
 const _: () = assert!(size_of::<EmitterStatePod>() == 64);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_pool_memory_fits_the_64_mib_budget() {
+        assert_eq!(pool_memory_bytes(MAX_GPU_SLOTS), 63_226_096);
+        assert!(pool_memory_bytes(MAX_GPU_SLOTS) <= GPU_POOL_MEMORY_BUDGET);
+        assert!(pool_memory_bytes(INTEGRATED_GPU_SLOTS) < pool_memory_bytes(MAX_GPU_SLOTS));
+        assert!(pool_memory_bytes(0) > 0);
+    }
+
+    #[test]
+    fn initial_capacity_honors_integrated_limit_and_storage_range() {
+        let huge = 1u64 << 40;
+        assert_eq!(initial_gpu_capacity(false, huge), MAX_GPU_SLOTS);
+        assert_eq!(initial_gpu_capacity(true, huge), INTEGRATED_GPU_SLOTS);
+        let narrow = (u64::from(MAX_CPU_SLOTS) + 300) * size_of::<RenderParticle>() as u64;
+        assert_eq!(initial_gpu_capacity(false, narrow), 256);
+        assert_eq!(initial_gpu_capacity(true, narrow), 256);
+        let too_small = u64::from(MAX_CPU_SLOTS) * size_of::<RenderParticle>() as u64;
+        assert_eq!(initial_gpu_capacity(false, too_small), 0);
+        assert_eq!(initial_gpu_capacity(true, 0), 0);
+    }
+}
 
 impl ParticlePush {
     fn new() -> Self {
@@ -63,7 +169,8 @@ impl ParticlePush {
             live_source: 0,
             dt: 0.0,
             gpu_active: 0,
-            pad: [0; 6],
+            diagnostics: 0,
+            pad: [0; 5],
         }
     }
 
@@ -190,6 +297,8 @@ pub struct Particles {
     radix_blocks: u32,
     gpu_enabled: bool,
     gpu_active: bool,
+    disabled_reason: Option<&'static str>,
+    diagnostics_enabled: bool,
     gpu_instance_count: u32,
     gpu_dt: f32,
     live_source: u32,
@@ -222,17 +331,8 @@ impl Particles {
     ) -> Result<Self, Error> {
         let properties = unsafe { instance.get_physical_device_properties(physical_device) };
         let integrated = properties.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
-        let desired = if integrated {
-            INTEGRATED_GPU_SLOTS
-        } else {
-            MAX_GPU_SLOTS
-        };
         let max_range = u64::from(properties.limits.max_storage_buffer_range);
-        let max_by_sim = (max_range / size_of::<SimParticle>() as u64) as u32;
-        let max_by_queue = (max_range / size_of::<RenderParticle>() as u64)
-            .saturating_sub(u64::from(MAX_CPU_SLOTS)) as u32;
-        let mut capacity = desired.min(max_by_sim).min(max_by_queue);
-        capacity -= capacity % GPU_SLICE_GRANULARITY;
+        let mut capacity = initial_gpu_capacity(integrated, max_range);
         let mut last_error = None;
         while capacity >= GPU_SLICE_GRANULARITY {
             match Self::create_with_capacity(
@@ -249,9 +349,31 @@ impl Particles {
             capacity /= 2;
             capacity -= capacity % GPU_SLICE_GRANULARITY;
         }
-        Err(last_error.unwrap_or(Error::ShaderInterface(
-            "particle GPU pool does not fit the device storage buffer range".into(),
-        )))
+        // The GPU pool could not be allocated at the minimum slice size. Keep CPU particle
+        // rendering operational with a GPU-disabled pool instead of failing the whole context.
+        match Self::create_with_capacity(
+            instance,
+            physical_device,
+            device,
+            bindless_layout,
+            frame_layout,
+            0,
+        ) {
+            Ok(mut particles) => {
+                particles.gpu_enabled = false;
+                particles.gpu_capacity = 0;
+                particles.disabled_reason = Some("gpu pool allocation failed");
+                eprintln!(
+                    "particle GPU backend disabled: pool allocation failed ({})",
+                    last_error
+                        .as_ref()
+                        .map(|error| error.to_string())
+                        .unwrap_or_else(|| "storage buffer range too small".to_string())
+                );
+                Ok(particles)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn create_with_capacity(
@@ -262,6 +384,8 @@ impl Particles {
         frame_layout: vk::DescriptorSetLayout,
         gpu_capacity: u32,
     ) -> Result<Self, Error> {
+        let gpu_enabled = gpu_capacity >= GPU_SLICE_GRANULARITY;
+        let gpu_buffer_slots = gpu_capacity.max(1);
         let queue_capacity = gpu_capacity.saturating_add(MAX_CPU_SLOTS);
         let radix_blocks = queue_capacity.div_ceil(RADIX_BLOCK);
         let render_size = size_of::<RenderParticle>() as vk::DeviceSize;
@@ -359,7 +483,7 @@ impl Particles {
             instance,
             physical_device,
             device,
-            u64::from(gpu_capacity) * size_of::<SimParticle>() as vk::DeviceSize,
+            u64::from(gpu_buffer_slots) * size_of::<SimParticle>() as vk::DeviceSize,
             vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
         let instances = GpuBuffer::host_visible(
@@ -438,21 +562,21 @@ impl Particles {
             instance,
             physical_device,
             device,
-            u64::from(gpu_capacity) * word,
+            u64::from(gpu_buffer_slots) * word,
             vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
         let live_a = GpuBuffer::device_local(
             instance,
             physical_device,
             device,
-            u64::from(gpu_capacity) * word,
+            u64::from(gpu_buffer_slots) * word,
             vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
         let live_b = GpuBuffer::device_local(
             instance,
             physical_device,
             device,
-            u64::from(gpu_capacity) * word,
+            u64::from(gpu_buffer_slots) * word,
             vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
 
@@ -572,8 +696,10 @@ impl Particles {
             gpu_capacity,
             queue_capacity,
             radix_blocks,
-            gpu_enabled: true,
+            gpu_enabled,
             gpu_active: false,
+            disabled_reason: None,
+            diagnostics_enabled: false,
             gpu_instance_count: 0,
             gpu_dt: 0.0,
             live_source: 0,
@@ -602,6 +728,45 @@ impl Particles {
             self.gpu_capacity
         } else {
             0
+        }
+    }
+
+    pub fn disabled_reason(&self) -> Option<&'static str> {
+        self.disabled_reason
+    }
+
+    pub fn pool_memory_bytes(&self) -> u64 {
+        pool_memory_bytes(self.gpu_capacity())
+    }
+
+    pub fn diagnostics_enabled(&self) -> bool {
+        self.diagnostics_enabled
+    }
+
+    pub fn set_diagnostics(&mut self, enabled: bool) {
+        self.diagnostics_enabled = enabled;
+    }
+
+    /// Reads the opt-in diagnostics counters written by the last submitted frame.
+    ///
+    /// Callers must wait for that frame's fence before reading; the host-visible `persistent`
+    /// buffer is otherwise still in flight.
+    pub fn read_diagnostics(&self) -> ParticleGpuDiagnostics {
+        let values = if self.diagnostics_enabled && self.gpu_enabled {
+            // SAFETY: `persistent` is a persistently mapped host-visible coherent buffer of
+            // sixteen `u32` words, and the caller waited for the frame that wrote them.
+            unsafe {
+                std::slice::from_raw_parts(self.persistent.mapped().cast::<u32>(), 16)
+            }
+        } else {
+            return ParticleGpuDiagnostics::default();
+        };
+        ParticleGpuDiagnostics {
+            active_instances: self.gpu_instance_count,
+            cpu_particles: self.cpu_count,
+            live_particles: values[0],
+            queued_particles: values[2],
+            dropped_spawns: values[1],
         }
     }
 
@@ -923,6 +1088,7 @@ impl Particles {
         push.live_source = self.live_source;
         push.dt = self.gpu_dt;
         push.gpu_active = u32::from(self.gpu_active);
+        push.diagnostics = u32::from(self.diagnostics_enabled);
         push
     }
 
@@ -933,8 +1099,7 @@ impl Particles {
         shaders: &ParticleShaders,
         bindless_set: vk::DescriptorSet,
         frame_set: vk::DescriptorSet,
-        msaa_samples: vk::SampleCountFlags,
-        extent: vk::Extent2D,
+        gpu: &mut crate::tracy_gpu::GpuProfiler,
     ) {
         let sets = [bindless_set, frame_set, self.set];
         let mut push = self.push_constants();
@@ -1081,6 +1246,8 @@ impl Particles {
         unsafe { device.cmd_pipeline_barrier2(command_buffer, &fill_done_dependency) };
 
         if self.cpu_count > 0 {
+            let mut zone =
+                profile::gpu_zone!(gpu, device, command_buffer, "particles.gpu.expand");
             dispatch(
                 device,
                 command_buffer,
@@ -1090,10 +1257,12 @@ impl Particles {
                 self.cpu_count.div_ceil(WORKGROUP),
             );
             compute_barrier(device, command_buffer);
+            gpu.end(&mut zone, device, command_buffer);
         }
 
         if self.gpu_active {
             let pool_groups = self.gpu_capacity.div_ceil(WORKGROUP).max(1);
+            let mut zone = profile::gpu_zone!(gpu, device, command_buffer, "particles.gpu.sim");
             dispatch(
                 device,
                 command_buffer,
@@ -1131,6 +1300,9 @@ impl Particles {
                 emitter_threads.max(1),
             );
             compute_barrier(device, command_buffer);
+            gpu.end(&mut zone, device, command_buffer);
+            let mut zone =
+                profile::gpu_zone!(gpu, device, command_buffer, "particles.gpu.expand");
             dispatch(
                 device,
                 command_buffer,
@@ -1140,6 +1312,7 @@ impl Particles {
                 pool_groups,
             );
             compute_barrier(device, command_buffer);
+            gpu.end(&mut zone, device, command_buffer);
         }
         push.shift = 0;
         push.pass_index = 0;
@@ -1155,6 +1328,7 @@ impl Particles {
         unsafe { device.cmd_pipeline_barrier2(command_buffer, &indirect_dependency) };
 
         if self.sort_enabled {
+            let mut zone = profile::gpu_zone!(gpu, device, command_buffer, "particles.gpu.sort");
             for pass in 0..4u32 {
                 push.shift = pass * 8;
                 push.pass_index = pass;
@@ -1189,6 +1363,7 @@ impl Particles {
                 );
                 compute_barrier(device, command_buffer);
             }
+            gpu.end(&mut zone, device, command_buffer);
         }
 
         let indirect = vk::BufferMemoryBarrier2::default()
@@ -1216,11 +1391,23 @@ impl Particles {
         if self.gpu_active {
             self.live_source ^= 1;
         }
-
-        self.record_depth_resolve(device, command_buffer, shaders, &sets, msaa_samples, extent);
     }
 
-    fn record_depth_resolve(
+    pub fn record_depth_resolve(
+        &mut self,
+        device: &ash::Device,
+        command_buffer: vk::CommandBuffer,
+        shaders: &ParticleShaders,
+        bindless_set: vk::DescriptorSet,
+        frame_set: vk::DescriptorSet,
+        msaa_samples: vk::SampleCountFlags,
+        extent: vk::Extent2D,
+    ) {
+        let sets = [bindless_set, frame_set, self.set];
+        self.record_depth_resolve_inner(device, command_buffer, shaders, &sets, msaa_samples, extent);
+    }
+
+    fn record_depth_resolve_inner(
         &mut self,
         device: &ash::Device,
         command_buffer: vk::CommandBuffer,

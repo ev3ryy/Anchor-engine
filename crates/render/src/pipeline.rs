@@ -23,18 +23,22 @@ pub struct VertexLayout {
     pub attributes: &'static [VertexAttribute],
 }
 
-pub const MESH_VERTEX: VertexLayout = VertexLayout {
+const POSITION_ONLY_VERTEX: VertexLayout = VertexLayout {
+    stride: 32,
+    attributes: &[VertexAttribute {
+        location: 0,
+        format: vk::Format::R32G32B32_SFLOAT,
+        offset: 0,
+    }],
+};
+
+const POSITION_UV_VERTEX: VertexLayout = VertexLayout {
     stride: 32,
     attributes: &[
         VertexAttribute {
             location: 0,
             format: vk::Format::R32G32B32_SFLOAT,
             offset: 0,
-        },
-        VertexAttribute {
-            location: 1,
-            format: vk::Format::R32G32B32_SFLOAT,
-            offset: 12,
         },
         VertexAttribute {
             location: 2,
@@ -46,7 +50,8 @@ pub const MESH_VERTEX: VertexLayout = VertexLayout {
 
 pub fn mesh_vertex_layout(name: &str) -> Option<VertexLayout> {
     match name {
-        "visibility" | "visibility_cutout" | "shadow" | "shadow_cutout" => Some(MESH_VERTEX),
+        "shadow" => Some(POSITION_ONLY_VERTEX),
+        "visibility" | "visibility_cutout" | "shadow_cutout" => Some(POSITION_UV_VERTEX),
         _ => None,
     }
 }

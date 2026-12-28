@@ -697,6 +697,10 @@ impl<P: game::Project> ApplicationHandler for App<P> {
             index: error.index,
             generation: error.generation,
         };
+        if std::env::var_os("ANCHOR_PARTICLE_DIAGNOSTICS").is_some() {
+            render.set_particle_diagnostics(true);
+            eprintln!("particle GPU diagnostics enabled (opt-in readback)");
+        }
         window.request_redraw();
         self.editor = editor;
         self.render = Some(render);
@@ -801,14 +805,35 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     .preview_active_path()
                     .map(|path| path.to_path_buf());
                 let particle_statuses = self.particles.entity_statuses().to_vec();
+                let particle_instances = self.particles.entity_instances(self.game.particles());
                 let particle_budget = {
                     let budget = self.game.particles().cpu.budget();
+                    let metrics = self.game.particles().metrics();
+                    let (gpu_available, gpu_capacity, gpu_status, gpu_pool_bytes) =
+                        match self.render.as_ref() {
+                            Some(render) => (
+                                render.particle_gpu_available(),
+                                render.particle_gpu_capacity(),
+                                render.particle_gpu_status(),
+                                render.particle_pool_memory(),
+                            ),
+                            None => (false, 0, "no render device", 0),
+                        };
                     editor::ParticleBudgetView {
                         cpu_capacity: budget.cpu_capacity(),
                         cpu_used: budget.cpu_used(),
-                        gpu_capacity: budget.gpu_capacity(),
+                        gpu_capacity,
                         gpu_used: budget.gpu_used(),
-                        gpu_available: budget.gpu_available(),
+                        gpu_available,
+                        gpu_status,
+                        gpu_pool_bytes,
+                        active_instances: metrics.active_instances,
+                        deterministic_instances: metrics.deterministic_instances,
+                        cpu_visual_instances: metrics.cpu_visual_instances,
+                        gpu_instances: metrics.gpu_instances,
+                        budget_rejections: metrics.budget_rejections,
+                        spawn_drops: metrics.spawn_drops,
+                        cooked_version: ::particles::PTCL_VERSION,
                     }
                 };
                 let actions = {
@@ -849,6 +874,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                                     active_path: preview_path.as_deref(),
                                 },
                                 particle_statuses: &particle_statuses,
+                                particle_instances: &particle_instances,
                                 particle_budget,
                             },
                         )
@@ -1095,6 +1121,16 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 profile::plot_audio_dropped_commands(audio_stats.dropped_commands as f64);
                 profile::plot_audio_dropped_events(audio_stats.dropped_events as f64);
                 profile::plot_audio_mix_ms(f64::from(audio_stats.last_mix_ms));
+                let particle_metrics = self.game.particles().metrics();
+                profile::plot_particles_active_instances(f64::from(
+                    particle_metrics.active_instances,
+                ));
+                profile::plot_particles_cpu_slots(f64::from(particle_metrics.cpu_slots_used));
+                profile::plot_particles_gpu_slots(f64::from(particle_metrics.gpu_slots_used));
+                profile::plot_particles_budget_rejections(
+                    particle_metrics.budget_rejections as f64,
+                );
+                profile::plot_particles_spawn_drops(particle_metrics.spawn_drops as f64);
                 let skybox_texture = self.skybox_texture_index();
                 let paused = self.playback.state == editor::PlaybackState::Paused;
                 let frame_alpha = if paused {
@@ -1136,7 +1172,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         .as_ref()
                         .map(|editor| editor.selected_entities())
                         .unwrap_or_default();
-                    render.draw(
+                    let draw = render.draw(
                         &self.view.free,
                         &self.extract.draws,
                         &selection,
@@ -1159,7 +1195,14 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                                 .map(|editor| editor.paint(overlay))
                                 .unwrap_or(Ok(()))
                         },
-                    )
+                    );
+                    if draw.is_ok()
+                        && render.particle_diagnostics_enabled()
+                        && let Err(err) = render.particle_diagnostics()
+                    {
+                        eprintln!("particle diagnostics: {err}");
+                    }
+                    draw
                 };
                 self.editor = editor.into_inner();
                 let mut failed = false;

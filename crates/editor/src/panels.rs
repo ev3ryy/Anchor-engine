@@ -52,6 +52,7 @@ pub(crate) struct Panels<'a> {
     pub material_usage: &'a std::collections::HashMap<scene::AssetId, usize>,
     pub audio_preview: crate::AudioPreviewView<'a>,
     pub particle_statuses: &'a [(scene::Entity, particles::InstanceStatus)],
+    pub particle_instances: &'a [(scene::Entity, Option<particles::Backend>, u32)],
     pub particle_budget: crate::ParticleBudgetView,
 }
 
@@ -313,6 +314,7 @@ impl TabViewer for Panels<'_> {
                     catalog,
                     thumbs,
                     self.particle_statuses,
+                    self.particle_instances,
                     self.particle_budget,
                 );
             }
@@ -352,6 +354,7 @@ impl TabViewer for Panels<'_> {
                         ui.colored_label(egui::Color32::RED, format!("{name}: {error}"));
                     }
                 }
+                particle_stats(ui, self.particle_budget, self.particle_statuses);
             }
             Tab::Console => {
                 console_panel(ui, self.console);
@@ -1097,6 +1100,7 @@ pub(crate) fn inspector(
     catalog: &crate::browser::Catalog,
     thumbs: &mut crate::browser::thumbs::Cache,
     particle_statuses: &[(scene::Entity, particles::InstanceStatus)],
+    particle_instances: &[(scene::Entity, Option<particles::Backend>, u32)],
     particle_budget: crate::ParticleBudgetView,
 ) {
     let Some(entity) = selection.primary() else {
@@ -1144,6 +1148,7 @@ pub(crate) fn inspector(
             catalog,
             thumbs,
             particle_statuses,
+            particle_instances,
             particle_budget,
         );
     }
@@ -1245,6 +1250,7 @@ fn edit_component(
     catalog: &crate::browser::Catalog,
     thumbs: &mut crate::browser::thumbs::Cache,
     particle_statuses: &[(scene::Entity, particles::InstanceStatus)],
+    particle_instances: &[(scene::Entity, Option<particles::Backend>, u32)],
     particle_budget: crate::ParticleBudgetView,
 ) {
     match id {
@@ -1336,6 +1342,7 @@ fn edit_component(
             catalog,
             actions,
             particle_statuses,
+            particle_instances,
             particle_budget,
         ),
         other => edit_schema_component(
@@ -1614,6 +1621,100 @@ fn flag_row<T: egui::emath::Numeric>(ui: &mut egui::Ui, label: &str, value: &mut
     });
 }
 
+fn particle_stats(
+    ui: &mut egui::Ui,
+    budget: crate::ParticleBudgetView,
+    statuses: &[(scene::Entity, particles::InstanceStatus)],
+) {
+    ui.separator();
+    ui.label("Particles");
+    ui.label(format!(
+        "backend   gpu {} ({})",
+        if budget.gpu_available {
+            "available"
+        } else {
+            "unavailable"
+        },
+        if budget.gpu_status.is_empty() {
+            "unknown"
+        } else {
+            budget.gpu_status
+        }
+    ));
+    ui.label(format!(
+        "cpu pool  {:>6}/{:<6}  instances {} ({} deterministic, {} visual)",
+        budget.cpu_used,
+        budget.cpu_capacity,
+        budget.active_instances,
+        budget.deterministic_instances,
+        budget.cpu_visual_instances
+    ));
+    ui.label(format!(
+        "gpu pool  {:>6}/{:<6}  instances {}  {:.1} MiB",
+        budget.gpu_used,
+        budget.gpu_capacity,
+        budget.gpu_instances,
+        budget.gpu_pool_bytes as f64 / (1024.0 * 1024.0)
+    ));
+    ui.label(format!(
+        "rejects   {}  spawn drops {}",
+        budget.budget_rejections, budget.spawn_drops
+    ));
+    ui.label(format!("cooked    PTCL v{}", budget.cooked_version));
+    for line in particle_rejection_lines(statuses) {
+        ui.colored_label(egui::Color32::from_rgb(230, 170, 70), line);
+    }
+}
+
+fn particle_rejection_lines(
+    statuses: &[(scene::Entity, particles::InstanceStatus)],
+) -> Vec<String> {
+    let mut budget_exhausted = 0usize;
+    let mut missing = 0usize;
+    let mut restart = 0usize;
+    let mut unsupported = std::collections::BTreeMap::<String, usize>::new();
+    let mut fallback = std::collections::BTreeMap::<&'static str, usize>::new();
+    for (_, status) in statuses {
+        match status {
+            particles::InstanceStatus::BudgetExhausted => budget_exhausted += 1,
+            particles::InstanceStatus::MissingEffect => missing += 1,
+            particles::InstanceStatus::RestartPlayRequired => restart += 1,
+            particles::InstanceStatus::Unsupported(reason) => {
+                *unsupported.entry(reason.clone()).or_default() += 1;
+            }
+            particles::InstanceStatus::FallbackCpu(reason) => {
+                *fallback.entry(*reason).or_default() += 1;
+            }
+            particles::InstanceStatus::Active | particles::InstanceStatus::Paused => {}
+        }
+    }
+    let mut lines = Vec::new();
+    if budget_exhausted > 0 {
+        lines.push(format!("rejected: budget_exhausted x{budget_exhausted}"));
+    }
+    if missing > 0 {
+        lines.push(format!("rejected: missing_effect x{missing}"));
+    }
+    for (reason, count) in unsupported {
+        lines.push(format!("rejected: unsupported ({reason}) x{count}"));
+    }
+    for (reason, count) in fallback {
+        lines.push(format!("fallback_cpu({reason}) x{count}"));
+    }
+    if restart > 0 {
+        lines.push(format!("restart_play_required x{restart}"));
+    }
+    lines
+}
+
+fn backend_label(backend: particles::Backend) -> &'static str {
+    match backend {
+        particles::Backend::CpuDeterministic => "cpu_deterministic",
+        particles::Backend::CpuVisual => "cpu_visual",
+        particles::Backend::Gpu => "gpu",
+    }
+}
+
 fn edit_particle_emitter(
     ui: &mut egui::Ui,
     history: &mut History,
@@ -1624,6 +1725,7 @@ fn edit_particle_emitter(
     catalog: &crate::browser::Catalog,
     actions: &mut Vec<EditorAction>,
     particle_statuses: &[(scene::Entity, particles::InstanceStatus)],
+    particle_instances: &[(scene::Entity, Option<particles::Backend>, u32)],
     budget: crate::ParticleBudgetView,
 ) {
     let Some(emitter) = world
@@ -1704,6 +1806,7 @@ fn edit_particle_emitter(
                         "Preview backend: {} (effective backend is chosen when Play starts)",
                         particle_backend_label(&document)
                     ));
+                    ui.label(format!("Cooked format: PTCL v{}", particles::PTCL_VERSION));
                 }
                 Err(err) => {
                     ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err.to_string());
@@ -1783,6 +1886,21 @@ fn edit_particle_emitter(
         }
         None => {
             ui.label("Status: not active in Play");
+        }
+    }
+    let resolved = particle_instances
+        .iter()
+        .find(|(candidate, _, _)| *candidate == entity)
+        .and_then(|(_, backend, slots)| backend.map(|backend| (backend, *slots)));
+    match resolved {
+        Some((backend, slots)) => {
+            ui.label(format!(
+                "Resolved backend: {} ({slots} reserved slots)",
+                backend_label(backend)
+            ));
+        }
+        None => {
+            ui.label("Resolved backend: none");
         }
     }
     ui.label(format!(
@@ -4220,6 +4338,34 @@ mod tests {
         let mut lines: Vec<String> = vec!["first".to_string(), "second".to_string()];
         egui::__run_test_ui(|ui| console_panel(ui, &mut lines));
         assert_eq!(lines.len(), 2, "rendering does not drain the history");
+    }
+
+    #[test]
+    fn particle_rejection_lines_summarize_statuses() {
+        let entity = scene::Entity::from_saved(1);
+        let statuses = vec![
+            (entity, particles::InstanceStatus::BudgetExhausted),
+            (entity, particles::InstanceStatus::MissingEffect),
+            (
+                entity,
+                particles::InstanceStatus::FallbackCpu("gpu_unavailable"),
+            ),
+            (
+                entity,
+                particles::InstanceStatus::Unsupported("gpu pool allocation failed".to_string()),
+            ),
+            (entity, particles::InstanceStatus::RestartPlayRequired),
+            (entity, particles::InstanceStatus::Active),
+        ];
+        let lines = particle_rejection_lines(&statuses);
+        assert!(lines.contains(&"rejected: budget_exhausted x1".to_string()));
+        assert!(lines.contains(&"rejected: missing_effect x1".to_string()));
+        assert!(lines.contains(&"fallback_cpu(gpu_unavailable) x1".to_string()));
+        assert!(lines.contains(
+            &"rejected: unsupported (gpu pool allocation failed) x1".to_string()
+        ));
+        assert!(lines.contains(&"restart_play_required x1".to_string()));
+        assert!(particle_rejection_lines(&[]).is_empty());
     }
 
     #[test]

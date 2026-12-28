@@ -30,6 +30,7 @@ mod viewport;
 
 pub use camera::Camera;
 pub use material::{MaterialDesc, MaterialId, mip_bias_quarters, with_mip_bias};
+pub use particle::ParticleGpuDiagnostics;
 pub use settings::{MsaaSamples, RenderSettings, TonemapMode, effective_msaa};
 pub use texture::{
     ImageLevel, PlannedCopy, SamplerId, TextureClass, TextureFormat, TextureId, level_extent,
@@ -52,6 +53,7 @@ pub enum Error {
     NoPresentQueue,
     NoMaintenance5,
     NoBindless,
+    NoRequiredFeatures,
     NoTextureCompression,
     NoSurfaceFormat,
     NoDepthFormat,
@@ -93,6 +95,9 @@ impl std::fmt::Display for Error {
             Self::NoPresentQueue => write!(f, "no graphics queue supports presentation"),
             Self::NoMaintenance5 => write!(f, "no device supports VK_KHR_maintenance5"),
             Self::NoBindless => write!(f, "no device supports bindless materials"),
+            Self::NoRequiredFeatures => {
+                write!(f, "no device supports the required Vulkan shader features")
+            }
             Self::NoTextureCompression => write!(f, "no device supports BC texture compression"),
             Self::NoSurfaceFormat => write!(f, "no surface format found"),
             Self::NoDepthFormat => write!(f, "no supported depth format found"),
@@ -129,6 +134,7 @@ impl std::error::Error for Error {
             | Self::NoPresentQueue
             | Self::NoMaintenance5
             | Self::NoBindless
+            | Self::NoRequiredFeatures
             | Self::NoTextureCompression
             | Self::NoSurfaceFormat
             | Self::NoDepthFormat
@@ -556,6 +562,47 @@ impl Context {
         } else {
             0
         }
+    }
+
+    /// Stable diagnostic reason for the GPU particle backend state.
+    pub fn particle_gpu_status(&self) -> &'static str {
+        if self.particle_gpu_available() {
+            "available"
+        } else if !self.particle_supported {
+            "hdr blend unsupported"
+        } else {
+            self.particles
+                .disabled_reason()
+                .unwrap_or("gpu backend unavailable")
+        }
+    }
+
+    /// Bytes accounted by the particle GPU pool (device-local plus host-visible buffers).
+    pub fn particle_pool_memory(&self) -> u64 {
+        self.particles.pool_memory_bytes()
+    }
+
+    /// Opt-in GPU diagnostics: enables the extra counter pass in `particle_args`.
+    pub fn set_particle_diagnostics(&mut self, enabled: bool) {
+        self.particles.set_diagnostics(enabled);
+    }
+
+    pub fn particle_diagnostics_enabled(&self) -> bool {
+        self.particles.diagnostics_enabled()
+    }
+
+    /// Reads the opt-in GPU diagnostics after waiting for the last submitted frame.
+    ///
+    /// Returns `None` unless diagnostics were enabled; the normal frame path never calls this.
+    pub fn particle_diagnostics(&mut self) -> Result<Option<ParticleGpuDiagnostics>, Error> {
+        if !self.particles.diagnostics_enabled() {
+            return Ok(None);
+        }
+        self.wait_frame()?;
+        let diagnostics = self.particles.read_diagnostics();
+        profile::plot_particles_gpu_live(f64::from(diagnostics.live_particles));
+        profile::plot_particles_gpu_dropped(f64::from(diagnostics.dropped_spawns));
+        Ok(Some(diagnostics))
     }
 
 
@@ -1250,6 +1297,7 @@ fn record_geometry_visibility(
                 .src_access_mask(vk::AccessFlags2::HOST_WRITE)
                 .dst_stage_mask(
                     vk::PipelineStageFlags2::VERTEX_ATTRIBUTE_INPUT
+                        | vk::PipelineStageFlags2::INDEX_INPUT
                         | vk::PipelineStageFlags2::COMPUTE_SHADER,
                 )
                 .dst_access_mask(
@@ -1626,6 +1674,7 @@ fn record_passes(
         } else {
             vk::SampleCountFlags::TYPE_1
         },
+        gpu,
     );
     let mut bloom = profile::gpu_zone!(gpu, device, command_buffer, "bloom");
     let bloomed = record_bloom(
@@ -2067,6 +2116,7 @@ fn record_shade(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn record_particles(
     device: &ash::Device,
     command_buffer: vk::CommandBuffer,
@@ -2076,6 +2126,7 @@ fn record_particles(
     bindless_set: vk::DescriptorSet,
     extent: vk::Extent2D,
     msaa_samples: vk::SampleCountFlags,
+    gpu: &mut tracy_gpu::GpuProfiler,
 ) {
     if !particles.is_active() {
         return;
@@ -2085,6 +2136,16 @@ fn record_particles(
     };
     let frame_set = targets.descriptor_set();
     particles.record_compute(
+        device,
+        command_buffer,
+        &particle_shaders,
+        bindless_set,
+        frame_set,
+        gpu,
+    );
+    let mut render_zone =
+        profile::gpu_zone!(gpu, device, command_buffer, "particles.gpu.render");
+    particles.record_depth_resolve(
         device,
         command_buffer,
         &particle_shaders,
@@ -2138,6 +2199,7 @@ fn record_particles(
     );
     cmd_barriers(device, command_buffer, &[to_sample]);
     targets.set_hdr_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    gpu.end(&mut render_zone, device, command_buffer);
 }
 
 fn record_bloom(

@@ -9,7 +9,7 @@ use crate::budget::{
 };
 use crate::collision::{
     ColliderSnapshot, CollisionParams, CollisionScratch, ContactReason, KillPlane,
-    resolve_contacts, substep_plan,
+    resolve_contacts_into, substep_plan,
 };
 use crate::command::{
     CpuInstanceDesc, InstanceParams, ParticleCommand, ParticleCommandBuffer, effective_seed,
@@ -22,6 +22,7 @@ use crate::gpu::{
     PARTICLE_FLAG_LIT, PARTICLE_FLAG_STRETCH, RenderParticle,
 };
 use crate::math;
+use crate::metrics::{ParticleMetrics, RuntimeMetrics};
 use crate::pod::{
     EVENT_BIT_COLLISION, EVENT_BIT_DEATH, EmitterPod, MODULE_KIND_COLLISION, MODULE_KIND_DRAG,
     MODULE_KIND_GRAVITY, MODULE_KIND_KILL_PLANE, MODULE_KIND_TURBULENCE, MODULE_KIND_WIND,
@@ -37,9 +38,149 @@ pub const SIM_TICK: f32 = 1.0 / 64.0;
 pub const MAX_EVENTS_PER_TICK: usize = 256;
 pub const MAX_RUNTIME_INSTANCES: usize = 256;
 pub const GRAVITY: f32 = 9.81;
+pub const CPU_RUNTIME_MEMORY_BUDGET: usize = 8 * 1024 * 1024;
 
 const NO_INSTANCE: u64 = u64::MAX;
 const NO_SLOT: u32 = u32::MAX;
+
+const MAX_STEP_TURBULENCE: usize = 8;
+const MAX_STEP_KILL_PLANES: usize = 16;
+
+#[derive(Clone, Copy, Debug)]
+struct TurbulenceSpec {
+    strength: f32,
+    frequency: f32,
+    octaves: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EmitterStep {
+    base_acceleration: Vec3,
+    drag: f32,
+    turbulence: [TurbulenceSpec; MAX_STEP_TURBULENCE],
+    turbulence_count: u8,
+    turbulence_overflow: bool,
+    collision: Option<CollisionParams>,
+    collision_layers: u32,
+    max_contacts: u8,
+    kill_planes: [KillPlane; MAX_STEP_KILL_PLANES],
+    kill_plane_count: u8,
+    kill_planes_overflow: bool,
+    steps: u8,
+    step: f32,
+    event_mask: u32,
+}
+
+impl Default for EmitterStep {
+    fn default() -> Self {
+        Self {
+            base_acceleration: Vec3::ZERO,
+            drag: 0.0,
+            turbulence: [TurbulenceSpec {
+                strength: 0.0,
+                frequency: 0.0,
+                octaves: 1,
+            }; MAX_STEP_TURBULENCE],
+            turbulence_count: 0,
+            turbulence_overflow: false,
+            collision: None,
+            collision_layers: 0,
+            max_contacts: 0,
+            kill_planes: [KillPlane {
+                normal: Vec3::Y,
+                offset: 0.0,
+            }; MAX_STEP_KILL_PLANES],
+            kill_plane_count: 0,
+            kill_planes_overflow: false,
+            steps: 1,
+            step: 0.0,
+            event_mask: 0,
+        }
+    }
+}
+
+fn compile_emitter_step(
+    effect: &CookedEffect,
+    emitter: &EmitterPod,
+    dt: f32,
+) -> EmitterStep {
+    let mut compiled = EmitterStep {
+        collision_layers: effect.params.collision_layers,
+        event_mask: emitter.event_mask,
+        ..EmitterStep::default()
+    };
+    let module_start = emitter.module_start as usize;
+    let module_end = module_start + emitter.module_count as usize;
+    let modules = effect.modules.get(module_start..module_end).unwrap_or(&[]);
+    let mut gravity = 0.0f32;
+    let mut wind = Vec3::ZERO;
+    let mut drag = 0.0f32;
+    for module in modules {
+        match module.kind {
+            MODULE_KIND_GRAVITY => gravity += module.params[0],
+            MODULE_KIND_WIND => wind += Vec3::from_array(module.vector),
+            MODULE_KIND_DRAG => drag += module.params[0],
+            MODULE_KIND_TURBULENCE => {
+                let spec = TurbulenceSpec {
+                    strength: module.params[0],
+                    frequency: module.params[1],
+                    octaves: module.params[2].clamp(1.0, 3.0) as u8,
+                };
+                let count = compiled.turbulence_count as usize;
+                if count < MAX_STEP_TURBULENCE {
+                    compiled.turbulence[count] = spec;
+                    compiled.turbulence_count += 1;
+                } else {
+                    compiled.turbulence_overflow = true;
+                }
+            }
+            MODULE_KIND_COLLISION => {
+                compiled.collision = Some(CollisionParams {
+                    mode: if module.flags == CollisionMode::Kill.code() {
+                        CollisionMode::Kill
+                    } else {
+                        CollisionMode::Bounce
+                    },
+                    restitution: module.params[0],
+                    friction: module.params[1],
+                    max_contacts: module.params[2].max(1.0) as u8,
+                });
+            }
+            MODULE_KIND_KILL_PLANE => {
+                let plane = KillPlane {
+                    normal: Vec3::from_array(module.vector).normalize_or_zero(),
+                    offset: module.scalar,
+                };
+                let count = compiled.kill_plane_count as usize;
+                if count < MAX_STEP_KILL_PLANES {
+                    compiled.kill_planes[count] = plane;
+                    compiled.kill_plane_count += 1;
+                } else {
+                    compiled.kill_planes_overflow = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    compiled.base_acceleration = Vec3::NEG_Y * GRAVITY * gravity + wind;
+    compiled.drag = drag;
+    let has_collision = compiled.collision.is_some();
+    let has_kill_planes =
+        compiled.kill_plane_count > 0 || compiled.kill_planes_overflow;
+    let (steps, step) = if has_collision || has_kill_planes {
+        substep_plan(dt)
+    } else {
+        (1, dt)
+    };
+    compiled.steps = steps.min(u32::from(u8::MAX)) as u8;
+    compiled.step = step;
+    compiled.max_contacts = compiled
+        .collision
+        .map(|params| usize::from(params.max_contacts))
+        .unwrap_or(0)
+        .min(crate::collision::MAX_CONTACTS) as u8;
+    compiled
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParticleEventKind {
@@ -234,6 +375,7 @@ pub struct CpuRuntime {
     scratch: CollisionScratch,
     last_tick: u64,
     spawn_dropped: u64,
+    metrics: RuntimeMetrics,
 }
 
 impl Default for CpuRuntime {
@@ -263,7 +405,75 @@ impl CpuRuntime {
             scratch: CollisionScratch::with_capacity(64),
             last_tick: 0,
             spawn_dropped: 0,
+            metrics: RuntimeMetrics::new(),
         }
+    }
+
+    pub fn metrics(&self) -> ParticleMetrics {
+        self.metrics.snapshot()
+    }
+
+    /// Heap memory owned by the simulation pools and scratch buffers.
+    pub fn memory_bytes(&self) -> usize {
+        self.slots.capacity() * std::mem::size_of::<CpuSlot>()
+            + self.slot_owner.capacity() * std::mem::size_of::<u64>()
+            + self.instances.capacity() * std::mem::size_of::<CpuInstance>()
+            + self.events.capacity() * std::mem::size_of::<ParticleEvent>()
+            + self.scratch.memory_bytes()
+    }
+
+    fn refresh_metrics(&self) {
+        let mut deterministic = 0u32;
+        let mut cpu_visual = 0u32;
+        let mut gpu = 0u32;
+        for instance in &self.instances {
+            match instance.backend {
+                Backend::CpuDeterministic => deterministic += 1,
+                Backend::CpuVisual => cpu_visual += 1,
+                Backend::Gpu => gpu += 1,
+            }
+        }
+        self.metrics.store_instances(
+            self.instances.len() as u32,
+            deterministic,
+            cpu_visual,
+            gpu,
+            self.budget.cpu_used(),
+            self.budget.gpu_used(),
+        );
+        self.metrics.store_spawn_drops(self.spawn_dropped);
+    }
+
+    fn reserve_internal(
+        &mut self,
+        effect: &CookedEffect,
+    ) -> Result<Admission, AdmissionRejection> {
+        match self.budget.reserve(effect) {
+            Ok(admission) => {
+                self.refresh_metrics();
+                Ok(admission)
+            }
+            Err(error) => {
+                if error == AdmissionRejection::BudgetExhausted {
+                    self.metrics.record_budget_rejection();
+                }
+                self.refresh_metrics();
+                Err(error)
+            }
+        }
+    }
+
+    fn reject_admission(
+        &mut self,
+        admission: Admission,
+        error: AdmissionRejection,
+    ) -> AdmissionRejection {
+        self.budget.release(admission);
+        if error == AdmissionRejection::BudgetExhausted {
+            self.metrics.record_budget_rejection();
+        }
+        self.refresh_metrics();
+        error
     }
 
     pub fn budget(&self) -> &ParticleBudget {
@@ -333,11 +543,12 @@ impl CpuRuntime {
     }
 
     pub fn reserve(&mut self, effect: &CookedEffect) -> Result<Admission, AdmissionRejection> {
-        self.budget.reserve(effect)
+        self.reserve_internal(effect)
     }
 
     pub fn release(&mut self, admission: Admission) {
         self.budget.release(admission);
+        self.refresh_metrics();
     }
 
     /// Activates an instance, reserving its slice from the shared budget. CPU admissions get CPU
@@ -345,7 +556,7 @@ impl CpuRuntime {
     /// budget slice so `app`/`render` can drive the GPU backend without a CPU mirror.
     pub fn activate(&mut self, mut desc: CpuInstanceDesc) -> Result<u64, AdmissionRejection> {
         desc.sanitize();
-        let admission = self.budget.reserve(&desc.effect)?;
+        let admission = self.reserve_internal(&desc.effect)?;
         self.activate_admitted(desc, admission, 0)
     }
 
@@ -357,28 +568,23 @@ impl CpuRuntime {
         requested_id: u64,
     ) -> Result<u64, AdmissionRejection> {
         if self.instances.len() >= MAX_RUNTIME_INSTANCES {
-            self.budget.release(admission);
-            return Err(AdmissionRejection::BudgetExhausted);
+            return Err(self.reject_admission(admission, AdmissionRejection::BudgetExhausted));
         }
         let gpu = admission.backend.is_gpu();
         let slice = if gpu {
             let Some(slice) = admission.gpu else {
-                self.budget.release(admission);
-                return Err(AdmissionRejection::Unsupported);
+                return Err(self.reject_admission(admission, AdmissionRejection::Unsupported));
             };
             if u64::from(slice.count) < u64::from(desc.effect.total_max_particles()) {
-                self.budget.release(admission);
-                return Err(AdmissionRejection::Unsupported);
+                return Err(self.reject_admission(admission, AdmissionRejection::Unsupported));
             }
             slice.start
         } else {
             let Some(slice) = admission.cpu else {
-                self.budget.release(admission);
-                return Err(AdmissionRejection::Unsupported);
+                return Err(self.reject_admission(admission, AdmissionRejection::Unsupported));
             };
             if slice.count != desc.effect.total_max_particles() {
-                self.budget.release(admission);
-                return Err(AdmissionRejection::Unsupported);
+                return Err(self.reject_admission(admission, AdmissionRejection::Unsupported));
             }
             slice.start
         };
@@ -388,15 +594,13 @@ impl CpuRuntime {
             let start = slice as usize;
             let end = start + desc.effect.total_max_particles() as usize;
             if end > self.slots.len() {
-                self.budget.release(admission);
-                return Err(AdmissionRejection::Unsupported);
+                return Err(self.reject_admission(admission, AdmissionRejection::Unsupported));
             }
             if self.slot_owner[start..end]
                 .iter()
                 .any(|owner| *owner != NO_INSTANCE)
             {
-                self.budget.release(admission);
-                return Err(AdmissionRejection::Unsupported);
+                return Err(self.reject_admission(admission, AdmissionRejection::Unsupported));
             }
             (start, end)
         };
@@ -418,8 +622,7 @@ impl CpuRuntime {
                 .iter()
                 .any(|instance| instance.id == requested_id)
             {
-                self.budget.release(admission);
-                return Err(AdmissionRejection::Unsupported);
+                return Err(self.reject_admission(admission, AdmissionRejection::Unsupported));
             }
             self.next_instance_id = self.next_instance_id.max(requested_id.saturating_add(1));
             requested_id
@@ -437,8 +640,7 @@ impl CpuRuntime {
                 base = base.saturating_add(emitter.max_particles);
             }
             if base > slice + desc.effect.total_max_particles() {
-                self.budget.release(admission);
-                return Err(AdmissionRejection::Unsupported);
+                return Err(self.reject_admission(admission, AdmissionRejection::Unsupported));
             }
         }
         if !gpu {
@@ -473,6 +675,7 @@ impl CpuRuntime {
             emitters,
         };
         self.instances.push(instance);
+        self.refresh_metrics();
         Ok(id)
     }
 
@@ -502,6 +705,7 @@ impl CpuRuntime {
             }
         }
         self.budget.release(instance.admission);
+        self.refresh_metrics();
     }
 
     pub fn clear(&mut self) {
@@ -522,6 +726,7 @@ impl CpuRuntime {
         self.last_tick = 0;
         self.spawn_dropped = 0;
         self.next_instance_id = 1;
+        self.metrics.clear();
     }
 
     pub fn set_instance_params(&mut self, id: u64, params: InstanceParams) -> bool {
@@ -616,7 +821,7 @@ impl CpuRuntime {
                 }
                 desc.backend = Backend::CpuDeterministic;
                 desc.sanitize();
-                let Ok(admission) = self.budget.reserve(&desc.effect) else {
+                let Ok(admission) = self.reserve_internal(&desc.effect) else {
                     return;
                 };
                 if admission.backend != Backend::CpuDeterministic {
@@ -720,6 +925,7 @@ impl CpuRuntime {
         for index in 0..instance_count {
             self.step_instance(index, snapshot);
         }
+        self.refresh_metrics();
     }
 
     fn step_instance(&mut self, index: usize, snapshot: &ColliderSnapshot) {
@@ -753,6 +959,10 @@ impl CpuRuntime {
             ..
         } = self;
         let instance = &mut instances[index];
+        let mut steps = [EmitterStep::default(); MAX_EMITTERS];
+        for (emitter_index, emitter) in effect.emitters.iter().take(MAX_EMITTERS).enumerate() {
+            steps[emitter_index] = compile_emitter_step(&effect, emitter, dt_eff);
+        }
         {
             let range = start..start + capacity;
             let instance_slots = &mut slots[range];
@@ -761,19 +971,22 @@ impl CpuRuntime {
                     continue;
                 }
                 let emitter_index = slot.emitter as usize;
-                let Some(emitter) = effect.emitters.get(emitter_index) else {
+                let Some(emitter_step) = steps.get(emitter_index) else {
                     slot.alive = false;
                     continue;
                 };
+                if emitter_index >= effect.emitters.len() {
+                    slot.alive = false;
+                    continue;
+                }
                 slot.previous = slot.position;
                 slot.previous_rotation = slot.rotation;
                 let alive = integrate_particle(
                     slot,
                     emitter_index,
-                    emitter,
+                    emitter_step,
                     &effect,
                     instance,
-                    dt_eff,
                     snapshot,
                     scratch,
                     events,
@@ -1031,62 +1244,37 @@ fn apply_params(instance: &mut CpuInstance, params: InstanceParams) {
     instance.size_scale = sanitize_scale(params.size_scale, 1024.0, 1.0);
 }
 
-fn push_event(events: &mut Vec<ParticleEvent>, dropped: &mut u32, event: ParticleEvent) {
+fn push_event(
+    events: &mut Vec<ParticleEvent>,
+    dropped: &mut u32,
+    build: impl FnOnce() -> ParticleEvent,
+) {
     if events.len() < MAX_EVENTS_PER_TICK {
-        events.push(event);
+        events.push(build());
     } else {
         *dropped = dropped.saturating_add(1);
     }
 }
 
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn integrate_particle(
     slot: &mut CpuSlot,
     emitter_index: usize,
-    emitter: &EmitterPod,
+    step_cfg: &EmitterStep,
     effect: &CookedEffect,
     instance: &CpuInstance,
-    dt: f32,
     snapshot: &ColliderSnapshot,
     scratch: &mut CollisionScratch,
     events: &mut Vec<ParticleEvent>,
     events_dropped: &mut u32,
     deterministic: bool,
 ) -> bool {
-    let module_start = emitter.module_start as usize;
-    let module_end = module_start + emitter.module_count as usize;
-    let modules = effect.modules.get(module_start..module_end).unwrap_or(&[]);
-    let mut collision: Option<CollisionParams> = None;
-    let mut has_kill_planes = false;
-    for module in modules {
-        match module.kind {
-            MODULE_KIND_COLLISION => {
-                collision = Some(CollisionParams {
-                    mode: if module.flags == CollisionMode::Kill.code() {
-                        CollisionMode::Kill
-                    } else {
-                        CollisionMode::Bounce
-                    },
-                    restitution: module.params[0],
-                    friction: module.params[1],
-                    max_contacts: module.params[2].max(1.0) as u8,
-                });
-            }
-            MODULE_KIND_KILL_PLANE => has_kill_planes = true,
-            _ => {}
-        }
-    }
-    let has_collision = collision.is_some();
-    let (steps, step) = if has_collision || has_kill_planes {
-        substep_plan(dt)
-    } else {
-        (1, dt)
-    };
-    let collision_layers = effect.params.collision_layers;
-    let max_contacts = collision
-        .map(|params| usize::from(params.max_contacts))
-        .unwrap_or(0)
-        .min(crate::collision::MAX_CONTACTS);
+    let steps = u32::from(step_cfg.steps);
+    let step = step_cfg.step;
+    let collision_layers = step_cfg.collision_layers;
+    let max_contacts = usize::from(step_cfg.max_contacts);
+    let has_collision = step_cfg.collision.is_some();
     let mut contacts_done = 0usize;
     let mut position = slot.position;
     let mut velocity = slot.velocity;
@@ -1097,38 +1285,57 @@ fn integrate_particle(
     let mut death_reason = DeathReason::Contact;
     let size_lut = effect.luts.get(emitter_index).map(|lut| &lut.size);
     'substeps: for _ in 0..steps {
-        let mut acceleration = Vec3::ZERO;
-        let mut drag = 0.0f32;
-        for module in modules {
-            match module.kind {
-                MODULE_KIND_GRAVITY => {
-                    acceleration += Vec3::NEG_Y * GRAVITY * module.params[0];
+        let mut acceleration = step_cfg.base_acceleration;
+        if step_cfg.turbulence_overflow {
+            let module_start = effect
+                .emitters
+                .get(emitter_index)
+                .map(|emitter| emitter.module_start as usize)
+                .unwrap_or(0);
+            let module_end = module_start
+                + effect
+                    .emitters
+                    .get(emitter_index)
+                    .map(|emitter| emitter.module_count as usize)
+                    .unwrap_or(0);
+            if let Some(modules) = effect.modules.get(module_start..module_end) {
+                for module in modules {
+                    if module.kind == MODULE_KIND_TURBULENCE {
+                        let octaves = module.params[2].clamp(1.0, 3.0) as u8;
+                        let noise = turbulence(
+                            instance.seed,
+                            emitter_index as u32,
+                            slot.serial,
+                            position,
+                            age,
+                            module.params[1],
+                            octaves,
+                        );
+                        acceleration += noise * module.params[0];
+                    }
                 }
-                MODULE_KIND_WIND => {
-                    acceleration += Vec3::from_array(module.vector);
-                }
-                MODULE_KIND_DRAG => {
-                    drag += module.params[0];
-                }
-                MODULE_KIND_TURBULENCE => {
-                    let octaves = module.params[2].clamp(1.0, 3.0) as u8;
-                    let noise = turbulence(
-                        instance.seed,
-                        emitter_index as u32,
-                        slot.serial,
-                        position,
-                        age,
-                        module.params[1],
-                        octaves,
-                    );
-                    acceleration += noise * module.params[0];
-                }
-                _ => {}
+            }
+        } else {
+            for spec in step_cfg
+                .turbulence
+                .iter()
+                .take(step_cfg.turbulence_count as usize)
+            {
+                let noise = turbulence(
+                    instance.seed,
+                    emitter_index as u32,
+                    slot.serial,
+                    position,
+                    age,
+                    spec.frequency,
+                    spec.octaves,
+                );
+                acceleration += noise * spec.strength;
             }
         }
         velocity += acceleration * step;
-        if drag > 0.0 {
-            velocity *= 1.0 / (1.0 + drag * step);
+        if step_cfg.drag > 0.0 {
+            velocity *= 1.0 / (1.0 + step_cfg.drag * step);
         }
         position += velocity * step;
         age += step;
@@ -1138,13 +1345,13 @@ fn integrate_particle(
             && collision_layers != 0
             && !snapshot.is_empty()
         {
-            let mut params = collision.unwrap_or_default();
+            let mut params = step_cfg.collision.unwrap_or_default();
             params.max_contacts = (max_contacts - contacts_done).min(usize::from(u8::MAX)) as u8;
             let t = (age / slot.lifetime.max(1.0e-6)).clamp(0.0, 1.0);
             let radius = size_lut
                 .map(|lut| sample_scalar_lut(lut, t).max(0.0) * 0.5 * instance.size_scale)
                 .unwrap_or(0.0);
-            let outcome = resolve_contacts(
+            let outcome = resolve_contacts_into(
                 snapshot,
                 scratch,
                 collision_layers,
@@ -1156,24 +1363,20 @@ fn integrate_particle(
             position = outcome.position;
             velocity = outcome.velocity;
             for contact in outcome.contacts() {
-                if deterministic && emitter.event_mask & EVENT_BIT_COLLISION != 0 {
-                    push_event(
-                        events,
-                        events_dropped,
-                        ParticleEvent {
-                            instance_id: instance.id,
-                            owner: instance.entity,
-                            emitter: emitter_index as u32,
-                            serial: slot.serial,
-                            kind: ParticleEventKind::Collision,
-                            collider: contact.entity,
-                            position: contact.position,
-                            normal: contact.normal,
-                            velocity_before: contact.velocity_before,
-                            contact: Some(contact.reason),
-                            death: None,
-                        },
-                    );
+                if deterministic && step_cfg.event_mask & EVENT_BIT_COLLISION != 0 {
+                    push_event(events, events_dropped, || ParticleEvent {
+                        instance_id: instance.id,
+                        owner: instance.entity,
+                        emitter: emitter_index as u32,
+                        serial: slot.serial,
+                        kind: ParticleEventKind::Collision,
+                        collider: contact.entity,
+                        position: contact.position,
+                        normal: contact.normal,
+                        velocity_before: contact.velocity_before,
+                        contact: Some(contact.reason),
+                        death: None,
+                    });
                 }
                 contacts_done += 1;
             }
@@ -1183,21 +1386,59 @@ fn integrate_particle(
                 break 'substeps;
             }
         }
-        for module in modules {
-            if module.kind != MODULE_KIND_KILL_PLANE {
-                continue;
+        if step_cfg.kill_planes_overflow {
+            let module_start = effect
+                .emitters
+                .get(emitter_index)
+                .map(|emitter| emitter.module_start as usize)
+                .unwrap_or(0);
+            let module_end = module_start
+                + effect
+                    .emitters
+                    .get(emitter_index)
+                    .map(|emitter| emitter.module_count as usize)
+                    .unwrap_or(0);
+            if let Some(modules) = effect.modules.get(module_start..module_end) {
+                for module in modules {
+                    if module.kind != MODULE_KIND_KILL_PLANE {
+                        continue;
+                    }
+                    let normal = Vec3::from_array(module.vector).normalize_or_zero();
+                    let plane = KillPlane {
+                        normal,
+                        offset: module.scalar,
+                    };
+                    if plane.kills(position) {
+                        if deterministic && step_cfg.event_mask & EVENT_BIT_COLLISION != 0 {
+                            push_event(events, events_dropped, || ParticleEvent {
+                                instance_id: instance.id,
+                                owner: instance.entity,
+                                emitter: emitter_index as u32,
+                                serial: slot.serial,
+                                kind: ParticleEventKind::Collision,
+                                collider: None,
+                                position,
+                                normal: -normal,
+                                velocity_before: velocity,
+                                contact: Some(ContactReason::KillPlane),
+                                death: None,
+                            });
+                        }
+                        killed = true;
+                        death_reason = DeathReason::KillPlane;
+                        break 'substeps;
+                    }
+                }
             }
-            let normal = Vec3::from_array(module.vector).normalize_or_zero();
-            let plane = KillPlane {
-                normal,
-                offset: module.scalar,
-            };
-            if plane.kills(position) {
-                if deterministic && emitter.event_mask & EVENT_BIT_COLLISION != 0 {
-                    push_event(
-                        events,
-                        events_dropped,
-                        ParticleEvent {
+        } else {
+            for plane in step_cfg
+                .kill_planes
+                .iter()
+                .take(step_cfg.kill_plane_count as usize)
+            {
+                if plane.kills(position) {
+                    if deterministic && step_cfg.event_mask & EVENT_BIT_COLLISION != 0 {
+                        push_event(events, events_dropped, || ParticleEvent {
                             instance_id: instance.id,
                             owner: instance.entity,
                             emitter: emitter_index as u32,
@@ -1205,16 +1446,16 @@ fn integrate_particle(
                             kind: ParticleEventKind::Collision,
                             collider: None,
                             position,
-                            normal: -normal,
+                            normal: -plane.normal,
                             velocity_before: velocity,
                             contact: Some(ContactReason::KillPlane),
                             death: None,
-                        },
-                    );
+                        });
+                    }
+                    killed = true;
+                    death_reason = DeathReason::KillPlane;
+                    break 'substeps;
                 }
-                killed = true;
-                death_reason = DeathReason::KillPlane;
-                break 'substeps;
             }
         }
     }
@@ -1223,52 +1464,45 @@ fn integrate_particle(
     slot.age = age;
     slot.rotation = rotation;
     if killed {
-        if deterministic && emitter.event_mask & EVENT_BIT_DEATH != 0 {
-            push_event(
-                events,
-                events_dropped,
-                ParticleEvent {
-                    instance_id: instance.id,
-                    owner: instance.entity,
-                    emitter: emitter_index as u32,
-                    serial: slot.serial,
-                    kind: ParticleEventKind::Death,
-                    collider: None,
-                    position,
-                    normal: Vec3::ZERO,
-                    velocity_before: velocity,
-                    contact: None,
-                    death: Some(death_reason),
-                },
-            );
+        if deterministic && step_cfg.event_mask & EVENT_BIT_DEATH != 0 {
+            push_event(events, events_dropped, || ParticleEvent {
+                instance_id: instance.id,
+                owner: instance.entity,
+                emitter: emitter_index as u32,
+                serial: slot.serial,
+                kind: ParticleEventKind::Death,
+                collider: None,
+                position,
+                normal: Vec3::ZERO,
+                velocity_before: velocity,
+                contact: None,
+                death: Some(death_reason),
+            });
         }
         return false;
     }
     if age >= slot.lifetime {
-        if deterministic && emitter.event_mask & EVENT_BIT_DEATH != 0 {
-            push_event(
-                events,
-                events_dropped,
-                ParticleEvent {
-                    instance_id: instance.id,
-                    owner: instance.entity,
-                    emitter: emitter_index as u32,
-                    serial: slot.serial,
-                    kind: ParticleEventKind::Death,
-                    collider: None,
-                    position,
-                    normal: Vec3::ZERO,
-                    velocity_before: velocity,
-                    contact: None,
-                    death: Some(DeathReason::Age),
-                },
-            );
+        if deterministic && step_cfg.event_mask & EVENT_BIT_DEATH != 0 {
+            push_event(events, events_dropped, || ParticleEvent {
+                instance_id: instance.id,
+                owner: instance.entity,
+                emitter: emitter_index as u32,
+                serial: slot.serial,
+                kind: ParticleEventKind::Death,
+                collider: None,
+                position,
+                normal: Vec3::ZERO,
+                velocity_before: velocity,
+                contact: None,
+                death: Some(DeathReason::Age),
+            });
         }
         return false;
     }
     true
 }
 
+#[inline]
 fn turbulence(
     seed: u32,
     emitter: u32,
@@ -1295,6 +1529,7 @@ fn value_from_hash(bits: u32, shift: u32) -> f32 {
     value * 2.0 - 1.0
 }
 
+#[inline]
 fn lattice_noise(seed: u32, emitter: u32, serial: u32, octave: u8, p: Vec3) -> Vec3 {
     let cell = [
         math::floor(p.x).clamp(-1_000_000.0, 1_000_000.0) as i32,

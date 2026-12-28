@@ -28,11 +28,8 @@ uint emit_base_render_flags(
 
 bool allocate_slot(uint state_index, out uint slot) {
     slot = NO_SLOT;
-    for (uint tries = 0u; tries < 64u; tries++) {
-        uint head = particle_emitter_states[state_index].free_head;
-        if (head == NO_SLOT) {
-            break;
-        }
+    uint head = particle_emitter_states[state_index].free_head;
+    while (head != NO_SLOT) {
         uint next = particle_free_next[head];
         uint original;
         InterlockedCompareExchange(
@@ -45,25 +42,15 @@ bool allocate_slot(uint state_index, out uint slot) {
             slot = head;
             return true;
         }
+        head = original;
     }
-    for (uint tries = 0u; tries < 64u; tries++) {
-        uint current = particle_emitter_states[state_index].next_unalloc;
-        uint base = particle_emitter_states[state_index].base;
-        uint capacity = particle_emitter_states[state_index].capacity;
-        if (current >= base + capacity) {
-            break;
-        }
-        uint original;
-        InterlockedCompareExchange(
-            particle_emitter_states[state_index].next_unalloc,
-            current,
-            current + 1u,
-            original
-        );
-        if (original == current) {
-            slot = current;
-            return true;
-        }
+    uint base = particle_emitter_states[state_index].base;
+    uint capacity = particle_emitter_states[state_index].capacity;
+    uint current;
+    InterlockedAdd(particle_emitter_states[state_index].next_unalloc, 1u, current);
+    if (current < base + capacity) {
+        slot = current;
+        return true;
     }
     return false;
 }

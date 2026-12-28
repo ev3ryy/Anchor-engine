@@ -1375,3 +1375,313 @@ return M
     );
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+#[test]
+fn script_audio_commands_stay_out_of_the_scene_and_reach_the_frame_queue() {
+    let (folder, mut scene, entity) = temp_scene(
+        "audio-queue",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local sound = audio.play("11111111-1111-4111-8111-111111111111")
+    sound:set_volume(0.5)
+    me:play_audio()
+    audio.set_bus_volume("sfx", 0.25)
+end
+return M
+"#,
+    );
+    let before = scene.local(entity).unwrap();
+    let mut game = Game::new(&settings()).unwrap();
+    game.set_script_root(&folder.join(script::DEFAULT_ROOT));
+    game.set_playing(true);
+    game.update(
+        &mut scene,
+        None,
+        &input::Input::default(),
+        Capture::default(),
+        1.0 / 64.0,
+    )
+    .unwrap();
+    let commands = game.take_audio_commands();
+    assert_eq!(
+        commands.len(),
+        4,
+        "expected play, set_volume, play_audio and set_bus_volume: {commands:?}"
+    );
+    assert!(matches!(&commands[0], script::AudioCommand::Play { .. }));
+    assert!(matches!(&commands[1], script::AudioCommand::SetVolume { volume, .. } if *volume == 0.5));
+    assert!(matches!(
+        &commands[2],
+        script::AudioCommand::EntityPlay {
+            target: script::Target::Entity(target)
+        } if *target == entity
+    ));
+    assert!(matches!(
+        &commands[3],
+        script::AudioCommand::SetBusVolume { bus: scene::AudioBus::Sfx, volume }
+            if *volume == 0.25
+    ));
+    assert!(game.take_audio_commands().is_empty());
+    assert_eq!(scene.local(entity).unwrap(), before);
+    assert_eq!(game.tick(), 1);
+    assert!(game.failed_scripts().is_empty());
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn a_finished_sound_handle_becomes_stale_for_lua() {
+    let (folder, mut scene, _) = temp_scene(
+        "audio-finished",
+        r#"
+local M = { sound = nil }
+function M.start(world, self)
+    self.sound = audio.play("11111111-1111-4111-8111-111111111111")
+end
+function M.update(world, self, dt)
+    if world.tick > 0 then
+        self.sound:set_volume(0.5)
+    end
+end
+return M
+"#,
+    );
+    let mut game = Game::new(&settings()).unwrap();
+    game.set_script_root(&folder.join(script::DEFAULT_ROOT));
+    game.set_playing(true);
+    game.update(
+        &mut scene,
+        None,
+        &input::Input::default(),
+        Capture::default(),
+        1.0 / 64.0,
+    )
+    .unwrap();
+    let commands = game.take_audio_commands();
+    let sound = match commands[0] {
+        script::AudioCommand::Play { sound, .. } => sound,
+        ref other => panic!("expected play, got {other:?}"),
+    };
+    game.audio_finished(sound);
+    game.update(
+        &mut scene,
+        None,
+        &input::Input::default(),
+        Capture::default(),
+        1.0 / 64.0,
+    )
+    .unwrap();
+    let status = game.take_status().expect("stale handle must report");
+    assert!(status.contains("stale sound handle"), "{status}");
+    assert!(game.failed_scripts().len() == 1);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn audio_stop_all_invalidates_stored_handles_and_emits_stop_all() {
+    let (folder, mut scene, _) = temp_scene(
+        "audio-stop-all",
+        r#"
+local M = { sound = nil }
+function M.start(world, self)
+    self.sound = audio.play("11111111-1111-4111-8111-111111111111")
+end
+function M.update(world, self, dt)
+    if world.tick > 0 then
+        audio.stop_all()
+        self.sound:set_pitch(1.5)
+    end
+end
+return M
+"#,
+    );
+    let mut game = Game::new(&settings()).unwrap();
+    game.set_script_root(&folder.join(script::DEFAULT_ROOT));
+    game.set_playing(true);
+    game.update(
+        &mut scene,
+        None,
+        &input::Input::default(),
+        Capture::default(),
+        1.0 / 64.0,
+    )
+    .unwrap();
+    let first = game.take_audio_commands();
+    assert!(matches!(first.as_slice(), [script::AudioCommand::Play { .. }]));
+    game.update(
+        &mut scene,
+        None,
+        &input::Input::default(),
+        Capture::default(),
+        1.0 / 64.0,
+    )
+    .unwrap();
+    let second = game.take_audio_commands();
+    assert!(
+        matches!(second.as_slice(), [script::AudioCommand::StopAll]),
+        "{second:?}"
+    );
+    let status = game.take_status().expect("stale handle after stop_all");
+    assert!(status.contains("stale sound handle"), "{status}");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn audio_command_overflow_is_reported_in_the_status_line() {
+    let (folder, mut scene, _) = temp_scene(
+        "audio-overflow",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    for i = 1, 100 do
+        audio.set_bus_volume("sfx", 0.5)
+    end
+end
+return M
+"#,
+    );
+    let mut game = Game::new(&settings()).unwrap();
+    game.set_script_root(&folder.join(script::DEFAULT_ROOT));
+    game.set_playing(true);
+    game.update(
+        &mut scene,
+        None,
+        &input::Input::default(),
+        Capture::default(),
+        1.0 / 64.0,
+    )
+    .unwrap();
+    assert_eq!(game.take_audio_commands().len(), 64);
+    let status = game.take_status().expect("overflow warning");
+    assert!(status.contains("audio command queue limit"), "{status}");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+fn audio_determinism_hash(with_audio: bool) -> (u64, usize) {
+    let folder = std::env::temp_dir().join(format!(
+        "engine-game-{}-audio-determinism-{with_audio}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&folder);
+    let scripts = folder.join("scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    let audio_lines = if with_audio {
+        r#"
+    audio.play("11111111-1111-4111-8111-111111111111", { loop = true })
+    me:play_audio()
+"#
+    } else {
+        ""
+    };
+    let text = format!(
+        r#"
+local M = {{ t = 0 }}
+function M.update(world, self, dt, me)
+    self.t += dt
+    me:set_position(vector.create(math.sin(self.t) * 2, self.t, 0))
+{audio_lines}
+end
+return M
+"#
+    );
+    std::fs::write(scripts.join("door.luau"), text).unwrap();
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene.insert(entity, scene::Name::new("Door")).unwrap();
+    scene
+        .insert(
+            entity,
+            scene::Script {
+                module: "door.luau".to_string(),
+            },
+        )
+        .unwrap();
+    scene.update();
+    let mut game = Game::new(&settings()).unwrap();
+    game.set_script_root(&folder.join(script::DEFAULT_ROOT));
+    game.set_playing(true);
+    let mut commands = 0;
+    for _ in 0..60 {
+        game.update(
+            &mut scene,
+            None,
+            &input::Input::default(),
+            Capture::default(),
+            1.0 / 64.0,
+        )
+        .unwrap();
+        commands += game.take_audio_commands().len();
+    }
+    let hash = state_hash(&scene);
+    let _ = std::fs::remove_dir_all(&folder);
+    (hash, commands)
+}
+
+#[test]
+fn audio_commands_do_not_change_the_simulation_hash() {
+    let (without, no_commands) = audio_determinism_hash(false);
+    let (with, commands) = audio_determinism_hash(true);
+    assert_eq!(no_commands, 0);
+    assert_eq!(commands, 120);
+    assert_eq!(without, with);
+}
+
+#[test]
+fn audio_commands_from_start_callbacks_reach_the_frame_queue() {
+    let (folder, mut scene, _) = temp_scene(
+        "audio-start",
+        r#"
+local M = {}
+function M.start(world, self)
+    audio.play("11111111-1111-4111-8111-111111111111")
+end
+function M.update(world, self, dt)
+    audio.set_bus_volume("sfx", 0.5)
+end
+return M
+"#,
+    );
+    let mut game = Game::new(&settings()).unwrap();
+    game.set_script_root(&folder.join(script::DEFAULT_ROOT));
+    game.set_playing(true);
+    game.start(&mut scene, None).unwrap();
+    let start = game.take_audio_commands();
+    assert!(matches!(
+        start.as_slice(),
+        [script::AudioCommand::Play { .. }]
+    ));
+    game.update(
+        &mut scene,
+        None,
+        &input::Input::default(),
+        Capture::default(),
+        1.0 / 64.0,
+    )
+    .unwrap();
+    let update = game.take_audio_commands();
+    assert!(matches!(
+        update.as_slice(),
+        [script::AudioCommand::SetBusVolume { .. }]
+    ));
+
+    let mut game = Game::new(&settings()).unwrap();
+    game.set_script_root(&folder.join(script::DEFAULT_ROOT));
+    game.set_playing(true);
+    game.start(&mut scene, None).unwrap();
+    game.update(
+        &mut scene,
+        None,
+        &input::Input::default(),
+        Capture::default(),
+        1.0 / 64.0,
+    )
+    .unwrap();
+    let combined = game.take_audio_commands();
+    assert_eq!(combined.len(), 2, "{combined:?}");
+    assert!(matches!(&combined[0], script::AudioCommand::Play { .. }));
+    assert!(matches!(
+        &combined[1],
+        script::AudioCommand::SetBusVolume { .. }
+    ));
+    let _ = std::fs::remove_dir_all(&folder);
+}

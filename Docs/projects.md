@@ -112,7 +112,7 @@ The engine never invokes Cargo. `rust.package` and `rust.bin` in `project.ron` a
 5. `physics.advance` runs 0..n fixed ticks, calling `Project::tick` inside each one before the world moves;
 6. dynamic body and character poses are written back to the scene, blended between the last two ticks;
 7. the project's `post_physics` runs. It sees the poses this frame draws; `update` ran before the step and could not;
-8. `AudioSource` components and the active listener (an enabled `AudioListener`, else the game camera) are synchronised from those poses and the audio device is pumped. `ctx.audio` is the presentation mixer for frame methods (`init`, `update`, `post_physics`, `play`, `stop`); `TickContext` has no audio.
+8. script audio commands, `AudioSource` components and the active listener (an enabled `AudioListener`, else the game camera) are synchronised from those poses and the audio device is pumped. `ctx.audio` is the presentation mixer for frame methods (`init`, `update`, `post_physics`, `play`, `stop`); `TickContext` has no audio.
 
 ### Interpolation
 

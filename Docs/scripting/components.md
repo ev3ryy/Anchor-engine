@@ -11,7 +11,8 @@ Scripts read components as tables and write them with descriptor tables. Both us
 | collider shape | `box`, `sphere`, `capsule`, `cylinder`, `plane` |
 | motion | `static`, `kinematic`, `dynamic` |
 | collision layer | `world`, `prop`, `character` |
-| component | any registered name: `name`, `mesh`, `light`, `collider`, `rigid_body`, `character`, and the project's own |
+| audio bus | `master`, `music`, `sfx`, `ui` |
+| component | any registered name: `name`, `mesh`, `light`, `collider`, `rigid_body`, `character`, `audio_source`, `audio_listener`, and the project's own |
 
 An unknown value raises a Lua error naming the field and the value.
 
@@ -36,6 +37,36 @@ Field kinds map to Lua as follows:
 | `Option<T>` | `T?`, `nil` for absent |
 
 A component with a field type outside this table (`Nested` from `Option` of a non-field, or a custom field kind) is refused on write. A component whose type has no `Default` cannot be created by `set_component`; the write is dropped. Its typed `set_*` adds it. Camera, environment and script are editor-owned: scripts cannot read or write them.
+
+## Audio components
+
+`audio_source` and `audio_listener` are engine components, readable and writable through `world:get_component` and `Entity:set_component`. The dedicated [`audio`](audio.md) table and `Entity:play_audio` / `Entity:stop_audio` cover one-shot and live-sound control; the component defines a persistent scene source.
+
+### AudioSourceDescriptor
+
+| Field | Type | Default |
+|---|---|---|
+| `clip` | `string?` | `nil` (AssetId GUID) |
+| `bus` | `AudioBus?` | `sfx` |
+| `volume` | `number?` | `1` |
+| `pitch` | `number?` | `1` |
+| `looping` | `boolean?` | `false` |
+| `autoplay` | `boolean?` | `false` |
+| `spatial` | `boolean?` | `true` |
+| `min_distance` | `number?` | `1` |
+| `max_distance` | `number?` | `50` |
+| `rolloff` | `number?` | `1` |
+| `priority` | `u32?` | `0` |
+
+`volume` is linear. Changing `volume`, `pitch`, `bus` or spatial fields updates a playing source; changing `clip` restarts it. `autoplay` starts the source on Play and when the entity appears during play; removing it does not stop a playing voice.
+
+### AudioSourceInfo
+
+Read from `world:get_component(entity, "audio_source")`: the same fields. `clip` is the AssetId GUID, or absent for `nil`.
+
+### AudioListenerInfo
+
+Read from `world:get_component(entity, "audio_listener")`: `enabled` (`boolean`, default `true`). The first enabled listener is the audio listener; without one the active game camera is used, and without either spatial sources stay silent while 2D sounds still play.
 
 A component that a script adds through `set_component` is created on the first write if the type has a default.
 

@@ -98,6 +98,7 @@ pub struct ScriptHost {
     /// Spawn tokens resolved by `game` when a `Spawn` command applies. Handles carry the same
     /// table, so a handle kept across frames reads the entity instead of raising forever.
     resolved: Rc<RefCell<HashMap<u64, Entity>>>,
+    audio: Rc<crate::audio::AudioShared>,
     printed: Rc<RefCell<Vec<String>>>,
     status: Option<String>,
 }
@@ -150,11 +151,15 @@ impl ScriptHost {
         install_print(&lua, &printed)?;
         let queue_seed = Rc::new(RefCell::new(Vec::new()));
         let resolved_seed = Rc::new(RefCell::new(HashMap::new()));
-        let bridge = api.map(|api| crate::bridge::Bridge::new(api, &queue_seed, &resolved_seed));
+        let audio = crate::audio::AudioShared::new();
+        let bridge = api.map(|api| {
+            crate::bridge::Bridge::new(api, &queue_seed, &resolved_seed, &audio)
+        });
         if let Some(bridge) = bridge.as_ref() {
             let table = bridge.install(&lua).map_err(Error::from)?;
             lua.globals().set("game", table).map_err(Error::from)?;
         }
+        crate::audio::install(&lua, &audio).map_err(Error::from)?;
         lua.sandbox(true).map_err(Error::from)?;
         // `sandbox` removes `require`; scripts still need sibling modules, so it is reinstalled
         // here and reads only under `root`.
@@ -191,6 +196,7 @@ impl ScriptHost {
             bridge,
             tokens: Rc::new(Cell::new(0)),
             resolved: resolved_seed,
+            audio,
             printed,
             status: None,
         })
@@ -201,6 +207,23 @@ impl ScriptHost {
     pub fn reset_tokens(&self) {
         self.tokens.set(0);
         self.resolved.borrow_mut().clear();
+        self.audio.reset();
+    }
+
+    /// Invalidates one `Sound` handle when its voice finishes or is stopped. A later Lua call on
+    /// the same handle raises a stale-handle error instead of targeting a new voice.
+    pub fn invalidate_sound(&self, sound: crate::SoundId) {
+        self.audio.invalidate(sound);
+    }
+
+    /// Collects the audio commands scripts queued since the last drain.
+    pub fn drain_audio_commands(&self, out: &mut Vec<crate::AudioCommand>) {
+        self.audio.drain_commands(out);
+    }
+
+    /// Whether the audio command queue dropped commands since the last call.
+    pub fn take_audio_overflow(&self) -> bool {
+        self.audio.take_overflow()
     }
 
     /// Records that spawn `token` became `entity`. `game` calls this when a `Spawn` applies.
@@ -279,7 +302,13 @@ impl ScriptHost {
         let stop = table.get::<Option<mlua::Function>>("stop").ok().flatten();
         // `instance` is handed to the callbacks so a script can address its own entity without a
         // name lookup; it is the same `EntityRef` userdata scripts get from `world:find`.
-        let instance_ref = crate::api::entity_ref(&self.lua, entity, &self.queue, &self.resolved)?;
+        let instance_ref = crate::api::entity_ref(
+            &self.lua,
+            entity,
+            &self.queue,
+            &self.resolved,
+            &self.audio,
+        )?;
         let outcome = match start {
             Some(start) => self.scoped(scene, queries, frame, |host, world| {
                 let state: Table = host.lua.registry_value(&state)?;
@@ -385,6 +414,7 @@ impl ScriptHost {
         self.modules.clear();
         self.global = None;
         self.queue.borrow_mut().clear();
+        self.audio.reset();
     }
 
     /// Collects commands scripts emitted this frame into `out`, then empties the queue.
@@ -444,9 +474,12 @@ impl ScriptHost {
         let queue = Rc::clone(&self.queue);
         let tokens = Rc::clone(&self.tokens);
         let resolved = Rc::clone(&self.resolved);
+        let audio = Rc::clone(&self.audio);
         let host = &*self;
         lua.scope(|scope| {
-            let world = api::install(scope, scene, queries, &queue, &tokens, &resolved, frame)?;
+            let world = api::install(
+                scope, scene, queries, &queue, &tokens, &resolved, &audio, frame,
+            )?;
             run(host, &world)
         })
         .map_err(Error::from)

@@ -1621,3 +1621,358 @@ return M
         .unwrap();
     host.update_instance(&instance, &scene, &queries, frame(0.0)).unwrap();
 }
+
+fn drain_audio(host: &ScriptHost) -> Vec<crate::AudioCommand> {
+    let mut out = Vec::new();
+    host.drain_audio_commands(&mut out);
+    out
+}
+
+#[test]
+fn audio_commands_carry_clamped_options_and_handle_targets() {
+    let root = temp_root("audio-commands");
+    write(
+        &root,
+        "audio.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local first = audio.play("11111111-1111-4111-8111-111111111111", {
+        bus = "music",
+        volume = 9,
+        pitch = 0.1,
+        loop = true,
+        position = vector.create(1, 2, 3),
+        spatial = true,
+        min_distance = 2,
+        max_distance = 20,
+        priority = 7,
+    })
+    first:set_volume(0.5)
+    first:set_pitch(2)
+    first:set_position(vector.create(4, 5, 6))
+    first:set_parent(me)
+    local child = world:spawn({ name = "Child" })
+    audio.play("22222222-2222-4222-8222-222222222222", { parent = child, bus = "ui" })
+    audio.set_bus_volume("sfx", 0.25)
+    local third = audio.play("11111111-1111-4111-8111-111111111111", { spatial = false })
+    third:stop()
+    me:play_audio()
+    me:stop_audio()
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "audio.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    let commands = drain_audio(&host);
+    assert_eq!(commands.len(), 11, "{commands:?}");
+    let first_id = match &commands[0] {
+        crate::AudioCommand::Play {
+            sound,
+            clip,
+            bus,
+            volume,
+            pitch,
+            looping,
+            spatial,
+            position,
+            parent,
+            min_distance,
+            max_distance,
+            priority,
+        } => {
+            assert_eq!(*clip, scene::AssetId::parse("11111111-1111-4111-8111-111111111111").unwrap());
+            assert_eq!(*bus, scene::AudioBus::Music);
+            assert_eq!(*volume, 4.0);
+            assert_eq!(*pitch, 0.25);
+            assert!(*looping && *spatial);
+            assert_eq!(*position, Some(Vec3::new(1.0, 2.0, 3.0)));
+            assert_eq!(*parent, None);
+            assert_eq!(*min_distance, 2.0);
+            assert_eq!(*max_distance, 20.0);
+            assert_eq!(*priority, 7);
+            *sound
+        }
+        other => panic!("expected play, got {other:?}"),
+    };
+    assert!(matches!(
+        &commands[1],
+        crate::AudioCommand::SetVolume { sound, volume } if *sound == first_id && *volume == 0.5
+    ));
+    assert!(matches!(
+        &commands[2],
+        crate::AudioCommand::SetPitch { sound, pitch } if *sound == first_id && *pitch == 2.0
+    ));
+    assert!(matches!(
+        &commands[3],
+        crate::AudioCommand::SetPosition { sound, position }
+            if *sound == first_id && *position == Vec3::new(4.0, 5.0, 6.0)
+    ));
+    assert!(matches!(
+        &commands[4],
+        crate::AudioCommand::SetParent { sound, parent: Some(crate::Target::Entity(target)) }
+            if *sound == first_id && *target == entity
+    ));
+    let second_id = match &commands[5] {
+        crate::AudioCommand::Play { sound, bus, parent, .. } => {
+            assert_eq!(*bus, scene::AudioBus::Ui);
+            assert!(matches!(parent, Some(crate::Target::Token(_))));
+            *sound
+        }
+        other => panic!("expected play, got {other:?}"),
+    };
+    assert_ne!(second_id, first_id);
+    assert!(matches!(
+        &commands[6],
+        crate::AudioCommand::SetBusVolume { bus: scene::AudioBus::Sfx, volume }
+            if *volume == 0.25
+    ));
+    let third_id = match &commands[7] {
+        crate::AudioCommand::Play { sound, spatial, .. } => {
+            assert!(!*spatial);
+            *sound
+        }
+        other => panic!("expected play, got {other:?}"),
+    };
+    assert_eq!(
+        commands[8],
+        crate::AudioCommand::Stop { sound: third_id }
+    );
+    assert_eq!(
+        commands[9],
+        crate::AudioCommand::EntityPlay {
+            target: crate::Target::Entity(entity)
+        }
+    );
+    assert_eq!(
+        commands[10],
+        crate::AudioCommand::EntityStop {
+            target: crate::Target::Entity(entity)
+        }
+    );
+}
+
+#[test]
+fn audio_arguments_are_validated_before_queueing() {
+    let root = temp_root("audio-validation");
+    write(
+        &root,
+        "bad.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local clip = "11111111-1111-4111-8111-111111111111"
+    local function rejects(body)
+        if pcall(body) then error("a bad audio call was accepted") end
+    end
+    rejects(function() audio.play("not-a-guid") end)
+    rejects(function() audio.play(clip, { bus = "nope" }) end)
+    rejects(function() audio.play(clip, { volume = 0 / 0 }) end)
+    rejects(function() audio.play(clip, { pitch = math.huge }) end)
+    rejects(function() audio.play(clip, { min_distance = 0 / 0 }) end)
+    rejects(function() audio.play(clip, { max_distance = math.huge }) end)
+    rejects(function() audio.play(clip, { priority = -1 }) end)
+    rejects(function() audio.play(clip, { priority = 1.5 }) end)
+    rejects(function() audio.play(clip, { position = vector.create(0 / 0, 0, 0) }) end)
+    rejects(function() audio.play(clip, { position = vector.create(0, 0, 0), parent = me }) end)
+    rejects(function() audio.set_bus_volume("nope", 1) end)
+    rejects(function() audio.set_bus_volume("sfx", math.huge) end)
+    local sound = audio.play(clip)
+    rejects(function() sound:set_volume(0 / 0) end)
+    rejects(function() sound:set_pitch(math.huge) end)
+    rejects(function() sound:set_position(vector.create(0, 0 / 0, 0)) end)
+    if sound.is_playing ~= nil or sound.is_finished ~= nil or sound.position ~= nil then
+        error("playback state must not be readable")
+    end
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "bad.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    let commands = drain_audio(&host);
+    assert!(matches!(&commands[0], crate::AudioCommand::Play { .. }));
+    assert_eq!(commands.len(), 1);
+}
+
+#[test]
+fn audio_invalid_clip_id_is_a_lua_error() {
+    let root = temp_root("audio-bad-guid");
+    write(
+        &root,
+        "bad.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    audio.play("not-a-guid")
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "bad.luau", frame(0.0))
+        .unwrap();
+    let err = host
+        .update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap_err();
+    assert!(err.to_string().contains("invalid clip id"), "{err}");
+}
+
+#[test]
+fn stopped_and_finished_sound_handles_are_stale() {
+    let root = temp_root("audio-stale");
+    write(
+        &root,
+        "stale.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    local sound = audio.play("11111111-1111-4111-8111-111111111111")
+    sound:stop()
+    sound:set_volume(0.5)
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut first = host(&root);
+    let instance = first
+        .start_instance(&scene, &no_query(), entity, "stale.luau", frame(0.0))
+        .unwrap();
+    let err = first
+        .update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap_err();
+    assert!(err.to_string().contains("stale sound handle"), "{err}");
+
+    let root = temp_root("audio-stale-finished");
+    write(
+        &root,
+        "finished.luau",
+        r#"
+local M = { sound = nil }
+function M.start(world, self, dt)
+    self.sound = audio.play("11111111-1111-4111-8111-111111111111")
+end
+function M.update(world, self, dt)
+    self.sound:set_pitch(1.5)
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut second = host(&root);
+    let instance = second
+        .start_instance(&scene, &no_query(), entity, "finished.luau", frame(0.0))
+        .unwrap();
+    let commands = drain_audio(&second);
+    let sound = match commands[0] {
+        crate::AudioCommand::Play { sound, .. } => sound,
+        ref other => panic!("expected play, got {other:?}"),
+    };
+    second.invalidate_sound(sound);
+    let err = second
+        .update_instance(&instance, &scene, &no_query(), frame(1.0 / 64.0))
+        .unwrap_err();
+    assert!(err.to_string().contains("stale sound handle"), "{err}");
+}
+
+#[test]
+fn audio_stop_all_invalidates_all_sound_handles() {
+    let root = temp_root("audio-stop-all");
+    write(
+        &root,
+        "stopall.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    local sound = audio.play("11111111-1111-4111-8111-111111111111")
+    audio.stop_all()
+    sound:set_volume(0.5)
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "stopall.luau", frame(0.0))
+        .unwrap();
+    let err = host
+        .update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap_err();
+    assert!(err.to_string().contains("stale sound handle"), "{err}");
+    let commands = drain_audio(&host);
+    assert!(matches!(
+        commands.as_slice(),
+        [crate::AudioCommand::Play { .. }, crate::AudioCommand::StopAll]
+    ));
+}
+
+#[test]
+fn audio_command_queue_and_live_handle_list_are_bounded() {
+    let root = temp_root("audio-limits");
+    write(
+        &root,
+        "spam.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    for i = 1, 100 do
+        audio.set_bus_volume("sfx", 0.5)
+    end
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut first = host(&root);
+    let instance = first
+        .start_instance(&scene, &no_query(), entity, "spam.luau", frame(0.0))
+        .unwrap();
+    first
+        .update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    assert_eq!(
+        drain_audio(&first).len(),
+        crate::audio::MAX_AUDIO_COMMANDS
+    );
+    assert!(first.take_audio_overflow());
+    assert!(!first.take_audio_overflow());
+
+    let root = temp_root("audio-handle-limit");
+    write(
+        &root,
+        "many.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    for i = 1, 129 do
+        audio.play("11111111-1111-4111-8111-111111111111")
+    end
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut second = host(&root);
+    let instance = second
+        .start_instance(&scene, &no_query(), entity, "many.luau", frame(0.0))
+        .unwrap();
+    let err = second
+        .update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap_err();
+    assert!(err.to_string().contains("too many live sounds"), "{err}");
+}

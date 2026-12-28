@@ -230,6 +230,38 @@ Removes a component by its registered name, engine or project. Removing a compon
 me:remove("rigid_body")
 ```
 
+## Entity.play_audio
+
+**Signature**
+
+```lua
+handle:play_audio(): ()
+```
+
+Restarts the entity's `AudioSource` from the beginning. It has no effect when the entity lacks an `audio_source` component. A missing or failed clip leaves silence and reports a warning in the status bar.
+
+**Example**
+
+```lua
+me:play_audio()
+```
+
+## Entity.stop_audio
+
+**Signature**
+
+```lua
+handle:stop_audio(): ()
+```
+
+Stops the entity's currently playing `AudioSource` voice with a short fade. Autoplay does not restart it until the next Play or `play_audio` call.
+
+**Example**
+
+```lua
+me:stop_audio()
+```
+
 ## Entity.despawn
 
 **Signature**

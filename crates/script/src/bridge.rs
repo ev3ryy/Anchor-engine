@@ -26,6 +26,7 @@ impl BridgeValue {
         lua: &Lua,
         queue: &Rc<RefCell<Vec<crate::Command>>>,
         tokens: &Rc<RefCell<HashMap<u64, Entity>>>,
+        audio: &Rc<crate::audio::AudioShared>,
     ) -> mlua::Result<Value> {
         Ok(match self {
             Self::Nil => Value::Nil,
@@ -37,7 +38,7 @@ impl BridgeValue {
             // `world` and send it back through `game:call`. A bare index would alias a reused
             // slot after despawn.
             Self::Entity(entity) => Value::UserData(crate::api::entity_ref_full(
-                lua, *entity, queue, tokens,
+                lua, *entity, queue, tokens, audio,
             )?),
         })
     }
@@ -97,6 +98,7 @@ pub(crate) struct Bridge {
     snapshot: Rc<RefCell<Vec<(Entity, &'static str, BridgeValue)>>>,
     queue: Rc<RefCell<Vec<crate::Command>>>,
     tokens: Rc<RefCell<HashMap<u64, Entity>>>,
+    audio: Rc<crate::audio::AudioShared>,
 }
 
 impl Bridge {
@@ -104,6 +106,7 @@ impl Bridge {
         api: &dyn GameApi,
         queue: &Rc<RefCell<Vec<crate::Command>>>,
         tokens: &Rc<RefCell<HashMap<u64, Entity>>>,
+        audio: &Rc<crate::audio::AudioShared>,
     ) -> Self {
         // Seeded empty: the host has no scene yet, and `refresh` fills it before scripts run.
         Self {
@@ -112,6 +115,7 @@ impl Bridge {
             snapshot: Rc::new(RefCell::new(Vec::new())),
             queue: Rc::clone(queue),
             tokens: Rc::clone(tokens),
+            audio: Rc::clone(audio),
         }
     }
 
@@ -154,6 +158,7 @@ impl Bridge {
         let snapshot = Rc::clone(&self.snapshot);
         let queue = Rc::clone(&self.queue);
         let tokens = Rc::clone(&self.tokens);
+        let audio = Rc::clone(&self.audio);
         // `game:state(entity)`: a table of the fields the project published for that entity.
         table.set(
             "state",
@@ -163,7 +168,7 @@ impl Bridge {
                     let table = lua.create_table()?;
                     for (owner, field, value) in snapshot.borrow().iter() {
                         if *owner == entity {
-                            table.set(*field, value.to_lua(lua, &queue, &tokens)?)?;
+                            table.set(*field, value.to_lua(lua, &queue, &tokens, &audio)?)?;
                         }
                     }
                     Ok(table)

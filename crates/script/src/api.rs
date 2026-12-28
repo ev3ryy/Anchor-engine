@@ -29,11 +29,16 @@ pub struct EntityRef {
     /// Shared spawn-token table: `game` fills a token in when the spawn applies, so a handle a
     /// script kept from `start` stays usable.
     tokens: Rc<RefCell<HashMap<u64, Entity>>>,
+    audio: Rc<crate::audio::AudioShared>,
 }
 
 impl EntityRef {
     fn push(&self, command: crate::Command) {
         self.queue.borrow_mut().push(command);
+    }
+
+    pub(crate) fn target(&self) -> Target {
+        self.target
     }
 
     /// The entity this handle names, or an error for a spawn token that has not been applied.
@@ -254,6 +259,20 @@ impl UserData for EntityRef {
             });
             Ok(())
         });
+
+        methods.add_method("play_audio", |_, this, ()| {
+            this.audio.push(crate::audio::AudioCommand::EntityPlay {
+                target: this.target,
+            });
+            Ok(())
+        });
+
+        methods.add_method("stop_audio", |_, this, ()| {
+            this.audio.push(crate::audio::AudioCommand::EntityStop {
+                target: this.target,
+            });
+            Ok(())
+        });
     }
 }
 
@@ -264,6 +283,7 @@ struct WorldView<'a> {
     queue: Rc<RefCell<Vec<crate::Command>>>,
     tokens: Rc<Cell<u64>>,
     resolved: Rc<RefCell<HashMap<u64, Entity>>>,
+    audio: Rc<crate::audio::AudioShared>,
     frame: Frame,
 }
 
@@ -273,6 +293,7 @@ impl WorldView<'_> {
             target: Target::Entity(entity),
             queue: Rc::clone(&self.queue),
             tokens: Rc::clone(&self.resolved),
+            audio: Rc::clone(&self.audio),
         }
     }
 
@@ -292,6 +313,7 @@ impl WorldView<'_> {
             target: Target::Token(token),
             queue: Rc::clone(&self.queue),
             tokens: Rc::clone(&self.resolved),
+            audio: Rc::clone(&self.audio),
         }
     }
 
@@ -773,15 +795,18 @@ pub(crate) fn entity_ref(
     entity: Entity,
     queue: &Rc<RefCell<Vec<crate::Command>>>,
     tokens: &Rc<RefCell<HashMap<u64, Entity>>>,
+    audio: &Rc<crate::audio::AudioShared>,
 ) -> mlua::Result<AnyUserData> {
     lua.create_userdata(EntityRef {
         target: Target::Entity(entity),
         queue: Rc::clone(queue),
         tokens: Rc::clone(tokens),
+        audio: Rc::clone(audio),
     })
 }
 
 /// Creates the scoped `world` userdata for one frame.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn install<'s, 'e: 's>(
     scope: &'s Scope<'s, 'e>,
     scene: &'e Scene,
@@ -789,6 +814,7 @@ pub(crate) fn install<'s, 'e: 's>(
     queue: &Rc<RefCell<Vec<crate::Command>>>,
     tokens: &Rc<Cell<u64>>,
     resolved: &Rc<RefCell<HashMap<u64, Entity>>>,
+    audio: &Rc<crate::audio::AudioShared>,
     frame: Frame,
 ) -> mlua::Result<AnyUserData> {
     scope.create_userdata(WorldView {
@@ -797,6 +823,7 @@ pub(crate) fn install<'s, 'e: 's>(
         queue: Rc::clone(queue),
         tokens: Rc::clone(tokens),
         resolved: Rc::clone(resolved),
+        audio: Rc::clone(audio),
         frame,
     })
 }
@@ -1347,10 +1374,12 @@ pub(crate) fn entity_ref_full(
     entity: Entity,
     queue: &Rc<RefCell<Vec<crate::Command>>>,
     tokens: &Rc<RefCell<std::collections::HashMap<u64, Entity>>>,
+    audio: &Rc<crate::audio::AudioShared>,
 ) -> mlua::Result<AnyUserData> {
     lua.create_userdata(EntityRef {
         target: Target::Entity(entity),
         queue: Rc::clone(queue),
         tokens: Rc::clone(tokens),
+        audio: Rc::clone(audio),
     })
 }

@@ -19,6 +19,8 @@ export type Entity = {
     apply_impulse: (self: Entity, impulse: vector) -> (),
     apply_impulse_at: (self: Entity, point: vector, impulse: vector) -> (),
     set_linear_velocity: (self: Entity, velocity: vector) -> (),
+    play_audio: (self: Entity) -> (),
+    stop_audio: (self: Entity) -> (),
 }
 
 export type MeshDescriptor = {
@@ -193,4 +195,34 @@ export type Game = {
     state: (self: Game, handle: Entity) -> { [string]: any },
 }
 
+export type AudioBus = "master" | "music" | "sfx" | "ui"
+
+export type AudioPlayOptions = {
+    bus: AudioBus?,
+    volume: number?,
+    pitch: number?,
+    loop: boolean?,
+    position: vector?,
+    parent: Entity?,
+    spatial: boolean?,
+    min_distance: number?,
+    max_distance: number?,
+    priority: number?,
+}
+
+export type Sound = {
+    stop: (self: Sound) -> (),
+    set_volume: (self: Sound, volume: number) -> (),
+    set_pitch: (self: Sound, pitch: number) -> (),
+    set_position: (self: Sound, value: vector) -> (),
+    set_parent: (self: Sound, parent: Entity?) -> (),
+}
+
+export type Audio = {
+    play: (self: Audio, clip: string, opts: AudioPlayOptions?) -> Sound,
+    set_bus_volume: (self: Audio, bus: AudioBus, volume: number) -> (),
+    stop_all: (self: Audio) -> (),
+}
+
 declare game: Game?
+declare audio: Audio

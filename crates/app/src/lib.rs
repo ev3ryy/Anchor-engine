@@ -892,15 +892,23 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 {
                     let _span = profile::span!("audio", profile::COLOR_FRAME);
                     let camera = self.view.active_game(&self.scene);
+                    let commands = self.game.take_audio_commands();
+                    let game = &self.game;
                     self.sounds.sync(
                         self.playback.state,
                         &self.scene,
                         camera,
                         &self.jobs,
                         self.session_generation,
+                        dt,
+                        &commands,
+                        |target| game.resolve_target(target),
                     );
                     self.sounds.audio_mut().pump();
                     self.sounds.handle_events();
+                    for sound in self.sounds.take_finished_sounds() {
+                        self.game.audio_finished(sound);
+                    }
                     if let Some(status) = self.sounds.take_status() {
                         self.file_status.set(status);
                     }

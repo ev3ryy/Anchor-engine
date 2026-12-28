@@ -1,4 +1,5 @@
 mod api;
+mod audio;
 mod bridge;
 mod command;
 mod host;
@@ -9,6 +10,7 @@ mod query;
 mod tests;
 
 pub use api::resolve_module;
+pub use audio::{AudioCommand, MAX_AUDIO_COMMANDS, MAX_LIVE_SOUNDS, SoundId};
 pub use bridge::{BridgeCall, BridgeValue, GameApi};
 pub use command::{
     CharacterDescriptor, ColliderDescriptor, Command, LightDescriptor, LightKind, MeshDescriptor,

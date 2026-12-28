@@ -198,6 +198,10 @@ pub struct Game {
     debug_lines: Vec<(scene::Vec3, scene::Vec3, [f32; 4])>,
     /// Body writes scripts requested this frame, handed to `physics` before it steps.
     body_commands: Vec<physics::BodyCommand>,
+    /// Audio commands scripts queued this frame, applied by the frame loop after physics.
+    audio_commands: Vec<script::AudioCommand>,
+    /// Audio commands queued by `start` callbacks are kept for the first frame's queue.
+    audio_from_start: bool,
     playing: bool,
     script_root: PathBuf,
     host: Option<ScriptHost>,
@@ -221,6 +225,8 @@ impl Game {
             watcher: None,
             debug_lines: Vec::new(),
             body_commands: Vec::new(),
+            audio_commands: Vec::new(),
+            audio_from_start: false,
             playing: false,
             script_root: PathBuf::from(script::DEFAULT_ROOT),
             host: None,
@@ -292,6 +298,8 @@ impl Game {
         self.emitted.clear();
         self.calls.clear();
         self.resolved.clear();
+        self.audio_commands.clear();
+        self.audio_from_start = false;
         self.tick = 0;
         self.status = None;
         self.host = None;
@@ -324,6 +332,14 @@ impl Game {
                 }
             }
         }
+        host.drain_audio_commands(&mut self.audio_commands);
+        if host.take_audio_overflow() {
+            note(
+                &mut self.status,
+                "script: audio command queue limit reached; extra commands dropped",
+            );
+        }
+        self.audio_from_start = !self.audio_commands.is_empty();
         let mut out = Vec::new();
         host.drain_commands(&mut out);
         let mut lines = Vec::new();
@@ -354,6 +370,8 @@ impl Game {
         self.emitted.clear();
         self.calls.clear();
         self.body_commands.clear();
+        self.audio_commands.clear();
+        self.audio_from_start = false;
     }
 
     /// Runs one frame of scripts. `scene.update()` must have run, so world matrices are valid.
@@ -403,6 +421,11 @@ impl Game {
     ) -> Result<(), Error> {
         let _span = profile::span!("game scripts", profile::COLOR_GAME);
         scene.begin_epoch();
+        if self.audio_from_start {
+            self.audio_from_start = false;
+        } else {
+            self.audio_commands.clear();
+        }
         if self.host.is_none() {
             if !self.settings.scripts_enabled {
                 return Ok(());
@@ -489,6 +512,13 @@ impl Game {
         if let Some(host) = self.host.as_ref() {
             host.drain_commands(&mut self.emitted);
             host.drain_calls(&mut self.calls);
+            host.drain_audio_commands(&mut self.audio_commands);
+            if host.take_audio_overflow() {
+                note(
+                    &mut self.status,
+                    "script: audio command queue limit reached; extra commands dropped",
+                );
+            }
         }
         if let Some(host) = self.host.as_ref() {
             apply(
@@ -501,6 +531,7 @@ impl Game {
                 host,
             );
         }
+        self.audio_from_start = false;
         self.tick += 1;
         Ok(())
     }
@@ -557,6 +588,24 @@ impl Game {
     /// first tick of the frame.
     pub fn body_commands(&self) -> &[physics::BodyCommand] {
         &self.body_commands
+    }
+
+    /// Audio commands scripts queued this frame, in emission order. `app` drains them after the
+    /// physics step and translates them into [`audio::Audio`] calls.
+    pub fn take_audio_commands(&mut self) -> Vec<script::AudioCommand> {
+        std::mem::take(&mut self.audio_commands)
+    }
+
+    /// Resolves a script target against this session's spawn tokens.
+    pub fn resolve_target(&self, target: script::Target) -> Option<Entity> {
+        resolve(target, &self.resolved)
+    }
+
+    /// Marks a script `Sound` handle finished: a later Lua call raises a stale-handle error.
+    pub fn audio_finished(&self, sound: script::SoundId) {
+        if let Some(host) = self.host.as_ref() {
+            host.invalidate_sound(sound);
+        }
     }
 
     /// Debug lines scripts emitted this frame, in world space. Recomputed every frame.

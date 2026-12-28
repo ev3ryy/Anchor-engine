@@ -204,7 +204,7 @@ end
 world:has(handle: Entity, component: string): boolean
 ```
 
-`component` is a registered component name: the engine's (`"name"`, `"mesh"`, `"light"`, `"collider"`, `"rigid_body"`, `"character"`) or one the project registered. Any other string raises an error.
+`component` is a registered component name: the engine's (`"name"`, `"mesh"`, `"light"`, `"collider"`, `"rigid_body"`, `"character"`, `"audio_source"`, `"audio_listener"`) or one the project registered. Any other string raises an error.
 
 **Example**
 
@@ -242,7 +242,7 @@ world:get_component(handle: Entity, component: string): { [string]: any }?
 
 **Returns** the component's fields as a table, or `nil` when the entity does not have it. Field values follow the schema kinds: `boolean`, number, `string`, `vector`, `{ x, y, z, w }` for rotations, the variant name for an enum, an `Entity` handle for an entity reference, and `nil` for an absent optional field.
 
-A project component is readable the same way as an engine one.
+A project component is readable the same way as an engine one. `audio_source` and `audio_listener` fields follow [`components.md`](components.md#audio-components); one-shot playback uses the [`audio`](audio.md) table.
 
 **Example**
 

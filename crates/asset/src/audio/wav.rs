@@ -262,6 +262,7 @@ pub(crate) fn decode(
     let mut buffer = vec![0u8; chunk_bytes];
     let mut samples = Vec::with_capacity(chunk_frames * usize::from(format.channels));
     let mut remaining = data_size;
+    let mut decoded_frames: u64 = 0;
     while remaining > 0 {
         let want = remaining.min(chunk_bytes as u64) as usize;
         let target = buffer
@@ -274,9 +275,13 @@ pub(crate) fn decode(
         samples.clear();
         decode_chunk(data, &format, &mut samples)?;
         sink.samples(&samples)?;
+        decoded_frames += (want / align) as u64;
         remaining -= want as u64;
+        if sink.done() {
+            break;
+        }
     }
-    Ok((info, frames))
+    Ok((info, decoded_frames))
 }
 
 fn decode_chunk(bytes: &[u8], format: &WavFormat, out: &mut Vec<f32>) -> Result<(), Error> {

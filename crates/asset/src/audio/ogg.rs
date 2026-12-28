@@ -51,6 +51,9 @@ pub(crate) fn decode(
             *sample = sanitize(*sample);
         }
         sink.samples(&packet.samples)?;
+        if sink.done() {
+            break;
+        }
     }
     Ok((format, frames))
 }

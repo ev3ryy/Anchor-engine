@@ -81,6 +81,34 @@ pub(crate) struct Format {
 pub(crate) trait Sink {
     fn begin(&mut self, format: Format) -> Result<(), Error>;
     fn samples(&mut self, samples: &[f32]) -> Result<(), Error>;
+    /// The sink already has all the input it needs; the decoder stops before the next chunk.
+    fn done(&self) -> bool {
+        false
+    }
+}
+
+/// Decoded format and length of an imported audio asset's cooked `SND1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioMetadata {
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub frames: u64,
+}
+
+impl AudioMetadata {
+    pub fn duration_seconds(self) -> f64 {
+        self.frames as f64 / f64::from(self.sample_rate.max(1))
+    }
+}
+
+/// Downsampled peak envelope of a source audio file for UI previews.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioWaveform {
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub decoded_frames: u64,
+    pub truncated: bool,
+    pub peaks: Vec<f32>,
 }
 
 pub(crate) fn audio_error(message: impl Into<String>) -> Error {
@@ -206,6 +234,147 @@ pub fn prepare_audio(source: &Path) -> Result<CookedAudio, Error> {
         write_import_settings(source, &settings)?;
     }
     ensure_cooked(source)
+}
+
+/// Reads the cooked header's format and total frame count without decoding the source.
+pub fn metadata(source: &Path) -> Result<AudioMetadata, Error> {
+    let settings = read_import_settings(source)?
+        .ok_or_else(|| audio_error("missing import settings"))?;
+    let id = AssetId::parse(&settings.guid).ok_or_else(|| Error::Guid(settings.guid.clone()))?;
+    let directory = source
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("cooked");
+    let header = snd::read_header(&directory.join(format!("{}.snd", id.canonical())))?;
+    Ok(AudioMetadata {
+        channels: header.channels,
+        sample_rate: header.sample_rate,
+        frames: u64::from(header.frames),
+    })
+}
+
+/// Decodes at most `max_frames` frames and reduces their peak amplitude into `buckets` bars.
+pub fn waveform(source: &Path, buckets: usize, max_frames: u64) -> Result<AudioWaveform, Error> {
+    if buckets == 0 {
+        return Err(audio_error("waveform bucket count must be positive"));
+    }
+    let mut sink = WaveformSink::new(buckets, max_frames);
+    let (format, _) = decode_audio(source, &DEFAULT_LIMITS, &mut sink)?;
+    let decoded_frames = sink.frames;
+    let truncated = sink.truncated;
+    Ok(AudioWaveform {
+        channels: format.channels,
+        sample_rate: format.sample_rate,
+        decoded_frames,
+        truncated,
+        peaks: sink.finish(),
+    })
+}
+
+struct WaveformSink {
+    buckets: usize,
+    max_frames: u64,
+    channels: usize,
+    peaks: Vec<f32>,
+    group_size: u64,
+    group_frames: u64,
+    group_peak: f32,
+    frames: u64,
+    truncated: bool,
+}
+
+impl WaveformSink {
+    fn new(buckets: usize, max_frames: u64) -> Self {
+        Self {
+            buckets,
+            max_frames,
+            channels: 1,
+            peaks: Vec::new(),
+            group_size: 1,
+            group_frames: 0,
+            group_peak: 0.0,
+            frames: 0,
+            truncated: false,
+        }
+    }
+
+    fn push_peak(&mut self) {
+        self.peaks.push(self.group_peak.clamp(0.0, 1.0));
+        self.group_peak = 0.0;
+        self.group_frames = 0;
+        let limit = self.buckets.saturating_mul(2).max(2);
+        if self.peaks.len() >= limit {
+            let mut merged = Vec::with_capacity(self.peaks.len().div_ceil(2));
+            for pair in self.peaks.chunks(2) {
+                let peak = pair[0].max(pair.get(1).copied().unwrap_or(0.0));
+                merged.push(peak);
+            }
+            self.peaks = merged;
+            self.group_size = self.group_size.saturating_mul(2);
+        }
+    }
+
+    fn finish(mut self) -> Vec<f32> {
+        if self.group_frames > 0 {
+            self.peaks.push(self.group_peak.clamp(0.0, 1.0));
+        }
+        let mut out = vec![0.0f32; self.buckets];
+        let len = self.peaks.len();
+        if len == 0 {
+            return out;
+        }
+        if len >= self.buckets {
+            for (index, slot) in out.iter_mut().enumerate() {
+                let start = index * len / self.buckets;
+                let mut end = (index + 1) * len / self.buckets;
+                if end <= start {
+                    end = start + 1;
+                }
+                let end = end.min(len);
+                *slot = self
+                    .peaks
+                    .get(start..end)
+                    .map(|slice| slice.iter().copied().fold(0.0f32, f32::max))
+                    .unwrap_or(0.0);
+            }
+        } else {
+            for (index, slot) in out.iter_mut().enumerate() {
+                let source = index * len / self.buckets;
+                *slot = self.peaks.get(source).copied().unwrap_or(0.0);
+            }
+        }
+        out
+    }
+}
+
+impl Sink for WaveformSink {
+    fn begin(&mut self, format: Format) -> Result<(), Error> {
+        self.channels = usize::from(format.channels).max(1);
+        Ok(())
+    }
+
+    fn samples(&mut self, samples: &[f32]) -> Result<(), Error> {
+        for frame in samples.chunks_exact(self.channels) {
+            if self.frames >= self.max_frames {
+                self.truncated = true;
+                break;
+            }
+            let peak = frame
+                .iter()
+                .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+            self.group_peak = self.group_peak.max(peak);
+            self.group_frames += 1;
+            self.frames += 1;
+            if self.group_frames >= self.group_size {
+                self.push_peak();
+            }
+        }
+        Ok(())
+    }
+
+    fn done(&self) -> bool {
+        self.frames >= self.max_frames
+    }
 }
 
 pub fn ensure_cooked(source: &Path) -> Result<CookedAudio, Error> {

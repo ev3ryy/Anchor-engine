@@ -50,6 +50,7 @@ pub(crate) struct Panels<'a> {
     pub roots: Option<crate::browser::Roots>,
     /// How many mesh renderers in the current scene use each material.
     pub material_usage: &'a std::collections::HashMap<scene::AssetId, usize>,
+    pub audio_preview: crate::AudioPreviewView<'a>,
 }
 
 #[derive(Clone)]
@@ -180,6 +181,7 @@ impl TabViewer for Panels<'_> {
                     self.materials,
                     self.material_usage,
                     self.window,
+                    self.audio_preview,
                 );
             }
             Tab::Viewport => {
@@ -276,6 +278,7 @@ impl TabViewer for Panels<'_> {
                         crate::browser::AssetKind::Material
                         | crate::browser::AssetKind::Texture
                         | crate::browser::AssetKind::Hdri
+                        | crate::browser::AssetKind::Audio
                         | crate::browser::AssetKind::Scene => {
                             self.actions.push(EditorAction::Status(
                                 "this asset cannot be dropped into the viewport".to_string(),
@@ -772,6 +775,28 @@ fn drop_asset(
             }
             Err(err) => actions.push(EditorAction::Status(err)),
         },
+        crate::browser::AssetKind::Audio => {
+            let Some(id) = audio_asset_id(&asset.path) else {
+                actions.push(EditorAction::Status(format!(
+                    "audio: {} has no valid import settings",
+                    asset.path.display()
+                )));
+                return;
+            };
+            history.record(world, selection, materials, None);
+            let mut source = world
+                .get::<scene::AudioSource>(entity)
+                .ok()
+                .flatten()
+                .copied()
+                .unwrap_or_default();
+            source.clip = Some(id);
+            let _ = world.insert(entity, source);
+            actions.push(EditorAction::AssignAudio {
+                id,
+                path: asset.path.clone(),
+            });
+        }
         crate::browser::AssetKind::Texture | crate::browser::AssetKind::Hdri => {
             actions.push(EditorAction::Status(
                 "texture: assign it to a material map row in the Inspector".to_string(),
@@ -788,6 +813,13 @@ fn drop_asset(
             ));
         }
     }
+}
+
+fn audio_asset_id(path: &Path) -> Option<scene::AssetId> {
+    asset::read_audio_import_settings(path)
+        .ok()
+        .flatten()
+        .and_then(|settings| scene::AssetId::parse(&settings.guid))
 }
 
 /// Resolves a dragged `.luau` file to the module path the script host accepts.
@@ -1021,6 +1053,55 @@ pub(crate) fn inspector(
             thumbs,
         );
     }
+    if world
+        .get::<scene::AudioSource>(entity)
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 28.0),
+            egui::Sense::hover(),
+        );
+        ui.painter().rect_stroke(
+            rect,
+            2.0,
+            egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Drop audio here to add AudioSource",
+            egui::FontId::proportional(12.0),
+            ui.visuals().text_color(),
+        );
+        if let Some(payload) = response.dnd_release_payload::<crate::browser::AssetDrag>() {
+            if payload.kind != crate::browser::AssetKind::Audio {
+                actions.push(EditorAction::Status(
+                    "audio: drop an audio asset on the entity".to_string(),
+                ));
+            } else if let Some(id) = audio_asset_id(&payload.path) {
+                history.record(world, selection, materials, None);
+                let _ = world.insert(
+                    entity,
+                    scene::AudioSource {
+                        clip: Some(id),
+                        ..scene::AudioSource::default()
+                    },
+                );
+                actions.push(EditorAction::AssignAudio {
+                    id,
+                    path: payload.path.clone(),
+                });
+            } else {
+                actions.push(EditorAction::Status(format!(
+                    "audio: {} has no valid import settings",
+                    payload.path.display()
+                )));
+            }
+        }
+    }
     ui.separator();
     let mask = world
         .components(entity)
@@ -1208,13 +1289,16 @@ fn edit_component(
         scene::ComponentId::Script => {
             edit_script(ui, history, world, selection, materials, roots, entity, actions)
         }
-        other => edit_schema_component(ui, history, world, selection, materials, entity, other),
+        other => edit_schema_component(
+            ui, history, world, selection, materials, entity, other, catalog, actions,
+        ),
     }
 }
 
 /// A component without a hand-written editor: every field from its schema, written through the
 /// dynamic path. The same widgets serve a project component and any engine type that has no
 /// custom `edit_*` yet.
+#[allow(clippy::too_many_arguments)]
 fn edit_schema_component(
     ui: &mut egui::Ui,
     history: &mut History,
@@ -1223,6 +1307,8 @@ fn edit_schema_component(
     materials: &[MaterialBinding],
     entity: scene::Entity,
     id: scene::ComponentId,
+    catalog: &crate::browser::Catalog,
+    actions: &mut Vec<EditorAction>,
 ) {
     let Some(schema) = scene::Scene::schema(id) else {
         ui.label("unknown component");
@@ -1232,7 +1318,12 @@ fn edit_schema_component(
         let Some(value) = world.get_field(entity, id, field) else {
             continue;
         };
-        let Some(edited) = edit_field_value(ui, field, &value) else {
+        let edited = if id == scene::ComponentId::AudioSource && field.name == "clip" {
+            edit_audio_clip(ui, entity, field, &value, catalog, actions)
+        } else {
+            edit_field_value(ui, field, &value)
+        };
+        let Some(edited) = edited else {
             continue;
         };
         if edited == value {
@@ -1250,19 +1341,119 @@ fn edit_schema_component(
     // closed by `History::finish_frame`.
 }
 
+fn edit_audio_clip(
+    ui: &mut egui::Ui,
+    entity: scene::Entity,
+    field: &'static scene::FieldSchema,
+    value: &scene::FieldValue,
+    catalog: &crate::browser::Catalog,
+    actions: &mut Vec<EditorAction>,
+) -> Option<scene::FieldValue> {
+    let current = match value {
+        scene::FieldValue::Option(Some(inner)) => match inner.as_ref() {
+            scene::FieldValue::AssetId(id) => Some(*id),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut chosen: Option<scene::AssetId> = None;
+    let mut chosen_path: Option<PathBuf> = None;
+    let mut clear = false;
+    ui.horizontal(|ui| {
+        ui.label(field.label());
+        let text = current
+            .and_then(|id| {
+                catalog
+                    .audio(id)
+                    .map(|entry| crate::browser::preview::file_label(&entry.path))
+            })
+            .unwrap_or_else(|| {
+                current
+                    .map(|id| id.canonical())
+                    .unwrap_or_else(|| "none".to_string())
+            });
+        egui::ComboBox::from_id_salt(("audio-clip", entity))
+            .selected_text(text)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(current.is_none(), "none").clicked() {
+                    clear = true;
+                }
+                for entry in &catalog.audios {
+                    let Some(id) = entry.id else { continue };
+                    if ui
+                        .selectable_label(
+                            current == Some(id),
+                            crate::browser::preview::file_label(&entry.path),
+                        )
+                        .clicked()
+                    {
+                        chosen = Some(id);
+                        chosen_path = Some(entry.path.clone());
+                    }
+                }
+            });
+        if let Some(payload) = ui
+            .interact(
+                ui.max_rect(),
+                egui::Id::new(("audio-clip-drop", entity)),
+                egui::Sense::hover(),
+            )
+            .dnd_release_payload::<crate::browser::AssetDrag>()
+        {
+            if payload.kind != crate::browser::AssetKind::Audio {
+                actions.push(EditorAction::Status(
+                    "audio clip: drop an audio asset".to_string(),
+                ));
+            } else if let Some(id) = audio_asset_id(&payload.path) {
+                chosen = Some(id);
+                chosen_path = Some(payload.path.clone());
+            } else {
+                actions.push(EditorAction::Status(format!(
+                    "audio: {} has no valid import settings",
+                    payload.path.display()
+                )));
+            }
+        }
+        ui.label("(drop audio)");
+    });
+    if clear {
+        return Some(scene::FieldValue::Option(None));
+    }
+    let id = chosen?;
+    if let Some(path) = chosen_path {
+        actions.push(EditorAction::AssignAudio { id, path });
+    }
+    Some(scene::FieldValue::Option(Some(Box::new(
+        scene::FieldValue::AssetId(id),
+    ))))
+}
+
 /// One field widget. `None` when the value did not change or this widget set cannot edit it.
 fn edit_field_value(
     ui: &mut egui::Ui,
     field: &'static scene::FieldSchema,
     value: &scene::FieldValue,
 ) -> Option<scene::FieldValue> {
-    use scene::FieldKind;
-    // An optional field is an `Option` shape the plain widgets below cannot express; the typed
-    // `edit_*` functions own their option handling.
     if field.optional {
-        ui.label(field.label());
-        return None;
+        return match value {
+            scene::FieldValue::Option(None) => {
+                ui.label(format!("{}: none", field.label()));
+                None
+            }
+            scene::FieldValue::Option(Some(inner)) => edit_plain_field_value(ui, field, inner)
+                .map(|edited| scene::FieldValue::Option(Some(Box::new(edited)))),
+            _ => None,
+        };
     }
+    edit_plain_field_value(ui, field, value)
+}
+
+fn edit_plain_field_value(
+    ui: &mut egui::Ui,
+    field: &'static scene::FieldSchema,
+    value: &scene::FieldValue,
+) -> Option<scene::FieldValue> {
+    use scene::FieldKind;
     let label = field.label();
     match (field.kind, value) {
         (FieldKind::Bool, scene::FieldValue::Bool(stored)) => {
@@ -3020,6 +3211,87 @@ mod tests {
             .unwrap()
             .expect("the drop adds a Script component");
         assert_eq!(script.module, "sub/door.luau");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dropping_audio_adds_or_replaces_audio_source_clip() {
+        let root = std::env::temp_dir().join(format!("engine-audio-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        let path = root.join("assets/hit.wav");
+        std::fs::write(&path, b"wav").unwrap();
+        let guid = "55555555-5555-4555-8555-555555555555";
+        asset::write_audio_import_settings(
+            &path,
+            &asset::AudioImportSettings {
+                guid: guid.to_string(),
+                normalize: false,
+                loop_start: None,
+                loop_end: None,
+            },
+        )
+        .unwrap();
+        let roots = crate::browser::Roots {
+            project: root.clone(),
+            assets: root.join("assets"),
+            scripts: root.join("scripts"),
+        };
+        let mut world = scene::Scene::new();
+        let entity = world.spawn();
+        let mut history = History::default();
+        let selection = Selection::default();
+        let materials = Vec::new();
+        let mut actions = Vec::new();
+        let asset = crate::browser::AssetDrag {
+            path: path.clone(),
+            kind: crate::browser::AssetKind::Audio,
+            paths: vec![path.clone()],
+        };
+        drop_asset(
+            &mut world,
+            &mut history,
+            &selection,
+            &materials,
+            Some(&roots),
+            entity,
+            &asset,
+            &mut actions,
+        );
+        let expected = scene::AssetId::parse(guid).unwrap();
+        let source = world
+            .get::<scene::AudioSource>(entity)
+            .unwrap()
+            .expect("the drop adds AudioSource");
+        assert_eq!(source.clip, Some(expected));
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            EditorAction::AssignAudio { id, .. } if *id == expected
+        )));
+
+        let _ = world.insert(
+            entity,
+            scene::AudioSource {
+                clip: None,
+                looping: true,
+                volume: 0.25,
+                ..scene::AudioSource::default()
+            },
+        );
+        drop_asset(
+            &mut world,
+            &mut history,
+            &selection,
+            &materials,
+            Some(&roots),
+            entity,
+            &asset,
+            &mut actions,
+        );
+        let source = world.get::<scene::AudioSource>(entity).unwrap().unwrap();
+        assert_eq!(source.clip, Some(expected));
+        assert!(source.looping);
+        assert_eq!(source.volume, 0.25);
         let _ = std::fs::remove_dir_all(&root);
     }
 

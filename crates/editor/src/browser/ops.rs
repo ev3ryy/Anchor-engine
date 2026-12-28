@@ -62,6 +62,26 @@ fn plan_to(path: &Path, to: PathBuf, kind: AssetKind) -> MovePlan {
                 }
             }
         }
+    } else if kind == AssetKind::Audio {
+        let sidecar = asset::audio_import_path(path);
+        if sidecar.exists() {
+            follow.push((sidecar, asset::audio_import_path(&to)));
+        }
+        if different_folder
+            && let Some(id) = audio_id(path)
+        {
+            let old_cooked = old_parent.join("cooked");
+            let new_cooked = new_parent.join("cooked");
+            for extension in ["snd", "rev"] {
+                let source = old_cooked.join(format!("{}.{extension}", id.canonical()));
+                if source.exists() {
+                    follow.push((
+                        source,
+                        new_cooked.join(format!("{}.{extension}", id.canonical())),
+                    ));
+                }
+            }
+        }
     } else if kind == AssetKind::Scene
         && different_folder
         && let Some(guid) = scene_guid(path)
@@ -116,6 +136,21 @@ pub(crate) fn delete_plan(path: &Path, kind: AssetKind) -> Vec<PathBuf> {
                 }
             }
         }
+        AssetKind::Audio => {
+            let sidecar = asset::audio_import_path(path);
+            if sidecar.exists() {
+                plan.push(sidecar);
+            }
+            if let Some(id) = audio_id(path) {
+                let cooked = path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("cooked");
+                for extension in ["snd", "rev"] {
+                    plan.push(cooked.join(format!("{}.{extension}", id.canonical())));
+                }
+            }
+        }
         AssetKind::Scene => {
             if let Some(guid) = scene_guid(path) {
                 let cooked = path
@@ -152,6 +187,13 @@ fn texture_id(path: &Path) -> Option<scene::AssetId> {
         .and_then(|settings| scene::AssetId::parse(&settings.guid))
 }
 
+fn audio_id(path: &Path) -> Option<scene::AssetId> {
+    asset::read_audio_import_settings(path)
+        .ok()
+        .flatten()
+        .and_then(|settings| scene::AssetId::parse(&settings.guid))
+}
+
 fn scene_guid(path: &Path) -> Option<scene::AssetId> {
     let text = std::fs::read_to_string(path).ok()?;
     let document = asset::parse_document(&text).ok()?;
@@ -160,7 +202,7 @@ fn scene_guid(path: &Path) -> Option<scene::AssetId> {
 
 #[cfg(test)]
 mod tests {
-    use super::{delete_plan, rename_plan, unique_material_path};
+    use super::{delete_plan, move_plan, rename_plan, unique_material_path};
     use crate::browser::AssetKind;
     use std::path::{Path, PathBuf};
 
@@ -329,6 +371,56 @@ mod tests {
         }
         let rename = super::rename_plan(&source, "oak", AssetKind::Texture);
         assert!(rename.follow.iter().all(|(_, to)| !to.ends_with("ktx2")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn audio_rename_move_and_delete_follow_sidecar_and_cooked_output() {
+        let root = root("audio-ops");
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        let source = root.join("assets/hit.wav");
+        std::fs::write(&source, b"wav").unwrap();
+        asset::write_audio_import_settings(
+            &source,
+            &asset::AudioImportSettings {
+                guid: GUID.to_string(),
+                normalize: true,
+                loop_start: None,
+                loop_end: None,
+            },
+        )
+        .unwrap();
+        let cooked = root.join("assets/cooked");
+        std::fs::create_dir_all(&cooked).unwrap();
+        for extension in ["snd", "rev"] {
+            std::fs::write(cooked.join(format!("{GUID}.{extension}")), b"x").unwrap();
+        }
+        let renamed = rename_plan(&source, "boom", AssetKind::Audio);
+        assert_eq!(renamed.to, root.join("assets/boom.wav"));
+        assert_eq!(
+            renamed.follow,
+            vec![(
+                root.join("assets/hit.wav.import.ron"),
+                root.join("assets/boom.wav.import.ron")
+            )]
+        );
+        let target = root.join("audio");
+        let moved = move_plan(&source, &target, AssetKind::Audio);
+        assert_eq!(moved.to, target.join("hit.wav"));
+        assert!(moved.follow.contains(&(
+            root.join("assets/hit.wav.import.ron"),
+            target.join("hit.wav.import.ron")
+        )));
+        for extension in ["snd", "rev"] {
+            assert!(moved.follow.contains(&(
+                cooked.join(format!("{GUID}.{extension}")),
+                target.join("cooked").join(format!("{GUID}.{extension}"))
+            )));
+        }
+        let deleted = delete_plan(&source, AssetKind::Audio);
+        assert!(deleted.contains(&root.join("assets/hit.wav.import.ron")));
+        assert!(deleted.contains(&cooked.join(format!("{GUID}.snd"))));
+        assert!(deleted.contains(&cooked.join(format!("{GUID}.rev"))));
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -319,8 +319,12 @@ impl<P: game::Project> App<P> {
                     self.file_status.set(err);
                 }
             }
-            // Material and texture assets open in the browser's preview pane, which owns them.
-            AssetKind::Material | AssetKind::Texture | AssetKind::Hdri | AssetKind::Mesh => {}
+            // Material, texture and audio assets open in the browser's preview pane.
+            AssetKind::Material
+            | AssetKind::Texture
+            | AssetKind::Hdri
+            | AssetKind::Audio
+            | AssetKind::Mesh => {}
         }
     }
 
@@ -586,6 +590,7 @@ impl<P: game::Project> App<P> {
 
     fn activate_project(&mut self, project_path: PathBuf, project: workspace::Project) {
         self.session_generation = self.session_generation.wrapping_add(1);
+        self.sounds.stop_preview();
         let editor_path = workspace::editor_path(&project_path, &project.editor);
         let engine_path = workspace::engine_path(&project_path, &project.engine);
         let scripts = workspace::resolve_path(&project_path, &project.scripts);

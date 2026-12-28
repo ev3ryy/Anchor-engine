@@ -24,6 +24,9 @@ const TILE: f32 = 76.0;
 const THUMB: f32 = 64.0;
 const ROW_HEIGHT: f32 = 88.0;
 const TREE_ROW: f32 = 20.0;
+/// Waveform resolution in the preview pane and the cap on source frames decoded for it.
+pub(crate) const WAVEFORM_BUCKETS: usize = 160;
+pub(crate) const WAVEFORM_MAX_FRAMES: u64 = 48_000 * 15;
 
 pub(crate) type WakeSlot = Arc<OnceLock<Wake>>;
 
@@ -58,6 +61,7 @@ pub enum AssetKind {
     Mesh,
     Texture,
     Hdri,
+    Audio,
     Script,
     Model,
 }
@@ -70,6 +74,7 @@ impl AssetKind {
             Self::Mesh => "3D",
             Self::Texture => "T",
             Self::Hdri => "H",
+            Self::Audio => "A",
             Self::Script => "L",
             Self::Model => "G",
         }
@@ -89,6 +94,7 @@ impl AssetKind {
             "mesh" => Self::Mesh,
             "png" | "jpg" | "jpeg" | "tga" => Self::Texture,
             "hdr" | "exr" => Self::Hdri,
+            "wav" | "ogg" => Self::Audio,
             "luau" => Self::Script,
             "gltf" | "glb" => Self::Model,
             _ => return None,
@@ -113,17 +119,19 @@ enum KindFilter {
     Material,
     Mesh,
     Image,
+    Audio,
     Script,
     Model,
 }
 
 impl KindFilter {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::All,
         Self::Scene,
         Self::Material,
         Self::Mesh,
         Self::Image,
+        Self::Audio,
         Self::Script,
         Self::Model,
     ];
@@ -135,6 +143,7 @@ impl KindFilter {
             Self::Material => "Materials",
             Self::Mesh => "Meshes",
             Self::Image => "Images",
+            Self::Audio => "Audio",
             Self::Script => "Scripts",
             Self::Model => "Models",
         }
@@ -147,6 +156,7 @@ impl KindFilter {
             Self::Material => kind == AssetKind::Material,
             Self::Mesh => kind == AssetKind::Mesh,
             Self::Image => matches!(kind, AssetKind::Texture | AssetKind::Hdri),
+            Self::Audio => kind == AssetKind::Audio,
             Self::Script => kind == AssetKind::Script,
             Self::Model => kind == AssetKind::Model,
         }
@@ -206,8 +216,10 @@ pub struct Roots {
 pub struct Catalog {
     pub materials: Vec<Entry>,
     pub meshes: Vec<Entry>,
+    pub audios: Vec<Entry>,
     material_index: HashMap<AssetId, usize>,
     mesh_index: HashMap<AssetId, usize>,
+    audio_index: HashMap<AssetId, usize>,
     stamps: HashMap<PathBuf, FileStamp>,
 }
 
@@ -222,6 +234,12 @@ impl Catalog {
         self.mesh_index
             .get(&id)
             .and_then(|index| self.meshes.get(*index))
+    }
+
+    pub fn audio(&self, id: AssetId) -> Option<&Entry> {
+        self.audio_index
+            .get(&id)
+            .and_then(|index| self.audios.get(*index))
     }
 
     pub(crate) fn stamp(&self, path: &Path) -> Option<FileStamp> {
@@ -346,6 +364,9 @@ impl Browser {
     pub(crate) fn forget(&mut self, path: &Path) {
         self.thumbs.forget(path);
         self.preview.forget(path);
+        if self.preview.take_stop() {
+            self.actions.push(EditorAction::AudioPreviewStop);
+        }
         let key = asset::path_key(path);
         self.selected
             .retain(|selected| asset::path_key(selected) != key);
@@ -384,6 +405,9 @@ impl Browser {
             self.thumbs.forget(new);
             self.preview.forget(old);
             self.preview.forget(new);
+        }
+        if self.preview.take_stop() {
+            self.actions.push(EditorAction::AudioPreviewStop);
         }
     }
 
@@ -554,9 +578,16 @@ impl Browser {
         bindings: &[MaterialBinding],
         material_usage: &HashMap<AssetId, usize>,
         window: &window::winit::window::Window,
+        audio_preview: crate::AudioPreviewView<'_>,
     ) {
         self.apply_roots(roots);
+        if self.preview.take_stop() {
+            self.actions.push(EditorAction::AudioPreviewStop);
+        }
         let Some(roots) = self.roots.clone() else {
+            if audio_preview.active_path.is_some() {
+                self.actions.push(EditorAction::AudioPreviewStop);
+            }
             ui.centered_and_justified(|ui| {
                 ui.label("No project — open or create one to browse its assets");
             });
@@ -702,6 +733,9 @@ impl Browser {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if let Some(entry) = self.selected_entry() {
+                            if entry.kind != AssetKind::Audio && audio_preview.active_path.is_some() {
+                                self.actions.push(EditorAction::AudioPreviewStop);
+                            }
                             self.preview.show(
                                 ui,
                                 &entry,
@@ -711,8 +745,12 @@ impl Browser {
                                 &mut self.thumbs,
                                 &mut self.actions,
                                 window,
+                                audio_preview,
                             );
                         } else {
+                            if audio_preview.active_path.is_some() {
+                                self.actions.push(EditorAction::AudioPreviewStop);
+                            }
                             ui.label("Select an asset");
                         }
                     });
@@ -738,6 +776,9 @@ impl Browser {
         self.rename_focus = false;
         self.folder = None;
         self.preview.forget_all();
+        if self.preview.take_stop() {
+            self.actions.push(EditorAction::AudioPreviewStop);
+        }
         self.thumbs.clear();
         self.watch = None;
         self.indexing = roots.is_some();
@@ -1097,6 +1138,7 @@ impl Browser {
                     AssetKind::Material
                     | AssetKind::Texture
                     | AssetKind::Hdri
+                    | AssetKind::Audio
                     | AssetKind::Mesh => None,
                 };
                 if let Some(label) = action
@@ -1518,6 +1560,7 @@ fn kind_rank(kind: AssetKind) -> u8 {
         AssetKind::Hdri => 4,
         AssetKind::Script => 5,
         AssetKind::Model => 6,
+        AssetKind::Audio => 7,
     }
 }
 
@@ -1598,7 +1641,11 @@ fn drag_paths(payload: &AssetDrag) -> Vec<PathBuf> {
 
 pub(crate) fn push_asset_action(actions: &mut Vec<EditorAction>, path: &Path, kind: AssetKind) {
     match kind {
-        AssetKind::Material | AssetKind::Texture | AssetKind::Hdri | AssetKind::Mesh => {
+        AssetKind::Material
+        | AssetKind::Texture
+        | AssetKind::Hdri
+        | AssetKind::Audio
+        | AssetKind::Mesh => {
             actions.push(EditorAction::Reveal {
                 path: path.to_path_buf(),
             });
@@ -1631,6 +1678,14 @@ fn catalog_of(entries: &[Entry]) -> Catalog {
                 {
                     catalog.mesh_index.insert(id, catalog.meshes.len());
                     catalog.meshes.push(entry.clone());
+                }
+            }
+            AssetKind::Audio => {
+                if let Some(id) = entry.id
+                    && !catalog.audio_index.contains_key(&id)
+                {
+                    catalog.audio_index.insert(id, catalog.audios.len());
+                    catalog.audios.push(entry.clone());
                 }
             }
             _ => {}
@@ -1689,6 +1744,8 @@ mod tests {
         assert_eq!(AssetKind::from_path(Path::new("a/b.MESH")), Some(AssetKind::Mesh));
         assert_eq!(AssetKind::from_path(Path::new("a/b.png")), Some(AssetKind::Texture));
         assert_eq!(AssetKind::from_path(Path::new("a/b.exr")), Some(AssetKind::Hdri));
+        assert_eq!(AssetKind::from_path(Path::new("a/b.wav")), Some(AssetKind::Audio));
+        assert_eq!(AssetKind::from_path(Path::new("a/b.OGG")), Some(AssetKind::Audio));
         assert_eq!(AssetKind::from_path(Path::new("a/b.luau")), Some(AssetKind::Script));
         assert_eq!(AssetKind::from_path(Path::new("a/glb.glb")), Some(AssetKind::Model));
         assert_eq!(AssetKind::from_path(Path::new("a/Cargo.toml")), None);
@@ -1746,6 +1803,24 @@ mod tests {
             .map(|&index| browser.entries[index].rel.as_str())
             .collect();
         assert_eq!(rels, vec!["assets/wood.mat.ron"]);
+    }
+
+    #[test]
+    fn kind_filter_audio_matches_only_audio_assets() {
+        let mut wav = entry("assets/hit.wav");
+        wav.kind = AssetKind::Audio;
+        let mut ogg = entry("assets/music.ogg");
+        ogg.kind = AssetKind::Audio;
+        let mut texture = entry("assets/wood.png");
+        texture.kind = AssetKind::Texture;
+        let mut browser = browser(vec![wav, ogg, texture]);
+        browser.kind_filter = KindFilter::Audio;
+        let rels: Vec<&str> = browser
+            .visible()
+            .iter()
+            .map(|&index| browser.entries[index].rel.as_str())
+            .collect();
+        assert_eq!(rels, vec!["assets/hit.wav", "assets/music.ogg"]);
     }
 
     #[test]
@@ -1858,10 +1933,15 @@ mod tests {
         let mut mesh = entry("m/mesh.mesh");
         mesh.kind = AssetKind::Mesh;
         mesh.id = Some(scene::AssetId::parse("22222222-2222-4222-8222-222222222222").unwrap());
-        let catalog = catalog_of(&[material, broken, mesh, entry("t/a.png")]);
+        let mut audio = entry("a/hit.wav");
+        audio.kind = AssetKind::Audio;
+        audio.id = Some(scene::AssetId::parse("33333333-3333-4333-8333-333333333333").unwrap());
+        let catalog = catalog_of(&[material, broken, mesh, audio, entry("t/a.png")]);
         assert_eq!(catalog.materials.len(), 1);
         assert_eq!(catalog.meshes.len(), 1);
+        assert_eq!(catalog.audios.len(), 1);
         assert!(catalog.material(catalog.materials[0].id.unwrap()).is_some());
+        assert!(catalog.audio(catalog.audios[0].id.unwrap()).is_some());
     }
 
     #[test]

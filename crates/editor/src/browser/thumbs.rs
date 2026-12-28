@@ -6,7 +6,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use egui::TextureHandle;
 
 use crate::browser::raster;
-use crate::browser::{AssetKind, FileStamp, WakeSlot, wake};
+use crate::browser::{
+    AssetKind, FileStamp, WAVEFORM_MAX_FRAMES, WakeSlot, wake,
+};
 
 /// Results uploaded to egui per frame. A folder of fresh images must not queue a hundred texture
 /// uploads into one frame.
@@ -348,6 +350,7 @@ fn render(job: &Job, sphere: &mut Option<scene::MeshData>) -> Result<egui::Color
             };
             raster::render(sphere, 0.7, 0.3, THUMB_SIZE, &shade)
         }
+        AssetKind::Audio => audio_thumbnail(&job.key)?,
         AssetKind::Scene | AssetKind::Script | AssetKind::Model => {
             return Err("no thumbnail".to_string());
         }
@@ -356,6 +359,35 @@ fn render(job: &Job, sphere: &mut Option<scene::MeshData>) -> Result<egui::Color
         [THUMB_SIZE as usize, THUMB_SIZE as usize],
         &pixels,
     ))
+}
+
+fn audio_thumbnail(path: &Path) -> Result<Vec<u8>, String> {
+    let waveform = asset::audio_waveform(path, 48, WAVEFORM_MAX_FRAMES)
+        .map_err(|err| err.to_string())?;
+    let extent = THUMB_SIZE as usize;
+    let mut pixels = vec![24u8; extent * extent * 4];
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel[0] = 24;
+        pixel[1] = 28;
+        pixel[2] = 34;
+        pixel[3] = 255;
+    }
+    let middle = extent / 2;
+    let half = extent * 2 / 5;
+    let count = waveform.peaks.len().max(1);
+    for (index, &peak) in waveform.peaks.iter().enumerate() {
+        let x = (index * extent / count).min(extent - 1);
+        let height = ((peak.clamp(0.0, 1.0)) * half as f32).max(1.0) as usize;
+        let top = middle.saturating_sub(height);
+        let bottom = (middle + height).min(extent - 1);
+        for y in top..=bottom {
+            let offset = (y * extent + x) * 4;
+            if let Some(pixel) = pixels.get_mut(offset..offset + 4) {
+                pixel.copy_from_slice(&[120, 190, 255, 255]);
+            }
+        }
+    }
+    Ok(pixels)
 }
 
 fn unit_sphere() -> scene::MeshData {
@@ -431,6 +463,30 @@ mod tests {
         let mut cache = Cache::default();
         assert!(cache.thumb(&ctx, &png(), AssetKind::Scene, None).is_none());
         assert_eq!(cache.inflight(), 0);
+    }
+
+    #[test]
+    fn audio_files_render_a_waveform_thumbnail() {
+        const OGG_BEEP: &[u8] = include_bytes!("../../../asset/src/audio/testdata/beep.ogg");
+        let ctx = egui::Context::default();
+        let root = std::env::temp_dir().join(format!("engine-thumbs-audio-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("beep.ogg");
+        std::fs::write(&path, OGG_BEEP).unwrap();
+        let mut cache = Cache::default();
+        let _ = cache.thumb(&ctx, &path, AssetKind::Audio, None);
+        let mut ready = false;
+        for _ in 0..200 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            cache.pump(&ctx);
+            if matches!(cache.handles.get(&path), Some(Thumb::Ready(_))) {
+                ready = true;
+                break;
+            }
+        }
+        assert!(ready, "audio files must produce a waveform thumbnail");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

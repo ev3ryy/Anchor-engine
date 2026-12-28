@@ -307,6 +307,22 @@ impl<P: game::Project> App<P> {
                     asset,
                     path,
                 } => self.assign_mesh(entity, asset, path),
+                editor::EditorAction::AssignAudio { id, path } => {
+                    self.sounds.register_source(id, path);
+                }
+                editor::EditorAction::AudioPreviewPlay { path, volume } => {
+                    let generation = self.session_generation;
+                    self.sounds
+                        .play_preview(&path, volume, &self.jobs, generation);
+                    self.request_redraw();
+                }
+                editor::EditorAction::AudioPreviewStop => {
+                    self.sounds.stop_preview();
+                    self.request_redraw();
+                }
+                editor::EditorAction::AudioPreviewVolume { volume } => {
+                    self.sounds.set_preview_volume(volume);
+                }
                 editor::EditorAction::ImportFiles { paths, folder } => {
                     self.import_files(&paths, &folder);
                 }
@@ -709,6 +725,16 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 let mut debug_lines: Vec<game::DebugLine> = Vec::new();
                 debug_lines.extend_from_slice(self.game.debug_lines());
                 debug_lines.extend_from_slice(&self.project_debug_lines);
+                let preview_available = self.sounds.preview_available();
+                let preview_reason = self
+                    .sounds
+                    .preview_unavailable_reason()
+                    .unwrap_or("")
+                    .to_string();
+                let preview_path = self
+                    .sounds
+                    .preview_active_path()
+                    .map(|path| path.to_path_buf());
                 let actions = {
                     let _span = profile::span!("editor", profile::COLOR_FRAME);
                     let App {
@@ -741,6 +767,11 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                                 failed_scripts: &script_failures,
                                 console,
                                 roots: asset_roots,
+                                audio_preview: editor::AudioPreviewView {
+                                    available: preview_available,
+                                    reason: &preview_reason,
+                                    active_path: preview_path.as_deref(),
+                                },
                             },
                         )
                     } else {
@@ -912,6 +943,9 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     if let Some(status) = self.sounds.take_status() {
                         self.file_status.set(status);
                     }
+                    if self.sounds.take_preview_dirty() {
+                        self.request_redraw();
+                    }
                 }
                 {
                     let _span = profile::span!("materials", profile::COLOR_FRAME);
@@ -1060,6 +1094,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                             .as_ref()
                             .is_some_and(|physics| physics.is_active()))
                     || (self.playback.playing() && self.game.active())
+                    || self.sounds.preview_active()
                 {
                     let size = self
                         .window
@@ -1186,6 +1221,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.grab_cursor(false);
+        self.sounds.stop_preview();
         self.persist_editor_settings();
         self.persist_engine_settings();
         self.persist_project_game_settings();

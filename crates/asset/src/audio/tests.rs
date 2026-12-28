@@ -705,3 +705,47 @@ fn ogg_and_wav_reject_bombs_and_malformed_streams() {
     assert!(!super::import_path(&unsupported).exists());
     cleanup(&root);
 }
+
+#[test]
+fn waveform_caps_decoded_frames_and_metadata_reads_the_cooked_header() {
+    let root = temp_root("waveform");
+    let source = root.join("tone.wav");
+    fs::write(
+        &source,
+        wav(8_000, 1, 16, 1, &pcm16(&[16_384; 160])),
+    )
+    .unwrap();
+    prepare_audio(&source).expect("cook");
+
+    let meta = super::metadata(&source).expect("metadata");
+    assert_eq!(meta.channels, 1);
+    assert_eq!(meta.sample_rate, 8_000);
+    assert_eq!(meta.frames, 160);
+    assert!((meta.duration_seconds() - 0.02).abs() < 1.0e-6);
+
+    let full = super::waveform(&source, 16, 1_000).expect("waveform");
+    assert_eq!(full.peaks.len(), 16);
+    assert_eq!(full.decoded_frames, 160);
+    assert!(!full.truncated);
+    assert!(full.peaks.iter().all(|peak| *peak > 0.4 && *peak <= 1.0));
+
+    let capped = super::waveform(&source, 16, 32).expect("capped waveform");
+    assert_eq!(capped.peaks.len(), 16);
+    assert_eq!(capped.decoded_frames, 32);
+    assert!(capped.truncated);
+    assert!(capped.peaks.iter().all(|peak| *peak > 0.4 && *peak <= 1.0));
+    cleanup(&root);
+}
+
+#[test]
+fn waveform_reports_a_broken_source_without_panicking() {
+    let root = temp_root("waveform-broken");
+    let source = root.join("broken.ogg");
+    fs::write(&source, b"not an ogg").unwrap();
+    assert!(matches!(
+        super::waveform(&source, 8, 1_000),
+        Err(Error::Audio(_))
+    ));
+    assert!(matches!(super::waveform(&source, 0, 1_000), Err(Error::Audio(_))));
+    cleanup(&root);
+}

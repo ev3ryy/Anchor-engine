@@ -53,6 +53,16 @@ pub struct FrameView<'a> {
     pub console: &'a mut Vec<String>,
     /// Project roots the asset browser indexes; `None` without a project.
     pub roots: Option<browser::Roots>,
+    pub audio_preview: AudioPreviewView<'a>,
+}
+
+/// Editor-facing state of the single browser audio preview voice, owned by `app`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AudioPreviewView<'a> {
+    pub available: bool,
+    pub reason: &'a str,
+    /// Path being loaded or played, whether or not the preview pane still selects it.
+    pub active_path: Option<&'a std::path::Path>,
 }
 
 /// Whether the simulation is running. `Paused` keeps the scene as it is and stops stepping.
@@ -105,6 +115,18 @@ pub enum EditorAction {
         entity: scene::Entity,
         asset: scene::AssetId,
         path: std::path::PathBuf,
+    },
+    AssignAudio {
+        id: scene::AssetId,
+        path: std::path::PathBuf,
+    },
+    AudioPreviewPlay {
+        path: std::path::PathBuf,
+        volume: f32,
+    },
+    AudioPreviewStop,
+    AudioPreviewVolume {
+        volume: f32,
     },
     ImportFiles {
         paths: Vec<std::path::PathBuf>,
@@ -508,6 +530,7 @@ impl Editor {
                 browser: &mut browser,
                 roots: self.roots.clone(),
                 material_usage: &material_usage,
+                audio_preview: view.audio_preview,
             };
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)

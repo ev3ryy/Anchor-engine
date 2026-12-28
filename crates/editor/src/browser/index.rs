@@ -15,6 +15,7 @@ use crate::browser::{
 enum Meta {
     None,
     Texture(Result<Option<asset::ImportSettings>, String>),
+    Audio(Result<Option<asset::AudioImportSettings>, String>),
     Material(Result<asset::Material, String>),
     Scene(Result<asset::Document, String>),
 }
@@ -406,6 +407,15 @@ fn parse_file(path: &Path, kind: AssetKind) -> (Option<AssetId>, Meta) {
             }
             Err(err) => (None, Meta::Texture(Err(err.to_string()))),
         },
+        AssetKind::Audio => match asset::read_audio_import_settings(path) {
+            Ok(settings) => {
+                let id = settings
+                    .as_ref()
+                    .and_then(|settings| AssetId::parse(&settings.guid));
+                (id, Meta::Audio(Ok(settings)))
+            }
+            Err(err) => (None, Meta::Audio(Err(err.to_string()))),
+        },
         AssetKind::Script => (None, Meta::None),
     }
 }
@@ -437,6 +447,17 @@ fn problem_for(roots: &Roots, path: &Path, kind: AssetKind, cached: &CachedFile)
                     }
                 }
                 None
+            }
+            _ => None,
+        },
+        AssetKind::Audio => match &cached.meta {
+            Meta::Audio(Err(err)) => Some(format!("import settings: {err}")),
+            Meta::Audio(Ok(Some(settings))) => {
+                if cached.id.is_none() {
+                    Some(format!("invalid audio guid: {}", settings.guid))
+                } else {
+                    None
+                }
             }
             _ => None,
         },
@@ -708,6 +729,44 @@ mod tests {
             scene_problem.unwrap().contains("script") || scene_problem.unwrap().contains("missing"),
             "{scene_problem:?}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn audio_sidecars_supply_the_guid_and_report_invalid_settings() {
+        let (root, roots) = diagnostic_root("audio");
+        let valid = roots.assets.join("hit.wav");
+        std::fs::write(&valid, b"wav").unwrap();
+        asset::write_audio_import_settings(
+            &valid,
+            &asset::AudioImportSettings {
+                guid: "44444444-4444-4444-8444-444444444444".to_string(),
+                normalize: false,
+                loop_start: None,
+                loop_end: None,
+            },
+        )
+        .unwrap();
+        std::fs::write(roots.assets.join("broken.ogg"), b"ogg").unwrap();
+        std::fs::write(
+            roots.assets.join("broken.ogg.import.ron"),
+            "(guid: \"not-a-guid\", normalize: false)",
+        )
+        .unwrap();
+
+        let snapshot = scan_cached_for_test(&roots, &mut HashMap::new());
+        let audio = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.rel == "assets/hit.wav")
+            .expect("wav is indexed");
+        assert_eq!(audio.kind, AssetKind::Audio);
+        assert_eq!(
+            audio.id,
+            Some(scene::AssetId::parse("44444444-4444-4444-8444-444444444444").unwrap())
+        );
+        assert_eq!(problem(&snapshot, "assets/hit.wav"), None);
+        assert!(problem(&snapshot, "assets/broken.ogg").is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
 

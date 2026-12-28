@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use audio::{
     Audio, AudioConfig, AudioEvent, AudioSettings, Clip, ClipId, Listener, LoopMode, MAX_PITCH,
-    MAX_VOLUME, MIN_PITCH, SpatialParams, VoiceGroup, VoiceId, VoiceParams,
+    MAX_VOLUME, MIN_PITCH, OutputStatus, SpatialParams, VoiceGroup, VoiceId, VoiceParams,
 };
 use editor::browser::Roots;
 use scene::{AssetId, AudioBus, AudioListener, AudioSource, Entity, Scene, Vec3};
@@ -26,6 +26,16 @@ pub(crate) struct LoadedAudio {
 
 pub(crate) fn load_audio(source: &Path) -> Result<LoadedAudio, String> {
     let cooked = asset::ensure_audio_cooked(source).map_err(|err| err.to_string())?;
+    load_cooked_audio(cooked)
+}
+
+/// Preview playback may target a file that has not been added to the project yet.
+pub(crate) fn load_audio_preview(source: &Path) -> Result<LoadedAudio, String> {
+    let cooked = asset::prepare_audio(source).map_err(|err| err.to_string())?;
+    load_cooked_audio(cooked)
+}
+
+fn load_cooked_audio(cooked: asset::CookedAudio) -> Result<LoadedAudio, String> {
     let header = asset::read_snd_header(&cooked.snd).map_err(|err| err.to_string())?;
     let stream_frames = u64::from(header.sample_rate) * u64::from(STREAM_SECONDS);
     let streaming = u64::from(header.frames) > stream_frames;
@@ -142,6 +152,30 @@ impl AudioTable {
     fn reset_for_new_output(&mut self) {
         for entry in self.entries.values_mut() {
             entry.state = LoadState::Unloaded;
+        }
+    }
+
+    fn insert_source(&mut self, id: AssetId, source: PathBuf, audio: &mut Audio) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            if asset::path_key(&entry.source) == asset::path_key(&source) {
+                if matches!(entry.state, LoadState::Failed) {
+                    entry.state = LoadState::Unloaded;
+                }
+                return;
+            }
+            if let LoadState::Ready(clip) = entry.state {
+                let _ = audio.unload_clip(clip);
+            }
+            entry.source = source;
+            entry.state = LoadState::Unloaded;
+        } else {
+            self.entries.insert(
+                id,
+                Entry {
+                    source,
+                    state: LoadState::Unloaded,
+                },
+            );
         }
     }
 
@@ -372,6 +406,28 @@ enum UpdateError {
     Note(String),
 }
 
+struct PreviewState {
+    path: Option<PathBuf>,
+    volume: f32,
+    token: u64,
+    loading: bool,
+    voice: Option<VoiceId>,
+    clip: Option<ClipId>,
+}
+
+impl PreviewState {
+    fn new() -> Self {
+        Self {
+            path: None,
+            volume: 1.0,
+            token: 0,
+            loading: false,
+            voice: None,
+            clip: None,
+        }
+    }
+}
+
 pub(crate) struct AudioRuntime {
     audio: Audio,
     settings: AudioSettings,
@@ -383,26 +439,54 @@ pub(crate) struct AudioRuntime {
     finished_sounds: Vec<SoundId>,
     last_listener: Option<Listener>,
     status: Option<String>,
+    preview: PreviewState,
+    preview_unavailable: Option<String>,
+    preview_dirty: bool,
 }
 
-fn open_audio(settings: &AudioSettings) -> (Audio, Option<String>) {
+fn open_audio(settings: &AudioSettings) -> (Audio, Option<String>, Option<String>) {
     match Audio::new(settings.config()) {
-        Ok(audio) => (audio, None),
+        Ok(mut audio) => {
+            let reason = if matches!(audio.status(), OutputStatus::Silent) {
+                Some(
+                    audio
+                        .take_status_message()
+                        .unwrap_or_else(|| "no audio output device".to_string()),
+                )
+            } else {
+                None
+            };
+            (audio, reason.clone(), reason)
+        }
         Err(err) => {
             let status = Some(err.to_string());
-            let audio = match Audio::new(AudioSettings::default().config()) {
-                Ok(audio) => audio,
-                Err(_) => Audio::new_silent(AudioConfig::default())
-                    .expect("default audio config is valid"),
+            let (audio, reason) = match Audio::new(AudioSettings::default().config()) {
+                Ok(mut audio) => {
+                    let reason = if matches!(audio.status(), OutputStatus::Silent) {
+                        Some(
+                            audio
+                                .take_status_message()
+                                .unwrap_or_else(|| err.to_string()),
+                        )
+                    } else {
+                        None
+                    };
+                    (audio, reason)
+                }
+                Err(_) => {
+                    let audio = Audio::new_silent(AudioConfig::default())
+                        .expect("default audio config is valid");
+                    (audio, Some(err.to_string()))
+                }
             };
-            (audio, status)
+            (audio, status, reason)
         }
     }
 }
 
 impl AudioRuntime {
     pub(crate) fn new(settings: &AudioSettings) -> Self {
-        let (audio, status) = open_audio(settings);
+        let (audio, status, preview_unavailable) = open_audio(settings);
         let mut runtime = Self {
             audio,
             settings: settings.clone(),
@@ -414,6 +498,9 @@ impl AudioRuntime {
             finished_sounds: Vec::new(),
             last_listener: None,
             status,
+            preview: PreviewState::new(),
+            preview_unavailable,
+            preview_dirty: false,
         };
         runtime.settings.apply_bus_volumes(&mut runtime.audio);
         runtime
@@ -438,6 +525,30 @@ impl AudioRuntime {
             finished_sounds: Vec::new(),
             last_listener: None,
             status: None,
+            preview: PreviewState::new(),
+            preview_unavailable: Some("no audio output device".to_string()),
+            preview_dirty: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn offline(settings: &AudioSettings) -> Self {
+        let audio = Audio::new_offline(settings.config())
+            .expect("default offline audio config is valid");
+        Self {
+            audio,
+            settings: settings.clone(),
+            table: AudioTable::default(),
+            tracks: HashMap::new(),
+            script_sounds: HashMap::new(),
+            forced_play: HashSet::new(),
+            forced_stop: HashSet::new(),
+            finished_sounds: Vec::new(),
+            last_listener: None,
+            status: None,
+            preview: PreviewState::new(),
+            preview_unavailable: None,
+            preview_dirty: false,
         }
     }
 
@@ -450,13 +561,21 @@ impl AudioRuntime {
             return;
         }
         let config_changed = self.settings.config() != settings.config();
+        if config_changed {
+            self.stop_preview();
+        }
         self.settings = settings.clone();
         if config_changed {
-            let (audio, status) = open_audio(&self.settings);
+            let (audio, status, preview_unavailable) = open_audio(&self.settings);
             if status.is_some() {
                 self.status = status;
             }
             self.audio = audio;
+            let token = self.preview.token;
+            self.preview = PreviewState::new();
+            self.preview.token = token;
+            self.preview_unavailable = preview_unavailable;
+            self.preview_dirty = true;
             self.tracks.clear();
             self.script_sounds.clear();
             self.forced_play.clear();
@@ -480,6 +599,174 @@ impl AudioRuntime {
             return Some(status);
         }
         self.audio.take_status_message()
+    }
+
+    pub(crate) fn register_source(&mut self, id: AssetId, source: PathBuf) {
+        self.table.insert_source(id, source, &mut self.audio);
+    }
+
+    pub(crate) fn preview_available(&self) -> bool {
+        !matches!(self.audio.status(), OutputStatus::Silent)
+    }
+
+    pub(crate) fn preview_unavailable_reason(&self) -> Option<&str> {
+        if self.preview_available() {
+            return None;
+        }
+        Some(
+            self.preview_unavailable
+                .as_deref()
+                .unwrap_or("no audio output device"),
+        )
+    }
+
+    pub(crate) fn preview_active_path(&self) -> Option<&Path> {
+        self.preview.path.as_deref()
+    }
+
+    pub(crate) fn preview_active(&self) -> bool {
+        self.preview.loading || self.preview.voice.is_some()
+    }
+
+    pub(crate) fn take_preview_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.preview_dirty)
+    }
+
+    pub(crate) fn play_preview(
+        &mut self,
+        path: &Path,
+        volume: f32,
+        jobs: &Jobs,
+        generation: u64,
+    ) {
+        self.stop_preview();
+        if !self.preview_available() {
+            let reason = self
+                .preview_unavailable_reason()
+                .unwrap_or("no audio output device")
+                .to_string();
+            self.note(format!("audio: preview unavailable: {reason}"));
+            return;
+        }
+        let volume = if volume.is_finite() {
+            volume.clamp(0.0, MAX_VOLUME)
+        } else {
+            1.0
+        };
+        self.preview.token = self.preview.token.wrapping_add(1);
+        let token = self.preview.token;
+        self.preview.path = Some(path.to_path_buf());
+        self.preview.volume = volume;
+        self.preview.loading = true;
+        self.preview_dirty = true;
+        if let Err(err) = jobs.submit(crate::jobs::Job::LoadAudioPreview {
+            generation,
+            token,
+            source: path.to_path_buf(),
+        }) {
+            self.preview.loading = false;
+            self.preview.path = None;
+            self.note(format!("audio: {err}"));
+        }
+    }
+
+    pub(crate) fn stop_preview(&mut self) {
+        self.preview.token = self.preview.token.wrapping_add(1);
+        self.preview.loading = false;
+        self.preview.path = None;
+        if let Some(voice) = self.preview.voice.take() {
+            let _ = self.audio.stop(voice);
+        }
+        if let Some(clip) = self.preview.clip.take() {
+            let _ = self.audio.unload_clip(clip);
+        }
+        self.preview_dirty = true;
+    }
+
+    pub(crate) fn set_preview_volume(&mut self, volume: f32) {
+        if !volume.is_finite() {
+            return;
+        }
+        let volume = volume.clamp(0.0, MAX_VOLUME);
+        self.preview.volume = volume;
+        if let Some(voice) = self.preview.voice
+            && let Err(err) = self.audio.set_volume(voice, volume)
+            && !matches!(err, audio::Error::StaleVoice)
+        {
+            self.note_audio(err.to_string());
+        }
+    }
+
+    pub(crate) fn complete_preview_load(
+        &mut self,
+        token: u64,
+        source: &Path,
+        result: Result<LoadedAudio, String>,
+    ) {
+        if self.preview.token != token
+            || !self.preview.loading
+            || self.preview.path.as_deref() != Some(source)
+        {
+            return;
+        }
+        self.preview.loading = false;
+        self.preview_dirty = true;
+        if !self.preview_available() {
+            self.preview.path = None;
+            let reason = self
+                .preview_unavailable_reason()
+                .unwrap_or("no audio output device")
+                .to_string();
+            self.note(format!("audio: preview unavailable: {reason}"));
+            return;
+        }
+        let loaded = match result {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                self.preview.path = None;
+                self.note_audio(format!("preview: {err}"));
+                return;
+            }
+        };
+        let clip = if loaded.streaming {
+            self.audio.add_stream(&loaded.snd)
+        } else {
+            match loaded.clip {
+                Some(clip) => self.audio.add_clip(clip),
+                None => Err(audio::Error::Clip(
+                    "preview load produced no clip".to_string(),
+                )),
+            }
+        };
+        let clip = match clip {
+            Ok(clip) => clip,
+            Err(err) => {
+                self.preview.path = None;
+                self.note_audio(err.to_string());
+                return;
+            }
+        };
+        let params = VoiceParams {
+            bus: AudioBus::Ui,
+            volume: self.preview.volume,
+            pitch: 1.0,
+            loop_mode: LoopMode::None,
+            spatial: SpatialParams::default(),
+            position: Vec3::ZERO,
+            priority: u32::MAX,
+            group: VoiceGroup::Preview,
+        };
+        match self.audio.play(clip, params) {
+            Ok(voice) => {
+                self.preview.voice = Some(voice);
+                self.preview.clip = Some(clip);
+            }
+            Err(err) => {
+                let _ = self.audio.unload_clip(clip);
+                self.preview.path = None;
+                self.note_audio(err.to_string());
+            }
+        }
     }
 
     fn note(&mut self, message: String) {
@@ -536,6 +823,7 @@ impl AudioRuntime {
     }
 
     pub(crate) fn scene_changed(&mut self, sources: HashMap<AssetId, PathBuf>) {
+        self.stop_preview();
         let _ = self.audio.set_paused(false);
         let _ = self.audio.stop_all(None);
         self.tracks.clear();
@@ -560,11 +848,28 @@ impl AudioRuntime {
     }
 
     pub(crate) fn apply_moves(&mut self, moved: &[(PathBuf, PathBuf)], rewritten: &[PathBuf]) {
+        if let Some(path) = self.preview.path.clone() {
+            let key = asset::path_key(&path);
+            if moved.iter().any(|(old, new)| {
+                asset::path_key(old) == key || asset::path_key(new) == key
+            }) || rewritten
+                .iter()
+                .any(|candidate| asset::path_key(candidate) == key)
+            {
+                self.stop_preview();
+            }
+        }
         let clips = self.table.apply_moves(moved, rewritten);
         self.unload_clips(&clips);
     }
 
     pub(crate) fn remove_paths(&mut self, removed: &[PathBuf]) {
+        if let Some(path) = self.preview.path.clone() {
+            let key = asset::path_key(&path);
+            if removed.iter().any(|candidate| asset::path_key(candidate) == key) {
+                self.stop_preview();
+            }
+        }
         let clips = self.table.remove_paths(removed);
         self.unload_clips(&clips);
     }
@@ -1204,6 +1509,15 @@ impl AudioRuntime {
         for event in events {
             match event {
                 AudioEvent::VoiceEnded { voice } => {
+                    if self.preview.voice == Some(voice) {
+                        self.preview.voice = None;
+                        self.preview.path = None;
+                        self.preview.loading = false;
+                        if let Some(clip) = self.preview.clip.take() {
+                            let _ = self.audio.unload_clip(clip);
+                        }
+                        self.preview_dirty = true;
+                    }
                     for track in self.tracks.values_mut() {
                         if track.voice == Some(voice) {
                             track.clear_voice();
@@ -2062,6 +2376,81 @@ return M
         let track = runtime.tracks.get(&entity).unwrap();
         assert!(track.voice.is_none());
         assert!(!track.wants);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preview_loads_on_the_ui_bus_and_survives_game_pause_and_stop() {
+        let root = temp_root("preview");
+        let source = root.join("assets/audio/beep.ogg");
+        std::fs::write(&source, OGG_BEEP).unwrap();
+        let jobs = jobs();
+        let mut runtime = AudioRuntime::offline(&AudioSettings::default());
+        assert!(runtime.preview_available());
+
+        runtime.play_preview(&source, 0.5, &jobs, 1);
+        assert_eq!(runtime.preview_active_path(), Some(source.as_path()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut loaded = None;
+        while std::time::Instant::now() < deadline && loaded.is_none() {
+            for item in jobs.poll() {
+                if let crate::jobs::Done::AudioPreviewLoaded {
+                    token,
+                    source,
+                    result,
+                    ..
+                } = item
+                {
+                    loaded = Some((token, source, result));
+                }
+            }
+            if loaded.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        let (token, path, result) = loaded.expect("preview audio load completes");
+        runtime.complete_preview_load(token, &path, result);
+        assert!(runtime.preview_active());
+        assert_eq!(runtime.preview_active_path(), Some(source.as_path()));
+
+        runtime.set_paused(true);
+        runtime.stop_game();
+        assert!(
+            runtime.preview_active(),
+            "game pause and stop must not stop preview voices"
+        );
+        runtime.stop_preview();
+        assert!(!runtime.preview_active());
+        assert_eq!(runtime.preview_active_path(), None);
+
+        let silent = AudioRuntime::silent(&AudioSettings::default());
+        assert!(!silent.preview_available());
+        assert!(silent.preview_unavailable_reason().is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_or_stopped_preview_loads_are_ignored() {
+        let root = temp_root("preview-stale");
+        let source = root.join("assets/audio/beep.ogg");
+        std::fs::write(&source, OGG_BEEP).unwrap();
+        let jobs = jobs();
+        let loaded = load_audio_preview(&source).expect("beep loads");
+        let mut runtime = AudioRuntime::offline(&AudioSettings::default());
+        runtime.play_preview(&source, 0.5, &jobs, 1);
+        let token = runtime.preview.token;
+        runtime.stop_preview();
+        runtime.complete_preview_load(token, &source, Ok(loaded));
+        assert!(!runtime.preview_active());
+        assert_eq!(runtime.preview_active_path(), None);
+
+        let cooked = asset::prepare_audio(&source).unwrap();
+        let mut runtime = AudioRuntime::offline(&AudioSettings::default());
+        runtime.register_source(cooked.id, source.clone());
+        assert!(runtime
+            .files()
+            .iter()
+            .any(|(id, path)| *id == cooked.id && *path == source));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

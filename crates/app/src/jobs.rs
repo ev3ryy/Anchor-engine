@@ -39,6 +39,11 @@ pub(crate) enum Job {
         id: AssetId,
         source: PathBuf,
     },
+    LoadAudioPreview {
+        generation: u64,
+        token: u64,
+        source: PathBuf,
+    },
     Duplicate {
         generation: u64,
         roots: Roots,
@@ -64,6 +69,7 @@ impl Job {
             | Self::ImportFiles { generation, .. }
             | Self::ReadMesh { generation, .. }
             | Self::LoadAudio { generation, .. }
+            | Self::LoadAudioPreview { generation, .. }
             | Self::Duplicate { generation, .. }
             | Self::ApplyMoves { generation, .. }
             | Self::Delete { generation, .. } => *generation,
@@ -101,6 +107,12 @@ pub(crate) enum Done {
     AudioLoaded {
         generation: u64,
         id: AssetId,
+        source: PathBuf,
+        result: Result<crate::sounds::LoadedAudio, String>,
+    },
+    AudioPreviewLoaded {
+        generation: u64,
+        token: u64,
         source: PathBuf,
         result: Result<crate::sounds::LoadedAudio, String>,
     },
@@ -314,6 +326,20 @@ fn run(job: Job, progress: &ProgressSlot, wake: &Wake) -> Done {
             Done::AudioLoaded {
                 generation,
                 id,
+                source,
+                result,
+            }
+        }
+        Job::LoadAudioPreview {
+            generation,
+            token,
+            source,
+        } => {
+            let _guard = asset::lock_file_ops();
+            let result = crate::sounds::load_audio_preview(&source);
+            Done::AudioPreviewLoaded {
+                generation,
+                token,
                 source,
                 result,
             }
@@ -715,6 +741,9 @@ pub(crate) fn import_files(
                         )
                         .map(|_| ()),
                         Some(AssetKind::Hdri) => asset::prepare_hdri(&destination).map(|_| ()),
+                        Some(AssetKind::Audio) => {
+                            asset::prepare_audio(&destination).map(|_| ())
+                        }
                         _ => Ok(()),
                     };
                     if let Err(err) = prepared {
@@ -851,6 +880,11 @@ enum DuplicateOp {
         to: PathBuf,
         settings: Option<asset::ImportSettings>,
     },
+    Audio {
+        from: PathBuf,
+        to: PathBuf,
+        settings: Option<asset::AudioImportSettings>,
+    },
     Scene {
         to: PathBuf,
         text: String,
@@ -874,6 +908,7 @@ impl DuplicateOp {
         match self {
             Self::Material { to, .. }
             | Self::Texture { to, .. }
+            | Self::Audio { to, .. }
             | Self::Scene { to, .. }
             | Self::Mesh { to, .. }
             | Self::Script { to, .. }
@@ -907,6 +942,36 @@ fn pick_unique(
             if check_sidecar {
                 reserved.insert(sidecar_key);
             }
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+fn pick_unique_audio(
+    directory: &Path,
+    stem: &str,
+    suffix: &str,
+    reserved: &mut HashSet<String>,
+) -> PathBuf {
+    let mut index = 1u64;
+    loop {
+        let name = if index == 1 {
+            format!("{stem}{suffix}")
+        } else {
+            format!("{stem}_{index}{suffix}")
+        };
+        let candidate = directory.join(name);
+        let key = asset::path_key(&candidate);
+        let sidecar = asset::audio_import_path(&candidate);
+        let sidecar_key = asset::path_key(&sidecar);
+        if !candidate.exists()
+            && !reserved.contains(&key)
+            && !sidecar.exists()
+            && !reserved.contains(&sidecar_key)
+        {
+            reserved.insert(key);
+            reserved.insert(sidecar_key);
             return candidate;
         }
         index += 1;
@@ -1007,6 +1072,35 @@ pub(crate) fn duplicate_assets(
                         settings
                     });
                 ops.push(DuplicateOp::Texture {
+                    from: from.clone(),
+                    to: to.clone(),
+                    settings,
+                });
+                to
+            }
+            AssetKind::Audio => {
+                let stem = from
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or(name);
+                let suffix = from
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| format!(".{ext}"))
+                    .unwrap_or_default();
+                let to = pick_unique_audio(
+                    &directory,
+                    &format!("{stem}-copy"),
+                    &suffix,
+                    &mut reserved,
+                );
+                let settings = asset::read_audio_import_settings(&from)
+                    .map_err(|err| format!("{}: {err}", from.display()))?
+                    .map(|mut settings| {
+                        settings.guid = asset::new_guid();
+                        settings
+                    });
+                ops.push(DuplicateOp::Audio {
                     from: from.clone(),
                     to: to.clone(),
                     settings,
@@ -1126,6 +1220,15 @@ pub(crate) fn duplicate_assets(
                         asset::write_import_settings(&to, &settings)
                             .map_err(|err| err.to_string())?;
                         created.push(asset::texture_import_path(&to));
+                    }
+                }
+                DuplicateOp::Audio { from, to, settings } => {
+                    copy_new(&from, &to)?;
+                    created.push(to.clone());
+                    if let Some(settings) = settings {
+                        asset::write_audio_import_settings(&to, &settings)
+                            .map_err(|err| err.to_string())?;
+                        created.push(asset::audio_import_path(&to));
                     }
                 }
                 DuplicateOp::Scene { to, text } => {
@@ -1505,6 +1608,20 @@ impl<P: game::Project> App<P> {
                         continue;
                     }
                     self.sounds.complete_load(id, &source, result);
+                    if let Some(status) = self.sounds.take_status() {
+                        self.file_status.set(status);
+                    }
+                }
+                Done::AudioPreviewLoaded {
+                    generation,
+                    token,
+                    source,
+                    result,
+                } => {
+                    if generation != self.session_generation {
+                        continue;
+                    }
+                    self.sounds.complete_preview_load(token, &source, result);
                     if let Some(status) = self.sounds.take_status() {
                         self.file_status.set(status);
                     }
@@ -2440,6 +2557,115 @@ mod tests {
         assert_eq!(removed, vec![asset::lexical_absolute(&inside)]);
         assert!(!inside.exists());
         let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    const OGG_BEEP: &[u8] = include_bytes!("../../asset/src/audio/testdata/beep.ogg");
+
+    #[test]
+    fn importing_audio_creates_its_sidecar_and_cooked_output() {
+        let project = root("import-audio");
+        let roots = roots(&project);
+        let outside = std::env::temp_dir().join(format!(
+            "engine-jobs-import-audio-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        let source = outside.join("hit.ogg");
+        std::fs::write(&source, OGG_BEEP).unwrap();
+        let outcome = import_files(&roots, &[source], &roots.assets, &|_, _, _| {}).unwrap();
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(outcome.copied, 1);
+        let imported = roots.assets.join("hit.ogg");
+        assert!(imported.is_file());
+        let settings = asset::read_audio_import_settings(&imported)
+            .unwrap()
+            .expect("audio import settings are generated");
+        let id = scene::AssetId::parse(&settings.guid).expect("valid audio guid");
+        let snd = roots
+            .assets
+            .join("cooked")
+            .join(format!("{}.snd", id.canonical()));
+        assert!(snd.is_file(), "import cooks the audio");
+        let header = asset::read_snd_header(&snd).expect("cooked header");
+        assert!(header.frames > 0);
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn duplicating_audio_copies_the_sidecar_with_a_fresh_guid() {
+        let project = root("duplicate-audio");
+        let roots = roots(&project);
+        let source = roots.assets.join("hit.ogg");
+        std::fs::write(&source, OGG_BEEP).unwrap();
+        let cooked = asset::prepare_audio(&source).unwrap();
+        let copied = duplicate_assets(&roots, &[source.clone()]).unwrap();
+        let copy = &copied[0];
+        assert_eq!(copy, &roots.assets.join("hit-copy.ogg"));
+        assert_eq!(std::fs::read(copy).unwrap(), OGG_BEEP);
+        let original = asset::read_audio_import_settings(&source)
+            .unwrap()
+            .unwrap();
+        let copied_settings = asset::read_audio_import_settings(copy)
+            .unwrap()
+            .expect("copied sidecar");
+        assert_ne!(copied_settings.guid, original.guid);
+        assert!(scene::AssetId::parse(&copied_settings.guid).is_some());
+        assert!(!roots
+            .assets
+            .join("cooked")
+            .join(format!("{}.snd", copied_settings.guid))
+            .exists());
+        assert!(
+            roots
+                .assets
+                .join("cooked")
+                .join(format!("{}.snd", cooked.id.canonical()))
+                .is_file()
+        );
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn moving_audio_follows_its_sidecar_and_cooked_files() {
+        let project = root("move-audio");
+        let roots = roots(&project);
+        let source = roots.assets.join("hit.ogg");
+        std::fs::write(&source, OGG_BEEP).unwrap();
+        let cooked = asset::prepare_audio(&source).unwrap();
+        let id = cooked.id.canonical();
+        let target = roots.assets.join("audio/hit.ogg");
+        let target_dir = target.parent().unwrap().to_path_buf();
+        let old_cooked = roots.assets.join("cooked");
+        let new_cooked = target_dir.join("cooked");
+        let plan = MovePlan {
+            from: source.clone(),
+            to: target.clone(),
+            follow: vec![
+                (
+                    asset::audio_import_path(&source),
+                    asset::audio_import_path(&target),
+                ),
+                (
+                    old_cooked.join(format!("{id}.snd")),
+                    new_cooked.join(format!("{id}.snd")),
+                ),
+                (
+                    old_cooked.join(format!("{id}.rev")),
+                    new_cooked.join(format!("{id}.rev")),
+                ),
+            ],
+            kind: AssetKind::Audio,
+        };
+        apply_moves(&roots, &[plan]).unwrap();
+        assert!(!source.exists());
+        assert!(target.is_file());
+        assert!(!asset::audio_import_path(&source).exists());
+        assert!(asset::audio_import_path(&target).is_file());
+        assert!(!old_cooked.join(format!("{id}.snd")).exists());
+        assert!(new_cooked.join(format!("{id}.snd")).is_file());
         let _ = std::fs::remove_dir_all(&project);
     }
 }

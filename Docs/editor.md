@@ -28,26 +28,27 @@ The **+** menu in the Assets header creates assets:
 | New Script | selected folder when it is inside the scripts folder, otherwise the scripts folder | `new_script.luau` with a `--!strict` template |
 | New Scene | selected folder, otherwise `<project>/scenes` | `new_scene.ron` with a fresh guid and no nodes |
 
-Colliding names get a numeric suffix; existing files are never overwritten. The right-click menu's **Duplicate** copies the selected asset beside itself as `<stem>-copy[.suffix]`: materials, textures and scenes get fresh guids, texture import sidecars are rewritten with their settings kept, and cooked output is not copied. Duplicating a `.gltf` with external buffers or images is rejected with a status message. Scripts can only be duplicated inside the scripts folder.
+Colliding names get a numeric suffix; existing files are never overwritten. The right-click menu's **Duplicate** copies the selected asset beside itself as `<stem>-copy[.suffix]`: materials, textures, audio and scenes get fresh guids, texture and audio import sidecars are rewritten with their settings kept, and cooked output is not copied. Duplicating a `.gltf` with external buffers or images is rejected with a status message. Scripts can only be duplicated inside the scripts folder.
 
 ## What is listed
 
 | Extension | Kind | Preview |
 |---|---|---|
 | `*.ron` except `*.mat.ron` and `*.import.ron` | Scene | Guid, node, material and mesh counts, first 32 node names |
-| `*.import.ron` | Texture import sidecar | Not listed as an asset |
+| `*.import.ron` | Texture or audio import sidecar | Not listed as an asset |
 | `*.mat.ron` | Material | A shaded sphere with the material's albedo |
 | `*.mesh` | Mesh | The imported geometry, orbitable |
 | `png`, `jpg`, `jpeg`, `tga` | Texture | The image, its source dimensions and its import settings |
 | `hdr`, `exr` | HDRI | The image, its source dimensions and its import settings |
+| `wav`, `ogg` | Audio | Duration, channels, sample rate, waveform and preview controls |
 | `luau` | Script | The full text up to 256 KiB, with a truncation note beyond that |
 | `gltf`, `glb` | Model | The import action, file size and written-file warning |
 
-The preview header shows the file's relative path, GUID when it has one, and size. A material also shows how many entities in the current scene use it and warns when it is shared. Textures also show their source file path. Textures, materials and meshes show a 64-point thumbnail rendered on a background thread. The thumbnail is replaced when the file's modification time changes.
+The preview header shows the file's relative path, GUID when it has one, and size. A material also shows how many entities in the current scene use it and warns when it is shared. Textures also show their source file path. Textures, materials, audio and meshes show a 64-point thumbnail rendered on a background thread. The thumbnail is replaced when the file's modification time changes.
 
 ## Filters and sorting
 
-The header has a substring filter, a kind filter, a sort key, a sort direction button and a **Problems** toggle. Kind choices are **All**, **Scenes**, **Materials**, **Meshes**, **Images** (textures and HDRIs), **Scripts** and **Models**. The sort key is **Name**, **Kind** or **Modified**, ascending or descending. Missing modification times sort last in either direction; ties break by relative path so the order is deterministic.
+The header has a substring filter, a kind filter, a sort key, a sort direction button and a **Problems** toggle. Kind choices are **All**, **Scenes**, **Materials**, **Meshes**, **Images** (textures and HDRIs), **Audio**, **Scripts** and **Models**. The sort key is **Name**, **Kind** or **Modified**, ascending or descending. Missing modification times sort last in either direction; ties break by relative path so the order is deterministic.
 
 The text filter matches the relative path case-insensitively. A folder lists its direct assets when the text filter is empty and searches all descendants when it is not. The footer shows the visible asset count and, when any visible asset has a problem, the visible problem count; the header shows the project-wide problem count. Arrow-key navigation and Shift ranges follow the visible, filtered and sorted order.
 
@@ -58,6 +59,7 @@ Each indexed asset is checked against the current files, without waiting for the
 | Kind | Checked |
 |---|---|
 | Texture, HDRI | The import sidecar parses and has a valid GUID; ORM `ao`, `roughness` and `metallic` files exist relative to the texture folder. A missing sidecar is valid. |
+| Audio | The import sidecar parses and has a valid GUID. A missing sidecar is valid. |
 | Material | The file parses, has a valid GUID, and every `albedo`, `normal`, `orm` path resolves to an existing file relative to the material file. |
 | Scene | The file parses, has a valid GUID, material and mesh table keys are valid GUIDs, their paths and node material/mesh/skybox paths exist, and every non-empty script module resolves inside the scripts folder. Canonical GUID references are not treated as paths. |
 | Mesh | The file name is a valid GUID. |
@@ -72,33 +74,35 @@ Double-click or press Enter to run the asset's action. The preview pane header h
 | Scene | **Open scene**: loaded in the Viewport |
 | Script | **Open in editor**: opened in the operating system's default `.luau` application |
 | Model | **Import model…**: imported into the file's folder; the generated scene is opened |
-| Material, texture, HDRI, mesh | **Reveal**: selected in the operating system's file manager; the asset is shown in the preview pane and there is no separate Open action |
+| Material, texture, HDRI, audio, mesh | **Reveal**: selected in the operating system's file manager; the asset is shown in the preview pane and there is no separate Open action |
 
-A material, texture or mesh has no separate editor window: its fields are in the preview pane and in the Inspector.
+A material, texture, audio or mesh has no separate editor window: its fields are in the preview pane and in the Inspector.
 
 ## Selection and shortcuts
 
 Click selects one asset; Ctrl/Cmd-click toggles; Shift-click selects the range in the visible order. Clicking empty grid space clears the selection. Arrow keys move the primary selection across the grid columns, Shift with an arrow extends the range, Ctrl+A selects every visible asset, Ctrl+D duplicates the selection, Enter runs the primary asset's action, F2 renames it and Delete deletes the selection after one confirmation. These keys act only while the pointer is over the Assets tab and no text field has focus. The footer shows the selected count.
 
-Right-click a tile for the kind's action (**Open scene**, **Open in editor** or **Import model…** when it has one), **Duplicate**, **Rename**, **Delete**, **Reveal in Explorer**, **Copy Path** and, when the asset has a guid, **Copy GUID**. Material, texture, HDRI and mesh tiles have no Open item. Right-clicking a tile outside the selection selects only that tile; the menu actions apply to the whole selection.
+Right-click a tile for the kind's action (**Open scene**, **Open in editor** or **Import model…** when it has one), **Duplicate**, **Rename**, **Delete**, **Reveal in Explorer**, **Copy Path** and, when the asset has a guid, **Copy GUID**. Material, texture, HDRI, audio and mesh tiles have no Open item. Right-clicking a tile outside the selection selects only that tile; the menu actions apply to the whole selection.
 
 ## Rename, move and delete
 
-A rename or move runs as a background job. It moves the file and its texture import sidecar and, when the asset changes folder, its cooked output. Before moving, the job rewrites references in project `.ron` documents atomically: material texture paths, texture ORM sidecar paths, scene material/mesh/mesh-material/skybox/script/prefab paths and script modules. Unparseable or unrelated `.ron` files are left untouched; a failed batch rolls back its moves and rewritten documents. Delete removes the selected assets together with their sidecars and cooked output through the same job queue; open scene paths, material/mesh tables and the undo history are cleared or refreshed when the job finishes.
+A rename or move runs as a background job. It moves the file, its texture or audio import sidecar and, when the asset changes folder, its cooked output. Before moving, the job rewrites references in project `.ron` documents atomically: material texture paths, texture ORM sidecar paths, scene material/mesh/mesh-material/sound/skybox/script/prefab paths and script modules. Unparseable or unrelated `.ron` files are left untouched; a failed batch rolls back its moves and rewritten documents. Delete removes the selected assets together with their sidecars and cooked output through the same job queue; open scene paths, material/mesh/audio tables, the browser preview and the undo history are cleared or refreshed when the job finishes.
 
 ## Drag and drop
 
 A tile is a drag source. The payload carries the primary file path and kind, plus every selected path when the dragged tile is part of a multi-selection. Drop targets outside the tree use only the primary asset; dropping on a tree folder or **All** moves every dragged path into that folder (`All` means the project's `assets` folder). Moves that collide with an existing file or another destination in the same drop are rejected before anything changes.
 
-| Drop target | Material | Mesh | Texture | Script |
-|---|---|---|---|---|
-| Folder in the tree | Moves into that folder | Moves into that folder | Moves and keeps its sidecar/cooked output | Moves only inside the scripts folder |
-| Hierarchy row | Assigned to the entity | Sets the entity's model | — | Adds or replaces the entity's Script component |
-| Inspector Material field | Assigned to the entity | — | — | — |
-| Inspector model field | — | Sets the entity's model | — | — |
-| Inspector Albedo / Normal / ORM row | — | — | Sets that map | — |
-| Inspector Script module field | — | — | — | Sets the module |
-| Viewport | — | Spawns an entity two metres in front of the eye | — | Spawns an entity with the script |
+| Drop target | Material | Mesh | Texture | Audio | Script |
+|---|---|---|---|---|---|
+| Folder in the tree | Moves into that folder | Moves into that folder | Moves and keeps its sidecar/cooked output | Moves and keeps its sidecar/cooked output | Moves only inside the scripts folder |
+| Hierarchy row | Assigned to the entity | Sets the entity's model | — | Adds or replaces `AudioSource.clip` | Adds or replaces the entity's Script component |
+| Inspector Material field | Assigned to the entity | — | — | — | — |
+| Inspector model field | — | Sets the entity's model | — | — | — |
+| Inspector Albedo / Normal / ORM row | — | — | Sets that map | — | — |
+| Inspector AudioSource clip field | — | — | — | Sets the clip | — |
+| Inspector audio drop area | — | — | — | Adds an AudioSource with the clip | — |
+| Inspector Script module field | — | — | — | — | Sets the module |
+| Viewport | — | Spawns an entity two metres in front of the eye | — | — | Spawns an entity with the script |
 
 A script module dropped from the browser is stored relative to the project's scripts folder. A `.luau` file outside that folder is rejected with a status message.
 
@@ -108,7 +112,7 @@ Dropping a model on the Viewport imports it into its folder and opens the genera
 
 Files dropped from the operating system onto the Assets tab are imported into the folder under the pointer in the tree, otherwise the folder selected in the tree, or the project's `assets` folder when **All** is selected. A folder cannot be imported into itself, and targets outside the project, `assets` and `scripts` roots or inside skipped folders are rejected before anything is copied.
 
-Import never overwrites existing files or folders. A colliding file gets a numeric suffix before its extension (`name-2.ext`); a colliding folder gets a unique folder name (`folder-2`) and is copied as a whole rather than merged. Folders are copied recursively while skipping hidden entries, symlinks and `target`, `src`, `cooked`, `.git`, `.idea`, `.vscode` and `node_modules` folders. Dropping a file onto its own folder is a no-op. Image files get fresh import settings and are cooked on arrival; `.gltf` and `.glb` files are imported into the folder with `import_model` (not copied twice) and the generated scene is opened. Import progress and a summary line report copied, renamed and failed entries.
+Import never overwrites existing files or folders. A colliding file gets a numeric suffix before its extension (`name-2.ext`); a colliding folder gets a unique folder name (`folder-2`) and is copied as a whole rather than merged. Folders are copied recursively while skipping hidden entries, symlinks and `target`, `src`, `cooked`, `.git`, `.idea`, `.vscode` and `node_modules` folders. Dropping a file onto its own folder is a no-op. Image and audio files get fresh import settings (`<name>.import.ron`) and are cooked on arrival; `.gltf` and `.glb` files are imported into the folder with `import_model` (not copied twice) and the generated scene is opened. Duplicating an audio asset copies its sidecar with a fresh GUID and does not copy cooked output. Import progress and a summary line report copied, renamed and failed entries.
 
 Dragging out of the editor into a file manager is not supported.
 
@@ -135,6 +139,14 @@ A texture's import settings live in `<name>.import.ron` beside the image. The pr
 **Save and recook** writes the file and cooks the texture immediately. A texture with no sidecar shows **Create import settings**, which writes one with a fresh guid.
 
 An image with no sidecar is still listed and previewed; it becomes an asset once a sidecar exists.
+
+## Audio assets
+
+An audio asset's import settings live in `<name>.import.ron` beside the source. `wav` and `ogg` files dropped into the project get one with a fresh `guid` and a cooked `SND1` file on arrival.
+
+The preview pane shows the duration, channel count and sample rate, a waveform computed on the background worker, and **Play** / **Stop** and **Volume** controls. The waveform decodes only a bounded prefix of a long file and says so when it is truncated. Preview playback uses the `ui` mixer bus and its own voice group, so it keeps playing across Play, Pause and Stop of the game and stops when another asset is selected, the file changes, the scene or project changes, or the editor closes. When no audio output device is open the button is disabled and the pane shows the device error.
+
+The Inspector edits `AudioSource` and `AudioListener` fields through their component schema; the `clip` field lists project audio assets and also accepts a dragged audio tile. Dropping an audio tile on a hierarchy row or on the Inspector adds an `AudioSource` with that clip when the entity has none, otherwise replaces its clip and keeps the other fields.
 
 ## Material fields
 

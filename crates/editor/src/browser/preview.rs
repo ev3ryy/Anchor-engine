@@ -9,9 +9,11 @@ use scene::MeshData;
 
 use crate::browser::raster;
 use crate::browser::thumbs::Cache;
-use crate::browser::{AssetKind, Catalog, Entry, FileStamp, WakeSlot, wake};
+use crate::browser::{
+    AssetKind, Catalog, Entry, FileStamp, WAVEFORM_BUCKETS, WAVEFORM_MAX_FRAMES, WakeSlot, wake,
+};
 use crate::panels::{MaterialDraft, material_body};
-use crate::{EditorAction, MaterialBinding};
+use crate::{AudioPreviewView, EditorAction, MaterialBinding};
 
 /// Extent of the enlarged preview.
 const LARGE: u32 = 384;
@@ -54,6 +56,14 @@ struct ScriptPreview {
     truncated: bool,
 }
 
+struct AudioPreviewData {
+    channels: u16,
+    sample_rate: u32,
+    frames: u64,
+    truncated: bool,
+    peaks: Vec<f32>,
+}
+
 enum Job {
     Texture {
         id: u64,
@@ -86,6 +96,10 @@ enum Job {
         id: u64,
         path: PathBuf,
     },
+    Audio {
+        id: u64,
+        path: PathBuf,
+    },
 }
 
 impl Job {
@@ -96,7 +110,8 @@ impl Job {
             | Self::MeshLoad { id, .. }
             | Self::MeshRender { id, .. }
             | Self::Scene { id, .. }
-            | Self::Script { id, .. } => *id,
+            | Self::Script { id, .. }
+            | Self::Audio { id, .. } => *id,
         }
     }
 }
@@ -125,6 +140,10 @@ enum Response {
     Script {
         id: u64,
         result: Result<ScriptPreview, String>,
+    },
+    Audio {
+        id: u64,
+        result: Result<AudioPreviewData, String>,
     },
     Failed {
         id: u64,
@@ -346,7 +365,24 @@ fn execute(job: Job, state: &mut WorkerState) -> Response {
                 .map(|text| truncate_script(text));
             Response::Script { id, result }
         }
+        Job::Audio { id, path } => Response::Audio {
+            id,
+            result: audio_preview(&path),
+        },
     }
+}
+
+fn audio_preview(path: &Path) -> Result<AudioPreviewData, String> {
+    let waveform = asset::audio_waveform(path, WAVEFORM_BUCKETS, WAVEFORM_MAX_FRAMES)
+        .map_err(|err| err.to_string())?;
+    let metadata = asset::audio_metadata(path).ok();
+    Ok(AudioPreviewData {
+        channels: metadata.map_or(waveform.channels, |meta| meta.channels),
+        sample_rate: metadata.map_or(waveform.sample_rate, |meta| meta.sample_rate),
+        frames: metadata.map_or(waveform.decoded_frames, |meta| meta.frames),
+        truncated: waveform.truncated,
+        peaks: waveform.peaks,
+    })
 }
 
 /// The right-hand pane: the selected asset, enlarged and editable.
@@ -372,6 +408,10 @@ pub(crate) struct Pane {
     scene_pending: Option<u64>,
     script: Option<Result<ScriptPreview, String>>,
     script_pending: Option<u64>,
+    audio: Option<Result<AudioPreviewData, String>>,
+    audio_pending: Option<u64>,
+    audio_volume: f32,
+    preview_stop: bool,
     worker: Option<Worker>,
     wake: WakeSlot,
     next_id: u64,
@@ -399,6 +439,10 @@ impl Default for Pane {
             scene_pending: None,
             script: None,
             script_pending: None,
+            audio: None,
+            audio_pending: None,
+            audio_volume: 1.0,
+            preview_stop: false,
             worker: None,
             wake: Arc::new(OnceLock::new()),
             next_id: 1,
@@ -423,6 +467,7 @@ impl Pane {
     }
 
     pub(crate) fn forget_all(&mut self) {
+        self.preview_stop = true;
         self.clear_state();
         if let Some(worker) = &self.worker {
             worker.discard_pending();
@@ -433,6 +478,10 @@ impl Pane {
         if self.path.as_deref() == Some(path) {
             self.forget_all();
         }
+    }
+
+    pub(crate) fn take_stop(&mut self) -> bool {
+        std::mem::take(&mut self.preview_stop)
     }
 
     fn clear_state(&mut self) {
@@ -451,6 +500,8 @@ impl Pane {
         self.scene_pending = None;
         self.script = None;
         self.script_pending = None;
+        self.audio = None;
+        self.audio_pending = None;
         self.error = None;
         self.stale = true;
     }
@@ -526,6 +577,13 @@ impl Pane {
                 self.script_pending = None;
                 self.script = Some(result);
             }
+            Response::Audio { id, result } => {
+                if self.audio_pending != Some(id) {
+                    return;
+                }
+                self.audio_pending = None;
+                self.audio = Some(result);
+            }
             Response::Failed { id, message } => {
                 if self.image_pending == Some(id) {
                     self.image_pending = None;
@@ -541,7 +599,11 @@ impl Pane {
                 }
                 if self.script_pending == Some(id) {
                     self.script_pending = None;
-                    self.script = Some(Err(message));
+                    self.script = Some(Err(message.clone()));
+                }
+                if self.audio_pending == Some(id) {
+                    self.audio_pending = None;
+                    self.audio = Some(Err(message));
                 }
             }
         }
@@ -576,6 +638,7 @@ impl Pane {
         thumbs: &mut Cache,
         actions: &mut Vec<EditorAction>,
         window: &window::winit::window::Window,
+        audio_preview: AudioPreviewView<'_>,
     ) {
         let path = entry.path.as_path();
         let kind = entry.kind;
@@ -584,6 +647,9 @@ impl Pane {
             || self.stamp != Some(stamp)
             || self.kind != Some(kind)
         {
+            if self.kind == Some(AssetKind::Audio) || audio_preview.active_path.is_some() {
+                actions.push(EditorAction::AudioPreviewStop);
+            }
             self.clear_state();
             self.path = Some(path.to_path_buf());
             self.stamp = Some(stamp);
@@ -650,6 +716,7 @@ impl Pane {
             AssetKind::Model => self.model_pane(ui, path, entry.stamp.len),
             AssetKind::Scene => self.scene_pane(ui, path),
             AssetKind::Script => self.script_pane(ui, path),
+            AssetKind::Audio => self.audio_pane(ui, path, actions, audio_preview),
         }
     }
 
@@ -1007,6 +1074,127 @@ impl Pane {
             }
         }
     }
+
+    fn audio_pane(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: &Path,
+        actions: &mut Vec<EditorAction>,
+        preview: AudioPreviewView<'_>,
+    ) {
+        if self.audio.is_none() && self.audio_pending.is_none() {
+            let id = self.next_id();
+            self.audio_pending = Some(id);
+            self.submit(Job::Audio {
+                id,
+                path: path.to_path_buf(),
+            });
+        }
+        match &self.audio {
+            Some(Ok(data)) => {
+                ui.label(format!(
+                    "{} · {} · {} Hz",
+                    format_duration(data.frames, data.sample_rate),
+                    channel_label(data.channels),
+                    data.sample_rate,
+                ));
+                draw_waveform(ui, &data.peaks);
+                if data.truncated {
+                    ui.label("Waveform covers the first decoded seconds of a long file");
+                }
+            }
+            Some(Err(err)) => {
+                let err = err.clone();
+                ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
+            }
+            None => {
+                ui.label("Computing waveform…");
+            }
+        }
+        ui.separator();
+        let active = preview.active_path.is_some_and(|active| active == path);
+        ui.horizontal(|ui| {
+            let button = if active { "Stop" } else { "Play" };
+            let play = ui.add_enabled(preview.available, egui::Button::new(button));
+            if play.clicked() {
+                if active {
+                    actions.push(EditorAction::AudioPreviewStop);
+                } else {
+                    actions.push(EditorAction::AudioPreviewPlay {
+                        path: path.to_path_buf(),
+                        volume: self.audio_volume,
+                    });
+                }
+            }
+            ui.label("Volume");
+            let changed = ui
+                .add(
+                    egui::Slider::new(&mut self.audio_volume, 0.0..=1.0)
+                        .show_value(true),
+                )
+                .changed();
+            if changed {
+                actions.push(EditorAction::AudioPreviewVolume {
+                    volume: self.audio_volume,
+                });
+            }
+        });
+        if !preview.available {
+            let reason = if preview.reason.is_empty() {
+                "no audio output device"
+            } else {
+                preview.reason
+            };
+            ui.label(format!("Preview unavailable: {reason}"));
+        }
+    }
+}
+
+fn channel_label(channels: u16) -> &'static str {
+    if channels >= 2 { "stereo" } else { "mono" }
+}
+
+fn format_duration(frames: u64, sample_rate: u32) -> String {
+    let seconds = frames as f64 / f64::from(sample_rate.max(1));
+    if seconds >= 60.0 {
+        let minutes = (seconds / 60.0).floor();
+        let rest = seconds - minutes * 60.0;
+        format!("{minutes:.0}:{rest:04.1}")
+    } else {
+        format!("{seconds:.2} s")
+    }
+}
+
+fn draw_waveform(ui: &mut egui::Ui, peaks: &[f32]) {
+    let width = ui.available_width().max(1.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 72.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 2.0, egui::Color32::from_gray(24));
+    let count = peaks.len().max(1);
+    let bar_width = rect.width() / count as f32;
+    let middle = rect.center().y;
+    let half = rect.height() * 0.42;
+    if peaks.is_empty() {
+        painter.line_segment(
+            [
+                egui::pos2(rect.left(), middle),
+                egui::pos2(rect.right(), middle),
+            ],
+            egui::Stroke::new(1.0, egui::Color32::from_gray(80)),
+        );
+        return;
+    }
+    for (index, &peak) in peaks.iter().enumerate() {
+        let height = (peak.clamp(0.0, 1.0) * half).max(0.5);
+        let x = rect.left() + (index as f32 + 0.5) * bar_width;
+        painter.line_segment(
+            [
+                egui::pos2(x, middle - height),
+                egui::pos2(x, middle + height),
+            ],
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 190, 255)),
+        );
+    }
 }
 
 /// Turns a drag over the preview into a new view direction.
@@ -1102,7 +1290,11 @@ fn kind_action_label(kind: AssetKind) -> &'static str {
         AssetKind::Scene => "Open scene",
         AssetKind::Script => "Open in editor",
         AssetKind::Model => "Import model…",
-        AssetKind::Material | AssetKind::Texture | AssetKind::Hdri | AssetKind::Mesh => "Reveal",
+        AssetKind::Material
+        | AssetKind::Texture
+        | AssetKind::Hdri
+        | AssetKind::Audio
+        | AssetKind::Mesh => "Reveal",
     }
 }
 
@@ -1151,7 +1343,10 @@ fn relative(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{SCRIPT_LIMIT, format_size, truncate_script};
+    use super::{
+        SCRIPT_LIMIT, audio_preview, format_duration, format_size, truncate_script,
+    };
+    const OGG_BEEP: &[u8] = include_bytes!("../../../asset/src/audio/testdata/beep.ogg");
 
     #[test]
     fn script_preview_truncates_on_a_utf8_boundary_and_marks_it() {
@@ -1176,5 +1371,30 @@ mod tests {
         assert_eq!(format_size(1024), "1.0 KiB");
         assert_eq!(format_size(1536), "1.5 KiB");
         assert_eq!(format_size(1024 * 1024), "1.0 MiB");
+    }
+
+    #[test]
+    fn audio_preview_returns_format_and_a_nonempty_waveform() {
+        let root = std::env::temp_dir().join(format!(
+            "engine-audio-preview-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("beep.ogg");
+        std::fs::write(&path, OGG_BEEP).unwrap();
+        let preview = audio_preview(&path).expect("beep decodes");
+        assert!(preview.channels >= 1 && preview.channels <= 2);
+        assert!(preview.sample_rate >= 1_000);
+        assert!(preview.frames > 0);
+        assert_eq!(
+            preview.peaks.len(),
+            crate::browser::WAVEFORM_BUCKETS
+        );
+        assert!(preview.peaks.iter().any(|peak| *peak > 0.0));
+        assert!(preview.peaks.iter().all(|peak| (0.0..=1.0).contains(peak)));
+        assert_eq!(format_duration(1_500, 1_000), "1.50 s");
+        assert_eq!(format_duration(60_000, 1_000), "1:00.0");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

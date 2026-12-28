@@ -1,12 +1,14 @@
 use scene::{
-    AssetId, Camera, Character, Collider, ColliderShape, CollisionLayer, Environment, Light,
-    MeshRenderer, Model, MotionType, Name, RigidBody, Scene, Script,
+    AssetId, AudioBus, AudioListener, AudioSource, Camera, Character, Collider, ColliderShape,
+    CollisionLayer, Environment, Light, MeshRenderer, Model, MotionType, Name, RigidBody, Scene,
+    Script,
 };
 
 use crate::document::{
-    CameraValue, CharacterValue, ColliderShapeValue, ColliderValue, CollisionLayerValue, Document,
-    EnvironmentValue, LightKind, LightValue, MeshValue, MotionTypeValue, Node, PrimitiveValue,
-    RigidBodyValue, ScriptValue,
+    AudioBusValue, AudioListenerValue, AudioSourceValue, CameraValue, CharacterValue,
+    ColliderShapeValue, ColliderValue, CollisionLayerValue, Document, EnvironmentValue,
+    LightKind, LightValue, MeshValue, MotionTypeValue, Node, PrimitiveValue, RigidBodyValue,
+    ScriptValue,
 };
 use crate::resolve::{self, from_transform};
 use crate::{Assets, Error};
@@ -98,6 +100,12 @@ pub fn document_to_scene_with_report(
             scene
                 .insert(entity, Script { module: module.clone() })
                 .expect("fresh entity");
+        }
+        if let Some(audio_source) = node.audio_source {
+            scene.insert(entity, audio_source).expect("fresh entity");
+        }
+        if let Some(audio_listener) = node.audio_listener {
+            scene.insert(entity, audio_listener).expect("fresh entity");
         }
         spawned.push(entity);
     }
@@ -297,6 +305,30 @@ fn scene_to_document_inner(
             .map(|script| ScriptValue {
                 module: script.module.clone(),
             });
+        let audio_source = scene
+            .get::<AudioSource>(entity)
+            .expect("live entity")
+            .map(|source| AudioSourceValue {
+                clip: source
+                    .clip
+                    .map(|id| asset_path(id).unwrap_or_else(|| id.canonical())),
+                bus: from_audio_bus(source.bus),
+                volume: source.volume,
+                pitch: source.pitch,
+                looping: source.looping,
+                autoplay: source.autoplay,
+                spatial: source.spatial,
+                min_distance: source.min_distance,
+                max_distance: source.max_distance,
+                rolloff: source.rolloff,
+                priority: source.priority,
+            });
+        let audio_listener = scene
+            .get::<AudioListener>(entity)
+            .expect("live entity")
+            .map(|listener| AudioListenerValue {
+                enabled: listener.enabled,
+            });
         let extensions = scene::values::read_extensions(
             scene,
             entity,
@@ -319,6 +351,8 @@ fn scene_to_document_inner(
             rigid_body,
             character,
             script,
+            audio_source,
+            audio_listener,
             extensions,
             prefab: None,
         });
@@ -328,8 +362,18 @@ fn scene_to_document_inner(
         nodes,
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
+        sounds: std::collections::BTreeMap::new(),
         game_camera: game_camera.and_then(|entity| ids.get(&entity).copied()),
     })
+}
+
+fn from_audio_bus(bus: AudioBus) -> AudioBusValue {
+    match bus {
+        AudioBus::Master => AudioBusValue::Master,
+        AudioBus::Music => AudioBusValue::Music,
+        AudioBus::Sfx => AudioBusValue::Sfx,
+        AudioBus::Ui => AudioBusValue::Ui,
+    }
 }
 
 fn from_collider(collider: Collider) -> ColliderValue {

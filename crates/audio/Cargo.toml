@@ -14,3 +14,4 @@ cpal = { version = "0.18", optional = true }
 profile = { path = "../profile" }
 rtrb = "0.4"
 scene = { path = "../scene" }
+serde = { version = "1", features = ["derive"] }

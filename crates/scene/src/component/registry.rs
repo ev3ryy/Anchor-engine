@@ -37,9 +37,13 @@ impl ComponentId {
     pub const Character: Self = Self(7);
     #[allow(non_upper_case_globals)]
     pub const Script: Self = Self(8);
+    #[allow(non_upper_case_globals)]
+    pub const AudioSource: Self = Self(9);
+    #[allow(non_upper_case_globals)]
+    pub const AudioListener: Self = Self(10);
 
     /// The engine's components in registration order. Ids match the associated constants.
-    pub const ENGINE: [Self; 9] = [
+    pub const ENGINE: [Self; 11] = [
         Self::Name,
         Self::Mesh,
         Self::Camera,
@@ -49,6 +53,8 @@ impl ComponentId {
         Self::RigidBody,
         Self::Character,
         Self::Script,
+        Self::AudioSource,
+        Self::AudioListener,
     ];
 
     pub const fn from_raw(raw: u16) -> Option<Self> {
@@ -83,13 +89,13 @@ impl ComponentId {
         self.0 < FIRST_PROJECT_ID
     }
 
-    /// The engine's nine ids, in registration order.
+    /// The engine's ids, in registration order.
     pub fn engine_ids() -> impl Iterator<Item = Self> {
         Self::ENGINE.into_iter()
     }
 
     /// File-form names of the engine's components, indexed like [`Self::ENGINE`].
-    pub const ENGINE_NAMES: [&'static str; 9] = [
+    pub const ENGINE_NAMES: [&'static str; 11] = [
         "name",
         "mesh",
         "camera",
@@ -99,6 +105,8 @@ impl ComponentId {
         "rigid_body",
         "character",
         "script",
+        "audio_source",
+        "audio_listener",
     ];
 
     /// The engine id a stored component name names, or `None` for a project component.
@@ -250,16 +258,19 @@ fn engine_slot(name: &str) -> Option<ComponentId> {
         "rigid_body" => 6,
         "character" => 7,
         "script" => 8,
+        "audio_source" => 9,
+        "audio_listener" => 10,
         _ => return None,
     };
     Some(ComponentId(index))
 }
 
-/// Registers the engine's nine built-in components. Called once when the process registry is
+/// Registers the engine's built-in components. Called once when the process registry is
 /// created; ids are the associated constants on [`ComponentId`].
 pub fn register_engine_components(registry: &mut Registry) {
     use crate::components::{
-        Camera, Character, Collider, Environment, Light, MeshRenderer, Name, RigidBody, Script,
+        AudioListener, AudioSource, Camera, Character, Collider, Environment, Light, MeshRenderer,
+        Name, RigidBody, Script,
     };
     let _ = registry.register::<Name>();
     let _ = registry.register::<MeshRenderer>();
@@ -270,6 +281,8 @@ pub fn register_engine_components(registry: &mut Registry) {
     let _ = registry.register::<RigidBody>();
     let _ = registry.register::<Character>();
     let _ = registry.register::<Script>();
+    let _ = registry.register::<AudioSource>();
+    let _ = registry.register::<AudioListener>();
 }
 
 fn global() -> &'static RwLock<Registry> {

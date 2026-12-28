@@ -14,6 +14,9 @@ pub struct Document {
     /// Imported mesh guid → path relative to the scene file.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub meshes: BTreeMap<String, String>,
+    /// Audio asset guid → path relative to the scene file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sounds: BTreeMap<String, String>,
     /// Node id of the camera the game renders from in play mode. Omitted when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game_camera: Option<u32>,
@@ -43,6 +46,10 @@ pub struct Node {
     pub character: Option<CharacterValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script: Option<ScriptValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_source: Option<AudioSourceValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_listener: Option<AudioListenerValue>,
     /// Project components this node carries: component name → field name → value.
     ///
     /// The editor writes it from the schema; a name the loading process has not registered is
@@ -58,6 +65,63 @@ pub struct ScriptValue {
     /// Module path relative to the scene file. Empty disables the script.
     #[serde(default)]
     pub module: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioBusValue {
+    Master,
+    Music,
+    #[default]
+    Sfx,
+    Ui,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioSourceValue {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip: Option<String>,
+    pub bus: AudioBusValue,
+    pub volume: f32,
+    pub pitch: f32,
+    pub looping: bool,
+    pub autoplay: bool,
+    pub spatial: bool,
+    pub min_distance: f32,
+    pub max_distance: f32,
+    pub rolloff: f32,
+    pub priority: u32,
+}
+
+impl Default for AudioSourceValue {
+    fn default() -> Self {
+        Self {
+            clip: None,
+            bus: AudioBusValue::Sfx,
+            volume: 1.0,
+            pitch: 1.0,
+            looping: false,
+            autoplay: false,
+            spatial: true,
+            min_distance: 1.0,
+            max_distance: 50.0,
+            rolloff: 1.0,
+            priority: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioListenerValue {
+    pub enabled: bool,
+}
+
+impl Default for AudioListenerValue {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -385,6 +449,10 @@ pub struct Override {
     pub character: Option<CharacterValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script: Option<ScriptValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_source: Option<AudioSourceValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_listener: Option<AudioListenerValue>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extensions: BTreeMap<String, BTreeMap<String, ron::Value>>,
 }

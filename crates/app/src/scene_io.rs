@@ -11,6 +11,7 @@ pub struct Loaded {
     pub guid: String,
     pub materials: BTreeMap<String, String>,
     pub meshes: BTreeMap<String, String>,
+    pub sounds: BTreeMap<String, String>,
     pub skyboxes: HashMap<AssetId, PathBuf>,
     pub game_camera: Option<scene::Entity>,
     /// Project components the registry could not place; the scene keeps the rest.
@@ -28,6 +29,7 @@ pub fn read(path: &Path) -> Result<Loaded, String> {
     let guid = document.guid.clone();
     let materials = document.materials.clone();
     let meshes = document.meshes.clone();
+    let sounds = document.sounds.clone();
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
     let (assets, skyboxes) = scene_assets(&document, directory)?;
     let (scene, game_camera, warnings) = match cooked_scene(path, &document, &assets) {
@@ -49,6 +51,7 @@ pub fn read(path: &Path) -> Result<Loaded, String> {
         guid,
         materials,
         meshes,
+        sounds,
         skyboxes,
         game_camera,
         warnings,
@@ -66,6 +69,7 @@ pub fn write(
     path: &Path,
     materials: &[(AssetId, PathBuf)],
     meshes: &[(AssetId, PathBuf)],
+    sounds: &[(AssetId, PathBuf)],
     skyboxes: &HashMap<AssetId, PathBuf>,
     game_camera: Option<scene::Entity>,
     previous: Option<&asset::Document>,
@@ -73,6 +77,7 @@ pub fn write(
     let lookups: Vec<(AssetId, PathBuf)> = materials
         .iter()
         .chain(meshes)
+        .chain(sounds)
         .cloned()
         .chain(skyboxes.iter().map(|(id, path)| (*id, path.clone())))
         .collect();
@@ -112,6 +117,17 @@ pub fn write(
         let (stored, is_outside) = asset::scene_material_path(mesh_path, path);
         outside |= is_outside;
         document.meshes.insert(id.canonical(), stored);
+    }
+    for (id, sound_path) in sounds {
+        let referenced = scene
+            .iter::<scene::AudioSource>()
+            .any(|(_, source)| source.clip == Some(*id));
+        if !referenced {
+            continue;
+        }
+        let (stored, is_outside) = asset::scene_material_path(sound_path, path);
+        outside |= is_outside;
+        document.sounds.insert(id.canonical(), stored);
     }
     for node in &mut document.nodes {
         let Some(reference) = node
@@ -277,6 +293,13 @@ fn scene_assets(
                 .map_err(|err| err.to_string())?;
         }
     }
+    for (guid, stored) in &document.sounds {
+        if AssetId::parse(guid).is_some() {
+            assets
+                .insert_material(stored, guid)
+                .map_err(|err| err.to_string())?;
+        }
+    }
     let mut skyboxes = HashMap::new();
     for node in &document.nodes {
         let Some(reference) = node
@@ -341,6 +364,7 @@ mod tests {
             &path,
             &materials,
             &meshes,
+            &[],
             &HashMap::new(),
             None,
             None,
@@ -379,7 +403,7 @@ mod tests {
             )
             .unwrap();
         scene.update();
-        write(&scene, guid, &path, &[], &[], &HashMap::new(), None, None).unwrap();
+        write(&scene, guid, &path, &[], &[], &[], &HashMap::new(), None, None).unwrap();
 
         // A fresh load uses the cooked blob the save wrote.
         let loaded = read(&path).expect("load");
@@ -451,12 +475,15 @@ mod tests {
                 script: None,
                 extensions: Default::default(),
                 prefab: None,
+                audio_source: None,
+                audio_listener: None,
             }],
             materials: [(material_guid.to_string(), "materials/wood.mat.ron".to_string())]
                 .into_iter()
                 .collect(),
             meshes: Default::default(),
             game_camera: None,
+            sounds: Default::default(),
         };
         std::fs::write(&scene, asset::format_document(&document).unwrap()).unwrap();
         assert!(!root.join("cooked").exists());
@@ -464,6 +491,66 @@ mod tests {
         let cube = loaded.scene.find_named("Cube").expect("cube");
         let mesh = loaded.scene.get::<scene::MeshRenderer>(cube).unwrap().unwrap();
         assert_eq!(mesh.material, material_id);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn audio_source_and_sounds_roundtrip_through_scene_io() {
+        let root = std::env::temp_dir().join(format!("anchor-scene-audio-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.ron");
+        let guid = "11111111-1111-4111-8111-111111111111";
+        let sound_guid = "22222222-2222-4222-8222-222222222222";
+        let sound_id = scene::AssetId::parse(sound_guid).unwrap();
+        let sound_path = root.join("audio/blip.wav");
+        let mut scene = scene::Scene::new();
+        let entity = scene.spawn();
+        scene.insert(entity, scene::Name::new("Speaker")).unwrap();
+        scene
+            .insert(
+                entity,
+                scene::AudioSource {
+                    clip: Some(sound_id),
+                    autoplay: true,
+                    ..scene::AudioSource::default()
+                },
+            )
+            .unwrap();
+        scene.insert(entity, scene::AudioListener::default()).unwrap();
+        scene.update();
+
+        write(
+            &scene,
+            guid,
+            &path,
+            &[],
+            &[],
+            &[(sound_id, sound_path.clone())],
+            &HashMap::new(),
+            None,
+            None,
+        )
+        .expect("save scene");
+
+        let loaded = read(&path).expect("load scene");
+        assert_eq!(
+            loaded.sounds.get(sound_guid).map(String::as_str),
+            Some("audio/blip.wav")
+        );
+        let speaker = loaded.scene.find_named("Speaker").expect("speaker");
+        let source = loaded
+            .scene
+            .get::<scene::AudioSource>(speaker)
+            .unwrap()
+            .unwrap();
+        assert_eq!(source.clip, Some(sound_id));
+        assert!(source.autoplay);
+        assert!(loaded
+            .scene
+            .get::<scene::AudioListener>(speaker)
+            .unwrap()
+            .is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -34,6 +34,11 @@ pub(crate) enum Job {
         id: AssetId,
         path: PathBuf,
     },
+    LoadAudio {
+        generation: u64,
+        id: AssetId,
+        source: PathBuf,
+    },
     Duplicate {
         generation: u64,
         roots: Roots,
@@ -58,6 +63,7 @@ impl Job {
             | Self::ImportGltf { generation, .. }
             | Self::ImportFiles { generation, .. }
             | Self::ReadMesh { generation, .. }
+            | Self::LoadAudio { generation, .. }
             | Self::Duplicate { generation, .. }
             | Self::ApplyMoves { generation, .. }
             | Self::Delete { generation, .. } => *generation,
@@ -91,6 +97,12 @@ pub(crate) enum Done {
         id: AssetId,
         path: PathBuf,
         result: Result<MeshData, String>,
+    },
+    AudioLoaded {
+        generation: u64,
+        id: AssetId,
+        source: PathBuf,
+        result: Result<crate::sounds::LoadedAudio, String>,
     },
     Duplicated {
         generation: u64,
@@ -289,6 +301,20 @@ fn run(job: Job, progress: &ProgressSlot, wake: &Wake) -> Done {
                 entity,
                 id,
                 path,
+                result,
+            }
+        }
+        Job::LoadAudio {
+            generation,
+            id,
+            source,
+        } => {
+            let _guard = asset::lock_file_ops();
+            let result = crate::sounds::load_audio(&source);
+            Done::AudioLoaded {
+                generation,
+                id,
+                source,
                 result,
             }
         }
@@ -804,6 +830,7 @@ pub(crate) fn create_asset(
                 materials: Default::default(),
                 meshes: Default::default(),
                 game_camera: None,
+                sounds: Default::default(),
             };
             let text = asset::format_document(&document).map_err(|err| err.to_string())?;
             asset::write_atomic(&path, text.as_bytes())
@@ -1468,6 +1495,20 @@ impl<P: game::Project> App<P> {
                         }
                     }
                 }
+                Done::AudioLoaded {
+                    generation,
+                    id,
+                    source,
+                    result,
+                } => {
+                    if generation != self.session_generation {
+                        continue;
+                    }
+                    self.sounds.complete_load(id, &source, result);
+                    if let Some(status) = self.sounds.take_status() {
+                        self.file_status.set(status);
+                    }
+                }
                 Done::Duplicated { generation, result } => {
                     if generation != self.session_generation {
                         continue;
@@ -1540,6 +1581,7 @@ impl<P: game::Project> App<P> {
     ) {
         self.materials.apply_moves(&moved, &rewritten);
         self.meshes.apply_moves(&moved);
+        self.sounds.apply_moves(&moved, &rewritten);
         let rewritten_keys: HashSet<String> =
             rewritten.iter().map(|path| asset::path_key(path)).collect();
         let mut skybox_changed = false;
@@ -1645,6 +1687,7 @@ impl<P: game::Project> App<P> {
                 render.free_mesh(id);
             }
         }
+        self.sounds.remove_paths(removed);
         let mut skybox_removed = false;
         self.skyboxes.retain(|_, path| {
             let remove = removed_keys.contains(&asset::path_key(path));
@@ -1793,6 +1836,7 @@ mod tests {
             materials: Default::default(),
             meshes: Default::default(),
             game_camera: None,
+            sounds: Default::default(),
         };
         std::fs::write(
             &scene,
@@ -2095,6 +2139,7 @@ mod tests {
                 .collect(),
             meshes: Default::default(),
             game_camera: None,
+            sounds: Default::default(),
         };
         std::fs::write(&scene, asset::format_document(&document).unwrap()).unwrap();
         let before = std::fs::read_to_string(&scene).unwrap();
@@ -2337,6 +2382,8 @@ mod tests {
                 script: None,
                 extensions: Default::default(),
                 prefab: None,
+                audio_source: None,
+                audio_listener: None,
             }],
             materials: [(
                 GUID_A.to_string(),
@@ -2346,6 +2393,7 @@ mod tests {
             .collect(),
             meshes: Default::default(),
             game_camera: None,
+            sounds: Default::default(),
         };
         let scene_text = asset::format_document(&scene_doc).unwrap();
         // Material in the scene is resolved from the asset root (second root), not the scene folder.

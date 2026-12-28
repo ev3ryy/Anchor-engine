@@ -17,6 +17,7 @@ impl<P: game::Project> App<P> {
             &path,
             &self.materials.files(),
             &self.meshes.files(),
+            &self.sounds.files(),
             &self.skyboxes,
             self.view.game,
             self.loaded_document.as_ref(),
@@ -81,9 +82,11 @@ impl<P: game::Project> App<P> {
                 let directory = path.parent().unwrap_or_else(|| Path::new("."));
                 let wanted_materials = self.wanted_materials(&loaded, directory);
                 let wanted_meshes = self.wanted_meshes(&loaded, directory);
+                let wanted_sounds = self.wanted_sounds(&loaded, directory);
                 self.drop_unused_assets(&wanted_materials, &wanted_meshes);
                 self.load_materials(&wanted_materials);
                 self.load_meshes(&wanted_meshes);
+                self.sounds.scene_changed(wanted_sounds);
                 let assets = started.elapsed().saturating_sub(parsed);
                 let texture_count = {
                     let _guard = asset::lock_file_ops();
@@ -174,6 +177,27 @@ impl<P: game::Project> App<P> {
         for (guid, stored) in &loaded.meshes {
             let Some(id) = scene::AssetId::parse(guid) else {
                 self.file_status.set(format!("mesh guid: {guid}"));
+                continue;
+            };
+            wanted.insert(id, asset::resolve_stored_in(stored, &roots));
+        }
+        wanted
+    }
+
+    fn wanted_sounds(
+        &mut self,
+        loaded: &scene_io::Loaded,
+        directory: &Path,
+    ) -> HashMap<scene::AssetId, PathBuf> {
+        let mut wanted = self
+            .project_roots()
+            .map(|roots| crate::sounds::scan_sources(&roots))
+            .unwrap_or_default();
+        let roots = self.asset_roots(directory);
+        let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+        for (guid, stored) in &loaded.sounds {
+            let Some(id) = scene::AssetId::parse(guid) else {
+                self.file_status.set(format!("audio guid: {guid}"));
                 continue;
             };
             wanted.insert(id, asset::resolve_stored_in(stored, &roots));
@@ -599,27 +623,28 @@ impl<P: game::Project> App<P> {
         }
         match editor::load_engine_settings(&engine_path) {
             Ok(settings) => {
+                self.sounds.apply_settings(&settings.audio);
                 if let Some(editor) = self.editor.as_mut() {
                     editor.apply_engine_settings(settings);
                 }
             }
             Err(editor::EngineSettingsError::Missing) => {
-                let Some(settings) = self
-                    .editor
-                    .as_ref()
-                    .map(|editor| editor.export_engine_settings())
-                else {
-                    self.file_status
-                        .set("Project failed: editor is not ready");
-                    return;
+                let settings = match self.editor.as_ref() {
+                    Some(editor) => editor.export_engine_settings(),
+                    None => editor::EngineSettings::fallback(),
                 };
-                if let Err(err) = editor::save_engine_settings(&engine_path, &settings) {
+                if self.editor.is_some()
+                    && let Err(err) = editor::save_engine_settings(&engine_path, &settings)
+                {
                     eprintln!("failed to create engine settings: {err}");
                     note = Some(err);
                 }
+                self.sounds.apply_settings(&settings.audio);
             }
             Err(editor::EngineSettingsError::Invalid(err)) => {
                 eprintln!("failed to read engine settings: {err}");
+                self.sounds
+                    .apply_settings(&audio::AudioSettings::default());
                 if let Some(editor) = self.editor.as_mut() {
                     editor.apply_engine_settings(editor::EngineSettings::fallback());
                 }

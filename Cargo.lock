@@ -76,6 +76,7 @@ name = "anchor"
 version = "0.1.0"
 dependencies = [
  "app",
+ "audio",
  "game",
  "input",
  "physics",
@@ -123,6 +124,7 @@ name = "app"
 version = "0.1.0"
 dependencies = [
  "asset",
+ "audio",
  "editor",
  "game",
  "input",
@@ -401,6 +403,7 @@ dependencies = [
  "profile",
  "rtrb",
  "scene",
+ "serde",
 ]
 
 [[package]]
@@ -968,6 +971,7 @@ name = "editor"
 version = "0.1.0"
 dependencies = [
  "asset",
+ "audio",
  "egui",
  "egui-ash-renderer",
  "egui-winit",
@@ -1430,6 +1434,7 @@ dependencies = [
 name = "game"
 version = "0.1.0"
 dependencies = [
+ "audio",
  "input",
  "notify",
  "physics",

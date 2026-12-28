@@ -9,6 +9,7 @@ mod dsp;
 mod limiter;
 mod mixer;
 mod resample;
+mod settings;
 mod spatial;
 mod stats;
 mod stream;
@@ -22,6 +23,7 @@ pub use audio::Audio;
 pub use clip::{Clip, ClipId, ClipLoop};
 pub use command::{LoopMode, VoiceGroup, VoiceId, VoiceParams};
 pub use resample::{MAX_PITCH, MIN_PITCH};
+pub use settings::{AudioSettings, DEFAULT_SAMPLE_RATE};
 pub use spatial::{Listener, SpatialParams};
 pub use stats::AudioStats;
 

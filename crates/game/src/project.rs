@@ -21,6 +21,9 @@ pub struct Context<'a> {
     /// the mouse unconditionally and draw no docks. False when an editor owns the window.
     pub game_mode: bool,
     pub scripts: &'a mut Game,
+    /// Presentation-only audio mixer. Never touched from [`Project::tick`]: sound is chosen in
+    /// frame code from simulation events, not inside the fixed tick.
+    pub audio: &'a mut audio::Audio,
     /// Deterministic project state, shared with the tick phase.
     pub resources: &'a mut crate::Resources,
     /// Bridge calls scripts made last frame, in call order. Empty without a bridge.

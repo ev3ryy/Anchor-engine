@@ -14,7 +14,7 @@ my-game/
   scripts/game.luau      # global module
   scripts/player.luau
   assets/
-  editor.ron  engine.ron # created on first open
+  editor.ron  engine.ron # created on first open (render, physics, game, audio)
 ```
 
 The editor's Assets tab indexes `scenes/`, `scripts/` and `assets/` and ignores `src/`, `target/`, `cooked/`, `project.ron`, `Cargo.toml`, `editor.ron` and `engine.ron`. Textures carry an `<name>.import.ron` import-settings file beside them and cook into `cooked/`; the tab edits both. See [`editor.md`](editor.md).
@@ -111,7 +111,8 @@ The engine never invokes Cargo. `rust.package` and `rust.bin` in `project.ron` a
 4. commands are applied to the scene;
 5. `physics.advance` runs 0..n fixed ticks, calling `Project::tick` inside each one before the world moves;
 6. dynamic body and character poses are written back to the scene, blended between the last two ticks;
-7. the project's `post_physics` runs. It sees the poses this frame draws; `update` ran before the step and could not.
+7. the project's `post_physics` runs. It sees the poses this frame draws; `update` ran before the step and could not;
+8. `AudioSource` components and the active listener (an enabled `AudioListener`, else the game camera) are synchronised from those poses and the audio device is pumped. `ctx.audio` is the presentation mixer for frame methods (`init`, `update`, `post_physics`, `play`, `stop`); `TickContext` has no audio.
 
 ### Interpolation
 

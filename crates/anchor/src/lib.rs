@@ -5,6 +5,7 @@
 //! scaffolded project uses to write its own manifest.
 
 pub use app;
+pub use audio;
 pub use game;
 pub use input;
 pub use physics;

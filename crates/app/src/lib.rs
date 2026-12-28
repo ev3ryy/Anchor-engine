@@ -8,6 +8,7 @@ mod refs;
 pub mod scaffold;
 mod scene_io;
 mod session;
+mod sounds;
 mod workspace;
 
 use std::collections::HashMap;
@@ -101,6 +102,7 @@ pub struct App<P: game::Project> {
     error_material: scene::MaterialRef,
     materials: materials::MaterialTable,
     meshes: meshes::MeshTable,
+    sounds: sounds::AudioRuntime,
     gpu: HashMap<scene::AssetId, materials::GpuSlot>,
     skyboxes: HashMap<scene::AssetId, PathBuf>,
     skybox_gpu: Option<(scene::AssetId, render::TextureId)>,
@@ -175,6 +177,7 @@ impl<P: game::Project> App<P> {
             capture: game::Capture::default(),
             game_mode: self.mode == Mode::Game,
             scripts: &mut self.game,
+            audio: self.sounds.audio_mut(),
             resources: &mut self.resources,
             calls: &[],
             tick,
@@ -351,6 +354,13 @@ impl<P: game::Project> App<P> {
         {
             eprintln!("failed to apply game settings: {err}");
         }
+        let audio_settings = self
+            .editor
+            .as_ref()
+            .map(|editor| editor.audio_settings().clone());
+        if let Some(settings) = audio_settings {
+            self.sounds.apply_settings(&settings);
+        }
     }
 
     /// Enters, pauses or stops the simulation.
@@ -358,7 +368,8 @@ impl<P: game::Project> App<P> {
     /// Play drops the undo history: Stop restores the snapshot taken at Play, so steps recorded
     /// during the session would no longer apply.
     fn set_playback(&mut self, next: editor::PlaybackState) {
-        let entering = self.playback.state == editor::PlaybackState::Stopped
+        let previous = self.playback.state;
+        let entering = previous == editor::PlaybackState::Stopped
             && next == editor::PlaybackState::Playing;
         if entering
             && let Some(editor) = self.editor.as_mut()
@@ -368,7 +379,7 @@ impl<P: game::Project> App<P> {
         if entering {
             self.console.clear();
         }
-        if next == editor::PlaybackState::Stopped && self.playback.state != next {
+        if next == editor::PlaybackState::Stopped && previous != next {
             self.game.stop(&mut self.scene);
             let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
             let mut ctx = game::Context {
@@ -378,6 +389,7 @@ impl<P: game::Project> App<P> {
                 capture: game::Capture::default(),
                 game_mode: self.mode == Mode::Game,
                 scripts: &mut self.game,
+                audio: self.sounds.audio_mut(),
                 resources: &mut self.resources,
                 calls: &[],
                 tick,
@@ -391,6 +403,22 @@ impl<P: game::Project> App<P> {
                 physics.clear();
                 physics.sync(&self.scene);
             }
+        }
+        match (previous, next) {
+            (editor::PlaybackState::Stopped, editor::PlaybackState::Playing) => {
+                self.sounds
+                    .begin_play(&self.scene, &self.jobs, self.session_generation);
+            }
+            (editor::PlaybackState::Paused, editor::PlaybackState::Playing) => {
+                self.sounds.set_paused(false);
+            }
+            (_, editor::PlaybackState::Paused) if previous != editor::PlaybackState::Paused => {
+                self.sounds.set_paused(true);
+            }
+            (_, editor::PlaybackState::Stopped) if previous != editor::PlaybackState::Stopped => {
+                self.sounds.stop_game();
+            }
+            _ => {}
         }
         if entering {
             let api = self.project.bridge();
@@ -408,6 +436,7 @@ impl<P: game::Project> App<P> {
                 capture: game::Capture::default(),
                 game_mode: self.mode == Mode::Game,
                 scripts: &mut self.game,
+                audio: self.sounds.audio_mut(),
                 resources: &mut self.resources,
                 calls: &[],
                 tick,
@@ -773,6 +802,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                             capture,
                             game_mode: self.mode == Mode::Game,
                             scripts: &mut self.game,
+                            audio: self.sounds.audio_mut(),
                             resources: &mut self.resources,
                             calls: &self.calls,
                             tick,
@@ -848,6 +878,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         capture,
                         game_mode: self.mode == Mode::Game,
                         scripts: &mut self.game,
+                        audio: self.sounds.audio_mut(),
                         resources: &mut self.resources,
                         calls: &[],
                         tick,
@@ -858,6 +889,22 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 }
                 self.scene.update();
                 self.view.apply_game(&self.scene, playing);
+                {
+                    let _span = profile::span!("audio", profile::COLOR_FRAME);
+                    let camera = self.view.active_game(&self.scene);
+                    self.sounds.sync(
+                        self.playback.state,
+                        &self.scene,
+                        camera,
+                        &self.jobs,
+                        self.session_generation,
+                    );
+                    self.sounds.audio_mut().pump();
+                    self.sounds.handle_events();
+                    if let Some(status) = self.sounds.take_status() {
+                        self.file_status.set(status);
+                    }
+                }
                 {
                     let _span = profile::span!("materials", profile::COLOR_FRAME);
                     self.sync_materials();
@@ -1188,6 +1235,7 @@ pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), window::w
         },
         materials: materials::MaterialTable::default(),
         meshes: meshes::MeshTable::default(),
+        sounds: sounds::AudioRuntime::new(&audio::AudioSettings::default()),
         gpu: HashMap::new(),
         skyboxes: HashMap::new(),
         skybox_gpu: None,

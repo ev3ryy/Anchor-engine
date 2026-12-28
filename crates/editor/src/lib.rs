@@ -302,6 +302,10 @@ impl Editor {
         &self.engine.game
     }
 
+    pub fn audio_settings(&self) -> &audio::AudioSettings {
+        &self.engine.audio
+    }
+
     /// Replaces the gameplay settings the Game panel edits, for a project that owns them.
     pub fn apply_game_settings(&mut self, settings: game::GameSettings) {
         self.engine.game = settings;

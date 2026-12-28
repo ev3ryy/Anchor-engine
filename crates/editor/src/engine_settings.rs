@@ -18,6 +18,9 @@ pub struct EngineSettings {
     /// Defaulted so settings files written before the game layer existed still load.
     #[serde(default)]
     pub game: game::GameSettings,
+    /// Defaulted so settings files written before the audio layer existed still load.
+    #[serde(default)]
+    pub audio: audio::AudioSettings,
 }
 
 #[derive(Debug)]
@@ -44,6 +47,7 @@ impl EngineSettings {
             render: RenderSettings::default(),
             physics: physics::PhysicsSettings::default(),
             game: game::GameSettings::default(),
+            audio: audio::AudioSettings::default(),
         }
     }
 }
@@ -110,6 +114,10 @@ pub(crate) fn show_window(
                 ui.heading("Game");
                 ui.separator();
                 game_section(ui, &mut settings.game);
+                ui.add_space(12.0);
+                ui.heading("Audio");
+                ui.separator();
+                audio_section(ui, &mut settings.audio);
             });
         });
 }
@@ -272,6 +280,38 @@ fn game_section(ui: &mut egui::Ui, settings: &mut game::GameSettings) {
                 .prefix("Memory limit (MiB): "),
         );
     });
+}
+
+fn audio_section(ui: &mut egui::Ui, settings: &mut audio::AudioSettings) {
+    for (label, value) in [
+        ("Master volume", &mut settings.master_volume),
+        ("Music volume", &mut settings.music_volume),
+        ("Sfx volume", &mut settings.sfx_volume),
+        ("Ui volume", &mut settings.ui_volume),
+    ] {
+        ui.add(
+            egui::DragValue::new(value)
+                .speed(0.01)
+                .range(0.0..=audio::MAX_VOLUME)
+                .prefix(format!("{label}: ")),
+        );
+    }
+    ui.add(
+        egui::DragValue::new(&mut settings.max_voices)
+            .range(1..=audio::MAX_VOICES)
+            .prefix("Max voices: "),
+    );
+    ui.add(
+        egui::DragValue::new(&mut settings.max_streams)
+            .range(1..=audio::MAX_STREAMS)
+            .prefix("Max streams: "),
+    );
+    ui.add(
+        egui::DragValue::new(&mut settings.sample_rate)
+            .speed(1000)
+            .range(audio::MIN_SAMPLE_RATE..=audio::MAX_SAMPLE_RATE)
+            .prefix("Preferred sample rate: "),
+    );
 }
 
 fn msaa_choices(supported: vk::SampleCountFlags, current: MsaaSamples) -> Vec<MsaaSamples> {

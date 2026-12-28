@@ -207,6 +207,9 @@ fn rewrite_scene(text: &str, path: &Path, roots: &Roots, map: &ChangeMap) -> Opt
     for value in document.meshes.values_mut() {
         changed |= rewrite_scene_field(value, &scene_roots, &new_scene, map, scene_moved);
     }
+    for value in document.sounds.values_mut() {
+        changed |= rewrite_scene_field(value, &scene_roots, &new_scene, map, scene_moved);
+    }
     for node in &mut document.nodes {
         rewrite_node(
             node,
@@ -230,6 +233,19 @@ fn rewrite_scene(text: &str, path: &Path, roots: &Roots, map: &ChangeMap) -> Opt
                 if let Some(mesh) = replacement.mesh.as_mut() {
                     changed |= rewrite_path_value(
                         &mut mesh.material,
+                        &scene_roots,
+                        &new_scene,
+                        map,
+                        scene_moved,
+                    );
+                }
+                if let Some(clip) = replacement
+                    .audio_source
+                    .as_mut()
+                    .and_then(|source| source.clip.as_mut())
+                {
+                    changed |= rewrite_path_value(
+                        clip,
                         &scene_roots,
                         &new_scene,
                         map,
@@ -285,6 +301,13 @@ fn rewrite_node(
     }
     if let Some(script) = node.script.as_mut() {
         *changed |= rewrite_script_module(&mut script.module, scripts, map);
+    }
+    if let Some(clip) = node
+        .audio_source
+        .as_mut()
+        .and_then(|source| source.clip.as_mut())
+    {
+        *changed |= rewrite_path_value(clip, scene_roots, new_scene, map, scene_moved);
     }
     if let Some(environment) = node.environment.as_mut()
         && let Some(skybox) = environment.skybox.as_mut()
@@ -361,6 +384,7 @@ mod tests {
     const MATERIAL_GUID: &str = "33333333-3333-4333-8333-333333333333";
     const SCENE_GUID: &str = "44444444-4444-4444-8444-444444444444";
     const MESH_GUID: &str = "55555555-5555-4555-8555-555555555555";
+    const SOUND_GUID: &str = "66666666-6666-4666-8666-666666666666";
 
     fn root(tag: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!("engine-refs-{tag}-{}", std::process::id()));
@@ -472,6 +496,11 @@ mod tests {
         std::fs::create_dir_all(script.parent().unwrap()).unwrap();
         std::fs::write(&script, b"return {}").unwrap();
         let moved_script = roots.scripts.join("sub/moved.luau");
+        let sound = roots.assets.join("audio/blip.wav");
+        std::fs::create_dir_all(sound.parent().unwrap()).unwrap();
+        std::fs::write(&sound, b"wav").unwrap();
+        let moved_sound = roots.assets.join("audio/moved/blip.wav");
+        std::fs::create_dir_all(moved_sound.parent().unwrap()).unwrap();
         let document = asset::Document {
             guid: SCENE_GUID.to_string(),
             nodes: vec![asset::Node {
@@ -502,6 +531,11 @@ mod tests {
                 }),
                 extensions: Default::default(),
                 prefab: None,
+                audio_source: Some(asset::AudioSourceValue {
+                    clip: Some("audio/blip.wav".to_string()),
+                    ..asset::AudioSourceValue::default()
+                }),
+                audio_listener: None,
             }],
             materials: [(
                 MATERIAL_GUID.to_string(),
@@ -516,6 +550,9 @@ mod tests {
             .into_iter()
             .collect(),
             game_camera: None,
+            sounds: [(SOUND_GUID.to_string(), "audio/blip.wav".to_string())]
+                .into_iter()
+                .collect(),
         };
         std::fs::write(&old_scene, asset::format_document(&document).unwrap()).unwrap();
         apply(
@@ -524,6 +561,7 @@ mod tests {
                 (old_scene.clone(), new_scene.clone()),
                 (script.clone(), moved_script.clone()),
                 (material.clone(), roots.assets.join("moved/wood.mat.ron")),
+                (sound.clone(), moved_sound.clone()),
             ],
         );
         let rewritten =
@@ -551,6 +589,15 @@ mod tests {
         assert_eq!(
             node.script.as_ref().unwrap().module,
             "sub/moved.luau"
+        );
+        let sound_stored = asset::scene_material_path(&moved_sound, &new_scene).0;
+        assert_eq!(
+            rewritten.sounds.get(SOUND_GUID),
+            Some(&sound_stored)
+        );
+        assert_eq!(
+            node.audio_source.as_ref().unwrap().clip.as_deref(),
+            Some(sound_stored.as_str())
         );
         let _ = std::fs::remove_dir_all(&project);
     }
@@ -617,6 +664,8 @@ mod tests {
                 script: None,
                 extensions: Default::default(),
                 prefab: None,
+                audio_source: None,
+                audio_listener: None,
             }],
             materials: [(
                 MATERIAL_GUID.to_string(),
@@ -626,6 +675,7 @@ mod tests {
             .collect(),
             meshes: Default::default(),
             game_camera: None,
+            sounds: Default::default(),
         };
         std::fs::write(&scene, asset::format_document(&document).unwrap()).unwrap();
         apply(&roots, &[(material, moved_material.clone())]);

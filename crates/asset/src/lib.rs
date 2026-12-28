@@ -30,9 +30,10 @@ pub use convert::{
 };
 pub use cook::{cook, instantiate_or_recook};
 pub use document::{
-    CameraValue, ColliderShapeValue, ColliderValue, CollisionLayerValue, Document,
-    EnvironmentValue, LightKind, LightValue, MeshValue, Node, Override, PrefabInstance,
-    PrimitiveValue, RigidBodyValue, ScriptValue, TransformValue,
+    AudioBusValue, AudioListenerValue, AudioSourceValue, CameraValue, ColliderShapeValue,
+    ColliderValue, CollisionLayerValue, Document, EnvironmentValue, LightKind, LightValue,
+    MeshValue, Node, Override, PrefabInstance, PrimitiveValue, RigidBodyValue, ScriptValue,
+    TransformValue,
 };
 pub use gltf::{ImportReport, import_model, model_has_external_resources};
 pub use material::{

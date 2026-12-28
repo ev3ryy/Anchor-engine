@@ -1,0 +1,1075 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use audio::{
+    Audio, AudioConfig, AudioEvent, AudioSettings, Clip, ClipId, Listener, LoopMode, MAX_PITCH,
+    MAX_VOLUME, MIN_PITCH, SpatialParams, VoiceGroup, VoiceId, VoiceParams,
+};
+use editor::browser::Roots;
+use scene::{AssetId, AudioBus, AudioListener, AudioSource, Entity, Scene, Vec3};
+
+use crate::jobs::Jobs;
+
+const STREAM_SECONDS: u32 = 5;
+const MIN_DISTANCE_LIMIT: f32 = 0.0;
+const MAX_DISTANCE_LIMIT: f32 = 100_000.0;
+const MAX_ROLLOFF: f32 = 32.0;
+
+pub(crate) struct LoadedAudio {
+    pub snd: PathBuf,
+    pub streaming: bool,
+    pub clip: Option<Clip>,
+}
+
+pub(crate) fn load_audio(source: &Path) -> Result<LoadedAudio, String> {
+    let cooked = asset::ensure_audio_cooked(source).map_err(|err| err.to_string())?;
+    let header = asset::read_snd_header(&cooked.snd).map_err(|err| err.to_string())?;
+    let stream_frames = u64::from(header.sample_rate) * u64::from(STREAM_SECONDS);
+    let streaming = u64::from(header.frames) > stream_frames;
+    if streaming {
+        Ok(LoadedAudio {
+            snd: cooked.snd,
+            streaming: true,
+            clip: None,
+        })
+    } else {
+        let clip = Clip::load_snd(&cooked.snd).map_err(|err| err.to_string())?;
+        Ok(LoadedAudio {
+            snd: cooked.snd,
+            streaming: false,
+            clip: Some(clip),
+        })
+    }
+}
+
+enum LoadState {
+    Unloaded,
+    Loading,
+    Ready(ClipId),
+    Failed,
+}
+
+struct Entry {
+    source: PathBuf,
+    state: LoadState,
+}
+
+enum LoadResult {
+    Ready(ClipId),
+    Pending,
+    Failed,
+    Missing,
+}
+
+#[derive(Default)]
+pub(crate) struct AudioTable {
+    entries: HashMap<AssetId, Entry>,
+    status: Option<String>,
+}
+
+impl AudioTable {
+    pub fn files(&self) -> Vec<(AssetId, PathBuf)> {
+        self.entries
+            .iter()
+            .filter(|(_, entry)| {
+                !matches!(entry.state, LoadState::Failed) && !entry.source.as_os_str().is_empty()
+            })
+            .map(|(id, entry)| (*id, entry.source.clone()))
+            .collect()
+    }
+
+    fn take_status(&mut self) -> Option<String> {
+        self.status.take()
+    }
+
+    fn note(&mut self, message: String) {
+        if self.status.is_none() {
+            self.status = Some(message);
+        }
+    }
+
+    fn note_audio(&mut self, message: String) {
+        if message.starts_with("audio:") {
+            self.note(message);
+        } else {
+            self.note(format!("audio: {message}"));
+        }
+    }
+
+    fn replace_sources(&mut self, sources: HashMap<AssetId, PathBuf>, audio: &mut Audio) {
+        let mut next = HashMap::new();
+        for (id, source) in sources {
+            let kept = self.entries.remove(&id).and_then(|mut entry| {
+                if asset::path_key(&entry.source) != asset::path_key(&source) {
+                    if let LoadState::Ready(clip) = entry.state {
+                        let _ = audio.unload_clip(clip);
+                    }
+                    return None;
+                }
+                if matches!(entry.state, LoadState::Loading) {
+                    entry.state = LoadState::Unloaded;
+                }
+                entry.source = source.clone();
+                Some(entry)
+            });
+            next.insert(
+                id,
+                kept.unwrap_or(Entry {
+                    source,
+                    state: LoadState::Unloaded,
+                }),
+            );
+        }
+        for (_, entry) in self.entries.drain() {
+            if let LoadState::Ready(clip) = entry.state {
+                let _ = audio.unload_clip(clip);
+            }
+        }
+        self.entries = next;
+    }
+
+    fn reset_failed(&mut self) {
+        for entry in self.entries.values_mut() {
+            if matches!(entry.state, LoadState::Failed) {
+                entry.state = LoadState::Unloaded;
+            }
+        }
+    }
+
+    fn reset_for_new_output(&mut self) {
+        for entry in self.entries.values_mut() {
+            entry.state = LoadState::Unloaded;
+        }
+    }
+
+    fn ensure(&mut self, id: AssetId, jobs: &Jobs, generation: u64) -> LoadResult {
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return LoadResult::Missing;
+        };
+        match &entry.state {
+            LoadState::Ready(clip) => return LoadResult::Ready(*clip),
+            LoadState::Loading => return LoadResult::Pending,
+            LoadState::Failed => return LoadResult::Failed,
+            LoadState::Unloaded => {}
+        }
+        entry.state = LoadState::Loading;
+        let source = entry.source.clone();
+        match jobs.submit(crate::jobs::Job::LoadAudio {
+            generation,
+            id,
+            source,
+        }) {
+            Ok(()) => LoadResult::Pending,
+            Err(err) => {
+                let message = format!("audio: {err}");
+                if let Some(entry) = self.entries.get_mut(&id) {
+                    entry.state = LoadState::Failed;
+                }
+                self.note(message);
+                LoadResult::Failed
+            }
+        }
+    }
+
+    fn complete_load(
+        &mut self,
+        id: AssetId,
+        source: &Path,
+        result: Result<LoadedAudio, String>,
+        audio: &mut Audio,
+    ) {
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return;
+        };
+        if asset::path_key(&entry.source) != asset::path_key(source) {
+            return;
+        }
+        if !matches!(entry.state, LoadState::Loading) {
+            return;
+        }
+        let outcome = match result {
+            Ok(loaded) => {
+                if loaded.streaming {
+                    audio.add_stream(&loaded.snd).map_err(|err| err.to_string())
+                } else {
+                    match loaded.clip {
+                        Some(clip) => audio.add_clip(clip).map_err(|err| err.to_string()),
+                        None => Err("audio: resident load produced no clip".to_string()),
+                    }
+                }
+            }
+            Err(err) => Err(err),
+        };
+        match outcome {
+            Ok(clip) => {
+                if let Some(entry) = self.entries.get_mut(&id) {
+                    entry.state = LoadState::Ready(clip);
+                }
+            }
+            Err(message) => {
+                if let Some(entry) = self.entries.get_mut(&id) {
+                    entry.state = LoadState::Failed;
+                }
+                self.note_audio(message);
+            }
+        }
+    }
+
+    fn apply_moves(&mut self, moved: &[(PathBuf, PathBuf)], rewritten: &[PathBuf]) -> Vec<ClipId> {
+        let moved_map: HashMap<String, PathBuf> = moved
+            .iter()
+            .map(|(old, new)| (asset::path_key(old), new.clone()))
+            .collect();
+        let rewritten: HashSet<String> =
+            rewritten.iter().map(|path| asset::path_key(path)).collect();
+        let mut unload = Vec::new();
+        for entry in self.entries.values_mut() {
+            if entry.source.as_os_str().is_empty() {
+                continue;
+            }
+            let key = asset::path_key(&entry.source);
+            let moved_to = moved_map.get(&key).cloned();
+            let changed = moved_to.is_some() || rewritten.contains(&key);
+            if let Some(path) = moved_to {
+                entry.source = path;
+            }
+            if changed {
+                if let LoadState::Ready(clip) = entry.state {
+                    unload.push(clip);
+                }
+                entry.state = LoadState::Unloaded;
+            }
+        }
+        unload
+    }
+
+    fn remove_paths(&mut self, paths: &[PathBuf]) -> Vec<ClipId> {
+        let keys: HashSet<String> = paths.iter().map(|path| asset::path_key(path)).collect();
+        let ids: Vec<AssetId> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                !entry.source.as_os_str().is_empty()
+                    && keys.contains(&asset::path_key(&entry.source))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let mut unload = Vec::new();
+        for id in ids {
+            if let Some(entry) = self.entries.remove(&id)
+                && let LoadState::Ready(clip) = entry.state
+            {
+                unload.push(clip);
+            }
+        }
+        unload
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Sent {
+    volume: f32,
+    pitch: f32,
+    bus: AudioBus,
+    looping: bool,
+    spatial: SpatialParams,
+}
+
+struct Track {
+    clip: Option<AssetId>,
+    voice: Option<VoiceId>,
+    clip_id: Option<ClipId>,
+    wants: bool,
+    autoplay_pending: bool,
+    warned: Option<AssetId>,
+    sent: Option<Sent>,
+    last_position: Vec3,
+}
+
+impl Track {
+    fn new(source: &AudioSource, position: Vec3) -> Self {
+        Self {
+            clip: source.clip,
+            voice: None,
+            clip_id: None,
+            wants: false,
+            autoplay_pending: source.autoplay,
+            warned: None,
+            sent: None,
+            last_position: position,
+        }
+    }
+
+    fn clear_voice(&mut self) {
+        self.voice = None;
+        self.clip_id = None;
+        self.sent = None;
+    }
+}
+
+enum UpdateError {
+    Stale,
+    Note(String),
+}
+
+pub(crate) struct AudioRuntime {
+    audio: Audio,
+    settings: AudioSettings,
+    table: AudioTable,
+    tracks: HashMap<Entity, Track>,
+    last_listener: Option<Listener>,
+    status: Option<String>,
+}
+
+fn open_audio(settings: &AudioSettings) -> (Audio, Option<String>) {
+    match Audio::new(settings.config()) {
+        Ok(audio) => (audio, None),
+        Err(err) => {
+            let status = Some(err.to_string());
+            let audio = match Audio::new(AudioSettings::default().config()) {
+                Ok(audio) => audio,
+                Err(_) => Audio::new_silent(AudioConfig::default())
+                    .expect("default audio config is valid"),
+            };
+            (audio, status)
+        }
+    }
+}
+
+impl AudioRuntime {
+    pub(crate) fn new(settings: &AudioSettings) -> Self {
+        let (audio, status) = open_audio(settings);
+        let mut runtime = Self {
+            audio,
+            settings: settings.clone(),
+            table: AudioTable::default(),
+            tracks: HashMap::new(),
+            last_listener: None,
+            status,
+        };
+        runtime.settings.apply_bus_volumes(&mut runtime.audio);
+        runtime
+    }
+
+    #[cfg(test)]
+    fn silent(settings: &AudioSettings) -> Self {
+        let audio = match Audio::new_silent(settings.config()) {
+            Ok(audio) => audio,
+            Err(_) => {
+                Audio::new_silent(AudioConfig::default()).expect("default audio config is valid")
+            }
+        };
+        Self {
+            audio,
+            settings: settings.clone(),
+            table: AudioTable::default(),
+            tracks: HashMap::new(),
+            last_listener: None,
+            status: None,
+        }
+    }
+
+    pub(crate) fn audio_mut(&mut self) -> &mut Audio {
+        &mut self.audio
+    }
+
+    pub(crate) fn apply_settings(&mut self, settings: &AudioSettings) {
+        if *settings == self.settings {
+            return;
+        }
+        let config_changed = self.settings.config() != settings.config();
+        self.settings = settings.clone();
+        if config_changed {
+            let (audio, status) = open_audio(&self.settings);
+            if status.is_some() {
+                self.status = status;
+            }
+            self.audio = audio;
+            self.tracks.clear();
+            self.last_listener = None;
+            self.table.reset_for_new_output();
+        }
+        self.settings.apply_bus_volumes(&mut self.audio);
+    }
+
+    pub(crate) fn files(&self) -> Vec<(AssetId, PathBuf)> {
+        self.table.files()
+    }
+
+    pub(crate) fn take_status(&mut self) -> Option<String> {
+        if let Some(status) = self.status.take() {
+            return Some(status);
+        }
+        if let Some(status) = self.table.take_status() {
+            return Some(status);
+        }
+        self.audio.take_status_message()
+    }
+
+    fn note(&mut self, message: String) {
+        if self.status.is_none() {
+            self.status = Some(message);
+        }
+    }
+
+    fn note_audio(&mut self, message: String) {
+        if message.starts_with("audio:") {
+            self.note(message);
+        } else {
+            self.note(format!("audio: {message}"));
+        }
+    }
+
+    pub(crate) fn begin_play(&mut self, scene: &Scene, jobs: &Jobs, generation: u64) {
+        let _ = self.audio.stop_all(Some(VoiceGroup::Game));
+        let _ = self.audio.set_paused(false);
+        let _ = self.audio.reset_buses();
+        self.settings.apply_bus_volumes(&mut self.audio);
+        self.tracks.clear();
+        self.table.reset_failed();
+        self.preload(scene, jobs, generation);
+    }
+
+    fn preload(&mut self, scene: &Scene, jobs: &Jobs, generation: u64) {
+        let clips: Vec<AssetId> = scene
+            .iter::<AudioSource>()
+            .filter_map(|(_, source)| source.clip)
+            .collect();
+        for clip in clips {
+            let _ = self.table.ensure(clip, jobs, generation);
+        }
+    }
+
+    pub(crate) fn set_paused(&mut self, paused: bool) {
+        if let Err(err) = self.audio.set_paused(paused) {
+            self.note(err.to_string());
+        }
+    }
+
+    pub(crate) fn stop_game(&mut self) {
+        let _ = self.audio.set_paused(false);
+        let _ = self.audio.stop_all(Some(VoiceGroup::Game));
+        self.tracks.clear();
+    }
+
+    pub(crate) fn scene_changed(&mut self, sources: HashMap<AssetId, PathBuf>) {
+        let _ = self.audio.set_paused(false);
+        let _ = self.audio.stop_all(None);
+        self.tracks.clear();
+        self.last_listener = None;
+        self.status = None;
+        self.table.status = None;
+        self.table.replace_sources(sources, &mut self.audio);
+    }
+
+    pub(crate) fn complete_load(
+        &mut self,
+        id: AssetId,
+        source: &Path,
+        result: Result<LoadedAudio, String>,
+    ) {
+        self.table
+            .complete_load(id, source, result, &mut self.audio);
+    }
+
+    pub(crate) fn apply_moves(&mut self, moved: &[(PathBuf, PathBuf)], rewritten: &[PathBuf]) {
+        let clips = self.table.apply_moves(moved, rewritten);
+        self.unload_clips(&clips);
+    }
+
+    pub(crate) fn remove_paths(&mut self, removed: &[PathBuf]) {
+        let clips = self.table.remove_paths(removed);
+        self.unload_clips(&clips);
+    }
+
+    fn unload_clips(&mut self, clips: &[ClipId]) {
+        for &clip in clips {
+            for track in self.tracks.values_mut() {
+                if track.clip_id == Some(clip) {
+                    if let Some(voice) = track.voice.take() {
+                        let _ = self.audio.stop(voice);
+                    }
+                    track.clear_voice();
+                    track.wants = false;
+                }
+            }
+            let _ = self.audio.unload_clip(clip);
+        }
+    }
+
+    pub(crate) fn sync(
+        &mut self,
+        state: editor::PlaybackState,
+        scene: &Scene,
+        camera: Option<Entity>,
+        jobs: &Jobs,
+        generation: u64,
+    ) {
+        let listener = resolve_listener(scene, camera);
+        if listener != self.last_listener {
+            if let Some(listener) = listener
+                && let Err(err) = self.audio.set_listener(listener)
+            {
+                self.note(err.to_string());
+            }
+            self.last_listener = listener;
+        }
+        if state == editor::PlaybackState::Stopped {
+            return;
+        }
+        let stale: Vec<Entity> = self
+            .tracks
+            .keys()
+            .copied()
+            .filter(|entity| !matches!(scene.get::<AudioSource>(*entity), Ok(Some(_))))
+            .collect();
+        for entity in stale {
+            if let Some(mut track) = self.tracks.remove(&entity) {
+                if let Some(voice) = track.voice.take() {
+                    let _ = self.audio.stop(voice);
+                }
+            }
+        }
+        let mut sources: Vec<(Entity, AudioSource)> = scene
+            .iter::<AudioSource>()
+            .map(|(entity, source)| (entity, *source))
+            .collect();
+        sources.sort_unstable_by_key(|(entity, _)| entity.index());
+        for (entity, source) in sources {
+            let position = scene
+                .world(entity)
+                .ok()
+                .map(|world| world.w_axis.truncate())
+                .filter(|position| position.is_finite())
+                .unwrap_or(Vec3::ZERO);
+            let mut track = match self.tracks.remove(&entity) {
+                Some(track) => track,
+                None => Track::new(&source, position),
+            };
+            self.sync_track(
+                &source, position, listener, state, jobs, generation, &mut track,
+            );
+            self.tracks.insert(entity, track);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_track(
+        &mut self,
+        source: &AudioSource,
+        position: Vec3,
+        listener: Option<Listener>,
+        state: editor::PlaybackState,
+        jobs: &Jobs,
+        generation: u64,
+        track: &mut Track,
+    ) {
+        if track.autoplay_pending && state == editor::PlaybackState::Playing {
+            track.autoplay_pending = false;
+            track.wants = true;
+        }
+        if track.clip != source.clip {
+            track.clip = source.clip;
+            if let Some(voice) = track.voice.take() {
+                let _ = self.audio.stop(voice);
+            }
+            track.clip_id = None;
+            track.sent = None;
+            track.warned = None;
+        }
+        if let Some(voice) = track.voice {
+            match self.update_voice(voice, source, position, listener, track) {
+                Ok(()) => {}
+                Err(UpdateError::Stale) => {
+                    track.clear_voice();
+                    track.wants = false;
+                    track.last_position = position;
+                }
+                Err(UpdateError::Note(message)) => {
+                    self.note_audio(message);
+                    track.last_position = position;
+                }
+            }
+            return;
+        }
+        if track.wants {
+            self.start_track(source, position, listener, jobs, generation, track);
+        }
+        track.last_position = position;
+    }
+
+    fn effective_volume(source: &AudioSource, listener: Option<Listener>) -> f32 {
+        if source.spatial && listener.is_none() {
+            0.0
+        } else {
+            finite_or(source.volume, 1.0).clamp(0.0, MAX_VOLUME)
+        }
+    }
+
+    fn sanitized_spatial(source: &AudioSource) -> SpatialParams {
+        let min_distance =
+            finite_or(source.min_distance, 1.0).clamp(MIN_DISTANCE_LIMIT, MAX_DISTANCE_LIMIT);
+        let max_distance =
+            finite_or(source.max_distance, 50.0).clamp(MIN_DISTANCE_LIMIT, MAX_DISTANCE_LIMIT);
+        let max_distance = max_distance.max(min_distance + 1.0e-3);
+        let rolloff = finite_or(source.rolloff, 1.0).clamp(0.0, MAX_ROLLOFF);
+        SpatialParams {
+            enabled: source.spatial,
+            min_distance,
+            max_distance,
+            rolloff,
+            spread: 1.0,
+            low_pass: false,
+        }
+    }
+
+    fn update_voice(
+        &mut self,
+        voice: VoiceId,
+        source: &AudioSource,
+        position: Vec3,
+        listener: Option<Listener>,
+        track: &mut Track,
+    ) -> Result<(), UpdateError> {
+        let desired = Sent {
+            volume: Self::effective_volume(source, listener),
+            pitch: finite_or(source.pitch, 1.0).clamp(MIN_PITCH, MAX_PITCH),
+            bus: source.bus,
+            looping: source.looping,
+            spatial: Self::sanitized_spatial(source),
+        };
+        let previous = track.sent;
+        let mut sent = previous.unwrap_or(desired);
+        let mut changed = false;
+        let apply = |result: Result<(), audio::Error>| -> Result<(), UpdateError> {
+            match result {
+                Ok(()) => Ok(()),
+                Err(audio::Error::StaleVoice) => Err(UpdateError::Stale),
+                Err(err) => Err(UpdateError::Note(err.to_string())),
+            }
+        };
+        if previous.is_none_or(|sent| sent.volume != desired.volume) {
+            apply(self.audio.set_volume(voice, desired.volume))?;
+            sent.volume = desired.volume;
+            changed = true;
+        }
+        if previous.is_none_or(|sent| sent.pitch != desired.pitch) {
+            apply(self.audio.set_pitch(voice, desired.pitch))?;
+            sent.pitch = desired.pitch;
+            changed = true;
+        }
+        if previous.is_none_or(|sent| sent.bus != desired.bus) {
+            apply(self.audio.set_bus(voice, desired.bus))?;
+            sent.bus = desired.bus;
+            changed = true;
+        }
+        if previous.is_none_or(|sent| sent.looping != desired.looping) {
+            let loop_mode = if desired.looping {
+                LoopMode::Whole
+            } else {
+                LoopMode::None
+            };
+            apply(self.audio.set_loop_mode(voice, loop_mode))?;
+            sent.looping = desired.looping;
+            changed = true;
+        }
+        let spatial_changed = previous.is_none_or(|sent| sent.spatial != desired.spatial);
+        if spatial_changed {
+            apply(self.audio.set_spatial(voice, desired.spatial))?;
+            sent.spatial = desired.spatial;
+            changed = true;
+        }
+        let need_position =
+            desired.spatial.enabled && (track.last_position != position || spatial_changed);
+        if need_position {
+            apply(self.audio.set_position(voice, position))?;
+            changed = true;
+        }
+        if changed {
+            track.sent = Some(sent);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_track(
+        &mut self,
+        source: &AudioSource,
+        position: Vec3,
+        listener: Option<Listener>,
+        jobs: &Jobs,
+        generation: u64,
+        track: &mut Track,
+    ) {
+        let Some(clip_asset) = source.clip else {
+            return;
+        };
+        let clip_id = match self.table.ensure(clip_asset, jobs, generation) {
+            LoadResult::Ready(clip) => clip,
+            LoadResult::Pending => return,
+            LoadResult::Missing => {
+                if track.warned != Some(clip_asset) {
+                    track.warned = Some(clip_asset);
+                    self.note(format!("audio: missing clip {}", clip_asset.canonical()));
+                }
+                track.wants = false;
+                return;
+            }
+            LoadResult::Failed => {
+                if track.warned != Some(clip_asset) {
+                    track.warned = Some(clip_asset);
+                    self.note(format!("audio: failed clip {}", clip_asset.canonical()));
+                }
+                track.wants = false;
+                return;
+            }
+        };
+        if source.spatial && listener.is_none() {
+            return;
+        }
+        let spatial = Self::sanitized_spatial(source);
+        let volume = Self::effective_volume(source, listener);
+        let pitch = finite_or(source.pitch, 1.0).clamp(MIN_PITCH, MAX_PITCH);
+        let params = VoiceParams {
+            bus: source.bus,
+            volume,
+            pitch,
+            loop_mode: if source.looping {
+                LoopMode::Whole
+            } else {
+                LoopMode::None
+            },
+            spatial,
+            position,
+            priority: source.priority,
+            group: VoiceGroup::Game,
+        };
+        match self.audio.play(clip_id, params) {
+            Ok(voice) => {
+                track.voice = Some(voice);
+                track.clip_id = Some(clip_id);
+                track.sent = Some(Sent {
+                    volume,
+                    pitch,
+                    bus: source.bus,
+                    looping: source.looping,
+                    spatial,
+                });
+                track.last_position = position;
+            }
+            Err(err) => {
+                if track.warned != Some(clip_asset) {
+                    track.warned = Some(clip_asset);
+                    self.note(err.to_string());
+                }
+                track.wants = false;
+            }
+        }
+    }
+
+    pub(crate) fn handle_events(&mut self) {
+        let events = self.audio.take_events();
+        for event in events {
+            match event {
+                AudioEvent::VoiceEnded { voice } => {
+                    for track in self.tracks.values_mut() {
+                        if track.voice == Some(voice) {
+                            track.clear_voice();
+                            track.wants = false;
+                        }
+                    }
+                }
+                AudioEvent::StreamError { .. } => {
+                    self.note("audio: stream read failed".to_string());
+                }
+                AudioEvent::VoiceStarted { .. } | AudioEvent::ClipRetired { .. } => {}
+            }
+        }
+    }
+}
+
+fn finite_or(value: f32, default: f32) -> f32 {
+    if value.is_finite() { value } else { default }
+}
+
+pub(crate) fn resolve_listener(scene: &Scene, camera: Option<Entity>) -> Option<Listener> {
+    let best = scene
+        .iter::<AudioListener>()
+        .filter(|(_, listener)| listener.enabled)
+        .filter_map(|(entity, _)| {
+            extract_listener(scene, entity).map(|listener| (entity, listener))
+        })
+        .min_by_key(|(entity, _)| entity.index())
+        .map(|(_, listener)| listener);
+    best.or_else(|| camera.and_then(|entity| extract_listener(scene, entity)))
+}
+
+fn extract_listener(scene: &Scene, entity: Entity) -> Option<Listener> {
+    let world = scene.world(entity).ok()?;
+    if !world.is_finite() {
+        return None;
+    }
+    let position = world.w_axis.truncate();
+    let z_axis = world.z_axis.truncate();
+    let y_axis = world.y_axis.truncate();
+    if z_axis.length_squared() <= 1.0e-8 || y_axis.length_squared() <= 1.0e-8 {
+        return None;
+    }
+    let forward = -z_axis.normalize();
+    let up = y_axis.normalize();
+    if !position.is_finite() || !forward.is_finite() || !up.is_finite() {
+        return None;
+    }
+    Some(Listener::new(position, forward, up))
+}
+
+pub(crate) fn scan_sources(roots: &Roots) -> HashMap<AssetId, PathBuf> {
+    let mut scan_roots: Vec<PathBuf> = Vec::new();
+    for candidate in [&roots.project, &roots.assets, &roots.scripts] {
+        if candidate.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = asset::lexical_absolute(candidate);
+        if scan_roots
+            .iter()
+            .any(|existing| asset::is_within(&candidate, existing))
+        {
+            continue;
+        }
+        scan_roots.retain(|existing| !asset::is_within(existing, &candidate));
+        scan_roots.push(candidate);
+    }
+    let mut sources = HashMap::new();
+    let mut files = Vec::new();
+    for root in scan_roots {
+        walk_audio_files(&root, &mut files);
+    }
+    files.sort();
+    for path in files {
+        let Ok(Some(settings)) = asset::read_audio_import_settings(&path) else {
+            continue;
+        };
+        let Some(id) = AssetId::parse(&settings.guid) else {
+            continue;
+        };
+        sources.entry(id).or_insert(path);
+    }
+    sources
+}
+
+fn walk_audio_files(directory: &Path, files: &mut Vec<PathBuf>) {
+    let Ok(listing) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = listing.flatten().map(|entry| entry.path()).collect();
+    children.sort();
+    for path in children {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if meta.is_dir() {
+            if skipped(&name) {
+                continue;
+            }
+            walk_audio_files(&path, files);
+        } else if meta.is_file() && !name.starts_with('.') {
+            let extension = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or("");
+            if extension.eq_ignore_ascii_case("wav") || extension.eq_ignore_ascii_case("ogg") {
+                files.push(path);
+            }
+        }
+    }
+}
+
+fn skipped(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "target" | "src" | "cooked" | "node_modules" | ".git" | ".idea" | ".vscode"
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::jobs::Jobs;
+
+    const OGG_BEEP: &[u8] = include_bytes!("../../asset/src/audio/testdata/beep.ogg");
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("engine-sounds-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("assets/audio")).unwrap();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        root
+    }
+
+    fn roots(project: &Path) -> Roots {
+        Roots {
+            project: project.to_path_buf(),
+            assets: project.join("assets"),
+            scripts: project.join("scripts"),
+        }
+    }
+
+    fn jobs() -> Jobs {
+        Jobs::new(Arc::new(|| {}))
+    }
+
+    #[test]
+    fn scan_sources_reads_audio_sidecars_and_load_audio_decodes_them() {
+        let root = temp_root("scan");
+        let source = root.join("assets/audio/beep.ogg");
+        std::fs::write(&source, OGG_BEEP).unwrap();
+        let cooked = asset::prepare_audio(&source).unwrap();
+        let scanned = scan_sources(&roots(&root));
+        assert_eq!(scanned.get(&cooked.id), Some(&source));
+
+        let loaded = load_audio(&source).expect("beep cooks and decodes");
+        assert!(!loaded.streaming);
+        assert!(loaded.clip.as_ref().is_some_and(|clip| clip.frames() > 0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn audio_source_autoplay_starts_and_despawn_stops_the_track() {
+        let root = temp_root("runtime");
+        let source_path = root.join("assets/audio/beep.ogg");
+        std::fs::write(&source_path, OGG_BEEP).unwrap();
+        let cooked = asset::prepare_audio(&source_path).unwrap();
+        let mut runtime = AudioRuntime::silent(&AudioSettings::default());
+        let mut sources = HashMap::new();
+        sources.insert(cooked.id, source_path.clone());
+        runtime.scene_changed(sources);
+        runtime
+            .table
+            .entries
+            .get_mut(&cooked.id)
+            .expect("source is registered")
+            .state = LoadState::Loading;
+        let loaded = load_audio(&source_path).unwrap();
+        runtime.complete_load(cooked.id, &source_path, Ok(loaded));
+
+        let mut scene = Scene::new();
+        let entity = scene.spawn();
+        scene
+            .insert(
+                entity,
+                AudioSource {
+                    clip: Some(cooked.id),
+                    autoplay: true,
+                    spatial: false,
+                    ..AudioSource::default()
+                },
+            )
+            .unwrap();
+        scene.update();
+        let jobs = jobs();
+        runtime.sync(editor::PlaybackState::Playing, &scene, None, &jobs, 0);
+        assert!(
+            runtime
+                .tracks
+                .get(&entity)
+                .and_then(|track| track.voice)
+                .is_some()
+        );
+        runtime.audio.pump();
+        runtime.handle_events();
+
+        let spatial = scene.spawn();
+        scene
+            .insert(
+                spatial,
+                AudioSource {
+                    clip: Some(cooked.id),
+                    autoplay: true,
+                    spatial: true,
+                    ..AudioSource::default()
+                },
+            )
+            .unwrap();
+        scene.update();
+        runtime.sync(editor::PlaybackState::Playing, &scene, None, &jobs, 0);
+        assert!(
+            runtime
+                .tracks
+                .get(&spatial)
+                .is_some_and(|track| track.voice.is_none())
+        );
+        let listener = scene.spawn();
+        scene.insert(listener, AudioListener::default()).unwrap();
+        scene.update();
+        runtime.sync(editor::PlaybackState::Playing, &scene, None, &jobs, 0);
+        assert!(
+            runtime
+                .tracks
+                .get(&spatial)
+                .and_then(|track| track.voice)
+                .is_some()
+        );
+
+        scene.despawn(entity).unwrap();
+        scene.update();
+        runtime.sync(editor::PlaybackState::Playing, &scene, None, &jobs, 0);
+        assert!(runtime.tracks.get(&entity).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_clip_warns_once_and_a_listenerless_spatial_source_stays_pending() {
+        let mut runtime = AudioRuntime::silent(&AudioSettings::default());
+        let missing = AssetId([9; 16]);
+        let mut scene = Scene::new();
+        let entity = scene.spawn();
+        scene
+            .insert(
+                entity,
+                AudioSource {
+                    clip: Some(missing),
+                    autoplay: true,
+                    spatial: false,
+                    ..AudioSource::default()
+                },
+            )
+            .unwrap();
+        scene.update();
+        let jobs = jobs();
+        runtime.sync(editor::PlaybackState::Playing, &scene, None, &jobs, 0);
+        let status = runtime.take_status().expect("missing clip status");
+        assert!(status.contains("missing clip"), "{status}");
+        assert!(runtime.take_status().is_none());
+
+        let spatial = scene.spawn();
+        scene
+            .insert(
+                spatial,
+                AudioSource {
+                    clip: Some(missing),
+                    autoplay: true,
+                    spatial: true,
+                    ..AudioSource::default()
+                },
+            )
+            .unwrap();
+        scene.update();
+        runtime.sync(editor::PlaybackState::Playing, &scene, None, &jobs, 0);
+        assert!(
+            runtime
+                .tracks
+                .get(&spatial)
+                .is_some_and(|track| track.voice.is_none())
+        );
+    }
+}

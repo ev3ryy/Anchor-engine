@@ -44,6 +44,8 @@ fn plain(id: u32, parent: Option<u32>, name: &str, translation: [f32; 3]) -> Nod
         script: None,
         extensions: Default::default(),
         prefab: None,
+        audio_source: None,
+        audio_listener: None,
     }
 }
 
@@ -319,6 +321,7 @@ fn prefab_override_replaces_nested_translation() {
                 materials: std::collections::BTreeMap::new(),
                 meshes: std::collections::BTreeMap::new(),
                 game_camera: None,
+                sounds: Default::default(),
             },
         )
         .unwrap();
@@ -355,13 +358,18 @@ fn prefab_override_replaces_nested_translation() {
                         rigid_body: None,
                         character: None,
                         script: None,
+                        audio_source: None,
+                        audio_listener: None,
                     }],
                 }),
+                audio_source: None,
+                audio_listener: None,
             },
         ],
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
         game_camera: None,
+        sounds: Default::default(),
     };
     let scene = document_to_scene(&document, &assets).unwrap();
     let root = scene.roots().next().unwrap();
@@ -401,6 +409,7 @@ fn prefab_cycle_and_unknown_material_fail() {
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
         game_camera: None,
+        sounds: Default::default(),
     };
     assets.insert_scene("loop.prefab", looping.clone()).unwrap();
     assert!(matches!(
@@ -422,6 +431,7 @@ fn prefab_cycle_and_unknown_material_fail() {
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
         game_camera: None,
+        sounds: Default::default(),
     };
     assert!(matches!(
         document_to_scene(&document, &assets),
@@ -448,6 +458,7 @@ fn cook_is_stable_and_matches_scene_worlds() {
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
         game_camera: None,
+        sounds: Default::default(),
     };
     let first = cook::cook(&document, &assets, Some("demo.scene")).unwrap();
     let second = cook::cook(&document, &assets, Some("demo.scene")).unwrap();
@@ -483,6 +494,7 @@ fn pak_roundtrip_rejects_a_bad_checksum_and_offset() {
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
         game_camera: None,
+        sounds: Default::default(),
     };
     let blob = cook::cook(&document, &assets, None).unwrap();
     let id = AssetId::parse(SCENE_GUID).unwrap();
@@ -535,6 +547,7 @@ fn parent_cycles_are_rejected() {
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
         game_camera: None,
+        sounds: Default::default(),
     };
     assert!(matches!(
         document_to_scene(&mutual, &Assets::default()),
@@ -546,6 +559,7 @@ fn parent_cycles_are_rejected() {
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
         game_camera: None,
+        sounds: Default::default(),
     };
     assert!(matches!(
         document_to_scene(&itself, &Assets::default()),
@@ -568,6 +582,7 @@ fn unnormalized_rotation_is_rejected_before_cooking() {
             materials: std::collections::BTreeMap::new(),
             meshes: std::collections::BTreeMap::new(),
             game_camera: None,
+            sounds: Default::default(),
         };
         let assets = Assets::default();
         assert!(matches!(
@@ -585,6 +600,7 @@ fn unnormalized_rotation_is_rejected_before_cooking() {
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
         game_camera: None,
+        sounds: Default::default(),
     };
     assert!(cook::cook(&identity, &Assets::default(), None).is_ok());
 }
@@ -599,6 +615,7 @@ fn pak_rejects_a_duplicate_guid_and_finds_either_entry() {
             materials: std::collections::BTreeMap::new(),
             meshes: std::collections::BTreeMap::new(),
             game_camera: None,
+            sounds: Default::default(),
         },
         &assets,
         None,
@@ -669,6 +686,7 @@ fn named(left: &str, right: &str) -> Document {
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
         game_camera: None,
+        sounds: Default::default(),
     }
 }
 
@@ -935,6 +953,94 @@ fn script_roundtrips_through_document_and_cooked() {
 }
 
 #[test]
+fn audio_components_and_sounds_roundtrip_through_document_and_cooked() {
+    let sound_guid = "44444444-4444-4444-8444-444444444444";
+    let sound_id = AssetId::parse(sound_guid).unwrap();
+    let mut assets = Assets::default();
+    assets
+        .insert_material("audio/blip.wav", sound_guid)
+        .unwrap();
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    let source = scene::AudioSource {
+        clip: Some(sound_id),
+        bus: scene::AudioBus::Ui,
+        volume: 0.25,
+        pitch: 1.5,
+        looping: true,
+        autoplay: true,
+        spatial: false,
+        min_distance: 3.0,
+        max_distance: 30.0,
+        rolloff: 2.0,
+        priority: 7,
+    };
+    scene.insert(entity, source).unwrap();
+    scene
+        .insert(entity, scene::AudioListener { enabled: false })
+        .unwrap();
+    scene.update();
+
+    let document = scene_to_document(&scene, SCENE_GUID, &assets).unwrap();
+    let node = &document.nodes[0];
+    assert_eq!(
+        node.audio_source.as_ref().unwrap().clip.as_deref(),
+        Some("audio/blip.wav")
+    );
+    assert_eq!(node.audio_source.as_ref().unwrap().bus, crate::AudioBusValue::Ui);
+    assert_eq!(node.audio_listener, Some(crate::AudioListenerValue { enabled: false }));
+
+    let text = format_document(&document).unwrap();
+    let parsed = parse_document(&text).unwrap();
+    let mut with_sounds = parsed.clone();
+    with_sounds
+        .sounds
+        .insert(sound_guid.to_string(), "audio/blip.wav".to_string());
+    let text = format_document(&with_sounds).unwrap();
+    assert_eq!(parse_document(&text).unwrap().sounds, with_sounds.sounds);
+
+    let loaded = document_to_scene(&parsed, &assets).unwrap();
+    let entity = loaded.roots().next().unwrap();
+    assert_eq!(loaded.get::<scene::AudioSource>(entity).unwrap(), Some(&source));
+    assert_eq!(
+        loaded.get::<scene::AudioListener>(entity).unwrap(),
+        Some(&scene::AudioListener { enabled: false })
+    );
+
+    let blob = cook(&with_sounds, &assets, None).unwrap();
+    let cooked = CookedScene::validate(blob.as_slice()).unwrap();
+    assert_eq!(cooked.audio_sources().len(), 1);
+    assert_eq!(cooked.audio_listeners().len(), 1);
+    let instantiated = cooked.instantiate().unwrap();
+    let entity = instantiated.roots().next().unwrap();
+    assert_eq!(
+        instantiated.get::<scene::AudioSource>(entity).unwrap(),
+        Some(&source)
+    );
+}
+
+#[test]
+fn old_documents_without_audio_default_to_no_audio() {
+    let document = parse_document(
+        r#"(
+            guid: "11111111-1111-4111-8111-111111111111",
+            nodes: [(
+                id: 1,
+                transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+            )],
+        )"#,
+    )
+    .unwrap();
+    assert!(document.sounds.is_empty());
+    assert!(document.nodes[0].audio_source.is_none());
+    assert!(document.nodes[0].audio_listener.is_none());
+    let loaded = document_to_scene(&document, &Assets::default()).unwrap();
+    let root = loaded.roots().next().unwrap();
+    assert!(loaded.get::<scene::AudioSource>(root).unwrap().is_none());
+    assert!(loaded.get::<scene::AudioListener>(root).unwrap().is_none());
+}
+
+#[test]
 fn script_module_outside_the_scene_folder_is_rejected() {
     let assets = Assets::default();
     for module in ["../outside.luau", "/abs/path.luau", "scripts/plain.txt"] {
@@ -948,6 +1054,7 @@ fn script_module_outside_the_scene_folder_is_rejected() {
             materials: std::collections::BTreeMap::new(),
             meshes: std::collections::BTreeMap::new(),
             game_camera: None,
+            sounds: Default::default(),
         };
         assert!(
             document_to_scene(&document, &assets).is_err(),
@@ -982,6 +1089,13 @@ fn register_phase4() {
     });
 }
 
+fn phase4_registry() -> scene::Registry {
+    let mut registry = scene::Registry::new();
+    scene::register_engine_components(&mut registry);
+    registry.register::<Phase4Health>().unwrap();
+    registry
+}
+
 fn phase4_document(extensions: scene::values::Extensions) -> Document {
     Document {
         guid: SCENE_GUID.to_string(),
@@ -995,6 +1109,7 @@ fn phase4_document(extensions: scene::values::Extensions) -> Document {
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
         game_camera: None,
+        sounds: Default::default(),
     }
 }
 
@@ -1133,19 +1248,21 @@ fn a_cooked_project_component_recooks_when_its_schema_hash_moves() {
 
     // A blob written by a build whose schema hash differs: the reader must not trust it.
     let mut stale = blob.as_slice().to_vec();
-    let components = u32::from_le_bytes(stale[112..116].try_into().unwrap()) as usize;
+    let components_offset = std::mem::offset_of!(scene::cooked::Header, components);
+    let components =
+        u32::from_le_bytes(stale[components_offset..components_offset + 4].try_into().unwrap())
+            as usize;
     // `ComponentEntry.schema_hash` sits at byte 8 of the row.
     stale[components + 8] ^= 0xff;
     let aligned = scene::cooked::AlignedBytes::from_slice(&stale);
-    let (scene, rebuilt) = scene::with_registry(|registry| {
-        crate::instantiate_or_recook(
-            aligned.as_slice(),
-            &document,
-            &assets,
-            Some("phase4.scene"),
-            registry,
-        )
-    })
+    let registry = phase4_registry();
+    let (scene, rebuilt) = crate::instantiate_or_recook(
+        aligned.as_slice(),
+        &document,
+        &assets,
+        Some("phase4.scene"),
+        &registry,
+    )
     .unwrap();
     // The stale blob is replaced by a fresh cook whose record round-trips the values.
     assert!(rebuilt.is_some());
@@ -1157,6 +1274,30 @@ fn a_cooked_project_component_recooks_when_its_schema_hash_moves() {
             max: 10.0
         })
     );
+}
+
+#[test]
+fn an_old_cooked_container_version_rebuilds_from_the_document() {
+    register_phase4();
+    let document = phase4_document(Default::default());
+    let assets = Assets::default();
+    let blob = cook::cook(&document, &assets, Some("phase4.scene")).unwrap();
+    let mut old = blob.as_slice().to_vec();
+    let version_offset = std::mem::offset_of!(scene::cooked::Header, version);
+    old[version_offset..version_offset + 4].copy_from_slice(&6u32.to_le_bytes());
+    let aligned = scene::cooked::AlignedBytes::from_slice(&old);
+    let registry = phase4_registry();
+    let (scene, rebuilt) = crate::instantiate_or_recook(
+        aligned.as_slice(),
+        &document,
+        &assets,
+        Some("phase4.scene"),
+        &registry,
+    )
+    .unwrap();
+    assert!(rebuilt.is_some());
+    assert!(scene.find_named("Player").is_some());
+    assert_eq!(scene.find_named("Root").is_some(), true);
 }
 
 fn temp_root(tag: &str) -> std::path::PathBuf {

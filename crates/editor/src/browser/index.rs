@@ -682,12 +682,15 @@ mod tests {
                 }),
                 extensions: Default::default(),
                 prefab: None,
+                audio_source: None,
+                audio_listener: None,
             }],
             materials: [(MATERIAL_GUID.to_string(), "missing.mat.ron".to_string())]
                 .into_iter()
                 .collect(),
             meshes: Default::default(),
             game_camera: None,
+            sounds: Default::default(),
         };
         std::fs::write(&scene, asset::format_document(&document).unwrap()).unwrap();
         std::fs::write(roots.assets.join("broken-guid.mesh"), b"mesh").unwrap();

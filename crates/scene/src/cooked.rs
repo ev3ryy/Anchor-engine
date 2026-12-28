@@ -1,6 +1,6 @@
 //! The cooked scene container.
 //!
-//! A cooked scene is a fixed 128-byte header, the entity hierarchy and per-entity transforms, one
+//! A cooked scene is a fixed 144-byte header, the entity hierarchy and per-entity transforms, one
 //! typed section per engine component, then — from version 5 — a component table and one
 //! string-interning blob per project component. A project component is stored by stable name,
 //! schema version and a hash of its schema shape; a field the reader's schema lacks is skipped
@@ -21,21 +21,20 @@ use glam::Mat4;
 
 use crate::component::{ComponentId, FieldSchema, FieldValue, Registry};
 use crate::{
-    AssetId, Camera, Character, Collider, ColliderShape, CollisionLayer, Entity, Environment, Light,
-    MeshRenderer, Model, MotionType, Name, Primitive, Quat, RigidBody, Scene, Script, Transform,
-    Vec2, Vec3, Vec4, with_registry,
+    AssetId, AudioBus, AudioListener, AudioSource, Camera, Character, Collider, ColliderShape,
+    CollisionLayer, Entity, Environment, Light, MeshRenderer, Model, MotionType, Name, Primitive,
+    Quat, RigidBody, Scene, Script, Transform, Vec2, Vec3, Vec4, with_registry,
 };
 
 pub const ALIGN: usize = 64;
-pub const HEADER_SIZE: usize = 128;
+pub const HEADER_SIZE: usize = 144;
 pub const NONE: u32 = u32::MAX;
 pub const MAGIC: u32 = u32::from_le_bytes(*b"SCN1");
 /// The format this writer emits.
 ///
-/// Version 6 reduced the character record to its capsule geometry; the tuning fields are gone
-/// because the controller is driven by the project. A version 5 blob is rebuilt from its `.ron`
-/// document (see `asset::instantiate_or_recook`), not read as v6.
-pub const VERSION: u32 = 6;
+/// Version 7 adds the audio source and listener sections. An older blob is rebuilt from its
+/// `.ron` document (see `asset::instantiate_or_recook`), not read as v7.
+pub const VERSION: u32 = 7;
 /// The last format without a component table; still readable.
 pub const VERSION_V4: u32 = 4;
 
@@ -114,6 +113,11 @@ pub struct Header {
     pub characters: u32,
     pub script_count: u32,
     pub scripts: u32,
+    /// Version 7: audio source and listener section offsets and counts.
+    pub audio_source_count: u32,
+    pub audio_sources: u32,
+    pub audio_listener_count: u32,
+    pub audio_listeners: u32,
     /// Version 5: rows in the component table.
     pub component_count: u32,
     /// Version 5: byte offset of the [`ComponentEntry`] table.
@@ -434,6 +438,110 @@ pub struct CookedScript {
     pub _pad: [u8; 8],
 }
 
+const AUDIO_LOOPING: u32 = 1 << 0;
+const AUDIO_AUTOPLAY: u32 = 1 << 1;
+const AUDIO_SPATIAL: u32 = 1 << 2;
+const AUDIO_HAS_CLIP: u32 = 1 << 3;
+const AUDIO_FLAGS: u32 = AUDIO_LOOPING | AUDIO_AUTOPLAY | AUDIO_SPATIAL | AUDIO_HAS_CLIP;
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct CookedAudioSource {
+    pub entity: u32,
+    pub bus: u32,
+    pub flags: u32,
+    pub priority: u32,
+    pub volume: f32,
+    pub pitch: f32,
+    pub min_distance: f32,
+    pub max_distance: f32,
+    pub rolloff: f32,
+    pub clip: [u8; 16],
+    pub _pad: [u32; 3],
+}
+
+impl CookedAudioSource {
+    pub fn from_audio_source(entity: u32, source: &AudioSource) -> Self {
+        let mut flags = 0;
+        if source.looping {
+            flags |= AUDIO_LOOPING;
+        }
+        if source.autoplay {
+            flags |= AUDIO_AUTOPLAY;
+        }
+        if source.spatial {
+            flags |= AUDIO_SPATIAL;
+        }
+        let clip = match source.clip {
+            Some(id) => {
+                flags |= AUDIO_HAS_CLIP;
+                id.0
+            }
+            None => [0; 16],
+        };
+        Self {
+            entity,
+            bus: source.bus.index(),
+            flags,
+            priority: source.priority,
+            volume: source.volume,
+            pitch: source.pitch,
+            min_distance: source.min_distance,
+            max_distance: source.max_distance,
+            rolloff: source.rolloff,
+            clip,
+            _pad: [0; 3],
+        }
+    }
+
+    pub fn to_audio_source(self) -> Option<AudioSource> {
+        if self.flags & !AUDIO_FLAGS != 0 {
+            return None;
+        }
+        let bus = AudioBus::from_index(self.bus)?;
+        Some(AudioSource {
+            clip: (self.flags & AUDIO_HAS_CLIP != 0).then_some(AssetId(self.clip)),
+            bus,
+            volume: self.volume,
+            pitch: self.pitch,
+            looping: self.flags & AUDIO_LOOPING != 0,
+            autoplay: self.flags & AUDIO_AUTOPLAY != 0,
+            spatial: self.flags & AUDIO_SPATIAL != 0,
+            min_distance: self.min_distance,
+            max_distance: self.max_distance,
+            rolloff: self.rolloff,
+            priority: self.priority,
+        })
+    }
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct CookedAudioListener {
+    pub entity: u32,
+    /// `0` or `1`.
+    pub enabled: u32,
+    pub _pad: [u32; 2],
+}
+
+impl CookedAudioListener {
+    pub fn from_audio_listener(entity: u32, listener: &AudioListener) -> Self {
+        Self {
+            entity,
+            enabled: u32::from(listener.enabled),
+            _pad: [0; 2],
+        }
+    }
+
+    pub fn to_audio_listener(self) -> Option<AudioListener> {
+        match self.enabled {
+            0 => Some(AudioListener { enabled: false }),
+            1 => Some(AudioListener { enabled: true }),
+            _ => None,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct CookedStr {
@@ -538,7 +646,14 @@ const _: () =
     assert!(size_of::<CookedEnvironment>() == 64 && align_of::<CookedEnvironment>() == 16);
 const _: () = assert!(size_of::<CookedCollider>() == 80 && align_of::<CookedCollider>() == 16);
 const _: () = assert!(size_of::<CookedRigidBody>() == 48 && align_of::<CookedRigidBody>() == 16);
-const _: () = assert!(size_of::<CookedCharacter>() == 48 && align_of::<CookedCharacter>() == 16);const _: () = assert!(size_of::<CookedScript>() == 16 && align_of::<CookedScript>() == 16);
+const _: () = assert!(size_of::<CookedCharacter>() == 48 && align_of::<CookedCharacter>() == 16);
+const _: () = assert!(size_of::<CookedScript>() == 16 && align_of::<CookedScript>() == 16);
+const _: () = assert!(
+    size_of::<CookedAudioSource>() == 64 && align_of::<CookedAudioSource>() == 16
+);
+const _: () = assert!(
+    size_of::<CookedAudioListener>() == 16 && align_of::<CookedAudioListener>() == 16
+);
 const _: () = assert!(size_of::<CookedStr>() == 8 && align_of::<CookedStr>() == 4);
 const _: () = assert!(size_of::<ComponentEntry>() == 32 && align_of::<ComponentEntry>() == 8);
 const _: () = assert!(size_of::<Mat4>() == 64 && align_of::<Mat4>() == 16);
@@ -660,6 +775,10 @@ pub fn write_v4(flat: &Flat<'_>) -> Result<AlignedBytes, Error> {
         characters,
         script_count: count(flat.scripts),
         scripts,
+        audio_source_count: 0,
+        audio_sources: 0,
+        audio_listener_count: 0,
+        audio_listeners: 0,
         component_count: 0,
         components: 0,
         blob_start: 0,
@@ -753,6 +872,8 @@ fn write_scene_registered(
     let mut rigid_bodies = Vec::new();
     let mut characters = Vec::new();
     let mut scripts = Vec::new();
+    let mut audio_sources = Vec::new();
+    let mut audio_listeners = Vec::new();
     for (index, entity) in order.iter().enumerate() {
         let index = index as u32;
         if let Some(mesh) = scene.get::<MeshRenderer>(*entity).map_err(|_| Error::Range)? {
@@ -842,6 +963,15 @@ fn write_scene_registered(
                 _pad: [0; 8],
             });
         }
+        if let Some(audio) = scene.get::<AudioSource>(*entity).map_err(|_| Error::Range)? {
+            audio_sources.push(CookedAudioSource::from_audio_source(index, audio));
+        }
+        if let Some(listener) = scene
+            .get::<AudioListener>(*entity)
+            .map_err(|_| Error::Range)?
+        {
+            audio_listeners.push(CookedAudioListener::from_audio_listener(index, listener));
+        }
     }
 
     let (mut entries, blob_bytes) = project_entries(scene, &index_of, registry, &mut strings)?;
@@ -881,6 +1011,10 @@ fn write_scene_registered(
         characters: 0,
         script_count: count_usize(scripts.len())?,
         scripts: 0,
+        audio_source_count: count_usize(audio_sources.len())?,
+        audio_sources: 0,
+        audio_listener_count: count_usize(audio_listeners.len())?,
+        audio_listeners: 0,
         component_count: count_usize(entries.len())?,
         components: 0,
         blob_start: 0,
@@ -901,6 +1035,13 @@ fn write_scene_registered(
     header.rigid_bodies = write_section(&mut buf, align_of::<CookedRigidBody>(), &rigid_bodies)?;
     header.characters = write_section(&mut buf, align_of::<CookedCharacter>(), &characters)?;
     header.scripts = write_section(&mut buf, align_of::<CookedScript>(), &scripts)?;
+    header.audio_sources =
+        write_section(&mut buf, align_of::<CookedAudioSource>(), &audio_sources)?;
+    header.audio_listeners = write_section(
+        &mut buf,
+        align_of::<CookedAudioListener>(),
+        &audio_listeners,
+    )?;
     header.components = write_section(&mut buf, align_of::<ComponentEntry>(), &entries)?;
     if !blob_bytes.is_empty() {
         header.blob_start = count_usize(buf.len())?;
@@ -1228,6 +1369,8 @@ pub struct CookedScene<'a> {
     rigid_bodies: &'a [CookedRigidBody],
     characters: &'a [CookedCharacter],
     scripts: &'a [CookedScript],
+    audio_sources: &'a [CookedAudioSource],
+    audio_listeners: &'a [CookedAudioListener],
     components: &'a [ComponentEntry],
     blobs: &'a [u8],
     strings: &'a [CookedStr],
@@ -1252,7 +1395,13 @@ impl<'a> CookedScene<'a> {
             return Err(Error::Version);
         }
         if header.version == VERSION_V4
-            && (header.component_count != 0 || header.components != 0 || header.blob_bytes != 0)
+            && (header.component_count != 0
+                || header.components != 0
+                || header.blob_bytes != 0
+                || header.audio_source_count != 0
+                || header.audio_sources != 0
+                || header.audio_listener_count != 0
+                || header.audio_listeners != 0)
         {
             return Err(Error::Component);
         }
@@ -1303,6 +1452,20 @@ impl<'a> CookedScene<'a> {
             bytes,
             header.scripts,
             header.script_count,
+            &mut spans,
+            len,
+        )?;
+        let audio_sources = section::<CookedAudioSource>(
+            bytes,
+            header.audio_sources,
+            header.audio_source_count,
+            &mut spans,
+            len,
+        )?;
+        let audio_listeners = section::<CookedAudioListener>(
+            bytes,
+            header.audio_listeners,
+            header.audio_listener_count,
             &mut spans,
             len,
         )?;
@@ -1372,6 +1535,18 @@ impl<'a> CookedScene<'a> {
             1 << ComponentId::Script.raw(),
             &mut masks,
         )?;
+        column_of(
+            audio_sources,
+            header.entity_count,
+            1 << ComponentId::AudioSource.raw(),
+            &mut masks,
+        )?;
+        column_of(
+            audio_listeners,
+            header.entity_count,
+            1 << ComponentId::AudioListener.raw(),
+            &mut masks,
+        )?;
         for mesh in meshes {
             if Primitive::from_kind(mesh.kind).is_none() {
                 return Err(Error::Kind);
@@ -1397,6 +1572,16 @@ impl<'a> CookedScene<'a> {
                 && light.kind != LIGHT_POINT
                 && light.kind != LIGHT_SPOT
             {
+                return Err(Error::Kind);
+            }
+        }
+        for source in audio_sources {
+            if source.to_audio_source().is_none() {
+                return Err(Error::Kind);
+            }
+        }
+        for listener in audio_listeners {
+            if listener.enabled > 1 {
                 return Err(Error::Kind);
             }
         }
@@ -1454,6 +1639,8 @@ impl<'a> CookedScene<'a> {
             rigid_bodies,
             characters,
             scripts,
+            audio_sources,
+            audio_listeners,
             components,
             blobs,
             strings,
@@ -1504,6 +1691,14 @@ impl<'a> CookedScene<'a> {
 
     pub fn scripts(&self) -> &'a [CookedScript] {
         self.scripts
+    }
+
+    pub fn audio_sources(&self) -> &'a [CookedAudioSource] {
+        self.audio_sources
+    }
+
+    pub fn audio_listeners(&self) -> &'a [CookedAudioListener] {
+        self.audio_listeners
     }
 
     /// The project components this file carries; empty for version 4.
@@ -1729,6 +1924,22 @@ impl<'a> CookedScene<'a> {
                             .ok_or(Error::Range)?
                             .to_string(),
                     },
+                )
+                .map_err(|_| Error::Range)?;
+        }
+        for source in self.audio_sources {
+            scene
+                .insert(
+                    spawned[source.entity as usize],
+                    source.to_audio_source().ok_or(Error::Kind)?,
+                )
+                .map_err(|_| Error::Range)?;
+        }
+        for listener in self.audio_listeners {
+            scene
+                .insert(
+                    spawned[listener.entity as usize],
+                    listener.to_audio_listener().ok_or(Error::Kind)?,
                 )
                 .map_err(|_| Error::Range)?;
         }
@@ -2010,7 +2221,9 @@ column_record!(
     CookedCollider,
     CookedRigidBody,
     CookedCharacter,
-    CookedScript
+    CookedScript,
+    CookedAudioSource,
+    CookedAudioListener
 );
 
 pub(crate) fn skybox_id(bytes: [u8; 16]) -> Option<AssetId> {

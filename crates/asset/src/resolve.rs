@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 
 use scene::{
-    AssetId, Camera, Character, Collider, ColliderShape, CollisionLayer, Environment, Light, Model,
-    MotionType, Quat, RigidBody, Transform, Vec3,
+    AssetId, AudioBus, AudioListener, AudioSource, Camera, Character, Collider, ColliderShape,
+    CollisionLayer, Environment, Light, Model, MotionType, Quat, RigidBody, Transform, Vec3,
 };
 
 use crate::document::{
-    CharacterValue, ColliderShapeValue, ColliderValue, CollisionLayerValue, Document, MotionTypeValue,
-    Node, Override, RigidBodyValue, TransformValue,
+    AudioBusValue, AudioListenerValue, AudioSourceValue, CharacterValue, ColliderShapeValue,
+    ColliderValue, CollisionLayerValue, Document, MotionTypeValue, Node, Override, RigidBodyValue,
+    TransformValue,
 };
 use crate::{Assets, Error};
 
@@ -33,6 +34,8 @@ pub struct ResolvedNode {
     pub character: Option<Character>,
     /// Validated module path, or `None` when the script is absent or disabled.
     pub script: Option<String>,
+    pub audio_source: Option<AudioSource>,
+    pub audio_listener: Option<AudioListener>,
     /// The node's project components, by name and field. Untrusted until a registry validates it.
     pub extensions: scene::values::Extensions,
 }
@@ -110,6 +113,28 @@ pub fn resolve(
                 Some(script) if script.module.trim().is_empty() => None,
                 Some(script) => Some(script_path(node.id, &script.module)?),
             },
+            audio_source: match &node.audio_source {
+                None => None,
+                Some(source) => Some(AudioSource {
+                    clip: match source.clip.as_deref() {
+                        None => None,
+                        Some(reference) => Some(assets.material(reference)?),
+                    },
+                    bus: from_audio_bus(source.bus),
+                    volume: source.volume,
+                    pitch: source.pitch,
+                    looping: source.looping,
+                    autoplay: source.autoplay,
+                    spatial: source.spatial,
+                    min_distance: source.min_distance,
+                    max_distance: source.max_distance,
+                    rolloff: source.rolloff,
+                    priority: source.priority,
+                }),
+            },
+            audio_listener: node.audio_listener.map(|listener| AudioListener {
+                enabled: listener.enabled,
+            }),
             extensions: node.extensions,
         });
     }
@@ -129,6 +154,8 @@ struct Expanded {
     rigid_body: Option<crate::document::RigidBodyValue>,
     character: Option<crate::document::CharacterValue>,
     script: Option<crate::document::ScriptValue>,
+    audio_source: Option<AudioSourceValue>,
+    audio_listener: Option<AudioListenerValue>,
     extensions: scene::values::Extensions,
 }
 
@@ -231,6 +258,12 @@ fn place(
         if node.character.is_some() {
             root.character.clone_from(&node.character);
         }
+        if node.audio_source.is_some() {
+            root.audio_source.clone_from(&node.audio_source);
+        }
+        if node.audio_listener.is_some() {
+            root.audio_listener.clone_from(&node.audio_listener);
+        }
         for (name, fields) in &node.extensions {
             root.extensions.insert(name.clone(), fields.clone());
         }
@@ -243,6 +276,7 @@ fn place(
             nodes: inner,
             materials: std::collections::BTreeMap::new(),
             meshes: std::collections::BTreeMap::new(),
+            sounds: std::collections::BTreeMap::new(),
             game_camera: None,
         };
         expand(&nested, assets, parent, stack, output)?;
@@ -263,6 +297,8 @@ fn place(
         rigid_body: node.rigid_body,
         character: node.character,
         script: node.script.clone(),
+        audio_source: node.audio_source.clone(),
+        audio_listener: node.audio_listener.clone(),
         extensions: node.extensions.clone(),
     });
     for child in nodes
@@ -311,7 +347,22 @@ fn apply_override(nodes: &mut [Node], replacement: &Override) -> Result<(), Erro
     if let Some(script) = &replacement.script {
         node.script = Some(script.clone());
     }
+    if let Some(audio_source) = &replacement.audio_source {
+        node.audio_source = Some(audio_source.clone());
+    }
+    if let Some(audio_listener) = &replacement.audio_listener {
+        node.audio_listener = Some(audio_listener.clone());
+    }
     Ok(())
+}
+
+fn from_audio_bus(bus: AudioBusValue) -> AudioBus {
+    match bus {
+        AudioBusValue::Master => AudioBus::Master,
+        AudioBusValue::Music => AudioBus::Music,
+        AudioBusValue::Sfx => AudioBus::Sfx,
+        AudioBusValue::Ui => AudioBus::Ui,
+    }
 }
 
 fn to_collider(id: u32, value: &ColliderValue) -> Result<Collider, Error> {

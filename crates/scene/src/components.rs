@@ -324,10 +324,11 @@ impl Field for CollisionLayer {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum AudioBus {
     Master,
     Music,
+    #[default]
     Sfx,
     Ui,
 }
@@ -381,6 +382,52 @@ impl Field for AudioBus {
             return None;
         };
         Self::from_index(*index)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, crate::Component)]
+#[component(name = "audio_source", crate = crate, default = true)]
+pub struct AudioSource {
+    pub clip: Option<AssetId>,
+    pub bus: AudioBus,
+    pub volume: f32,
+    pub pitch: f32,
+    pub looping: bool,
+    pub autoplay: bool,
+    pub spatial: bool,
+    pub min_distance: f32,
+    pub max_distance: f32,
+    pub rolloff: f32,
+    pub priority: u32,
+}
+
+impl Default for AudioSource {
+    fn default() -> Self {
+        Self {
+            clip: None,
+            bus: AudioBus::Sfx,
+            volume: 1.0,
+            pitch: 1.0,
+            looping: false,
+            autoplay: false,
+            spatial: true,
+            min_distance: 1.0,
+            max_distance: 50.0,
+            rolloff: 1.0,
+            priority: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, crate::Component)]
+#[component(name = "audio_listener", crate = crate, default = true)]
+pub struct AudioListener {
+    pub enabled: bool,
+}
+
+impl Default for AudioListener {
+    fn default() -> Self {
+        Self { enabled: true }
     }
 }
 

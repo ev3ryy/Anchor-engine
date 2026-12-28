@@ -22,10 +22,10 @@ pub use component::{
     register_engine_components, with_registry, with_registry_mut,
 };
 pub use components::{
-    AssetId, AudioBus, Camera, Character, Collider, ColliderShape, CollisionLayer, Draw,
-    Environment, Extract, ExtractedCamera, ExtractedEnvironment, ExtractedLight, Light,
-    MaterialRef, MeshRenderer, Model, MotionType, Name, Primitive, RigidBody, Script,
-    DEFAULT_MATERIAL,
+    AssetId, AudioBus, AudioListener, AudioSource, Camera, Character, Collider, ColliderShape,
+    CollisionLayer, Draw, Environment, Extract, ExtractedCamera, ExtractedEnvironment,
+    ExtractedLight, Light, MaterialRef, MeshRenderer, Model, MotionType, Name, Primitive,
+    RigidBody, Script, DEFAULT_MATERIAL,
 };
 pub use entity::{Entity, Error};
 pub use glam::{Mat2, Mat4, Quat, Vec2, Vec3, Vec4};

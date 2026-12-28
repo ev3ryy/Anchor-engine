@@ -2762,6 +2762,8 @@ fn component_label(id: scene::ComponentId) -> &'static str {
         scene::ComponentId::RigidBody => "Rigid Body",
         scene::ComponentId::Character => "Character",
         scene::ComponentId::Script => "Script",
+        scene::ComponentId::AudioSource => "Audio Source",
+        scene::ComponentId::AudioListener => "Audio Listener",
         other => scene::with_registry(|registry| registry
             .key_of(other)
             .map(|key| key.as_str())

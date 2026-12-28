@@ -84,6 +84,7 @@ pub fn import_model(source: &Path, output: &Path) -> Result<ImportReport, Error>
         materials: importer.material_paths,
         meshes: importer.mesh_paths,
         game_camera: None,
+        sounds: Default::default(),
     };
     fs::create_dir_all(output).map_err(|err| Error::Import(err.to_string()))?;
     let text = crate::format_document(&doc)?;
@@ -162,6 +163,8 @@ impl<'a> Importer<'a> {
             rigid_body: None,
             character: None,
             script: None,
+            audio_source: None,
+            audio_listener: None,
             extensions: Default::default(),
             prefab: None,
         });
@@ -188,6 +191,8 @@ impl<'a> Importer<'a> {
                     script: None,
                     extensions: Default::default(),
                     prefab: None,
+                    audio_source: None,
+                    audio_listener: None,
                 });
             }
         }

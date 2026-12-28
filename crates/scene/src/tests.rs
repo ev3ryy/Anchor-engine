@@ -1065,7 +1065,7 @@ fn register_test_components() {
 fn a_project_component_is_registered_before_use_and_reads_back() {
     register_test_components();
     let id = Health::id();
-    assert!(id.raw() >= 32, "project ids start above the engine's nine");
+    assert!(id.raw() >= 32, "project ids start above the engine's own");
     assert_eq!(id, Health::id());
 
     let mut scene = Scene::new();
@@ -1282,6 +1282,55 @@ fn engine_component_schemas_cover_their_public_fields() {
     let names: Vec<&str> = character.fields.iter().map(|field| field.name).collect();
     assert!(names.contains(&"height") && names.contains(&"radius"));
     assert_eq!(<super::Character as Component>::KEY, ComponentKey::new("character"));
+}
+
+#[test]
+fn audio_components_keep_their_engine_ids_and_schema() {
+    assert_eq!(ComponentId::AudioSource, ComponentId::from_raw(9).unwrap());
+    assert_eq!(ComponentId::AudioListener, ComponentId::from_raw(10).unwrap());
+    assert_eq!(ComponentId::for_engine_name("audio_source"), Some(ComponentId::AudioSource));
+    assert_eq!(ComponentId::for_engine_name("audio_listener"), Some(ComponentId::AudioListener));
+    assert_eq!(ComponentId::ENGINE.len(), 11);
+    assert_eq!(ComponentId::ENGINE_NAMES.len(), ComponentId::ENGINE.len());
+
+    let source = <super::AudioSource as Component>::schema();
+    let fields: Vec<&str> = source.fields.iter().map(|field| field.name).collect();
+    assert_eq!(
+        fields,
+        vec![
+            "clip",
+            "bus",
+            "volume",
+            "pitch",
+            "looping",
+            "autoplay",
+            "spatial",
+            "min_distance",
+            "max_distance",
+            "rolloff",
+            "priority",
+        ]
+    );
+    assert_eq!(source.field("clip").unwrap().kind, FieldKind::AssetId);
+    assert!(source.field("clip").unwrap().optional);
+    assert_eq!(source.field("bus").unwrap().kind, FieldKind::Enum);
+    assert_eq!(source.field("bus").unwrap().variants, &["master", "music", "sfx", "ui"]);
+
+    let listener = <super::AudioListener as Component>::schema();
+    assert_eq!(listener.name, "audio_listener");
+    let fields: Vec<&str> = listener.fields.iter().map(|field| field.name).collect();
+    assert_eq!(fields, vec!["enabled"]);
+
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene.insert(entity, super::AudioSource::default()).unwrap();
+    scene.insert(entity, super::AudioListener::default()).unwrap();
+    let mask = scene.components(entity).unwrap();
+    assert!(mask.contains(ComponentId::AudioSource));
+    assert!(mask.contains(ComponentId::AudioListener));
+    assert_eq!(scene.get::<super::AudioSource>(entity).unwrap().unwrap().spatial, true);
+    assert!(scene.get::<super::AudioListener>(entity).unwrap().unwrap().enabled);
+    assert!(scene.insert_default(entity, ComponentId::AudioSource).is_ok());
 }
 
 #[test]

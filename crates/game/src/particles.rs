@@ -140,7 +140,15 @@ impl ParticleRuntime {
                 layers |= instance.effect.params.collision_layers;
             }
         }
-        if layers == 0 || self.cpu.instances().is_empty() {
+        for queued in self.commands.pending() {
+            if queued.tick > tick {
+                continue;
+            }
+            if let ParticleCommand::CreateDeterministic { desc, .. } = &queued.command {
+                layers |= desc.effect.params.collision_layers;
+            }
+        }
+        if layers == 0 {
             self.snapshot.clear();
         } else if let Err(error) = self.snapshot.rebuild_from_tick_access(scene, layers) {
             let _ = error;
@@ -149,6 +157,11 @@ impl ParticleRuntime {
         self.cpu.sync_scene(scene);
         self.cpu.step(tick, &self.snapshot, &mut self.commands);
         self.commands.set_next_tick(tick.saturating_add(1));
+    }
+
+    /// Advances the host-side clock of GPU instances by the presented frame step.
+    pub fn advance_gpu_time(&mut self, dt: f32) {
+        self.cpu.advance_gpu_time(dt);
     }
 
     pub fn tick_view(&mut self) -> (ParticleTick<'_>, &mut ParticleCommandBuffer) {

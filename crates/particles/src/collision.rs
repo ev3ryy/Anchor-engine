@@ -15,6 +15,10 @@ pub const MAX_CONTACTS: usize = 8;
 pub const DEFAULT_COLLISION_CELL_SIZE: f32 = 2.0;
 
 const EPSILON: f32 = 1.0e-6;
+/// Colliders whose grid footprint is larger than this are tested linearly instead of inserted
+/// into every overlapped cell; this bounds memory and scene build time for huge arena boxes.
+const MAX_CELLS_PER_COLLIDER: u64 = 4_096;
+const MAX_GRID_CELL_ENTRIES: usize = 65_536;
 
 pub fn collision_layer_bit(layer: CollisionLayer) -> u32 {
     match layer {
@@ -90,6 +94,8 @@ pub struct ColliderSnapshot {
     pub cell_size: f32,
     pub planes: Vec<PlaneCollider>,
     pub colliders: Vec<AnalyticCollider>,
+    /// Indices into `colliders` for colliders too large for the grid; tested directly.
+    large: Vec<u32>,
     cells: Vec<ColliderCell>,
     cell_indices: Vec<u32>,
     pending: Vec<(Entity, scene::Collider)>,
@@ -102,6 +108,7 @@ impl Default for ColliderSnapshot {
             cell_size: DEFAULT_COLLISION_CELL_SIZE,
             planes: Vec::new(),
             colliders: Vec::new(),
+            large: Vec::new(),
             cells: Vec::new(),
             cell_indices: Vec::new(),
             pending: Vec::new(),
@@ -119,6 +126,7 @@ impl ColliderSnapshot {
     pub fn clear(&mut self) {
         self.planes.clear();
         self.colliders.clear();
+        self.large.clear();
         self.cells.clear();
         self.cell_indices.clear();
         self.pending.clear();
@@ -133,6 +141,7 @@ impl ColliderSnapshot {
         };
         self.planes.clear();
         self.colliders.clear();
+        self.large.clear();
         self.cells.clear();
         self.cell_indices.clear();
         self.scratch_cells.clear();
@@ -162,6 +171,21 @@ impl ColliderSnapshot {
         let (min, max) = collider_aabb(&collider);
         let low = cell_of(min, self.cell_size);
         let high = cell_of(max, self.cell_size);
+        let span_x = u64::from((i64::from(high[0]) - i64::from(low[0]) + 1).max(0) as u64);
+        let span_y = u64::from((i64::from(high[1]) - i64::from(low[1]) + 1).max(0) as u64);
+        let span_z = u64::from((i64::from(high[2]) - i64::from(low[2]) + 1).max(0) as u64);
+        let footprint = span_x.saturating_mul(span_y).saturating_mul(span_z);
+        let fits = footprint <= MAX_CELLS_PER_COLLIDER
+            && self
+                .scratch_cells
+                .len()
+                .saturating_add(usize::try_from(footprint).unwrap_or(usize::MAX))
+                <= MAX_GRID_CELL_ENTRIES;
+        self.colliders.push(collider);
+        if !fits {
+            self.large.push(index);
+            return;
+        }
         for x in low[0]..=high[0] {
             for y in low[1]..=high[1] {
                 for z in low[2]..=high[2] {
@@ -169,7 +193,6 @@ impl ColliderSnapshot {
                 }
             }
         }
-        self.colliders.push(collider);
     }
 
     fn finish(&mut self) {
@@ -360,62 +383,58 @@ impl ColliderSnapshot {
             pod.rotation = [0.0, 0.0, 0.0, 1.0];
             colliders.push(pod);
         }
-        for collider in &self.colliders {
-            let mut pod = ColliderPod::zeroed();
-            let (entity_index, entity_generation) = entity_parts(collider.entity);
-            pod.layer = collider.layer;
-            pod.entity_index = entity_index;
-            pod.entity_generation = entity_generation;
-            pod.center = collider.position.to_array();
-            pod.rotation = [
-                collider.rotation.x,
-                collider.rotation.y,
-                collider.rotation.z,
-                collider.rotation.w,
-            ];
-            match collider.shape {
-                AnalyticShape::Plane { .. } => continue,
-                AnalyticShape::Sphere { radius } => {
-                    pod.kind = COLLIDER_SPHERE;
-                    pod.radius = radius;
-                }
-                AnalyticShape::Box { half_extent } => {
-                    pod.kind = COLLIDER_BOX;
-                    pod.half_extents = half_extent.to_array();
-                }
-                AnalyticShape::Capsule {
-                    half_height,
-                    radius,
-                } => {
-                    pod.kind = COLLIDER_CAPSULE;
-                    pod.radius = radius;
-                    pod.half_extents = [0.0, half_height, 0.0];
-                }
-                AnalyticShape::Cylinder {
-                    half_height,
-                    radius,
-                } => {
-                    pod.kind = COLLIDER_CYLINDER;
-                    pod.radius = radius;
-                    pod.half_extents = [0.0, half_height, 0.0];
-                }
+        let mut is_large = vec![false; self.colliders.len()];
+        for &index in &self.large {
+            if let Some(flag) = is_large.get_mut(index as usize) {
+                *flag = true;
             }
-            colliders.push(pod);
+        }
+        let mut mapping = vec![u32::MAX; self.colliders.len()];
+        for (index, collider) in self.colliders.iter().enumerate() {
+            if is_large[index] {
+                continue;
+            }
+            if let Some(pod) = collider_pod(collider) {
+                mapping[index] = colliders.len() as u32;
+                colliders.push(pod);
+            }
+        }
+        let large_start = colliders.len() as u32;
+        let mut large_count = 0u32;
+        for (index, collider) in self.colliders.iter().enumerate() {
+            if !is_large[index] {
+                continue;
+            }
+            if let Some(pod) = collider_pod(collider) {
+                mapping[index] = colliders.len() as u32;
+                colliders.push(pod);
+                large_count += 1;
+            }
         }
         let mut cells = Vec::with_capacity(self.cells.len());
         let mut cell_indices = Vec::with_capacity(self.cell_indices.len());
         for cell in &self.cells {
             let start = cell_indices.len() as u32;
-            for index in &self.cell_indices[cell.start as usize..(cell.start + cell.count) as usize]
-            {
-                cell_indices.push(plane_count + *index);
+            let from = cell.start as usize;
+            let to = from.saturating_add(cell.count as usize);
+            if let Some(indices) = self.cell_indices.get(from..to) {
+                for index in indices {
+                    if let Some(&mapped) = mapping.get(*index as usize)
+                        && mapped != u32::MAX
+                    {
+                        cell_indices.push(mapped);
+                    }
+                }
             }
-            cells.push(ColliderCellPod {
-                key: cell.key,
-                start,
-                count: cell.count,
-                reserved: [0; 3],
-            });
+            let count = cell_indices.len() as u32 - start;
+            if count > 0 {
+                cells.push(ColliderCellPod {
+                    key: cell.key,
+                    start,
+                    count,
+                    reserved: [0; 3],
+                });
+            }
         }
         let grid = ColliderGridPod {
             origin: [0.0; 3],
@@ -425,7 +444,8 @@ impl ColliderSnapshot {
             cell_count: cells.len() as u32,
             index_count: cell_indices.len() as u32,
             collider_count: colliders.len() as u32,
-            reserved: [0; 3],
+            // [0] large_start, [1] large_count, [2] reserved.
+            reserved: [large_start, large_count, 0],
         };
         ColliderGpuData {
             grid,
@@ -434,6 +454,49 @@ impl ColliderSnapshot {
             colliders,
         }
     }
+}
+
+fn collider_pod(collider: &AnalyticCollider) -> Option<ColliderPod> {
+    let mut pod = ColliderPod::zeroed();
+    let (entity_index, entity_generation) = entity_parts(collider.entity);
+    pod.layer = collider.layer;
+    pod.entity_index = entity_index;
+    pod.entity_generation = entity_generation;
+    pod.center = collider.position.to_array();
+    pod.rotation = [
+        collider.rotation.x,
+        collider.rotation.y,
+        collider.rotation.z,
+        collider.rotation.w,
+    ];
+    match collider.shape {
+        AnalyticShape::Plane { .. } => return None,
+        AnalyticShape::Sphere { radius } => {
+            pod.kind = COLLIDER_SPHERE;
+            pod.radius = radius;
+        }
+        AnalyticShape::Box { half_extent } => {
+            pod.kind = COLLIDER_BOX;
+            pod.half_extents = half_extent.to_array();
+        }
+        AnalyticShape::Capsule {
+            half_height,
+            radius,
+        } => {
+            pod.kind = COLLIDER_CAPSULE;
+            pod.radius = radius;
+            pod.half_extents = [0.0, half_height, 0.0];
+        }
+        AnalyticShape::Cylinder {
+            half_height,
+            radius,
+        } => {
+            pod.kind = COLLIDER_CYLINDER;
+            pod.radius = radius;
+            pod.half_extents = [0.0, half_height, 0.0];
+        }
+    }
+    Some(pod)
 }
 
 fn entity_parts(entity: Option<Entity>) -> (u32, u32) {
@@ -833,6 +896,44 @@ pub fn resolve_contacts_into<'a>(
             });
             contacts += 1;
         }
+    }
+    for index in snapshot.large.iter() {
+        if contacts >= max_contacts {
+            break;
+        }
+        let Some(collider) = snapshot.colliders.get(*index as usize) else {
+            continue;
+        };
+        if collision_layers & collider.layer == 0 {
+            continue;
+        }
+        let Some(hit) = detect_collider(position, radius, collider) else {
+            continue;
+        };
+        let before = velocity;
+        if params.mode == CollisionMode::Kill {
+            outcome.killed = true;
+            outcome.push_contact(Contact {
+                entity: collider.entity,
+                position: hit.point,
+                normal: hit.normal,
+                velocity_before: before,
+                reason: ContactReason::Kill,
+            });
+            outcome.position = position;
+            outcome.velocity = velocity;
+            return outcome;
+        }
+        position += hit.normal * hit.penetration;
+        velocity = bounce(velocity, hit.normal, restitution, friction);
+        outcome.push_contact(Contact {
+            entity: collider.entity,
+            position: hit.point,
+            normal: hit.normal,
+            velocity_before: before,
+            reason: ContactReason::Bounce,
+        });
+        contacts += 1;
     }
     outcome.position = position;
     outcome.velocity = velocity;
@@ -1374,6 +1475,37 @@ mod tests {
         assert!(step <= COLLISION_SUBSTEP + 1.0e-7);
         assert_eq!(substep_plan(0.0), (0, 0.0));
         assert_eq!(substep_plan(f32::NAN), (0, 0.0));
+    }
+
+    #[test]
+    fn huge_colliders_use_the_linear_list_instead_of_exploding_the_grid() {
+        let snapshot = ColliderSnapshot::from_colliders(
+            2.0,
+            [AnalyticCollider {
+                shape: AnalyticShape::Box {
+                    half_extent: Vec3::new(100_000.0, 1.0, 100_000.0),
+                },
+                position: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+                layer: 1,
+                entity: None,
+            }],
+        );
+        assert!(snapshot.cells.is_empty());
+        assert_eq!(snapshot.large.len(), 1);
+        let out = run(
+            &snapshot,
+            Vec3::new(0.0, -1.05, 0.0),
+            Vec3::new(0.0, -2.0, 0.0),
+            0.1,
+            bounce_params(0.0, 0.0),
+        );
+        assert!(out.position.y <= -1.1 + 1.0e-4);
+        assert!(out.velocity.is_finite());
+        assert_eq!(out.contacts().len(), 1);
+        let gpu = snapshot.to_gpu_data();
+        assert_eq!(gpu.grid.reserved[1], 1);
+        assert_eq!(gpu.grid.collider_count, 1);
     }
 
     #[test]

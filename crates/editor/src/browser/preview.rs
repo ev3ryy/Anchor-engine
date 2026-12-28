@@ -1306,6 +1306,9 @@ impl ParticlePreview {
         let mut preview = document.clone();
         preview.simulation = particles::SimulationMode::Cpu;
         preview.deterministic = false;
+        for emitter in &mut preview.emitters {
+            emitter.events.clear();
+        }
         preview.render = if stretch {
             particles::RenderMode::Stretch
         } else {
@@ -1760,6 +1763,42 @@ mod tests {
                 .any(|pixel| pixel[0] > 30 || pixel[1] > 30),
             "preview must draw at least one particle"
         );
+    }
+
+    #[test]
+    fn particle_preview_accepts_deterministic_effects_with_events() {
+        let ron = r#"(
+            version: 1,
+            guid: "11111111-1111-4111-8111-111111111111",
+            simulation: cpu,
+            deterministic: true,
+            budget: (priority: 0),
+            blend: alpha,
+            render: billboard,
+            lighting: unlit,
+            texture: "textures/smoke.png",
+            atlas: (columns: 1, rows: 1, count: 1),
+            soft_distance: 0.0,
+            collision_layers: [],
+            emitters: [(
+                name: "smoke",
+                max_particles: 16,
+                spawn: (rate: 0.0, bursts: [(time: 0.0, count: 1)], duration: 1.0, loop: false, delay: 0.0),
+                shape: (kind: point),
+                velocity: (kind: cone, direction: [0, 1, 0], angle_deg: 0.0, speed: [1.0, 1.0]),
+                lifetime: (1.0, 1.0),
+                size: [(0.0, 0.5)],
+                color: [(0.0, [1.0, 0.5, 0.25, 1.0])],
+                rotation: (0.0, 0.0),
+                frame: random,
+                modules: [],
+                events: [death]
+            )]
+        )"#;
+        let document = particles::parse_effect(ron).unwrap();
+        let mut preview = ParticlePreview::default();
+        preview.rebuild(&document, false);
+        assert!(preview.error.is_none(), "{:?}", preview.error);
     }
 
     #[test]

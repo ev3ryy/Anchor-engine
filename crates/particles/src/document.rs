@@ -7,6 +7,7 @@ use crate::curve::{convert_color_points, validate_color_curve, validate_scalar_c
 
 pub const EFFECT_VERSION: u32 = 1;
 pub const MAX_EMITTERS: usize = 16;
+pub const MAX_MODULES_PER_EMITTER: usize = 64;
 pub const MAX_PARTICLES_PER_EFFECT: u32 = 65_536;
 pub const MAX_ATLAS_DIM: u32 = 16;
 pub const MAX_ATLAS_FRAMES: u32 = MAX_ATLAS_DIM * MAX_ATLAS_DIM;
@@ -17,6 +18,7 @@ pub const MAX_TURBULENCE_OCTAVES: u8 = 3;
 pub const MAX_CONTACTS_LIMIT: u8 = 8;
 pub const MAX_EMITTER_RATE: f32 = 1_000_000.0;
 pub const MAX_LIFETIME: f32 = 3_600.0;
+pub const MAX_ROTATION_SPEED: f32 = 1_000_000.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -633,6 +635,17 @@ fn validate_emitter(deterministic: bool, index: usize, emitter: &EmitterSpec) ->
             "emitter {index}: rotation range {spin_min}..{spin_max} is reversed"
         )));
     }
+    if spin_min.abs() > MAX_ROTATION_SPEED || spin_max.abs() > MAX_ROTATION_SPEED {
+        return Err(Error::Validation(format!(
+            "emitter {index}: rotation range {spin_min}..{spin_max} exceeds {MAX_ROTATION_SPEED}"
+        )));
+    }
+    if emitter.modules.len() > MAX_MODULES_PER_EMITTER {
+        return Err(Error::Validation(format!(
+            "emitter {index}: {} modules, limit {MAX_MODULES_PER_EMITTER}",
+            emitter.modules.len()
+        )));
+    }
     for (module_index, module) in emitter.modules.iter().enumerate() {
         validate_module(index, module_index, module)?;
     }
@@ -922,7 +935,22 @@ pub fn validate_relative_path(path: &str, what: &str) -> Result<(), Error> {
     }
     for component in native.components() {
         match component {
-            Component::Normal(_) => {}
+            Component::Normal(part) => {
+                let Some(part) = part.to_str() else {
+                    return Err(Error::Validation(format!(
+                        "{what} path {path:?} is not valid UTF-8"
+                    )));
+                };
+                if part.contains(':')
+                    || part.ends_with('.')
+                    || part.ends_with(' ')
+                    || part.trim().is_empty()
+                {
+                    return Err(Error::Validation(format!(
+                        "{what} path {path:?} has an unsafe path component"
+                    )));
+                }
+            }
             _ => {
                 return Err(Error::Validation(format!(
                     "{what} path {path:?} leaves the asset root"
@@ -1065,6 +1093,20 @@ pub(crate) mod tests {
     fn events_are_only_for_deterministic_effects() {
         let mut doc = crate::parse_effect(sample_ron()).unwrap();
         doc.emitters[0].events.push(EventKind::Collision);
+        assert!(doc.validate().is_err());
+    }
+
+    #[test]
+    fn module_count_and_rotation_speed_are_bounded() {
+        let mut doc = crate::parse_effect(sample_ron()).unwrap();
+        doc.emitters[0].modules = vec![
+            ModuleSpec::Gravity { scale: 0.0 };
+            crate::MAX_MODULES_PER_EMITTER + 1
+        ];
+        assert!(doc.validate().is_err());
+
+        let mut doc = crate::parse_effect(sample_ron()).unwrap();
+        doc.emitters[0].rotation = (0.0, crate::MAX_ROTATION_SPEED * 2.0);
         assert!(doc.validate().is_err());
     }
 }

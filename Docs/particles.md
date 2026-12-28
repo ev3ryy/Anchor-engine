@@ -99,7 +99,7 @@ The backend and pool slice are fixed when an instance activates; live particles 
 |---|---|---|
 | `cpu` | `true` | `CpuDeterministic`; fixed 64 Hz tick, included in replay hash, events allowed. |
 | `cpu` | `false` | `CpuVisual`; fixed 64 Hz tick, excluded from replay hash. |
-| `gpu` | `false` | `Gpu` when available and a GPU slice fits; otherwise CPU-visual fallback if CPU budget fits; otherwise rejected. |
+| `gpu` | `false` | `Gpu` when available and a GPU slice fits; CPU-visual fallback when the GPU backend is unavailable and CPU budget fits; otherwise rejected (`budget_exhausted`). |
 | `auto` | `false` | `Gpu` when available and working limit is at least 256; otherwise CPU-visual; GPU budget rejection is still an explicit rejection. |
 
 - CPU pool: 16 384 slots. Deterministic instances reserve first in stable order; visual CPU instances and fallbacks share the remainder.
@@ -125,7 +125,7 @@ CPU and GPU collide particles against analytic scene `Collider` shapes (`plane`,
 
 ## Limits and diagnostics
 
-- 16 emitters, 65 536 slots per effect, 16x16 atlas grid, 256 atlas frames, 8 curve points, 8 bursts, 3 turbulence octaves.
+- 16 emitters, 64 modules per emitter, 65 536 slots per effect, 16x16 atlas grid, 256 atlas frames, 8 curve points, 8 bursts, 3 turbulence octaves, rotation speed within ±1 000 000.
 - 16 384 CPU slots, 262 144 GPU slots; 250 000 live GPU particles targeted at 1080p / 60 fps on a mid-range discrete GPU.
 - GPU pool memory is bounded to 64 MiB at the 262 144-slot limit (60.30 MiB accounted); the integrated-GPU default is 65 536 slots (23.55 MiB). CPU simulation memory at 16 384 slots is 1.43 MiB.
 - Unsupported features (mesh particles, ribbons/trails, sub-emitters, particle shadows/lights, Jolt collisions, live backend migration) are outside v1.

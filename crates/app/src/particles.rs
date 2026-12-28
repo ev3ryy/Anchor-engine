@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -77,6 +77,10 @@ impl ScriptInstance {
 pub(crate) struct ParticleTable {
     pub sources: HashMap<AssetId, PathBuf>,
     effects: HashMap<AssetId, EffectState>,
+    /// One texture request per loaded `Arc<CookedEffect>`, keyed by its allocation address, so
+    /// instances kept alive across a hot reload keep their old effect's texture.
+    effect_textures: HashMap<usize, (Option<AssetId>, ParticleTextureId)>,
+    missing_sources: HashSet<AssetId>,
     bindings: HashMap<Entity, Binding>,
     script_instances: HashMap<script::ParticleEffectId, ScriptInstance>,
     reports: Vec<InstanceReport>,
@@ -86,7 +90,6 @@ pub(crate) struct ParticleTable {
     scratch_effect_indices: Vec<u32>,
     scratch_stale: Vec<Entity>,
     gpu_colliders: particles::ColliderSnapshot,
-    retired_textures: Vec<AssetId>,
     next_version: u64,
     search_roots: Vec<PathBuf>,
 }
@@ -111,10 +114,12 @@ impl ParticleTable {
 
     pub fn register_source(&mut self, id: AssetId, path: PathBuf) {
         self.sources.insert(id, path);
+        self.missing_sources.remove(&id);
     }
 
     pub fn set_search_roots(&mut self, roots: Vec<PathBuf>) {
         self.search_roots = roots;
+        self.missing_sources.clear();
     }
 
     pub fn apply_moves(&mut self, moved: &[(PathBuf, PathBuf)]) {
@@ -132,11 +137,11 @@ impl ParticleTable {
                 *root = new_path.clone();
             }
         }
+        self.missing_sources.clear();
     }
 
     pub fn remove_paths(&mut self, removed: &[PathBuf]) {
-        let removed: std::collections::HashSet<String> =
-            removed.iter().map(|path| asset::path_key(path)).collect();
+        let removed: HashSet<String> = removed.iter().map(|path| asset::path_key(path)).collect();
         let dropped: Vec<AssetId> = self
             .sources
             .iter()
@@ -145,27 +150,69 @@ impl ParticleTable {
             .collect();
         for id in dropped {
             self.sources.remove(&id);
-            if let Some(EffectState::Loaded(loaded)) = self.effects.remove(&id)
-                && let Some(asset) = loaded.texture_asset
-            {
-                self.retired_textures.push(asset);
-            }
+            self.effects.remove(&id);
+            self.missing_sources.remove(&id);
         }
         self.search_roots
             .retain(|path| !removed.contains(&asset::path_key(path)));
+        self.missing_sources.clear();
     }
 
-    pub fn clear_instances(&mut self, mut render: Option<&mut render::Context>) {
+    pub fn clear_instances(&mut self, render: Option<&mut render::Context>) {
         self.bindings.clear();
         self.script_instances.clear();
         self.reports.clear();
         self.entity_statuses.clear();
-        if let Some(render) = render.as_deref_mut() {
-            for asset in self.retired_textures.drain(..) {
+        self.prune_effect_textures(None, render);
+    }
+
+    fn insert_effect_texture(&mut self, loaded: &LoadedEffect) {
+        self.effect_textures.insert(
+            Arc::as_ptr(&loaded.effect) as usize,
+            (loaded.texture_asset, loaded.texture),
+        );
+    }
+
+    /// Drops texture requests whose effect Arc is no longer loaded or referenced by any runtime
+    /// instance. Current loaded effects stay resident even without a live instance so a later
+    /// Play reuses them without new requests.
+    fn prune_effect_textures(
+        &mut self,
+        runtime: Option<&game::ParticleRuntime>,
+        render: Option<&mut render::Context>,
+    ) {
+        let mut keep = HashSet::new();
+        for state in self.effects.values() {
+            if let EffectState::Loaded(loaded) = state {
+                keep.insert(Arc::as_ptr(&loaded.effect) as usize);
+            }
+        }
+        if let Some(runtime) = runtime {
+            for instance in runtime.instances() {
+                keep.insert(Arc::as_ptr(&instance.effect) as usize);
+            }
+        }
+        let stale: Vec<usize> = self
+            .effect_textures
+            .keys()
+            .copied()
+            .filter(|key| !keep.contains(key))
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        let mut assets = Vec::new();
+        for key in stale {
+            if let Some((asset, _)) = self.effect_textures.remove(&key)
+                && let Some(asset) = asset
+            {
+                assets.push(asset);
+            }
+        }
+        if let Some(render) = render {
+            for asset in assets {
                 let _ = render.release_texture(asset);
             }
-        } else {
-            self.retired_textures.clear();
         }
     }
 
@@ -177,6 +224,7 @@ impl ParticleTable {
         runtime: &mut game::ParticleRuntime,
         mut render: Option<&mut render::Context>,
     ) {
+        self.missing_sources.clear();
         for (_, component) in scene.iter::<ParticleEmitter>() {
             if let Some(id) = component.effect {
                 self.ensure_effect(id, runtime, render.as_deref_mut());
@@ -223,11 +271,11 @@ impl ParticleTable {
             let Ok(document) = particles::parse_effect(&text) else {
                 continue;
             };
-            if document.deterministic
-                && let Some(id) = AssetId::parse(&document.guid)
-            {
-                runtime.mark_deterministic_effect(id);
+            if let Some(id) = AssetId::parse(&document.guid) {
                 self.sources.entry(id).or_insert(path);
+                if document.deterministic {
+                    runtime.mark_deterministic_effect(id);
+                }
             }
         }
     }
@@ -238,24 +286,21 @@ impl ParticleTable {
         render: Option<&mut render::Context>,
     ) {
         if let Some(render) = render {
-            for state in self.effects.values() {
-                if let EffectState::Loaded(loaded) = state
-                    && let Some(asset) = loaded.texture_asset
-                {
-                    let _ = render.release_texture(asset);
+            for (asset, _) in self.effect_textures.values() {
+                if let Some(asset) = asset {
+                    let _ = render.release_texture(*asset);
                 }
             }
-            for asset in self.retired_textures.drain(..) {
-                let _ = render.release_texture(asset);
-            }
         }
-        self.retired_textures.clear();
+        self.effect_textures.clear();
+        self.missing_sources.clear();
         self.sources = sources;
         self.effects.clear();
         self.bindings.clear();
         self.script_instances.clear();
         self.reports.clear();
         self.entity_statuses.clear();
+        self.gpu_colliders.clear();
         self.status = None;
         self.next_version = 0;
     }
@@ -374,6 +419,7 @@ impl ParticleTable {
         }
         self.sync_script_instances(scene, game);
         self.rebuild_reports();
+        self.prune_effect_textures(Some(game.particles()), render);
     }
 
     /// Applies presentation commands queued by scripts this frame.
@@ -384,6 +430,7 @@ impl ParticleTable {
         scene: &Scene,
         mut render: Option<&mut render::Context>,
     ) {
+        let mut source_searches = 1usize;
         for command in commands {
             match command {
                 ParticleCommand::Play {
@@ -399,9 +446,17 @@ impl ParticleTable {
                     parent,
                 } => {
                     if self.sources.get(&asset).is_none_or(|path| !path.is_file())
-                        && let Some(path) = self.find_source(asset)
+                        && !self.missing_sources.contains(&asset)
                     {
-                        self.sources.insert(asset, path);
+                        if source_searches > 0 {
+                            source_searches -= 1;
+                            if let Some(path) = self.find_source(asset) {
+                                self.sources.insert(asset, path);
+                                self.missing_sources.remove(&asset);
+                            } else {
+                                self.missing_sources.insert(asset);
+                            }
+                        }
                     }
                     {
                         let runtime = game.particles_mut();
@@ -650,7 +705,7 @@ impl ParticleTable {
         &mut self,
         id: AssetId,
         runtime: &mut game::ParticleRuntime,
-        render: Option<&mut render::Context>,
+        mut render: Option<&mut render::Context>,
     ) {
         let Some(source) = self.sources.get(&id).cloned() else {
             return;
@@ -678,7 +733,9 @@ impl ParticleTable {
             }
         }
         if has_loaded {
-            if let Err(err) = self.load_effect_from_path(id, &source, runtime, render, true) {
+            if let Err(err) =
+                self.load_effect_from_path(id, &source, runtime, render.as_deref_mut(), true)
+            {
                 self.note(err);
                 if let Some(EffectState::Loaded(loaded)) = self.effects.get_mut(&id) {
                     loaded.stamp = stamp;
@@ -689,10 +746,12 @@ impl ParticleTable {
                 }
             }
         } else {
-            match self.load_effect_core(&source, render, stamp, false) {
+            match self.load_effect_core(&source, render.as_deref_mut(), stamp, false) {
                 Ok(loaded) => {
+                    self.insert_effect_texture(&loaded);
                     runtime.register_effect(id, loaded.effect.clone());
                     self.effects.insert(id, EffectState::Loaded(loaded));
+                    self.prune_effect_textures(Some(runtime), render);
                 }
                 Err(message) => {
                     self.note(message.clone());
@@ -708,23 +767,15 @@ impl ParticleTable {
         id: AssetId,
         source: &Path,
         runtime: &mut game::ParticleRuntime,
-        render: Option<&mut render::Context>,
+        mut render: Option<&mut render::Context>,
         mark_reload: bool,
     ) -> Result<(), String> {
         let stamp = SourceStamp::read(source);
-        let old_texture = match self.effects.get(&id) {
-            Some(EffectState::Loaded(loaded)) => loaded.texture_asset,
-            _ => None,
-        };
-        let loaded = self.load_effect_core(source, render, stamp, mark_reload)?;
-        let new_texture = loaded.texture_asset;
-        if mark_reload && old_texture.is_some() && old_texture != new_texture {
-            if let Some(old) = old_texture {
-                self.retired_textures.push(old);
-            }
-        }
+        let loaded = self.load_effect_core(source, render.as_deref_mut(), stamp, mark_reload)?;
+        self.insert_effect_texture(&loaded);
         runtime.register_effect(id, loaded.effect.clone());
         self.effects.insert(id, EffectState::Loaded(loaded));
+        self.prune_effect_textures(Some(runtime), render);
         Ok(())
     }
 
@@ -934,7 +985,7 @@ impl ParticleTable {
         &mut self,
         frame: &mut ParticleFrame,
         scene: &Scene,
-        runtime: &game::ParticleRuntime,
+        runtime: &mut game::ParticleRuntime,
         alpha: f32,
         paused: bool,
         gpu_dt: f32,
@@ -946,6 +997,7 @@ impl ParticleTable {
         } else {
             0.0
         };
+        runtime.advance_gpu_time(frame.gpu_dt);
         frame.paused = paused;
         frame.effects.clear();
         frame.instances.clear();
@@ -959,16 +1011,19 @@ impl ParticleTable {
             let effect_index = match frame
                 .effects
                 .iter()
-                .position(|entry| entry.effect.guid == guid)
+                .position(|entry| Arc::ptr_eq(&entry.effect, &instance.effect))
             {
                 Some(index) => index as u32,
                 None => {
                     let texture = self
-                        .effects
-                        .get(&guid)
-                        .and_then(|state| match state {
-                            EffectState::Loaded(loaded) => Some(loaded.texture),
-                            EffectState::Failed(_, _) => None,
+                        .effect_textures
+                        .get(&(Arc::as_ptr(&instance.effect) as usize))
+                        .map(|(_, texture)| *texture)
+                        .or_else(|| {
+                            self.effects.get(&guid).and_then(|state| match state {
+                                EffectState::Loaded(loaded) => Some(loaded.texture),
+                                EffectState::Failed(_, _) => None,
+                            })
                         })
                         .unwrap_or(ParticleTextureId::INVALID);
                     let index = frame.effects.len() as u32;
@@ -1126,7 +1181,7 @@ mod tests {
         table.build_frame_into(
             &mut frame,
             &scene,
-            game.particles(),
+            game.particles_mut(),
             1.0,
             false,
             1.0 / 64.0,
@@ -1150,7 +1205,7 @@ mod tests {
         table.build_frame_into(
             &mut frame,
             &scene,
-            game.particles(),
+            game.particles_mut(),
             1.0,
             false,
             1.0 / 64.0,
@@ -1352,5 +1407,28 @@ return M
         assert!(table.entity_statuses().is_empty());
         let _ = std::fs::remove_file(&effect_path);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn two_versions_of_one_guid_get_separate_frame_effects() {
+        let older = Arc::new(particles::cook_text(EFFECT).unwrap());
+        let newer = Arc::new(
+            particles::cook_text(&EFFECT.replace("max_particles: 16", "max_particles: 20")).unwrap(),
+        );
+        assert_eq!(older.guid, newer.guid);
+        let mut runtime = game::ParticleRuntime::new();
+        runtime
+            .activate(CpuInstanceDesc::new(older))
+            .unwrap();
+        runtime
+            .activate(CpuInstanceDesc::new(newer))
+            .unwrap();
+        let mut table = ParticleTable::default();
+        let scene = Scene::new();
+        let mut frame = ParticleFrame::default();
+        table.build_frame_into(&mut frame, &scene, &mut runtime, 1.0, false, 0.0);
+        assert_eq!(frame.effects.len(), 2);
+        assert_eq!(frame.instances.len(), 2);
+        assert_ne!(frame.instances[0].effect_index, frame.instances[1].effect_index);
     }
 }

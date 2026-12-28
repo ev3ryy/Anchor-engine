@@ -4,12 +4,13 @@
 [numthreads(64, 1, 1)]
 void gpuExpandMain(uint3 global_id : SV_DispatchThreadID) {
     uint live_index = global_id.x;
-    uint live_count = min(particle_counters[1], MAX_GPU_SLOTS);
+    uint slot_limit = gpu_slot_limit();
+    uint live_count = min(particle_counters[1], slot_limit);
     if (live_index >= live_count) {
         return;
     }
     uint slot = live_read(particle_push.live_source ^ 1u, live_index);
-    if (slot >= MAX_GPU_SLOTS) {
+    if (slot >= slot_limit) {
         return;
     }
     SimParticle sp = particle_sim[slot];

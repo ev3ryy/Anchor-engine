@@ -22,7 +22,13 @@ void argsMain(uint3 global_id : SV_DispatchThreadID) {
     particle_draw_args[10] = scatter_groups;
     particle_draw_args[11] = 1u;
     particle_draw_args[12] = 1u;
-    particle_persistent[0] = min(particle_counters[1], MAX_GPU_SLOTS);
+    uint gpu_limit = min(
+        particle_push.max_queue > MAX_CPU_SLOTS
+            ? particle_push.max_queue - MAX_CPU_SLOTS
+            : 0u,
+        MAX_GPU_SLOTS
+    );
+    particle_persistent[0] = min(particle_counters[1], gpu_limit);
     particle_persistent[2] = count;
     if (particle_push.diagnostics != 0u) {
         uint dropped = 0u;

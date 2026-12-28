@@ -165,10 +165,9 @@ impl TextureRefPod {
 }
 
 pub fn fixed_str<'a>(bytes: &'a [u8], what: &str) -> Result<&'a str, Error> {
-    let end = bytes
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(bytes.len());
+    let Some(end) = bytes.iter().position(|byte| *byte == 0) else {
+        return Err(Error::Format(format!("{what} is not NUL-terminated")));
+    };
     if bytes[end..].iter().any(|byte| *byte != 0) {
         return Err(Error::Format(format!("{what} has non-zero padding")));
     }

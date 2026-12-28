@@ -106,6 +106,7 @@ impl<P: game::Project> App<P> {
                 self.playback.reset();
                 self.game.set_script_root(&self.script_root(directory));
                 self.game.stop(&mut self.scene);
+                self.game.particles_mut().clear_effects();
                 self.view.game = loaded.game_camera;
                 if let Some(physics) = self.physics.as_mut() {
                     physics.clear();

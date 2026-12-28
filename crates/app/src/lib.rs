@@ -432,6 +432,7 @@ impl<P: game::Project> App<P> {
         if entering {
             self.console.clear();
             self.game.reset_particles();
+            self.game.particles_mut().clear_effects();
             self.particles.clear_instances(self.render.as_mut());
             let roots = self.particle_search_roots();
             self.particles.set_search_roots(roots);
@@ -1143,7 +1144,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 self.particles.build_frame_into(
                     &mut self.particle_frame,
                     &self.scene,
-                    self.game.particles(),
+                    self.game.particles_mut(),
                     frame_alpha,
                     paused,
                     dt,

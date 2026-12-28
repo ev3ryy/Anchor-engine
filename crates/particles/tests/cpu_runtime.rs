@@ -343,6 +343,21 @@ fn scene_component_seed_change_recreates_the_instance_state() {
 }
 
 #[test]
+fn gpu_instance_finishes_after_host_clock_covers_emission_and_lifetime() {
+    let cooked = Arc::new(cook_text(&gpu_effect_ron()).unwrap());
+    let mut runtime = CpuRuntime::with_budget(ParticleBudget::default());
+    let id = runtime
+        .activate(CpuInstanceDesc::new(cooked))
+        .expect("gpu admission");
+    let instance = runtime.instance(id).unwrap();
+    assert!(!instance.is_finished());
+    runtime.advance_gpu_time(0.5);
+    assert!(!runtime.instance(id).unwrap().is_finished());
+    runtime.advance_gpu_time(2.5);
+    assert!(runtime.instance(id).unwrap().is_finished());
+}
+
+#[test]
 fn create_deterministic_command_attaches_to_a_position() {
     let ron = effect_ron("[]", "[]", "(5.0, 5.0)", "1");
     let cooked = Arc::new(cook_text(&ron).unwrap());

@@ -29,6 +29,9 @@ pub fn format_effect(document: &EffectDocument) -> Result<String, Error> {
 }
 
 pub fn save_effect(source: &Path, document: &EffectDocument) -> Result<(), Error> {
+    document
+        .validate()
+        .map_err(|err| Error::Particle(err.to_string()))?;
     if let Some(parent) = source.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -45,7 +48,13 @@ pub fn texture_source(source: &Path, effect: &CookedEffect) -> Result<PathBuf, E
         .texture_path()
         .map_err(|err| Error::Particle(err.to_string()))?;
     let directory = source.parent().unwrap_or_else(|| Path::new("."));
-    Ok(crate::resolve_stored(relative, directory))
+    let resolved = crate::resolve_stored(relative, directory);
+    if !crate::is_within(&resolved, directory) {
+        return Err(Error::Particle(format!(
+            "texture path {relative:?} leaves the effect folder"
+        )));
+    }
+    Ok(resolved)
 }
 
 /// Parses and validates `.particle.ron`, then writes `<guid>.ptcl` when it is missing or stale.
@@ -78,10 +87,15 @@ pub fn ensure_cooked(source: &Path) -> Result<CookedParticleEffect, Error> {
             inputs.push(import);
         }
     }
-    let rebuilt = stale(&ptcl, &inputs)? || revision_stale(&revision)?;
+    let source_hash = particles::hash_source(&bytes);
+    let source_matches = fs::read(&ptcl)
+        .ok()
+        .and_then(|cooked| particles::CookedEffect::decode(&cooked).ok())
+        .is_some_and(|effect| effect.source_hash == source_hash && effect.guid == id);
+    let rebuilt = stale(&ptcl, &inputs)? || revision_stale(&revision)? || !source_matches;
     if rebuilt {
         profile::message(&source.display().to_string());
-        let cooked = particles::cook_document(&document, particles::hash_source(&bytes))
+        let cooked = particles::cook_document(&document, source_hash)
             .map_err(|err| Error::Particle(err.to_string()))?;
         let encoded = cooked
             .encode()

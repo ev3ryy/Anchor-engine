@@ -4,6 +4,13 @@ static const float GRAVITY = 9.81;
 static const float COLLISION_SUBSTEP = 1.0 / 64.0;
 static const float EPSILON = 1.0e-6;
 
+uint gpu_slot_limit() {
+    uint capacity = particle_push.max_queue > MAX_CPU_SLOTS
+        ? particle_push.max_queue - MAX_CPU_SLOTS
+        : 0u;
+    return min(capacity, MAX_GPU_SLOTS);
+}
+
 static const uint DOMAIN_LIFETIME = 0u;
 static const uint DOMAIN_POSITION_X = 1u;
 static const uint DOMAIN_POSITION_Y = 2u;
@@ -496,6 +503,9 @@ int3 cell_of(float3 value, float cell_size) {
 
 bool find_cell(int3 key, out ColliderCellPod result) {
     uint count = particle_collider_grid[0].cell_count;
+    if (count == 0u) {
+        return false;
+    }
     uint lo = 0u;
     uint hi = count;
     while (lo < hi) {
@@ -568,81 +578,89 @@ ContactResult resolve_contacts(
         result.velocity = bounce_velocity(result.velocity, hit.normal, restitution, friction);
         contacts++;
     }
+    bool linear_all = false;
     if (contacts < limit && grid.collider_count > grid.plane_count && grid.cell_size > 0.0) {
         int3 low = cell_of(result.position - float3(radius, radius, radius), grid.cell_size);
         int3 high = cell_of(result.position + float3(radius, radius, radius), grid.cell_size);
         float span_x = float(high.x - low.x + 1);
         float span_y = float(high.y - low.y + 1);
         float span_z = float(high.z - low.z + 1);
-        if (span_x * span_y * span_z > 512.0) {
-            for (uint index = grid.plane_count; index < grid.collider_count && contacts < limit; index++) {
-                ColliderPod collider = particle_colliders[index];
-                if ((collision_layers & collider.layer) == 0u) {
-                    continue;
-                }
-                Hit hit = detect_collider(collider, result.position, radius);
-                if (!hit.hit) {
-                    continue;
-                }
-                if (mode == 1u) {
-                    result.killed = true;
-                    result.contacts = contacts + 1u;
-                    return result;
-                }
-                result.position += hit.normal * hit.penetration;
-                result.velocity = bounce_velocity(result.velocity, hit.normal, restitution, friction);
-                contacts++;
-            }
-            result.contacts = contacts;
-            return result;
-        }
-        uint seen[16];
-        uint seen_count = 0u;
-        for (int x = low.x; x <= high.x && contacts < limit; x++) {
-            for (int y = low.y; y <= high.y && contacts < limit; y++) {
-                for (int z = low.z; z <= high.z && contacts < limit; z++) {
-                    ColliderCellPod cell;
-                    if (!find_cell(int3(x, y, z), cell)) {
-                        continue;
-                    }
-                    for (uint offset = 0u; offset < cell.count && contacts < limit; offset++) {
-                        uint index = particle_collider_indices[cell.start + offset];
-                        if (index >= grid.collider_count) {
+        if (grid.cell_count == 0u || span_x * span_y * span_z > 512.0) {
+            linear_all = true;
+        } else {
+            uint seen[16];
+            uint seen_count = 0u;
+            for (int x = low.x; x <= high.x && contacts < limit; x++) {
+                for (int y = low.y; y <= high.y && contacts < limit; y++) {
+                    for (int z = low.z; z <= high.z && contacts < limit; z++) {
+                        ColliderCellPod cell;
+                        if (!find_cell(int3(x, y, z), cell)) {
                             continue;
                         }
-                        bool duplicate = false;
-                        for (uint s = 0u; s < seen_count; s++) {
-                            if (seen[s] == index) {
-                                duplicate = true;
-                                break;
+                        for (uint offset = 0u; offset < cell.count && contacts < limit; offset++) {
+                            uint index = particle_collider_indices[cell.start + offset];
+                            if (index < grid.plane_count || index >= grid.reserved0) {
+                                continue;
                             }
+                            bool duplicate = false;
+                            for (uint s = 0u; s < seen_count; s++) {
+                                if (seen[s] == index) {
+                                    duplicate = true;
+                                    break;
+                                }
+                            }
+                            if (duplicate) {
+                                continue;
+                            }
+                            if (seen_count < 16u) {
+                                seen[seen_count] = index;
+                                seen_count++;
+                            }
+                            ColliderPod collider = particle_colliders[index];
+                            if ((collision_layers & collider.layer) == 0u) {
+                                continue;
+                            }
+                            Hit hit = detect_collider(collider, result.position, radius);
+                            if (!hit.hit) {
+                                continue;
+                            }
+                            if (mode == 1u) {
+                                result.killed = true;
+                                result.contacts = contacts + 1u;
+                                return result;
+                            }
+                            result.position += hit.normal * hit.penetration;
+                            result.velocity = bounce_velocity(result.velocity, hit.normal, restitution, friction);
+                            contacts++;
                         }
-                        if (duplicate) {
-                            continue;
-                        }
-                        if (seen_count < 16u) {
-                            seen[seen_count] = index;
-                            seen_count++;
-                        }
-                        ColliderPod collider = particle_colliders[index];
-                        if ((collision_layers & collider.layer) == 0u) {
-                            continue;
-                        }
-                        Hit hit = detect_collider(collider, result.position, radius);
-                        if (!hit.hit) {
-                            continue;
-                        }
-                        if (mode == 1u) {
-                            result.killed = true;
-                            result.contacts = contacts + 1u;
-                            return result;
-                        }
-                        result.position += hit.normal * hit.penetration;
-                        result.velocity = bounce_velocity(result.velocity, hit.normal, restitution, friction);
-                        contacts++;
                     }
                 }
             }
+        }
+    }
+    if (contacts < limit) {
+        uint start = linear_all ? grid.plane_count : grid.reserved0;
+        uint end = grid.collider_count;
+        bool has_range = linear_all
+            ? end > grid.plane_count
+            : (grid.reserved1 > 0u && start < end);
+        for (uint index = start; has_range && index < end && contacts < limit; index++) {
+            ColliderPod collider = particle_colliders[index];
+            if ((collision_layers & collider.layer) == 0u) {
+                continue;
+            }
+            Hit hit = detect_collider(collider, result.position, radius);
+            if (!hit.hit) {
+                continue;
+            }
+            if (mode == 1u) {
+                result.killed = true;
+                result.contacts = contacts + 1u;
+                return result;
+            }
+            result.position += hit.normal * hit.penetration;
+            result.velocity = bounce_velocity(result.velocity, hit.normal, restitution, friction);
+            contacts++;
         }
     }
     result.contacts = contacts;

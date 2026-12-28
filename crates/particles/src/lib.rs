@@ -43,9 +43,9 @@ pub use document::{
     AtlasSpec, BlendMode, BudgetSpec, BurstSpec, CollisionLayerSpec, CollisionMode, EFFECT_VERSION,
     EffectDocument, EmitterSpec, EventKind, FrameMode, KillPlaneSpec, LightingMode, MAX_ATLAS_DIM,
     MAX_ATLAS_FRAMES, MAX_BURSTS, MAX_CONTACTS_LIMIT, MAX_EMITTER_RATE, MAX_EMITTERS, MAX_LIFETIME,
-    MAX_NAME_BYTES, MAX_PARTICLES_PER_EFFECT, MAX_TEXTURE_PATH_BYTES, MAX_TURBULENCE_OCTAVES,
-    ModuleSpec, RenderMode, ShapeKind, ShapeSpec, SimulationMode, SpawnDocumentSpec, VelocityKind,
-    VelocitySpec, validate_relative_path,
+    MAX_MODULES_PER_EMITTER, MAX_NAME_BYTES, MAX_PARTICLES_PER_EFFECT, MAX_ROTATION_SPEED,
+    MAX_TEXTURE_PATH_BYTES, MAX_TURBULENCE_OCTAVES, ModuleSpec, RenderMode, ShapeKind, ShapeSpec,
+    SimulationMode, SpawnDocumentSpec, VelocityKind, VelocitySpec, validate_relative_path,
 };
 pub use error::Error;
 pub use frame::{

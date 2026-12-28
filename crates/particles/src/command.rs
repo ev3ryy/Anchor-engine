@@ -76,6 +76,9 @@ impl CpuInstanceDesc {
     }
 
     pub fn sanitize(&mut self) {
+        if self.component_seed == 0 && self.seed != 0 {
+            self.component_seed = self.seed;
+        }
         for channel in &mut self.tint {
             if !channel.is_finite() {
                 *channel = 1.0;
@@ -139,6 +142,51 @@ pub enum ParticleCommand {
     Remove {
         instance: u64,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pop_due_preserves_out_of_order_commands_until_their_tick() {
+        let mut queue = ParticleCommandBuffer::new();
+        assert!(queue.push_at(5, ParticleCommand::Start { instance: 2 }));
+        assert!(queue.push_at(1, ParticleCommand::Start { instance: 1 }));
+        assert!(queue.pop_due(0).is_none());
+        assert!(matches!(
+            queue.pop_due(1),
+            Some(ParticleCommand::Start { instance: 1 })
+        ));
+        assert!(queue.pop_due(4).is_none());
+        assert!(matches!(
+            queue.pop_due(5),
+            Some(ParticleCommand::Start { instance: 2 })
+        ));
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn command_hash_covers_the_full_world_matrix() {
+        let effect = std::sync::Arc::new(
+            crate::cook_text(crate::document::tests::sample_ron()).unwrap(),
+        );
+        let mut first = CpuInstanceDesc::new(effect.clone());
+        let mut second = CpuInstanceDesc::new(effect);
+        first.world = glam::Mat4::from_translation(glam::Vec3::new(1.0, 2.0, 3.0));
+        second.world = glam::Mat4::from_translation(glam::Vec3::new(1.0, 2.0, 4.0));
+        let mut a = ParticleCommandBuffer::new();
+        let mut b = ParticleCommandBuffer::new();
+        assert!(a.push_at(
+            0,
+            ParticleCommand::CreateDeterministic { id: 1, desc: first }
+        ));
+        assert!(b.push_at(
+            0,
+            ParticleCommand::CreateDeterministic { id: 1, desc: second }
+        ));
+        assert_ne!(a.state_hash(), b.state_hash());
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -215,16 +263,14 @@ impl ParticleCommandBuffer {
     }
 
     pub(crate) fn pop_due(&mut self, tick: u64) -> Option<ParticleCommand> {
-        let due = self.queue.front().is_some_and(|queued| queued.tick <= tick);
-        if due {
-            self.queue.pop_front().map(|queued| queued.command)
-        } else {
-            None
-        }
+        let index = self.queue.iter().position(|queued| queued.tick <= tick)?;
+        self.queue.remove(index).map(|queued| queued.command)
     }
 
     pub fn state_hash(&self) -> u64 {
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        absorb_u64(&mut hash, self.next_tick);
+        absorb_u64(&mut hash, self.dropped);
         absorb_u64(&mut hash, self.queue.len() as u64);
         for queued in &self.queue {
             absorb_u64(&mut hash, queued.tick);
@@ -284,27 +330,38 @@ fn hash_command(hash: &mut u64, command: &ParticleCommand) {
         ParticleCommand::CreateDeterministic { id, desc } => {
             absorb_u64(hash, 6);
             absorb_u64(hash, *id);
+            absorb_u64(hash, desc.effect.source_hash);
+            for byte in desc.effect.guid.0 {
+                absorb_u64(hash, u64::from(byte));
+            }
             absorb_u64(
                 hash,
-                desc.effect
-                    .guid
-                    .0
-                    .iter()
-                    .fold(0u64, |acc, byte| acc * 257 + u64::from(*byte)),
+                match desc.backend {
+                    Backend::CpuDeterministic => 0,
+                    Backend::CpuVisual => 1,
+                    Backend::Gpu => 2,
+                },
             );
             absorb_u64(hash, desc.seed as u64);
             absorb_u64(hash, desc.component_seed as u64);
             absorb_u64(hash, desc.game_seed);
             absorb_u64(hash, desc.stable_order);
             absorb_u64(hash, u64::from(desc.playing));
+            absorb_u64(hash, u64::from(desc.from_component));
+            absorb_u64(
+                hash,
+                desc.entity
+                    .map_or(0, |entity| entity.packed().wrapping_add(1)),
+            );
             for channel in desc.tint {
                 absorb_f32(hash, channel);
             }
             absorb_f32(hash, desc.rate_scale);
             absorb_f32(hash, desc.time_scale);
             absorb_f32(hash, desc.size_scale);
-            absorb_f32(hash, desc.world.x_axis.x);
-            absorb_f32(hash, desc.world.x_axis.y);
+            for value in desc.world.to_cols_array() {
+                absorb_f32(hash, value);
+            }
         }
         ParticleCommand::Remove { instance } => {
             absorb_u64(hash, 7);

@@ -295,6 +295,8 @@ pub struct CpuInstance {
     pub entity: Option<Entity>,
     pub from_component: bool,
     pub admission: Admission,
+    /// Host-side simulated time for GPU instances, used to detect finished one-shot effects.
+    pub gpu_elapsed: f32,
     emitters: [EmitterState; MAX_EMITTERS],
 }
 
@@ -323,10 +325,23 @@ impl CpuInstance {
             .sum()
     }
 
-    /// A non-looping CPU instance whose emitters finished and whose particles have all died.
+    /// A non-looping instance whose emitters finished and whose particles have all died.
     pub fn is_finished(&self) -> bool {
-        if self.backend.is_gpu() || self.effect.emitters.is_empty() {
+        if self.effect.emitters.is_empty() {
             return false;
+        }
+        if self.backend.is_gpu() {
+            let mut finished_at = 0.0f32;
+            for emitter in &self.effect.emitters {
+                if emitter.spawn_loop != 0 {
+                    return false;
+                }
+                let end = emitter.spawn_delay.max(0.0)
+                    + emitter.spawn_duration.max(1.0e-6)
+                    + emitter.lifetime[1].max(0.0);
+                finished_at = finished_at.max(end);
+            }
+            return self.gpu_elapsed >= finished_at;
         }
         let mut finished = true;
         for (index, emitter) in self.effect.emitters.iter().enumerate().take(MAX_EMITTERS) {
@@ -522,6 +537,23 @@ impl CpuRuntime {
         self.next_instance_id
     }
 
+    /// Advances the host-side clock of active GPU instances so one-shot effects can report
+    /// completion without a GPU readback. `dt` is the same presentation step the shaders receive.
+    pub fn advance_gpu_time(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        for instance in &mut self.instances {
+            if !instance.backend.is_gpu() || !instance.playing {
+                continue;
+            }
+            let step = dt * instance.time_scale;
+            if step.is_finite() && step > 0.0 {
+                instance.gpu_elapsed = (instance.gpu_elapsed + step).min(1.0e9);
+            }
+        }
+    }
+
     pub fn events(&self) -> &[ParticleEvent] {
         &self.events
     }
@@ -617,10 +649,11 @@ impl CpuRuntime {
             self.next_instance_id = self.next_instance_id.wrapping_add(1).max(1);
             id
         } else {
-            if self
-                .instances
-                .iter()
-                .any(|instance| instance.id == requested_id)
+            if requested_id == NO_INSTANCE
+                || self
+                    .instances
+                    .iter()
+                    .any(|instance| instance.id == requested_id)
             {
                 return Err(self.reject_admission(admission, AdmissionRejection::Unsupported));
             }
@@ -672,6 +705,7 @@ impl CpuRuntime {
             entity: desc.entity,
             from_component: desc.from_component,
             admission,
+            gpu_elapsed: 0.0,
             emitters,
         };
         self.instances.push(instance);
@@ -759,10 +793,14 @@ impl CpuRuntime {
             let instance = &mut self.instances[index];
             instance.component_seed = component_seed;
             instance.seed = component_seed;
+            instance.gpu_elapsed = 0.0;
             return true;
         }
         let start = self.instances[index].slot_start() as usize;
         let capacity = self.instances[index].slot_capacity() as usize;
+        let Some(slots) = self.slots.get_mut(start..start.saturating_add(capacity)) else {
+            return false;
+        };
         {
             let instance = &mut self.instances[index];
             instance.component_seed = component_seed;
@@ -776,7 +814,6 @@ impl CpuRuntime {
             } else {
                 component_seed
             };
-            let slots = &mut self.slots[start..start + capacity];
             instance.reset(slots);
         }
         true
@@ -872,25 +909,27 @@ impl CpuRuntime {
                         let instance = &mut self.instances[index];
                         instance.component_seed = component.seed;
                         instance.seed = component.seed;
+                        instance.gpu_elapsed = 0.0;
                         index += 1;
                         continue;
                     }
                     let start = self.instances[index].slot_start() as usize;
                     let capacity = self.instances[index].slot_capacity() as usize;
-                    let instance = &mut self.instances[index];
-                    instance.component_seed = component.seed;
-                    instance.seed = if instance.backend.is_deterministic() {
-                        crate::rng::deterministic_seed(
-                            instance.game_seed,
-                            instance.stable_order,
-                            component.seed,
-                            instance.effect.guid,
-                        )
-                    } else {
-                        component.seed
-                    };
-                    let slots = &mut self.slots[start..start + capacity];
-                    instance.reset(slots);
+                    if let Some(slots) = self.slots.get_mut(start..start.saturating_add(capacity)) {
+                        let instance = &mut self.instances[index];
+                        instance.component_seed = component.seed;
+                        instance.seed = if instance.backend.is_deterministic() {
+                            crate::rng::deterministic_seed(
+                                instance.game_seed,
+                                instance.stable_order,
+                                component.seed,
+                                instance.effect.guid,
+                            )
+                        } else {
+                            component.seed
+                        };
+                        instance.reset(slots);
+                    }
                 }
             } else {
                 match scene.world(entity) {
@@ -939,8 +978,15 @@ impl CpuRuntime {
         let dt_eff = if playing { SIM_TICK * time_scale } else { 0.0 };
         let start = self.instances[index].slot_start() as usize;
         let capacity = self.instances[index].slot_capacity() as usize;
+        let Some(range) = start
+            .checked_add(capacity)
+            .filter(|end| *end <= self.slots.len())
+            .map(|end| start..end)
+        else {
+            return;
+        };
         if dt_eff <= 0.0 {
-            let slots = &mut self.slots[start..start + capacity];
+            let slots = &mut self.slots[range];
             for slot in slots {
                 if slot.alive {
                     slot.previous = slot.position;
@@ -964,7 +1010,6 @@ impl CpuRuntime {
             steps[emitter_index] = compile_emitter_step(&effect, emitter, dt_eff);
         }
         {
-            let range = start..start + capacity;
             let instance_slots = &mut slots[range];
             for (offset, slot) in instance_slots.iter_mut().enumerate() {
                 if !slot.alive {

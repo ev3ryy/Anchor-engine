@@ -8,8 +8,9 @@ use crate::Error;
 use crate::curve::{bake_color_curve, bake_scalar_curve, convert_color_points};
 use crate::document::{
     EffectDocument, EventKind, MAX_ATLAS_DIM, MAX_ATLAS_FRAMES, MAX_BURSTS, MAX_CONTACTS_LIMIT,
-    MAX_EMITTERS, MAX_LIFETIME, MAX_PARTICLES_PER_EFFECT, MAX_TURBULENCE_OCTAVES, ModuleSpec,
-    to_array2, to_array3, validate_relative_path,
+    MAX_EMITTERS, MAX_LIFETIME, MAX_MODULES_PER_EMITTER, MAX_PARTICLES_PER_EFFECT,
+    MAX_ROTATION_SPEED, MAX_TURBULENCE_OCTAVES, ModuleSpec, to_array2, to_array3,
+    validate_relative_path,
 };
 use crate::pod::{
     AtlasFramePod, EVENT_BIT_COLLISION, EVENT_BIT_DEATH, EffectParamsPod, EmitterLutPod,
@@ -175,10 +176,12 @@ pub struct CookedEffect {
 
 impl CookedEffect {
     pub fn total_max_particles(&self) -> u32 {
-        self.emitters
+        let total: u64 = self
+            .emitters
             .iter()
-            .map(|emitter| emitter.max_particles)
-            .sum()
+            .map(|emitter| u64::from(emitter.max_particles))
+            .sum();
+        u32::try_from(total).unwrap_or(u32::MAX)
     }
 
     pub fn texture_path(&self) -> Result<&str, Error> {
@@ -191,13 +194,14 @@ impl CookedEffect {
 
     pub fn validate(&self) -> Result<(), Error> {
         let params = &self.params;
-        if params.is_deterministic() && params.simulation_mode()? != crate::SimulationMode::Cpu {
+        let simulation = params.simulation_mode()?;
+        if params.deterministic > 1 {
+            return Err(Error::Format("invalid boolean flag".to_string()));
+        }
+        if params.is_deterministic() && simulation != crate::SimulationMode::Cpu {
             return Err(Error::Format(
                 "deterministic effect must use cpu simulation".to_string(),
             ));
-        }
-        if params.deterministic > 1 {
-            return Err(Error::Format("invalid boolean flag".to_string()));
         }
         params.blend_mode()?;
         params.render_mode()?;
@@ -232,6 +236,13 @@ impl CookedEffect {
                 "module count does not match the module section".to_string(),
             ));
         }
+        if self.modules.len() > MAX_MODULES_PER_EMITTER * MAX_EMITTERS {
+            return Err(Error::Format(format!(
+                "{} modules, limit {}",
+                self.modules.len(),
+                MAX_MODULES_PER_EMITTER * MAX_EMITTERS
+            )));
+        }
         if self.atlas_frames.len() != params.atlas_frame_count as usize
             || self.atlas_frames.len() != params.atlas_count as usize
         {
@@ -259,10 +270,11 @@ impl CookedEffect {
                 return Err(Error::Format("atlas frame has a non-finite UV".to_string()));
             }
         }
-        if self.textures.is_empty() {
-            return Err(Error::Format(
-                "texture reference table is empty".to_string(),
-            ));
+        if self.textures.is_empty() || self.textures.len() > MAX_EMITTERS {
+            return Err(Error::Format(format!(
+                "texture reference table has {} entries, expected 1..={MAX_EMITTERS}",
+                self.textures.len()
+            )));
         }
         if params.texture_index as usize >= self.textures.len() {
             return Err(Error::Format("texture index out of range".to_string()));
@@ -275,11 +287,26 @@ impl CookedEffect {
         let mut total = 0u64;
         for (index, emitter) in self.emitters.iter().enumerate() {
             validate_emitter_pod(index, emitter, &self.modules, params.is_deterministic())?;
-            if let Some(lut) = self.luts.get(index)
-                && (lut.size.iter().any(|value| !value.is_finite())
-                    || lut.color.iter().flatten().any(|value| !value.is_finite()))
-            {
-                return Err(Error::Format(format!("LUT {index} has a non-finite value")));
+            if let Some(lut) = self.luts.get(index) {
+                if lut
+                    .size
+                    .iter()
+                    .any(|value| !value.is_finite() || *value < 0.0 || *value > 1_000_000.0)
+                {
+                    return Err(Error::Format(format!(
+                        "LUT {index} size has an out-of-range value"
+                    )));
+                }
+                if lut
+                    .color
+                    .iter()
+                    .flatten()
+                    .any(|value| !value.is_finite() || value.abs() > 1_000_000.0)
+                {
+                    return Err(Error::Format(format!(
+                        "LUT {index} color has an out-of-range value"
+                    )));
+                }
             }
             total += u64::from(emitter.max_particles);
         }
@@ -352,12 +379,25 @@ impl CookedEffect {
             )));
         }
         let params = read_one::<EffectParamsPod>(shared)?;
-        let emitters = read_pods::<EmitterPod>(header.section(bytes, SECTION_EMITTERS)?)?;
-        let modules = read_pods::<ModulePod>(header.section(bytes, SECTION_MODULES)?)?;
-        let luts = read_pods::<EmitterLutPod>(header.section(bytes, SECTION_LUTS)?)?;
-        let atlas_frames =
-            read_pods::<AtlasFramePod>(header.section(bytes, SECTION_ATLAS_FRAMES)?)?;
-        let textures = read_pods::<TextureRefPod>(header.section(bytes, SECTION_TEXTURES)?)?;
+        let emitter_section = header.section(bytes, SECTION_EMITTERS)?;
+        let module_section = header.section(bytes, SECTION_MODULES)?;
+        let lut_section = header.section(bytes, SECTION_LUTS)?;
+        let atlas_section = header.section(bytes, SECTION_ATLAS_FRAMES)?;
+        let texture_section = header.section(bytes, SECTION_TEXTURES)?;
+        check_section_count::<EmitterPod>(emitter_section, MAX_EMITTERS, "emitters")?;
+        check_section_count::<ModulePod>(
+            module_section,
+            MAX_MODULES_PER_EMITTER * MAX_EMITTERS,
+            "modules",
+        )?;
+        check_section_count::<EmitterLutPod>(lut_section, MAX_EMITTERS, "LUTs")?;
+        check_section_count::<AtlasFramePod>(atlas_section, MAX_ATLAS_FRAMES as usize, "atlas")?;
+        check_section_count::<TextureRefPod>(texture_section, MAX_EMITTERS, "textures")?;
+        let emitters = read_pods::<EmitterPod>(emitter_section)?;
+        let modules = read_pods::<ModulePod>(module_section)?;
+        let luts = read_pods::<EmitterLutPod>(lut_section)?;
+        let atlas_frames = read_pods::<AtlasFramePod>(atlas_section)?;
+        let textures = read_pods::<TextureRefPod>(texture_section)?;
         let effect = Self {
             source_hash: header.source_hash,
             guid: header.guid,
@@ -446,6 +486,20 @@ fn validate_emitter_pod(
             "emitter {index}: lifetime out of range"
         )));
     }
+    if emitter.rotation[0] > emitter.rotation[1]
+        || emitter.rotation[0].abs() > MAX_ROTATION_SPEED
+        || emitter.rotation[1].abs() > MAX_ROTATION_SPEED
+    {
+        return Err(Error::Format(format!(
+            "emitter {index}: rotation range out of range"
+        )));
+    }
+    if emitter.module_count as usize > MAX_MODULES_PER_EMITTER {
+        return Err(Error::Format(format!(
+            "emitter {index}: {} modules, limit {MAX_MODULES_PER_EMITTER}",
+            emitter.module_count
+        )));
+    }
     if emitter.velocity_speed[0] < 0.0
         || emitter.velocity_speed[1] < emitter.velocity_speed[0]
         || emitter.velocity_speed[1] > 1_000_000.0
@@ -484,12 +538,10 @@ fn validate_emitter_pod(
         )));
     }
     emitter.velocity()?;
-    if (emitter.velocity_direction[0] * emitter.velocity_direction[0]
+    let direction_length_squared = emitter.velocity_direction[0] * emitter.velocity_direction[0]
         + emitter.velocity_direction[1] * emitter.velocity_direction[1]
-        + emitter.velocity_direction[2] * emitter.velocity_direction[2])
-        .abs()
-        < 0.5
-    {
+        + emitter.velocity_direction[2] * emitter.velocity_direction[2];
+    if !(0.5..=2.0).contains(&direction_length_squared) {
         return Err(Error::Format(format!(
             "emitter {index}: velocity direction is not normalized"
         )));
@@ -500,9 +552,11 @@ fn validate_emitter_pod(
         )));
     }
     emitter.frame()?;
-    if emitter.module_start as usize > modules.len()
-        || (emitter.module_start as usize + emitter.module_count as usize) > modules.len()
-    {
+    let module_start = emitter.module_start as usize;
+    let module_end = module_start
+        .checked_add(emitter.module_count as usize)
+        .ok_or_else(|| Error::Format(format!("emitter {index}: module range overflow")))?;
+    if module_start > modules.len() || module_end > modules.len() {
         return Err(Error::Format(format!(
             "emitter {index}: module range out of bounds"
         )));
@@ -534,9 +588,7 @@ fn validate_emitter_pod(
             )));
         }
     }
-    for module in &modules[emitter.module_start as usize
-        ..emitter.module_start as usize + emitter.module_count as usize]
-    {
+    for module in &modules[module_start..module_end] {
         validate_module_pod(index, module)?;
     }
     Ok(())
@@ -594,7 +646,8 @@ fn validate_module_pod(emitter_index: usize, module: &ModulePod) -> Result<(), E
         }
         MODULE_KIND_KILL_PLANE => {
             let normal = Vec3::from_array(module.vector);
-            if normal.length_squared() < 0.5 {
+            let length_squared = normal.length_squared();
+            if !(0.5..=2.0).contains(&length_squared) {
                 return Err(label("kill plane normal is not normalized".to_string()));
             }
             if module.scalar.abs() > 1_000_000.0 {
@@ -795,6 +848,23 @@ pub fn save_ptcl(path: &Path, effect: &CookedEffect) -> Result<(), Error> {
     fs::write(path, bytes).map_err(|error| Error::Io(format!("{}: {error}", path.display())))
 }
 
+fn check_section_count<T>(bytes: &[u8], max_count: usize, what: &str) -> Result<(), Error> {
+    let size = std::mem::size_of::<T>();
+    if size == 0 || bytes.len() % size != 0 {
+        return Err(Error::Format(format!(
+            "{what} section length {} is not a multiple of {size}",
+            bytes.len()
+        )));
+    }
+    let count = bytes.len() / size;
+    if count > max_count {
+        return Err(Error::Format(format!(
+            "{what} section has {count} entries, limit {max_count}"
+        )));
+    }
+    Ok(())
+}
+
 fn read_one<T: Pod>(bytes: &[u8]) -> Result<T, Error> {
     if bytes.len() != std::mem::size_of::<T>() {
         return Err(Error::Format(format!(
@@ -935,6 +1005,27 @@ mod tests {
         let span = CookedHeader::parse(&bad).unwrap().sections[SECTION_SHARED];
         write_u64(&mut bad, 48, span.offset + 1).unwrap();
         assert!(CookedEffect::decode(&bad).is_err());
+    }
+
+    #[test]
+    fn decode_rejects_unknown_simulation_when_not_deterministic() {
+        let mut bytes = crate::cook_to_bytes(sample_ron()).unwrap();
+        let header = CookedHeader::parse(&bytes).unwrap();
+        let shared = header.sections[SECTION_SHARED].offset as usize;
+        write_u32(&mut bytes, shared, 99).unwrap();
+        assert!(CookedEffect::decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn decode_rejects_unterminated_fixed_strings() {
+        let mut bytes = crate::cook_to_bytes(sample_ron()).unwrap();
+        let header = CookedHeader::parse(&bytes).unwrap();
+        let textures = header.sections[SECTION_TEXTURES].offset as usize;
+        let path = &mut bytes[textures..textures + 256];
+        for (index, byte) in path.iter_mut().enumerate() {
+            *byte = if index == 255 { b'x' } else { b'a' };
+        }
+        assert!(CookedEffect::decode(&bytes).is_err());
     }
 
     #[test]

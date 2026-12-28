@@ -93,6 +93,12 @@ impl SlotPool {
         if count == 0 || end > self.capacity {
             return;
         }
+        // Reject overlapping free ranges so a double release cannot corrupt the pool.
+        if self.free.iter().any(|&(free_start, length)| {
+            start < free_start.saturating_add(length) && free_start < end
+        }) {
+            return;
+        }
         let position = self
             .free
             .iter()
@@ -103,7 +109,7 @@ impl SlotPool {
         if next < self.free.len() {
             let (next_start, next_length) = self.free[next];
             let current = self.free[position];
-            if current.0 + current.1 >= next_start {
+            if current.0.saturating_add(current.1) >= next_start {
                 self.free[position].1 = current
                     .1
                     .max(next_start.saturating_add(next_length) - current.0);
@@ -113,7 +119,7 @@ impl SlotPool {
         if position > 0 {
             let previous = self.free[position - 1];
             let current = self.free[position];
-            if previous.0 + previous.1 >= current.0 {
+            if previous.0.saturating_add(previous.1) >= current.0 {
                 self.free[position - 1].1 = previous
                     .1
                     .max(current.0.saturating_add(current.1) - previous.0);
@@ -369,6 +375,21 @@ mod tests {
         assert_eq!(fallback.backend, Backend::CpuVisual);
         assert_eq!(fallback.fallback_reason, Some("gpu_unavailable"));
         assert_eq!(fallback.cpu.unwrap().count, 1024);
+    }
+
+    #[test]
+    fn releasing_the_same_slice_twice_does_not_corrupt_the_pool() {
+        let mut pool = SlotPool::new(1024);
+        let start = pool.allocate(512).unwrap();
+        assert_eq!(start, 0);
+        pool.release(start, 512);
+        pool.release(start, 512);
+        assert_eq!(pool.used(), 0);
+        assert_eq!(pool.free, vec![(0, 1024)]);
+        let first = pool.allocate(512).unwrap();
+        let second = pool.allocate(512).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(pool.used(), 1024);
     }
 
     #[test]

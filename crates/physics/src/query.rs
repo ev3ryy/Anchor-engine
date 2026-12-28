@@ -1,7 +1,7 @@
 use scene::{ColliderShape, CollisionLayer, Entity, Vec3};
 
-use crate::character::CharacterEntry;
 use crate::Error;
+use crate::character::CharacterEntry;
 use crate::shape;
 use crate::{Physics, STATIC_PROP_LAYER, ShapeKey};
 
@@ -185,7 +185,9 @@ impl Physics {
             return Err(Error::Invalid("shape cast is not finite"));
         }
         if !(max_distance.is_finite() && max_distance > 0.0) {
-            return Err(Error::Invalid("shape cast distance must be finite and positive"));
+            return Err(Error::Invalid(
+                "shape cast distance must be finite and positive",
+            ));
         }
         let length = direction.length();
         if length <= f32::EPSILON {
@@ -379,7 +381,12 @@ fn ray_segment_closest(origin: Vec3, unit: Vec3, a: Vec3, b: Vec3) -> (f32, f32)
 }
 
 /// A character capsule hit by the ray `origin + unit * t`, `t` in `0..=max_distance`.
-fn capsule_ray(entry: &CharacterEntry, origin: Vec3, unit: Vec3, max_distance: f32) -> Option<scene::RayHit> {
+fn capsule_ray(
+    entry: &CharacterEntry,
+    origin: Vec3,
+    unit: Vec3,
+    max_distance: f32,
+) -> Option<scene::RayHit> {
     let (a, b, radius) = capsule_segment(entry);
     let (t, distance_squared) = ray_segment_closest(origin, unit, a, b);
     if distance_squared > radius * radius || t > max_distance {

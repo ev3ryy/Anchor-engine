@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
 
 use scene::AssetId;
 
@@ -18,6 +18,7 @@ enum Meta {
     Audio(Result<Option<asset::AudioImportSettings>, String>),
     Material(Result<asset::Material, String>),
     Scene(Result<asset::Document, String>),
+    Particle(Result<AssetId, String>),
 }
 
 struct CachedFile {
@@ -103,12 +104,7 @@ impl IndexService {
         let spawned = std::thread::Builder::new()
             .name("asset-index".to_string())
             .spawn(move || {
-                index_loop(
-                    command_rx,
-                    ready_tx,
-                    worker_generation,
-                    wake_slot,
-                );
+                index_loop(command_rx, ready_tx, worker_generation, wake_slot);
             });
         if let Err(err) = spawned {
             eprintln!("asset browser: failed to start the index worker: {err}");
@@ -199,13 +195,7 @@ fn index_loop(
             wake(&wake_slot);
             continue;
         };
-        if let Some(snapshot) = scan_index(
-            &target,
-            &mut cache,
-            force,
-            &generation,
-            current,
-        ) {
+        if let Some(snapshot) = scan_index(&target, &mut cache, force, &generation, current) {
             let _ = ready.send(IndexReady {
                 roots: Some(target),
                 snapshot,
@@ -321,15 +311,7 @@ fn walk(
                 continue;
             }
             if !walk(
-                &path,
-                project,
-                entries,
-                dirs,
-                old_cache,
-                next_cache,
-                force,
-                generation,
-                current,
+                &path, project, entries, dirs, old_cache, next_cache, force, generation, current,
             ) {
                 return false;
             }
@@ -346,19 +328,10 @@ fn walk(
             len: meta.len(),
         };
         let (id, meta) = match old_cache.get(&path) {
-            Some(cached) if !force && cached.stamp == stamp => {
-                (cached.id, cached.meta.clone())
-            }
+            Some(cached) if !force && cached.stamp == stamp => (cached.id, cached.meta.clone()),
             _ => parse_file(&path, kind),
         };
-        next_cache.insert(
-            path.clone(),
-            CachedFile {
-                stamp,
-                id,
-                meta,
-            },
-        );
+        next_cache.insert(path.clone(), CachedFile { stamp, id, meta });
         entries.push(Entry {
             rel: relative(&path, project),
             path,
@@ -418,6 +391,23 @@ fn parse_file(path: &Path, kind: AssetKind) -> (Option<AssetId>, Meta) {
                     (id, Meta::Audio(Ok(Some(settings))))
                 }
                 Err(err) => (None, Meta::Audio(Err(err.to_string()))),
+            }
+        }
+        AssetKind::Particle => {
+            let parsed = std::fs::read_to_string(path)
+                .map_err(|err| err.to_string())
+                .and_then(|text| {
+                    asset::particle::parse_effect(&text)
+                        .map_err(|err| err.to_string())
+                        .and_then(|document| {
+                            document.validate().map_err(|err| err.to_string())?;
+                            AssetId::parse(&document.guid)
+                                .ok_or_else(|| format!("invalid particle guid: {}", document.guid))
+                        })
+                });
+            match parsed {
+                Ok(id) => (Some(id), Meta::Particle(Ok(id))),
+                Err(err) => (None, Meta::Particle(Err(err))),
             }
         }
         AssetKind::Script => (None, Meta::None),
@@ -540,14 +530,18 @@ fn problem_for(roots: &Roots, path: &Path, kind: AssetKind, cached: &CachedFile)
                         .as_ref()
                         .and_then(|environment| environment.skybox.as_deref())
                         && AssetId::parse(skybox).is_none()
-                        && let Some(problem) =
-                            check_scene_path(skybox, &[scene_dir], "skybox")
+                        && let Some(problem) = check_scene_path(skybox, &[scene_dir], "skybox")
                     {
                         return Some(problem);
                     }
                 }
                 None
             }
+            _ => None,
+        },
+        AssetKind::Particle => match &cached.meta {
+            Meta::Particle(Err(err)) => Some(format!("particle: {err}")),
+            Meta::Particle(Ok(_)) => None,
             _ => None,
         },
         AssetKind::Mesh => cached
@@ -578,10 +572,7 @@ pub(crate) fn scan_for_test(roots: &Roots) -> IndexSnapshot {
 }
 
 #[cfg(test)]
-fn scan_cached_for_test(
-    roots: &Roots,
-    cache: &mut HashMap<PathBuf, CachedFile>,
-) -> IndexSnapshot {
+fn scan_cached_for_test(roots: &Roots, cache: &mut HashMap<PathBuf, CachedFile>) -> IndexSnapshot {
     let generation = AtomicU64::new(1);
     scan_index(roots, cache, false, &generation, 1).expect("test scan completes")
 }
@@ -709,6 +700,7 @@ mod tests {
                 prefab: None,
                 audio_source: None,
                 audio_listener: None,
+                particle_emitter: None,
             }],
             materials: [(MATERIAL_GUID.to_string(), "missing.mat.ron".to_string())]
                 .into_iter()
@@ -716,6 +708,7 @@ mod tests {
             meshes: Default::default(),
             game_camera: None,
             sounds: Default::default(),
+            particles: Default::default(),
         };
         std::fs::write(&scene, asset::format_document(&document).unwrap()).unwrap();
         std::fs::write(roots.assets.join("broken-guid.mesh"), b"mesh").unwrap();
@@ -777,7 +770,10 @@ mod tests {
             .iter()
             .find(|entry| entry.rel == "assets/raw.ogg")
             .expect("raw audio is indexed");
-        assert!(raw.id.is_some(), "a missing sidecar is created with a fresh guid");
+        assert!(
+            raw.id.is_some(),
+            "a missing sidecar is created with a fresh guid"
+        );
         assert_eq!(problem(&snapshot, "assets/raw.ogg"), None);
         assert!(asset::audio_import_path(&roots.assets.join("raw.ogg")).is_file());
         assert!(problem(&snapshot, "assets/broken.ogg").is_some());

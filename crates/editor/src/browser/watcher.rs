@@ -94,9 +94,7 @@ fn watch_loop(roots: &Roots, index: IndexHandle, stop: &AtomicBool) {
                 due = Some(Instant::now() + QUIET);
             }
             Err(RecvTimeoutError::Timeout) => {
-                if (overflow || !changed.is_empty())
-                    && due.is_some_and(|at| Instant::now() >= at)
-                {
+                if (overflow || !changed.is_empty()) && due.is_some_and(|at| Instant::now() >= at) {
                     let paths = if overflow {
                         Vec::new()
                     } else {
@@ -120,12 +118,9 @@ pub(crate) fn relevant(path: &Path) -> bool {
     {
         return false;
     }
-    !path.components().any(|component| {
-        component
-            .as_os_str()
-            .to_str()
-            .is_some_and(skipped)
-    })
+    !path
+        .components()
+        .any(|component| component.as_os_str().to_str().is_some_and(skipped))
 }
 
 pub(crate) fn watch_roots(roots: &Roots) -> Vec<PathBuf> {

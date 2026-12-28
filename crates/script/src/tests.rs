@@ -21,9 +21,7 @@ impl Query for StubQuery {
         max_distance: f32,
         _layer: Option<scene::CollisionLayer>,
     ) -> Result<Option<scene::RayHit>, crate::Error> {
-        Ok(self
-            .hit
-            .filter(|hit| hit.distance <= max_distance))
+        Ok(self.hit.filter(|hit| hit.distance <= max_distance))
     }
 
     fn overlaps_sphere(
@@ -128,7 +126,13 @@ return M
     let (scene, box_entity) = named_scene("Box");
     let mut host = host(&root);
     let instance = host
-        .start_instance(&scene, &no_query(), box_entity, "mover.luau", frame(1.0 / 64.0))
+        .start_instance(
+            &scene,
+            &no_query(),
+            box_entity,
+            "mover.luau",
+            frame(1.0 / 64.0),
+        )
         .unwrap();
     host.update_instance(&instance, &scene, &no_query(), frame(1.0 / 64.0))
         .unwrap();
@@ -186,8 +190,14 @@ fn path_outside_the_root_is_rejected() {
     let root = temp_root("escape");
     let (scene, entity) = named_scene("Root");
     let mut host = host(&root);
-    assert!(host.start_instance(&scene, &no_query(), entity, "../evil.luau", frame(0.0)).is_err());
-    assert!(host.start_instance(&scene, &no_query(), entity, "plain.txt", frame(0.0)).is_err());
+    assert!(
+        host.start_instance(&scene, &no_query(), entity, "../evil.luau", frame(0.0))
+            .is_err()
+    );
+    assert!(
+        host.start_instance(&scene, &no_query(), entity, "plain.txt", frame(0.0))
+            .is_err()
+    );
 }
 
 #[test]
@@ -207,8 +217,12 @@ return M
     );
     let (scene, entity) = named_scene("Root");
     let mut host = host(&root);
-    let instance = host.start_instance(&scene, &no_query(), entity, "spin.luau", frame(0.0)).unwrap();
-    let err = host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap_err();
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "spin.luau", frame(0.0))
+        .unwrap();
+    let err = host
+        .update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap_err();
     assert!(matches!(err, crate::Error::Limit(_)), "{err:?}");
 }
 
@@ -230,8 +244,11 @@ return M
     );
     let (scene, entity) = named_scene("Root");
     let mut host = host(&root);
-    let instance = host.start_instance(&scene, &no_query(), entity, "probe.luau", frame(0.0)).unwrap();
-    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "probe.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
 }
 
 #[test]
@@ -273,9 +290,14 @@ return Door
     );
     let (scene, entity) = named_scene("Door");
     let mut host = host(&root);
-    let first = host.start_instance(&scene, &no_query(), entity, "door.luau", frame(0.0)).unwrap();
-    let _second = host.start_instance(&scene, &no_query(), entity, "door.luau", frame(0.0)).unwrap();
-    host.update_instance(&first, &scene, &no_query(), frame(0.0)).unwrap();
+    let first = host
+        .start_instance(&scene, &no_query(), entity, "door.luau", frame(0.0))
+        .unwrap();
+    let _second = host
+        .start_instance(&scene, &no_query(), entity, "door.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&first, &scene, &no_query(), frame(0.0))
+        .unwrap();
     let mut out = Vec::new();
     host.drain_commands(&mut out);
     assert!(matches!(&out[0], Command::SetName { .. }));
@@ -309,8 +331,11 @@ return M
     );
     let (scene, entity) = named_scene("Root");
     let mut host = host(&root);
-    let instance = host.start_instance(&scene, &no_query(), entity, "main.luau", frame(0.0)).unwrap();
-    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "main.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
 }
 
 #[test]
@@ -329,8 +354,13 @@ return M
     );
     let (scene, entity) = named_scene("Root");
     let mut host = host(&root);
-    let instance = host.start_instance(&scene, &no_query(), entity, "main.luau", frame(0.0)).unwrap();
-    assert!(host.update_instance(&instance, &scene, &no_query(), frame(0.0)).is_err());
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "main.luau", frame(0.0))
+        .unwrap();
+    assert!(
+        host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+            .is_err()
+    );
 }
 
 #[test]
@@ -349,8 +379,11 @@ return M
     );
     let (scene, entity) = named_scene("Root");
     let mut host = host(&root);
-    let instance = host.start_instance(&scene, &no_query(), entity, "door.luau", frame(0.0)).unwrap();
-    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "door.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
     let mut before = Vec::new();
     host.drain_commands(&mut before);
     assert!(matches!(
@@ -369,8 +402,11 @@ return M
 "#,
     )
     .unwrap();
-    let fresh = host.start_instance(&scene, &no_query(), entity, "door.luau", frame(0.0)).unwrap();
-    host.update_instance(&fresh, &scene, &no_query(), frame(0.0)).unwrap();
+    let fresh = host
+        .start_instance(&scene, &no_query(), entity, "door.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&fresh, &scene, &no_query(), frame(0.0))
+        .unwrap();
     let mut out = Vec::new();
     host.drain_commands(&mut out);
     assert!(matches!(
@@ -509,8 +545,13 @@ return M
     let instance = host
         .start_instance(&scene, &no_query(), entity, "listener.luau", frame(0.0))
         .unwrap();
-    host.update_instance(&instance, &scene, &no_query(), frame_with_input(1.0 / 64.0, input))
-        .unwrap();
+    host.update_instance(
+        &instance,
+        &scene,
+        &no_query(),
+        frame_with_input(1.0 / 64.0, input),
+    )
+    .unwrap();
     let out = drain(&host);
     assert!(
         matches!(
@@ -576,7 +617,11 @@ fn defs_and_strict_fixtures_parse_with_the_vendored_compiler() {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        if let Err(err) = lua.load(&text).set_name(path.display().to_string()).into_function() {
+        if let Err(err) = lua
+            .load(&text)
+            .set_name(path.display().to_string())
+            .into_function()
+        {
             panic!("{} does not parse: {err}", path.display());
         }
     }
@@ -602,8 +647,14 @@ fn a_prefixed_module_path_is_not_resolved_twice() {
     let (scene, entity) = named_scene("Root");
     let mut host = ScriptHost::new(&root, &SandboxConfig::default()).unwrap();
     // `scripts/door.luau` is relative to the scene, while the host root already ends in `scripts`.
-    assert!(host.start_instance(&scene, &no_query(), entity, "scripts/door.luau", frame(0.0)).is_ok());
-    assert!(host.start_instance(&scene, &no_query(), entity, "door.luau", frame(0.0)).is_ok());
+    assert!(
+        host.start_instance(&scene, &no_query(), entity, "scripts/door.luau", frame(0.0))
+            .is_ok()
+    );
+    assert!(
+        host.start_instance(&scene, &no_query(), entity, "door.luau", frame(0.0))
+            .is_ok()
+    );
 }
 
 fn drain(host: &ScriptHost) -> Vec<Command> {
@@ -633,7 +684,8 @@ return M
     let instance = host
         .start_instance(&scene, &no_query(), entity, "v.luau", frame(0.0))
         .unwrap();
-    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
     assert_eq!(
         drain(&host),
         vec![Command::SetPosition {
@@ -670,7 +722,8 @@ return M
         time: 1.5,
         input: crate::InputState::default(),
     };
-    host.update_instance(&instance, &scene, &no_query(), frame).unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame)
+        .unwrap();
 }
 
 #[test]
@@ -712,7 +765,8 @@ return M
     let instance = host
         .start_instance(&scene, &no_query(), entity, "r.luau", frame(0.0))
         .unwrap();
-    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
 }
 
 #[test]
@@ -734,7 +788,8 @@ return M
     let instance = host
         .start_instance(&scene, &no_query(), entity, "c.luau", frame(0.0))
         .unwrap();
-    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
     let out = drain(&host);
     match &out[0] {
         Command::SetCharacter { value, target } => {
@@ -767,7 +822,8 @@ return M
     let instance = host
         .start_instance(&scene, &no_query(), entity, "s.luau", frame(0.0))
         .unwrap();
-    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
     let out = drain(&host);
     assert!(matches!(&out[0], Command::Spawn { token: 0, .. }));
     assert!(matches!(&out[1], Command::Spawn { token: 1, .. }));
@@ -797,7 +853,10 @@ return M
     let instance = host
         .start_instance(&scene, &no_query(), entity, "s.luau", frame(0.0))
         .unwrap();
-    assert!(host.update_instance(&instance, &scene, &no_query(), frame(0.0)).is_err());
+    assert!(
+        host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+            .is_err()
+    );
 }
 
 #[test]
@@ -820,7 +879,8 @@ return M
     let instance = host
         .start_instance(&scene, &no_query(), entity, "p.luau", frame(0.0))
         .unwrap();
-    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
     let mut lines = Vec::new();
     host.take_prints(&mut lines);
     assert_eq!(lines.len(), 2, "{lines:?}");
@@ -854,7 +914,8 @@ return M
     let instance = host
         .start_instance(&scene, &no_query(), entity, "p.luau", frame(0.0))
         .unwrap();
-    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
     let mut lines = Vec::new();
     host.take_prints(&mut lines);
     assert_eq!(lines.len(), 256);
@@ -881,7 +942,10 @@ return M
     let instance = host
         .start_instance(&scene, &no_query(), entity, "u.luau", frame(0.0))
         .unwrap();
-    assert!(host.update_instance(&instance, &scene, &no_query(), frame(0.0)).is_err());
+    assert!(
+        host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+            .is_err()
+    );
 }
 
 #[test]
@@ -915,7 +979,8 @@ return M
     let instance = host
         .start_instance(&scene, &no_query(), third, "f.luau", frame(0.0))
         .unwrap();
-    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
 }
 
 #[test]
@@ -977,7 +1042,10 @@ return M
     let instance = host
         .start_instance(&scene, &no_query(), entity, "probe.luau", frame(0.0))
         .unwrap();
-    assert!(host.update_instance(&instance, &scene, &no_query(), frame(0.0)).is_err());
+    assert!(
+        host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+            .is_err()
+    );
 }
 
 #[test]
@@ -1167,9 +1235,10 @@ return M
     let instance = host
         .start_instance(&scene, &no_query(), entity, "gun.luau", frame(0.0))
         .unwrap();
-    assert!(host
-        .update_instance(&instance, &scene, &no_query(), frame(0.0))
-        .is_err());
+    assert!(
+        host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+            .is_err()
+    );
     assert!(drain(&host).is_empty());
 }
 
@@ -1225,7 +1294,10 @@ return M
         vec![
             crate::BridgeCall {
                 call: 0,
-                args: vec![crate::BridgeValue::Number(5.0), crate::BridgeValue::Bool(true)],
+                args: vec![
+                    crate::BridgeValue::Number(5.0),
+                    crate::BridgeValue::Bool(true)
+                ],
             },
             crate::BridgeCall {
                 call: 1,
@@ -1333,10 +1405,10 @@ fn bridge_entity_round_trips_as_a_handle() {
         }
 
         fn snapshot(
-        &self,
-        _scene: &scene::Scene,
-        out: &mut Vec<(scene::Entity, &'static str, crate::BridgeValue)>,
-    ) {
+            &self,
+            _scene: &scene::Scene,
+            out: &mut Vec<(scene::Entity, &'static str, crate::BridgeValue)>,
+        ) {
             out.push((
                 self.entity,
                 "target",
@@ -1460,7 +1532,8 @@ return M
     let instance = host
         .start_instance(&scene, &no_query(), player, "names.luau", frame(0.0))
         .unwrap();
-    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
 }
 
 #[test]
@@ -1482,7 +1555,8 @@ return M
     let instance = host
         .start_instance(&scene, &no_query(), player, "write.luau", frame(0.0))
         .unwrap();
-    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
     let commands = drain(&host);
     let [Command::SetComponent { id, fields, .. }] = commands.as_slice() else {
         panic!("one dynamic write, got {commands:?}");
@@ -1514,7 +1588,10 @@ return M
     let instance = host
         .start_instance(&scene, &no_query(), player, "bad.luau", frame(0.0))
         .unwrap();
-    assert!(host.update_instance(&instance, &scene, &no_query(), frame(0.0)).is_err());
+    assert!(
+        host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+            .is_err()
+    );
 
     write(
         &root,
@@ -1530,7 +1607,10 @@ return M
     let instance = host
         .start_instance(&scene, &no_query(), player, "camera.luau", frame(0.0))
         .unwrap();
-    assert!(host.update_instance(&instance, &scene, &no_query(), frame(0.0)).is_err());
+    assert!(
+        host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+            .is_err()
+    );
 }
 
 #[test]
@@ -1562,7 +1642,8 @@ return M
     let instance = host
         .start_instance(&scene, &no_query(), player, "query.luau", frame(0.0))
         .unwrap();
-    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
 }
 
 #[test]
@@ -1585,7 +1666,8 @@ return M
     let instance = host
         .start_instance(&scene, &no_query(), player, "has.luau", frame(0.0))
         .unwrap();
-    host.update_instance(&instance, &scene, &no_query(), frame(0.0)).unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
 }
 
 #[test]
@@ -1619,7 +1701,8 @@ return M
     let instance = host
         .start_instance(&scene, &queries, entity, "cast.luau", frame(0.0))
         .unwrap();
-    host.update_instance(&instance, &scene, &queries, frame(0.0)).unwrap();
+    host.update_instance(&instance, &scene, &queries, frame(0.0))
+        .unwrap();
 }
 
 fn drain_audio(host: &ScriptHost) -> Vec<crate::AudioCommand> {
@@ -1687,7 +1770,10 @@ return M
             max_distance,
             priority,
         } => {
-            assert_eq!(*clip, scene::AssetId::parse("11111111-1111-4111-8111-111111111111").unwrap());
+            assert_eq!(
+                *clip,
+                scene::AssetId::parse("11111111-1111-4111-8111-111111111111").unwrap()
+            );
             assert_eq!(*bus, scene::AudioBus::Music);
             assert_eq!(*volume, 4.0);
             assert_eq!(*pitch, 0.25);
@@ -1720,7 +1806,9 @@ return M
             if *sound == first_id && *target == entity
     ));
     let second_id = match &commands[5] {
-        crate::AudioCommand::Play { sound, bus, parent, .. } => {
+        crate::AudioCommand::Play {
+            sound, bus, parent, ..
+        } => {
             assert_eq!(*bus, scene::AudioBus::Ui);
             assert!(matches!(parent, Some(crate::Target::Token(_))));
             *sound
@@ -1740,10 +1828,7 @@ return M
         }
         other => panic!("expected play, got {other:?}"),
     };
-    assert_eq!(
-        commands[8],
-        crate::AudioCommand::Stop { sound: third_id }
-    );
+    assert_eq!(commands[8], crate::AudioCommand::Stop { sound: third_id });
     assert_eq!(
         commands[9],
         crate::AudioCommand::EntityPlay {
@@ -1917,7 +2002,10 @@ return M
     let commands = drain_audio(&host);
     assert!(matches!(
         commands.as_slice(),
-        [crate::AudioCommand::Play { .. }, crate::AudioCommand::StopAll]
+        [
+            crate::AudioCommand::Play { .. },
+            crate::AudioCommand::StopAll
+        ]
     ));
 }
 
@@ -1945,10 +2033,7 @@ return M
     first
         .update_instance(&instance, &scene, &no_query(), frame(0.0))
         .unwrap();
-    assert_eq!(
-        drain_audio(&first).len(),
-        crate::audio::MAX_AUDIO_COMMANDS
-    );
+    assert_eq!(drain_audio(&first).len(), crate::audio::MAX_AUDIO_COMMANDS);
     assert!(first.take_audio_overflow());
     assert!(!first.take_audio_overflow());
 
@@ -2074,10 +2159,7 @@ return M
         .unwrap();
     let commands = drain_audio(&host);
     assert_eq!(commands.len(), crate::audio::MAX_AUDIO_COMMANDS);
-    assert_eq!(
-        commands.last(),
-        Some(&crate::AudioCommand::StopAll)
-    );
+    assert_eq!(commands.last(), Some(&crate::AudioCommand::StopAll));
     assert!(host.take_audio_overflow());
 }
 
@@ -2112,10 +2194,7 @@ return M
         crate::AudioCommand::Play { sound, .. } => *sound,
         other => panic!("expected play, got {other:?}"),
     };
-    assert_eq!(
-        commands.last(),
-        Some(&crate::AudioCommand::Stop { sound })
-    );
+    assert_eq!(commands.last(), Some(&crate::AudioCommand::Stop { sound }));
     let set_bus = commands
         .iter()
         .filter(|command| matches!(command, crate::AudioCommand::SetBusVolume { .. }))

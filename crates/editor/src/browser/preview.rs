@@ -238,19 +238,14 @@ fn worker_loop(shared: Arc<WorkerShared>) {
             return;
         };
         let id = job.id();
-        let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            execute(job, &mut state)
-        }))
-        .unwrap_or_else(|_| Response::Failed {
-            id,
-            message: "preview render panicked".to_string(),
-        });
+        let response =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(job, &mut state)))
+                .unwrap_or_else(|_| Response::Failed {
+                    id,
+                    message: "preview render panicked".to_string(),
+                });
         let sent = shared.results.send(response).is_ok();
-        let slot = shared
-            .wake
-            .lock()
-            .ok()
-            .map(|slot| Arc::clone(&slot));
+        let slot = shared.wake.lock().ok().map(|slot| Arc::clone(&slot));
         if let Some(slot) = slot {
             wake(&slot);
         }
@@ -334,9 +329,7 @@ fn execute(job: Job, state: &mut WorkerState) -> Response {
         Job::Scene { id, path } => {
             let result = std::fs::read_to_string(&path)
                 .map_err(|err| err.to_string())
-                .and_then(|text| {
-                    asset::parse_document(&text).map_err(|err| err.to_string())
-                })
+                .and_then(|text| asset::parse_document(&text).map_err(|err| err.to_string()))
                 .map(|document| {
                     let node_names = document
                         .nodes
@@ -717,6 +710,9 @@ impl Pane {
             AssetKind::Scene => self.scene_pane(ui, path),
             AssetKind::Script => self.script_pane(ui, path),
             AssetKind::Audio => self.audio_pane(ui, path, actions, audio_preview),
+            AssetKind::Particle => {
+                ui.label(format!("Particle effect {}", path.display()));
+            }
         }
     }
 
@@ -727,10 +723,7 @@ impl Pane {
         kind: AssetKind,
         actions: &mut Vec<EditorAction>,
     ) {
-        if self.image.is_none()
-            && self.image_pending.is_none()
-            && self.error.is_none()
-        {
+        if self.image.is_none() && self.image_pending.is_none() && self.error.is_none() {
             let id = self.next_id();
             self.image_pending = Some(id);
             self.submit(Job::Texture {
@@ -804,7 +797,11 @@ impl Pane {
         ui.horizontal(|ui| {
             ui.label("Max extent");
             let mut extent = draft.settings.max_extent;
-            ui.add(egui::DragValue::new(&mut extent).range(128..=8192).speed(16.0));
+            ui.add(
+                egui::DragValue::new(&mut extent)
+                    .range(128..=8192)
+                    .speed(16.0),
+            );
             if extent != draft.settings.max_extent {
                 draft.settings.max_extent = extent;
                 draft.dirty = true;
@@ -885,10 +882,7 @@ impl Pane {
             && self.image_pending.is_none()
             && self.error.is_none()
         {
-            let document = self
-                .material
-                .as_ref()
-                .map(|draft| draft.document.clone());
+            let document = self.material.as_ref().map(|draft| draft.document.clone());
             if let Some(document) = document {
                 let id = self.next_id();
                 self.image_pending = Some(id);
@@ -1059,10 +1053,7 @@ impl Pane {
                         .selectable(true),
                 );
                 if preview.truncated {
-                    ui.label(format!(
-                        "Preview truncated to {} KiB",
-                        SCRIPT_LIMIT / 1024
-                    ));
+                    ui.label(format!("Preview truncated to {} KiB", SCRIPT_LIMIT / 1024));
                 }
             }
             Some(Err(err)) => {
@@ -1128,10 +1119,7 @@ impl Pane {
             }
             ui.label("Volume");
             let changed = ui
-                .add(
-                    egui::Slider::new(&mut self.audio_volume, 0.0..=1.0)
-                        .show_value(true),
-                )
+                .add(egui::Slider::new(&mut self.audio_volume, 0.0..=1.0).show_value(true))
                 .changed();
             if changed {
                 actions.push(EditorAction::AudioPreviewVolume {
@@ -1251,10 +1239,7 @@ fn upload_pixels(
     }
     Ok(ctx.load_texture(
         format!("pane:{}", path.to_string_lossy()),
-        egui::ColorImage::from_rgba_unmultiplied(
-            [pixels.width, pixels.height],
-            &pixels.rgba,
-        ),
+        egui::ColorImage::from_rgba_unmultiplied([pixels.width, pixels.height], &pixels.rgba),
         egui::TextureOptions::LINEAR,
     ))
 }
@@ -1294,6 +1279,7 @@ fn kind_action_label(kind: AssetKind) -> &'static str {
         | AssetKind::Texture
         | AssetKind::Hdri
         | AssetKind::Audio
+        | AssetKind::Particle
         | AssetKind::Mesh => "Reveal",
     }
 }
@@ -1343,9 +1329,7 @@ fn relative(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        SCRIPT_LIMIT, audio_preview, format_duration, format_size, truncate_script,
-    };
+    use super::{SCRIPT_LIMIT, audio_preview, format_duration, format_size, truncate_script};
     const OGG_BEEP: &[u8] = include_bytes!("../../../asset/src/audio/testdata/beep.ogg");
 
     #[test]
@@ -1375,10 +1359,8 @@ mod tests {
 
     #[test]
     fn audio_preview_returns_format_and_a_nonempty_waveform() {
-        let root = std::env::temp_dir().join(format!(
-            "engine-audio-preview-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("engine-audio-preview-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("beep.ogg");
@@ -1387,10 +1369,7 @@ mod tests {
         assert!(preview.channels >= 1 && preview.channels <= 2);
         assert!(preview.sample_rate >= 1_000);
         assert!(preview.frames > 0);
-        assert_eq!(
-            preview.peaks.len(),
-            crate::browser::WAVEFORM_BUCKETS
-        );
+        assert_eq!(preview.peaks.len(), crate::browser::WAVEFORM_BUCKETS);
         assert!(preview.peaks.iter().any(|peak| *peak > 0.0));
         assert!(preview.peaks.iter().all(|peak| (0.0..=1.0).contains(peak)));
         assert_eq!(format_duration(1_500, 1_000), "1.50 s");

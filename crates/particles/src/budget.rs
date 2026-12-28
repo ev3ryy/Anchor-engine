@@ -61,11 +61,10 @@ struct SlotPool {
 
 impl SlotPool {
     fn new(capacity: u32) -> Self {
-        let free = if capacity == 0 {
-            Vec::new()
-        } else {
-            vec![(0, capacity)]
-        };
+        let mut free = Vec::with_capacity(64);
+        if capacity != 0 {
+            free.push((0, capacity));
+        }
         Self { capacity, free }
     }
 
@@ -88,32 +87,39 @@ impl SlotPool {
     }
 
     fn release(&mut self, start: u32, count: u32) {
-        if count == 0
-            || start
-                .checked_add(count)
-                .is_none_or(|end| end > self.capacity)
-        {
+        let Some(end) = start.checked_add(count) else {
+            return;
+        };
+        if count == 0 || end > self.capacity {
             return;
         }
         let position = self
             .free
             .iter()
-            .position(|(free_start, _)| *free_start > start)
+            .position(|(free_start, _)| *free_start >= start)
             .unwrap_or(self.free.len());
         self.free.insert(position, (start, count));
-        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(self.free.len());
-        for (free_start, length) in self.free.drain(..) {
-            if let Some((last_start, last_length)) = merged.last_mut() {
-                let last_end = *last_start + *last_length;
-                if last_end >= free_start {
-                    *last_length =
-                        (*last_length).max(free_start.saturating_add(length) - *last_start);
-                    continue;
-                }
+        let next = position + 1;
+        if next < self.free.len() {
+            let (next_start, next_length) = self.free[next];
+            let current = self.free[position];
+            if current.0 + current.1 >= next_start {
+                self.free[position].1 = current
+                    .1
+                    .max(next_start.saturating_add(next_length) - current.0);
+                self.free.remove(next);
             }
-            merged.push((free_start, length));
         }
-        self.free = merged;
+        if position > 0 {
+            let previous = self.free[position - 1];
+            let current = self.free[position];
+            if previous.0 + previous.1 >= current.0 {
+                self.free[position - 1].1 = previous
+                    .1
+                    .max(current.0.saturating_add(current.1) - previous.0);
+                self.free.remove(position);
+            }
+        }
     }
 
     fn used(&self) -> u32 {

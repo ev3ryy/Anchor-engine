@@ -7,6 +7,7 @@ mod gltf;
 mod material;
 mod mesh;
 mod pak;
+pub mod particle;
 mod path;
 mod resolve;
 mod texture;
@@ -18,14 +19,13 @@ pub use atomic::{FileOpLock, file_op_lock, lock_file_ops, write_atomic};
 pub use audio::{
     AudioImportSettings, AudioMetadata, AudioWaveform, CookedAudio, MAX_CHANNELS,
     MAX_DURATION_SECONDS, MAX_FRAMES, MAX_PCM_BYTES, MAX_SAMPLE_RATE, MAX_WAVEFORM_BUCKETS,
-    MIN_SAMPLE_RATE,
-    SND_HEADER_SIZE, SndClip, SndHeader,
-    ensure_cooked as ensure_audio_cooked, ensure_import_settings as ensure_audio_import_settings,
-    format_import_settings as format_audio_import_settings,
-    import_path as audio_import_path, load_snd, metadata as audio_metadata,
-    parse_import_settings as parse_audio_import_settings, parse_snd, parse_snd_header, prepare_audio,
-    read_import_settings as read_audio_import_settings, read_snd_header,
-    waveform as audio_waveform, write_import_settings as write_audio_import_settings,
+    MIN_SAMPLE_RATE, SND_HEADER_SIZE, SndClip, SndHeader, ensure_cooked as ensure_audio_cooked,
+    ensure_import_settings as ensure_audio_import_settings,
+    format_import_settings as format_audio_import_settings, import_path as audio_import_path,
+    load_snd, metadata as audio_metadata, parse_import_settings as parse_audio_import_settings,
+    parse_snd, parse_snd_header, prepare_audio, read_import_settings as read_audio_import_settings,
+    read_snd_header, waveform as audio_waveform,
+    write_import_settings as write_audio_import_settings,
 };
 pub use convert::{
     Loaded, document_to_scene, document_to_scene_with_camera, document_to_scene_with_report,
@@ -35,8 +35,8 @@ pub use cook::{cook, instantiate_or_recook};
 pub use document::{
     AudioBusValue, AudioListenerValue, AudioSourceValue, CameraValue, ColliderShapeValue,
     ColliderValue, CollisionLayerValue, Document, EnvironmentValue, LightKind, LightValue,
-    MeshValue, Node, Override, PrefabInstance, PrimitiveValue, RigidBodyValue, ScriptValue,
-    TransformValue,
+    MeshValue, Node, Override, ParticleEmitterValue, PrefabInstance, PrimitiveValue,
+    RigidBodyValue, ScriptValue, TransformValue,
 };
 pub use gltf::{ImportReport, import_model, model_has_external_resources};
 pub use material::{
@@ -74,6 +74,7 @@ pub enum Error {
     Audio(String),
     Material(String),
     Mesh(String),
+    Particle(String),
     Import(String),
     Script(String),
     /// A cooked scene was written against another schema version; the document must be migrated.
@@ -100,9 +101,12 @@ impl std::fmt::Display for Error {
             Self::Audio(message) => write!(f, "audio: {message}"),
             Self::Material(message) => write!(f, "material: {message}"),
             Self::Mesh(message) => write!(f, "mesh: {message}"),
+            Self::Particle(message) => write!(f, "particle: {message}"),
             Self::Import(message) => write!(f, "import: {message}"),
             Self::Script(message) => write!(f, "script: {message}"),
-            Self::SchemaVersion(message) => write!(f, "cooked scene: {message}; migrate the scene document"),
+            Self::SchemaVersion(message) => {
+                write!(f, "cooked scene: {message}; migrate the scene document")
+            }
         }
     }
 }

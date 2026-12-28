@@ -141,7 +141,11 @@ fn derived_engine_components_describe_their_fields() {
                 .iter()
                 .find(|(_, schema)| schema.name == name)
                 .map(|(_, schema)| {
-                    schema.fields.iter().map(|field| field.name).collect::<Vec<_>>()
+                    schema
+                        .fields
+                        .iter()
+                        .map(|field| field.name)
+                        .collect::<Vec<_>>()
                 })
         })
         .unwrap_or_else(|| panic!("{name} is registered"));
@@ -149,10 +153,15 @@ fn derived_engine_components_describe_their_fields() {
     }
 
     let body = RigidBody::default();
-    assert_eq!(body.field_value("mass"), Some(scene::FieldValue::Option(None)));
+    assert_eq!(
+        body.field_value("mass"),
+        Some(scene::FieldValue::Option(None))
+    );
     let mut body = body;
-    body.set_field_named("mass", &scene::FieldValue::Option(Some(Box::new(scene::FieldValue::F32(5.0)))))
-        .unwrap();
+    body.set_field_named(
+        "mass",
+        &scene::FieldValue::Option(Some(Box::new(scene::FieldValue::F32(5.0)))),
+    )
+    .unwrap();
     assert_eq!(body.mass, Some(5.0));
 }
-

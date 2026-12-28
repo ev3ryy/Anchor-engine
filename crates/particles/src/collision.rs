@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use bytemuck::Zeroable;
 use glam::{Quat, Vec3};
 use scene::{CollisionLayer, Entity, Scene};
@@ -80,12 +78,22 @@ impl KillPlane {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ColliderCell {
+    key: [i32; 3],
+    start: u32,
+    count: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct ColliderSnapshot {
     pub cell_size: f32,
     pub planes: Vec<PlaneCollider>,
     pub colliders: Vec<AnalyticCollider>,
-    cells: BTreeMap<[i32; 3], Vec<u32>>,
+    cells: Vec<ColliderCell>,
+    cell_indices: Vec<u32>,
+    pending: Vec<(Entity, scene::Collider)>,
+    scratch_cells: Vec<([i32; 3], u32)>,
 }
 
 impl Default for ColliderSnapshot {
@@ -94,7 +102,10 @@ impl Default for ColliderSnapshot {
             cell_size: DEFAULT_COLLISION_CELL_SIZE,
             planes: Vec::new(),
             colliders: Vec::new(),
-            cells: BTreeMap::new(),
+            cells: Vec::new(),
+            cell_indices: Vec::new(),
+            pending: Vec::new(),
+            scratch_cells: Vec::new(),
         }
     }
 }
@@ -104,69 +115,127 @@ impl ColliderSnapshot {
         self.planes.is_empty() && self.colliders.is_empty()
     }
 
-    pub fn from_colliders(
-        cell_size: f32,
-        colliders: impl IntoIterator<Item = AnalyticCollider>,
-    ) -> Self {
-        let cell_size = if cell_size.is_finite() && cell_size > 0.01 {
+    /// Drops every collider while keeping the allocated buffers for the next rebuild.
+    pub fn clear(&mut self) {
+        self.planes.clear();
+        self.colliders.clear();
+        self.cells.clear();
+        self.cell_indices.clear();
+        self.pending.clear();
+        self.scratch_cells.clear();
+    }
+
+    fn begin(&mut self, cell_size: f32) {
+        self.cell_size = if cell_size.is_finite() && cell_size > 0.01 {
             cell_size
         } else {
             DEFAULT_COLLISION_CELL_SIZE
         };
-        let mut snapshot = Self {
-            cell_size,
-            planes: Vec::new(),
-            colliders: Vec::new(),
-            cells: BTreeMap::new(),
-        };
-        for collider in colliders {
-            if !valid_collider(&collider) {
-                continue;
-            }
-            if let AnalyticShape::Plane { normal, constant } = collider.shape {
-                let sharp = collider.rotation * normal;
-                let length = sharp.length();
-                if length <= EPSILON {
-                    continue;
-                }
-                let plane_normal = sharp / length;
-                let plane_constant = (constant - sharp.dot(collider.position)) / length;
-                snapshot.planes.push(PlaneCollider {
-                    normal: plane_normal,
-                    constant: plane_constant,
-                    layer: collider.layer,
-                    entity: collider.entity,
-                });
-                continue;
-            }
-            let index = snapshot.colliders.len() as u32;
-            let (min, max) = collider_aabb(&collider);
-            let low = cell_of(min, snapshot.cell_size);
-            let high = cell_of(max, snapshot.cell_size);
-            for x in low[0]..=high[0] {
-                for y in low[1]..=high[1] {
-                    for z in low[2]..=high[2] {
-                        snapshot.cells.entry([x, y, z]).or_default().push(index);
-                    }
-                }
-            }
-            snapshot.colliders.push(collider);
+        self.planes.clear();
+        self.colliders.clear();
+        self.cells.clear();
+        self.cell_indices.clear();
+        self.scratch_cells.clear();
+    }
+
+    fn push_collider(&mut self, collider: AnalyticCollider) {
+        if !valid_collider(&collider) {
+            return;
         }
+        if let AnalyticShape::Plane { normal, constant } = collider.shape {
+            let sharp = collider.rotation * normal;
+            let length = sharp.length();
+            if length <= EPSILON {
+                return;
+            }
+            let plane_normal = sharp / length;
+            let plane_constant = (constant - sharp.dot(collider.position)) / length;
+            self.planes.push(PlaneCollider {
+                normal: plane_normal,
+                constant: plane_constant,
+                layer: collider.layer,
+                entity: collider.entity,
+            });
+            return;
+        }
+        let index = self.colliders.len() as u32;
+        let (min, max) = collider_aabb(&collider);
+        let low = cell_of(min, self.cell_size);
+        let high = cell_of(max, self.cell_size);
+        for x in low[0]..=high[0] {
+            for y in low[1]..=high[1] {
+                for z in low[2]..=high[2] {
+                    self.scratch_cells.push(([x, y, z], index));
+                }
+            }
+        }
+        self.colliders.push(collider);
+    }
+
+    fn finish(&mut self) {
+        self.scratch_cells.sort_unstable();
+        let mut cursor = 0;
+        while let Some(&(key, _)) = self.scratch_cells.get(cursor) {
+            let start = self.cell_indices.len() as u32;
+            while let Some(&(entry_key, index)) = self.scratch_cells.get(cursor) {
+                if entry_key != key {
+                    break;
+                }
+                self.cell_indices.push(index);
+                cursor += 1;
+            }
+            self.cells.push(ColliderCell {
+                key,
+                start,
+                count: self.cell_indices.len() as u32 - start,
+            });
+        }
+    }
+
+    pub fn from_colliders(
+        cell_size: f32,
+        colliders: impl IntoIterator<Item = AnalyticCollider>,
+    ) -> Self {
+        let mut snapshot = Self::default();
+        snapshot.begin(cell_size);
+        for collider in colliders {
+            snapshot.push_collider(collider);
+        }
+        snapshot.finish();
         snapshot
     }
 
     pub fn from_scene(scene: &Scene, collision_layers: u32) -> Result<Self, Error> {
-        let mut entities: Vec<(Entity, scene::Collider)> = scene
-            .iter::<scene::Collider>()
-            .map(|(entity, collider)| (entity, *collider))
-            .collect();
-        entities.sort_unstable_by_key(|(entity, _)| entity.index());
-        let mut colliders = Vec::new();
-        for (entity, collider) in entities {
+        let mut snapshot = Self::default();
+        snapshot.rebuild_from_scene(scene, collision_layers)?;
+        Ok(snapshot)
+    }
+
+    pub fn rebuild_from_scene(
+        &mut self,
+        scene: &Scene,
+        collision_layers: u32,
+    ) -> Result<(), Error> {
+        self.pending.clear();
+        for (entity, collider) in scene.iter::<scene::Collider>() {
+            self.pending.push((entity, *collider));
+        }
+        let mut world_error = None;
+        self.begin(DEFAULT_COLLISION_CELL_SIZE);
+        self.pending
+            .sort_unstable_by_key(|(entity, _)| entity.index());
+        for index in 0..self.pending.len() {
+            let (entity, collider) = self.pending[index];
             if collider.sensor || collision_layers & collision_layer_bit(collider.layer) == 0 {
                 continue;
             }
-            let world = scene.world(entity)?;
+            let world = match scene.world(entity) {
+                Ok(world) => world,
+                Err(err) => {
+                    world_error = Some(err);
+                    continue;
+                }
+            };
             let (scale, rotation, translation) = world.to_scale_rotation_translation();
             if !translation.is_finite() || !rotation.is_finite() || !scale.is_finite() {
                 continue;
@@ -195,7 +264,7 @@ impl ColliderSnapshot {
                     radius,
                 },
             };
-            colliders.push(AnalyticCollider {
+            self.push_collider(AnalyticCollider {
                 shape,
                 position: origin,
                 rotation: shape_rotation,
@@ -203,7 +272,80 @@ impl ColliderSnapshot {
                 entity: Some(entity),
             });
         }
-        Ok(Self::from_colliders(DEFAULT_COLLISION_CELL_SIZE, colliders))
+        self.finish();
+        match world_error {
+            Some(err) => Err(err.into()),
+            None => Ok(()),
+        }
+    }
+
+    /// Rebuilds the snapshot from a fixed-tick scene view, reusing its allocations.
+    pub fn rebuild_from_tick_access(
+        &mut self,
+        scene: &scene::TickAccess<'_>,
+        collision_layers: u32,
+    ) -> Result<(), Error> {
+        self.pending.clear();
+        for (entity, collider) in scene.iter::<scene::Collider>() {
+            self.pending.push((entity, *collider));
+        }
+        self.pending
+            .sort_unstable_by_key(|(entity, _)| entity.index());
+        let world_error = std::cell::Cell::new(None);
+        self.begin(DEFAULT_COLLISION_CELL_SIZE);
+        for index in 0..self.pending.len() {
+            let (entity, collider) = self.pending[index];
+            if collider.sensor || collision_layers & collision_layer_bit(collider.layer) == 0 {
+                continue;
+            }
+            let world = match scene.world(entity) {
+                Ok(world) => world,
+                Err(err) => {
+                    world_error.set(Some(err));
+                    continue;
+                }
+            };
+            let (scale, rotation, translation) = world.to_scale_rotation_translation();
+            if !translation.is_finite() || !rotation.is_finite() || !scale.is_finite() {
+                continue;
+            }
+            let rotation = normalize_quat(rotation);
+            let shape_rotation = normalize_quat(rotation * collider.rotation);
+            let origin = translation + rotation * (collider.offset * scale);
+            let shape = match collider.shape.scaled_by(scale) {
+                scene::ColliderShape::Plane { normal, constant } => {
+                    AnalyticShape::Plane { normal, constant }
+                }
+                scene::ColliderShape::Sphere { radius } => AnalyticShape::Sphere { radius },
+                scene::ColliderShape::Box { half_extent } => AnalyticShape::Box { half_extent },
+                scene::ColliderShape::Capsule {
+                    half_height,
+                    radius,
+                } => AnalyticShape::Capsule {
+                    half_height,
+                    radius,
+                },
+                scene::ColliderShape::Cylinder {
+                    half_height,
+                    radius,
+                } => AnalyticShape::Cylinder {
+                    half_height,
+                    radius,
+                },
+            };
+            self.push_collider(AnalyticCollider {
+                shape,
+                position: origin,
+                rotation: shape_rotation,
+                layer: collision_layer_bit(collider.layer),
+                entity: Some(entity),
+            });
+        }
+        self.finish();
+        match world_error.take() {
+            Some(err) => Err(err.into()),
+            None => Ok(()),
+        }
     }
 
     pub fn to_gpu_data(&self) -> ColliderGpuData {
@@ -261,16 +403,17 @@ impl ColliderSnapshot {
             colliders.push(pod);
         }
         let mut cells = Vec::with_capacity(self.cells.len());
-        let mut cell_indices = Vec::new();
-        for (key, indices) in &self.cells {
+        let mut cell_indices = Vec::with_capacity(self.cell_indices.len());
+        for cell in &self.cells {
             let start = cell_indices.len() as u32;
-            for index in indices {
+            for index in &self.cell_indices[cell.start as usize..(cell.start + cell.count) as usize]
+            {
                 cell_indices.push(plane_count + *index);
             }
             cells.push(ColliderCellPod {
-                key: *key,
+                key: cell.key,
                 start,
-                count: indices.len() as u32,
+                count: cell.count,
                 reserved: [0; 3],
             });
         }
@@ -376,6 +519,14 @@ fn cell_of(value: Vec3, cell_size: f32) -> [i32; 3] {
 #[derive(Clone, Debug, Default)]
 pub struct CollisionScratch {
     candidates: Vec<u32>,
+}
+
+impl CollisionScratch {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            candidates: Vec::with_capacity(capacity),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -490,84 +641,31 @@ pub fn collide_particle(
     if steps == 0 {
         return outcome;
     }
-    let restitution = params.restitution.clamp(0.0, 1.0);
-    let friction = params.friction.clamp(0.0, 1.0);
     let max_contacts = (params.max_contacts as usize).min(MAX_CONTACTS);
     let mut contacts = 0usize;
     'substeps: for _ in 0..steps {
         position += velocity * step;
         if contacts < max_contacts && collision_layers != 0 && !snapshot.is_empty() {
-            for plane in &snapshot.planes {
-                if contacts >= max_contacts {
-                    break;
-                }
-                if collision_layers & plane.layer == 0 {
-                    continue;
-                }
-                let Some(hit) = detect_plane(position, radius, plane) else {
-                    continue;
-                };
-                let before = velocity;
-                if params.mode == CollisionMode::Kill {
-                    outcome.killed = true;
-                    outcome.push_contact(Contact {
-                        entity: plane.entity,
-                        position: hit.point,
-                        normal: hit.normal,
-                        velocity_before: before,
-                        reason: ContactReason::Kill,
-                    });
-                    break 'substeps;
-                }
-                position += hit.normal * hit.penetration;
-                velocity = bounce(velocity, hit.normal, restitution, friction);
-                outcome.push_contact(Contact {
-                    entity: plane.entity,
-                    position: hit.point,
-                    normal: hit.normal,
-                    velocity_before: before,
-                    reason: ContactReason::Bounce,
-                });
+            let mut params_remaining = *params;
+            params_remaining.max_contacts = (max_contacts - contacts).min(MAX_CONTACTS) as u8;
+            let hit = resolve_contacts(
+                snapshot,
+                scratch,
+                collision_layers,
+                &params_remaining,
+                position,
+                velocity,
+                radius,
+            );
+            position = hit.position;
+            velocity = hit.velocity;
+            for contact in hit.contacts() {
+                outcome.push_contact(*contact);
                 contacts += 1;
             }
-            if contacts < max_contacts {
-                query_candidates(snapshot, scratch, position, radius);
-                for index in &scratch.candidates {
-                    if contacts >= max_contacts {
-                        break;
-                    }
-                    let Some(collider) = snapshot.colliders.get(*index as usize) else {
-                        continue;
-                    };
-                    if collision_layers & collider.layer == 0 {
-                        continue;
-                    }
-                    let Some(hit) = detect_collider(position, radius, collider) else {
-                        continue;
-                    };
-                    let before = velocity;
-                    if params.mode == CollisionMode::Kill {
-                        outcome.killed = true;
-                        outcome.push_contact(Contact {
-                            entity: collider.entity,
-                            position: hit.point,
-                            normal: hit.normal,
-                            velocity_before: before,
-                            reason: ContactReason::Kill,
-                        });
-                        break 'substeps;
-                    }
-                    position += hit.normal * hit.penetration;
-                    velocity = bounce(velocity, hit.normal, restitution, friction);
-                    outcome.push_contact(Contact {
-                        entity: collider.entity,
-                        position: hit.point,
-                        normal: hit.normal,
-                        velocity_before: before,
-                        reason: ContactReason::Bounce,
-                    });
-                    contacts += 1;
-                }
+            if hit.killed {
+                outcome.killed = true;
+                break 'substeps;
             }
         }
         for plane in kill_planes {
@@ -591,6 +689,110 @@ pub fn collide_particle(
     outcome
 }
 
+/// Resolves contacts at one position without integrating time or checking kill planes.
+pub fn resolve_contacts(
+    snapshot: &ColliderSnapshot,
+    scratch: &mut CollisionScratch,
+    collision_layers: u32,
+    params: &CollisionParams,
+    mut position: Vec3,
+    mut velocity: Vec3,
+    radius: f32,
+) -> CollisionOutcome {
+    let mut outcome = CollisionOutcome::empty(position, velocity);
+    let radius = if radius.is_finite() {
+        radius.max(0.0)
+    } else {
+        0.0
+    };
+    let restitution = params.restitution.clamp(0.0, 1.0);
+    let friction = params.friction.clamp(0.0, 1.0);
+    let max_contacts = (params.max_contacts as usize).min(MAX_CONTACTS);
+    if max_contacts == 0 || collision_layers == 0 || snapshot.is_empty() {
+        return outcome;
+    }
+    let mut contacts = 0usize;
+    for plane in &snapshot.planes {
+        if contacts >= max_contacts {
+            break;
+        }
+        if collision_layers & plane.layer == 0 {
+            continue;
+        }
+        let Some(hit) = detect_plane(position, radius, plane) else {
+            continue;
+        };
+        let before = velocity;
+        if params.mode == CollisionMode::Kill {
+            outcome.killed = true;
+            outcome.push_contact(Contact {
+                entity: plane.entity,
+                position: hit.point,
+                normal: hit.normal,
+                velocity_before: before,
+                reason: ContactReason::Kill,
+            });
+            outcome.position = position;
+            outcome.velocity = velocity;
+            return outcome;
+        }
+        position += hit.normal * hit.penetration;
+        velocity = bounce(velocity, hit.normal, restitution, friction);
+        outcome.push_contact(Contact {
+            entity: plane.entity,
+            position: hit.point,
+            normal: hit.normal,
+            velocity_before: before,
+            reason: ContactReason::Bounce,
+        });
+        contacts += 1;
+    }
+    if contacts < max_contacts {
+        query_candidates(snapshot, scratch, position, radius);
+        for index in &scratch.candidates {
+            if contacts >= max_contacts {
+                break;
+            }
+            let Some(collider) = snapshot.colliders.get(*index as usize) else {
+                continue;
+            };
+            if collision_layers & collider.layer == 0 {
+                continue;
+            }
+            let Some(hit) = detect_collider(position, radius, collider) else {
+                continue;
+            };
+            let before = velocity;
+            if params.mode == CollisionMode::Kill {
+                outcome.killed = true;
+                outcome.push_contact(Contact {
+                    entity: collider.entity,
+                    position: hit.point,
+                    normal: hit.normal,
+                    velocity_before: before,
+                    reason: ContactReason::Kill,
+                });
+                outcome.position = position;
+                outcome.velocity = velocity;
+                return outcome;
+            }
+            position += hit.normal * hit.penetration;
+            velocity = bounce(velocity, hit.normal, restitution, friction);
+            outcome.push_contact(Contact {
+                entity: collider.entity,
+                position: hit.point,
+                normal: hit.normal,
+                velocity_before: before,
+                reason: ContactReason::Bounce,
+            });
+            contacts += 1;
+        }
+    }
+    outcome.position = position;
+    outcome.velocity = velocity;
+    outcome
+}
+
 fn query_candidates(
     snapshot: &ColliderSnapshot,
     scratch: &mut CollisionScratch,
@@ -603,8 +805,14 @@ fn query_candidates(
     for x in low[0]..=high[0] {
         for y in low[1]..=high[1] {
             for z in low[2]..=high[2] {
-                if let Some(indices) = snapshot.cells.get(&[x, y, z]) {
-                    scratch.candidates.extend_from_slice(indices);
+                let key = [x, y, z];
+                if let Ok(cell_index) = snapshot.cells.binary_search_by_key(&key, |cell| cell.key) {
+                    let cell = snapshot.cells[cell_index];
+                    let start = cell.start as usize;
+                    let end = start + cell.count as usize;
+                    if let Some(indices) = snapshot.cell_indices.get(start..end) {
+                        scratch.candidates.extend_from_slice(indices);
+                    }
                 }
             }
         }

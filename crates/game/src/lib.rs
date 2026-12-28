@@ -1,3 +1,4 @@
+mod particles;
 mod project;
 mod resources;
 mod schedule;
@@ -15,6 +16,11 @@ use script::{
     ScriptHost, Target,
 };
 
+pub use ::particles::{
+    ContactReason, CpuInstance, DeathReason, InstanceParams, ParticleCommand,
+    ParticleCommandBuffer, ParticleEvent, ParticleEventKind,
+};
+pub use particles::{ParticleRuntime, ParticleTick};
 pub use project::{Context, DebugLine, Empty, Project, ProjectHook};
 pub use resources::{Resources, Rng};
 pub use schedule::{Schedule, SystemContext, TickContext};
@@ -215,6 +221,7 @@ pub struct Game {
     calls: Vec<script::BridgeCall>,
     status: Option<String>,
     tick: u64,
+    particles: ParticleRuntime,
 }
 
 impl Game {
@@ -237,6 +244,7 @@ impl Game {
             calls: Vec::new(),
             status: None,
             tick: 0,
+            particles: ParticleRuntime::new(),
         })
     }
 
@@ -267,6 +275,19 @@ impl Game {
 
     pub fn playing(&self) -> bool {
         self.playing
+    }
+
+    pub fn particles(&self) -> &ParticleRuntime {
+        &self.particles
+    }
+
+    pub fn particles_mut(&mut self) -> &mut ParticleRuntime {
+        &mut self.particles
+    }
+
+    /// Clears every particle instance, event and pending command for a new Play session.
+    pub fn reset_particles(&mut self) {
+        self.particles.reset();
     }
 
     /// Frames of scripts run since Play started.
@@ -303,6 +324,7 @@ impl Game {
         self.tick = 0;
         self.status = None;
         self.host = None;
+        self.particles.reset();
         if !self.settings.scripts_enabled {
             return Ok(());
         }
@@ -372,6 +394,7 @@ impl Game {
         self.body_commands.clear();
         self.audio_commands.clear();
         self.audio_from_start = false;
+        self.particles.reset();
     }
 
     /// Runs one frame of scripts. `scene.update()` must have run, so world matrices are valid.
@@ -677,9 +700,9 @@ fn apply(
     for command in commands.drain(..) {
         match command {
             Command::DebugLine { a, b, color } => lines.push((a, b, color)),
-            Command::SetPosition { .. } | Command::SetRotation { .. } | Command::SetScale { .. } => {
-                poses.push(command)
-            }
+            Command::SetPosition { .. }
+            | Command::SetRotation { .. }
+            | Command::SetScale { .. } => poses.push(command),
             Command::ApplyImpulse { .. }
             | Command::ApplyImpulseAt { .. }
             | Command::SetLinearVelocity { .. } => {
@@ -796,7 +819,11 @@ fn apply_structural(
         Command::SetName { target, value } => resolve(target, resolved)
             .is_some_and(|entity| scene.insert(entity, scene::Name::new(value)).is_ok()),
         Command::SetMesh { target, value } => resolve(target, resolved).is_some_and(|entity| {
-            let current = scene.get::<scene::MeshRenderer>(entity).ok().flatten().copied();
+            let current = scene
+                .get::<scene::MeshRenderer>(entity)
+                .ok()
+                .flatten()
+                .copied();
             let mesh = merge_mesh(current, value);
             scene.insert(entity, mesh).is_ok()
         }),
@@ -808,20 +835,31 @@ fn apply_structural(
             let current = scene.get::<Collider>(entity).ok().flatten().copied();
             scene.insert(entity, merge_collider(current, value)).is_ok()
         }),
-        Command::SetRigidBody { target, value } => resolve(target, resolved).is_some_and(|entity| {
-            let current = scene.get::<scene::RigidBody>(entity).ok().flatten().copied();
-            scene.insert(entity, merge_rigid_body(current, value)).is_ok()
-        }),
-        Command::SetCharacter { target, value } => resolve(target, resolved).is_some_and(|entity| {
-            let current = scene.get::<Character>(entity).ok().flatten().copied();
-            scene.insert(entity, merge_character(current, value)).is_ok()
-        }),
-        Command::Remove { target, id } => resolve(target, resolved)
-            .is_some_and(|entity| scene.remove_id(entity, id).is_ok()),
-        Command::SetComponent { target, id, fields } => {
+        Command::SetRigidBody { target, value } => {
             resolve(target, resolved).is_some_and(|entity| {
-                set_component(scene, entity, id, fields)
+                let current = scene
+                    .get::<scene::RigidBody>(entity)
+                    .ok()
+                    .flatten()
+                    .copied();
+                scene
+                    .insert(entity, merge_rigid_body(current, value))
+                    .is_ok()
             })
+        }
+        Command::SetCharacter { target, value } => {
+            resolve(target, resolved).is_some_and(|entity| {
+                let current = scene.get::<Character>(entity).ok().flatten().copied();
+                scene
+                    .insert(entity, merge_character(current, value))
+                    .is_ok()
+            })
+        }
+        Command::Remove { target, id } => {
+            resolve(target, resolved).is_some_and(|entity| scene.remove_id(entity, id).is_ok())
+        }
+        Command::SetComponent { target, id, fields } => {
+            resolve(target, resolved).is_some_and(|entity| set_component(scene, entity, id, fields))
         }
         Command::SetPosition { .. }
         | Command::SetRotation { .. }
@@ -886,7 +924,9 @@ fn spawn(
     resolved: &[(u64, Entity)],
     scene: &mut Scene,
 ) -> Option<Entity> {
-    let parent = descriptor.parent.and_then(|parent| resolve(parent, resolved));
+    let parent = descriptor
+        .parent
+        .and_then(|parent| resolve(parent, resolved));
     let entity = match parent {
         Some(parent) => scene.spawn_child(parent).ok()?,
         None => scene.spawn(),
@@ -938,13 +978,11 @@ fn merge_light(current: Option<Light>, value: LightDescriptor) -> Light {
         color: scene::Vec3::ONE,
         intensity: std::f32::consts::PI,
     });
-    let kind = value
-        .kind
-        .unwrap_or_else(|| match current {
-            Light::Directional { .. } => script::LightKind::Directional,
-            Light::Point { .. } => script::LightKind::Point,
-            Light::Spot { .. } => script::LightKind::Spot,
-        });
+    let kind = value.kind.unwrap_or_else(|| match current {
+        Light::Directional { .. } => script::LightKind::Directional,
+        Light::Point { .. } => script::LightKind::Point,
+        Light::Spot { .. } => script::LightKind::Spot,
+    });
     let (color, intensity, range, inner, outer) = match current {
         Light::Directional { color, intensity } => (color, intensity, 8.0, 0.0, 0.0),
         Light::Point {
@@ -993,7 +1031,10 @@ fn merge_collider(current: Option<Collider>, value: ColliderDescriptor) -> Colli
     }
 }
 
-fn merge_rigid_body(current: Option<scene::RigidBody>, value: script::RigidBodyDescriptor) -> scene::RigidBody {
+fn merge_rigid_body(
+    current: Option<scene::RigidBody>,
+    value: script::RigidBodyDescriptor,
+) -> scene::RigidBody {
     let current = current.unwrap_or_default();
     scene::RigidBody {
         motion: value.motion.unwrap_or(current.motion),

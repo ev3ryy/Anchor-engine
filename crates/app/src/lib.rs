@@ -3,6 +3,7 @@ mod jobs;
 mod map;
 mod materials;
 mod meshes;
+mod particles;
 mod playback;
 mod refs;
 pub mod scaffold;
@@ -103,6 +104,8 @@ pub struct App<P: game::Project> {
     materials: materials::MaterialTable,
     meshes: meshes::MeshTable,
     sounds: sounds::AudioRuntime,
+    particles: particles::ParticleTable,
+    particle_frame: ::particles::ParticleFrame,
     gpu: HashMap<scene::AssetId, materials::GpuSlot>,
     skyboxes: HashMap<scene::AssetId, PathBuf>,
     skybox_gpu: Option<(scene::AssetId, render::TextureId)>,
@@ -385,18 +388,19 @@ impl<P: game::Project> App<P> {
     /// during the session would no longer apply.
     fn set_playback(&mut self, next: editor::PlaybackState) {
         let previous = self.playback.state;
-        let entering = previous == editor::PlaybackState::Stopped
-            && next == editor::PlaybackState::Playing;
-        if entering
-            && let Some(editor) = self.editor.as_mut()
-        {
+        let entering =
+            previous == editor::PlaybackState::Stopped && next == editor::PlaybackState::Playing;
+        if entering && let Some(editor) = self.editor.as_mut() {
             editor.clear_history();
         }
         if entering {
             self.console.clear();
+            self.game.reset_particles();
+            self.particles.clear_instances();
         }
         if next == editor::PlaybackState::Stopped && previous != next {
             self.game.stop(&mut self.scene);
+            self.particles.clear_instances();
             let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
             let mut ctx = game::Context {
                 scene: &mut self.scene,
@@ -438,9 +442,9 @@ impl<P: game::Project> App<P> {
         }
         if entering {
             let api = self.project.bridge();
-            if let Err(err) =
-                self.game
-                    .start_with(&mut self.scene, self.physics.as_ref(), api)
+            if let Err(err) = self
+                .game
+                .start_with(&mut self.scene, self.physics.as_ref(), api)
             {
                 self.game_status.set(err.to_string());
             }
@@ -841,8 +845,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                             playing: true,
                         };
                         self.project.update(&mut ctx, dt);
-                        self.project
-                            .debug_draw(&mut self.project_debug_lines);
+                        self.project.debug_draw(&mut self.project_debug_lines);
                     }
                     let api = self.project.bridge();
                     if let Err(err) = self.game.update_with_bridge(
@@ -859,6 +862,20 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         self.game_status.set(status);
                     }
                 }
+                self.scene.update();
+                if self.playback.playing() {
+                    let game_seed = self.game.settings().seed;
+                    self.particles.sync(
+                        &self.scene,
+                        self.game.particles_mut(),
+                        self.render.as_mut(),
+                        true,
+                        game_seed,
+                    );
+                    if let Some(status) = self.particles.take_status() {
+                        self.file_status.set(status);
+                    }
+                }
                 if let Some(physics) = self.physics.as_mut() {
                     let _span = profile::span!("physics", profile::COLOR_PHYSICS);
                     physics.sync(&self.scene);
@@ -867,6 +884,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         let mut hook = game::ProjectHook {
                             project: &mut self.project,
                             resources: &mut self.resources,
+                            particles: self.game.particles_mut(),
                         };
                         match physics.advance_with(dt, Some(&mut self.scene), Some(&mut hook)) {
                             Ok(_) => {
@@ -995,6 +1013,20 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 profile::plot_audio_dropped_events(audio_stats.dropped_events as f64);
                 profile::plot_audio_mix_ms(f64::from(audio_stats.last_mix_ms));
                 let skybox_texture = self.skybox_texture_index();
+                let paused = self.playback.state == editor::PlaybackState::Paused;
+                let frame_alpha = if paused {
+                    1.0
+                } else {
+                    self.physics
+                        .as_ref()
+                        .map_or(1.0, |physics| physics.interpolation_alpha())
+                };
+                self.particles.build_frame_into(
+                    &mut self.particle_frame,
+                    self.game.particles(),
+                    frame_alpha,
+                    paused,
+                );
                 // Without the editor the scene fills the window: game mode has no dock, so there is
                 // no viewport rectangle to render into.
                 let target = match self.mode {
@@ -1019,7 +1051,6 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         .as_ref()
                         .map(|editor| editor.selected_entities())
                         .unwrap_or_default();
-                    let particle_frame = particles::ParticleFrame::default();
                     render.draw(
                         &self.view.free,
                         &self.extract.draws,
@@ -1027,7 +1058,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         &self.extract.lights,
                         self.extract.environment,
                         skybox_texture,
-                        &particle_frame,
+                        &self.particle_frame,
                         target,
                         |queue| {
                             editor
@@ -1149,7 +1180,8 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         self.looking = match (self.mode, self.editor.as_ref()) {
                             (Mode::Game, _) => true,
                             (Mode::Editor, Some(editor)) => {
-                                editor.pointer_in_viewport(cursor) && !editor.egui_is_using_pointer()
+                                editor.pointer_in_viewport(cursor)
+                                    && !editor.egui_is_using_pointer()
                             }
                             (Mode::Editor, None) => false,
                         };
@@ -1237,14 +1269,14 @@ impl<P: game::Project> ApplicationHandler for App<P> {
     }
 }
 
-pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), window::winit::error::EventLoopError> {
+pub fn run<P: game::Project>(
+    project: P,
+    launch: Launch,
+) -> Result<(), window::winit::error::EventLoopError> {
     let _ = rayon::ThreadPoolBuilder::new()
         .thread_name(|index| format!("rayon-{index}"))
         .start_handler(|_| {
-            let name = std::thread::current()
-                .name()
-                .unwrap_or("rayon")
-                .to_owned();
+            let name = std::thread::current().name().unwrap_or("rayon").to_owned();
             profile::set_thread_name(&name);
         })
         .build_global();
@@ -1289,6 +1321,8 @@ pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), window::w
         materials: materials::MaterialTable::default(),
         meshes: meshes::MeshTable::default(),
         sounds: sounds::AudioRuntime::new(&audio::AudioSettings::default()),
+        particles: particles::ParticleTable::default(),
+        particle_frame: ::particles::ParticleFrame::default(),
         gpu: HashMap::new(),
         skyboxes: HashMap::new(),
         skybox_gpu: None,

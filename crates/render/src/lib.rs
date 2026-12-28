@@ -6,6 +6,7 @@ mod depth;
 mod device;
 mod frame;
 mod gpu;
+mod gpu_mem;
 mod instance;
 mod instances;
 mod lighting;
@@ -25,7 +26,6 @@ mod sync;
 mod texture;
 mod texture_cache;
 mod tracy_gpu;
-mod gpu_mem;
 mod viewport;
 
 pub use camera::Camera;
@@ -830,12 +830,7 @@ impl Context {
                 );
                 self.frame.write_instances(&records);
             }
-            (
-                meshes,
-                descriptor_set,
-                material_buffers,
-                cutout,
-            )
+            (meshes, descriptor_set, material_buffers, cutout)
         };
         let drawn = if scene.is_some() {
             Some(FrameShaders {
@@ -880,7 +875,11 @@ impl Context {
         };
         let capture = if self.swapchain.transfer_src {
             tracy_gpu::CaptureSource::Swapchain
-        } else if offscreen && self.viewport.as_ref().is_some_and(|viewport| viewport.transfer_src)
+        } else if offscreen
+            && self
+                .viewport
+                .as_ref()
+                .is_some_and(|viewport| viewport.transfer_src)
         {
             tracy_gpu::CaptureSource::Scene
         } else {
@@ -2084,7 +2083,10 @@ fn record_particles(
             vk::AccessFlags2::SHADER_SAMPLED_READ,
         )
     } else {
-        (vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::NONE)
+        (
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags2::NONE,
+        )
     };
     let to_attachment = image_barrier(
         hdr_image,

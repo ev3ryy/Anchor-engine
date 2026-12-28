@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 
 use editor::browser::{MovePlan, Roots};
 use scene::{AssetId, MeshData};
@@ -413,21 +413,20 @@ fn ensure_within(roots: &editor::browser::Roots, path: &Path) -> Result<PathBuf,
     let allowed = allowed_roots(roots);
     let matched = allowed.iter().any(|root| asset::is_within(&abs, root));
     if !matched {
-        return Err(format!(
-            "{} is outside the project folders",
-            abs.display()
-        ));
+        return Err(format!("{} is outside the project folders", abs.display()));
     }
     if abs.exists()
         && let Ok(canonical) = fs::canonicalize(&abs)
     {
         let canonical_ok = allowed.iter().any(|root| {
-            fs::canonicalize(root).is_ok_and(|canonical_root| {
-                asset::is_within(&canonical, &canonical_root)
-            })
+            fs::canonicalize(root)
+                .is_ok_and(|canonical_root| asset::is_within(&canonical, &canonical_root))
         });
         if !canonical_ok {
-            return Err(format!("{} resolves outside the project folders", abs.display()));
+            return Err(format!(
+                "{} resolves outside the project folders",
+                abs.display()
+            ));
         }
     }
     Ok(abs)
@@ -436,9 +435,7 @@ fn ensure_within(roots: &editor::browser::Roots, path: &Path) -> Result<PathBuf,
 fn ensure_allowed(roots: &editor::browser::Roots, path: &Path) -> Result<PathBuf, String> {
     let abs = ensure_within(roots, path)?;
     let allowed = allowed_roots(roots);
-    let matched_root = allowed
-        .iter()
-        .find(|root| asset::is_within(&abs, root));
+    let matched_root = allowed.iter().find(|root| asset::is_within(&abs, root));
     if let Some(root) = matched_root
         && has_forbidden_segment(&abs, root)
     {
@@ -581,9 +578,7 @@ fn plan_import_directory(
             plan.dirs.push((destination.clone(), renamed));
             plan_import_directory(&path, &destination, plan, reserved, outcome);
         } else if meta.is_file() {
-            if name.starts_with('.')
-                || name.ends_with(".import.ron")
-                || forbidden_component(&name)
+            if name.starts_with('.') || name.ends_with(".import.ron") || forbidden_component(&name)
             {
                 continue;
             }
@@ -617,8 +612,8 @@ pub(crate) fn import_files(
     let _guard = asset::lock_file_ops();
     let folder = ensure_allowed(roots, folder)?;
     if folder.exists() {
-        let meta = fs::symlink_metadata(&folder)
-            .map_err(|err| format!("{}: {err}", folder.display()))?;
+        let meta =
+            fs::symlink_metadata(&folder).map_err(|err| format!("{}: {err}", folder.display()))?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(format!("{} is not a folder", folder.display()));
         }
@@ -646,9 +641,10 @@ pub(crate) fn import_files(
             }
         };
         if meta.file_type().is_symlink() {
-            outcome
-                .failed
-                .push(format!("{}: symbolic links are not imported", source.display()));
+            outcome.failed.push(format!(
+                "{}: symbolic links are not imported",
+                source.display()
+            ));
             continue;
         }
         if meta.is_dir() {
@@ -671,7 +667,13 @@ pub(crate) fn import_files(
             let (destination, renamed) =
                 unique_import_destination(&folder, &name, true, &mut reserved);
             plan.dirs.push((destination.clone(), renamed));
-            plan_import_directory(&source, &destination, &mut plan, &mut reserved, &mut outcome);
+            plan_import_directory(
+                &source,
+                &destination,
+                &mut plan,
+                &mut reserved,
+                &mut outcome,
+            );
         } else if meta.is_file() {
             if name.starts_with('.') || name.ends_with(".import.ron") {
                 continue;
@@ -697,20 +699,19 @@ pub(crate) fn import_files(
                 });
             }
         } else {
-            outcome
-                .failed
-                .push(format!("{}: not a regular file or folder", source.display()));
+            outcome.failed.push(format!(
+                "{}: not a regular file or folder",
+                source.display()
+            ));
         }
     }
     if !plan.actions.is_empty() || !plan.dirs.is_empty() {
         if !folder.exists() {
-            fs::create_dir_all(&folder)
-                .map_err(|err| format!("{}: {err}", folder.display()))?;
+            fs::create_dir_all(&folder).map_err(|err| format!("{}: {err}", folder.display()))?;
         }
     }
     for (directory, renamed) in &plan.dirs {
-        fs::create_dir_all(directory)
-            .map_err(|err| format!("{}: {err}", directory.display()))?;
+        fs::create_dir_all(directory).map_err(|err| format!("{}: {err}", directory.display()))?;
         if *renamed {
             outcome.renamed += 1;
         }
@@ -734,15 +735,12 @@ pub(crate) fn import_files(
                         outcome.renamed += 1;
                     }
                     let prepared = match kind {
-                        Some(AssetKind::Texture) => asset::prepare_texture(
-                            &destination,
-                            asset::TextureUsage::Color,
-                        )
-                        .map(|_| ()),
-                        Some(AssetKind::Hdri) => asset::prepare_hdri(&destination).map(|_| ()),
-                        Some(AssetKind::Audio) => {
-                            asset::prepare_audio(&destination).map(|_| ())
+                        Some(AssetKind::Texture) => {
+                            asset::prepare_texture(&destination, asset::TextureUsage::Color)
+                                .map(|_| ())
                         }
+                        Some(AssetKind::Hdri) => asset::prepare_hdri(&destination).map(|_| ()),
+                        Some(AssetKind::Audio) => asset::prepare_audio(&destination).map(|_| ()),
                         _ => Ok(()),
                     };
                     if let Err(err) = prepared {
@@ -753,16 +751,13 @@ pub(crate) fn import_files(
                 }
                 Err(err) => outcome.failed.push(err),
             },
-            ImportAction::Model { source, folder } => match asset::import_model(&source, &folder)
-            {
+            ImportAction::Model { source, folder } => match asset::import_model(&source, &folder) {
                 Ok(report) => {
                     outcome.copied += 1;
                     outcome.scenes.push(report.scene);
                     outcome.warnings.extend(report.warnings);
                 }
-                Err(err) => outcome
-                    .failed
-                    .push(format!("{}: {err}", source.display())),
+                Err(err) => outcome.failed.push(format!("{}: {err}", source.display())),
             },
         }
     }
@@ -802,7 +797,7 @@ pub(crate) fn create_asset(
     let _guard = asset::lock_file_ops();
     let folder = ensure_allowed(roots, folder)?;
     match kind {
-        AssetKind::Material | AssetKind::Scene => {}
+        AssetKind::Material | AssetKind::Scene | AssetKind::Particle => {}
         AssetKind::Script => {
             let scripts = asset::lexical_absolute(&roots.scripts);
             if !asset::is_within(&folder, &scripts) {
@@ -819,7 +814,7 @@ pub(crate) fn create_asset(
         let scripts = asset::lexical_absolute(&roots.scripts);
         let scenes = asset::lexical_absolute(&roots.project.join("scenes"));
         let default_root = match kind {
-            AssetKind::Material => folder == assets,
+            AssetKind::Material | AssetKind::Particle => folder == assets,
             AssetKind::Script => folder == scripts,
             AssetKind::Scene => folder == scenes,
             _ => false,
@@ -835,6 +830,7 @@ pub(crate) fn create_asset(
     }
     let (stem, suffix) = match kind {
         AssetKind::Material => ("new_material", ".mat.ron"),
+        AssetKind::Particle => ("new_particle", ".particle.ron"),
         AssetKind::Script => ("new_script", ".luau"),
         AssetKind::Scene => ("new_scene", ".ron"),
         _ => return Err("this asset kind cannot be created from the browser".to_string()),
@@ -845,6 +841,41 @@ pub(crate) fn create_asset(
         AssetKind::Material => {
             let document = asset::Material::white(asset::new_guid());
             asset::save_material(&path, &document).map_err(|err| err.to_string())?;
+        }
+        AssetKind::Particle => {
+            let template = format!(
+                r#"(
+    version: 1,
+    guid: "{}",
+    simulation: gpu,
+    deterministic: false,
+    budget: (priority: 0),
+    blend: alpha,
+    render: billboard,
+    lighting: unlit,
+    texture: "textures/smoke.png",
+    atlas: (columns: 1, rows: 1, count: 1),
+    soft_distance: 0.0,
+    collision_layers: [world, prop],
+    emitters: [(
+        name: "smoke",
+        max_particles: 256,
+        spawn: (rate: 60.0, bursts: [], duration: 1.0, loop: true, delay: 0.0),
+        shape: (kind: sphere, radius: 0.1, surface: false),
+        velocity: (kind: cone, direction: [0, 1, 0], angle_deg: 20.0, speed: [0.5, 1.0]),
+        lifetime: (0.8, 1.2),
+        size: [(0.0, 0.15), (0.3, 0.35), (1.0, 0.1)],
+        color: [(0.0, [0.8, 0.8, 0.8, 1.0]), (1.0, [0.25, 0.25, 0.25, 0.0])],
+        rotation: (0.0, 0.0),
+        frame: random,
+        modules: [gravity(scale: 0.02), drag(linear: 0.4)],
+        events: []
+    )]
+)"#,
+                asset::new_guid()
+            );
+            asset::write_atomic(&path, template.as_bytes())
+                .map_err(|err| format!("{}: {err}", path.display()))?;
         }
         AssetKind::Script => {
             let template = "--!strict\nlocal Script = {}\nreturn Script\n";
@@ -859,6 +890,7 @@ pub(crate) fn create_asset(
                 meshes: Default::default(),
                 game_camera: None,
                 sounds: Default::default(),
+                particles: Default::default(),
             };
             let text = asset::format_document(&document).map_err(|err| err.to_string())?;
             asset::write_atomic(&path, text.as_bytes())
@@ -888,6 +920,10 @@ enum DuplicateOp {
         to: PathBuf,
         text: String,
     },
+    Particle {
+        to: PathBuf,
+        text: String,
+    },
     Mesh {
         from: PathBuf,
         to: PathBuf,
@@ -909,6 +945,7 @@ impl DuplicateOp {
             | Self::Texture { to, .. }
             | Self::Audio { to, .. }
             | Self::Scene { to, .. }
+            | Self::Particle { to, .. }
             | Self::Mesh { to, .. }
             | Self::Script { to, .. }
             | Self::Model { to, .. } => to,
@@ -1006,8 +1043,8 @@ pub(crate) fn duplicate_assets(
     let mut ops = Vec::new();
     for source in sources {
         let from = asset::lexical_absolute(source);
-        let meta = fs::symlink_metadata(&from)
-            .map_err(|err| format!("{}: {err}", from.display()))?;
+        let meta =
+            fs::symlink_metadata(&from).map_err(|err| format!("{}: {err}", from.display()))?;
         if !meta.is_file() {
             return Err(format!("{}: not a file", from.display()));
         }
@@ -1026,10 +1063,7 @@ pub(crate) fn duplicate_assets(
             .to_path_buf();
         ensure_allowed(roots, &directory)?;
         if kind == AssetKind::Script && !asset::is_within(&directory, &scripts) {
-            return Err(format!(
-                "{} is outside the scripts folder",
-                from.display()
-            ));
+            return Err(format!("{} is outside the scripts folder", from.display()));
         }
         let to = match kind {
             AssetKind::Material => {
@@ -1041,10 +1075,12 @@ pub(crate) fn duplicate_assets(
                     &mut reserved,
                     false,
                 );
-                let mut document =
-                    asset::load_material(&from).map_err(|err| err.to_string())?;
+                let mut document = asset::load_material(&from).map_err(|err| err.to_string())?;
                 document.guid = asset::new_guid();
-                ops.push(DuplicateOp::Material { to: to.clone(), material: document });
+                ops.push(DuplicateOp::Material {
+                    to: to.clone(),
+                    material: document,
+                });
                 to
             }
             AssetKind::Texture | AssetKind::Hdri => {
@@ -1087,12 +1123,8 @@ pub(crate) fn duplicate_assets(
                     .and_then(|ext| ext.to_str())
                     .map(|ext| format!(".{ext}"))
                     .unwrap_or_default();
-                let to = pick_unique_audio(
-                    &directory,
-                    &format!("{stem}-copy"),
-                    &suffix,
-                    &mut reserved,
-                );
+                let to =
+                    pick_unique_audio(&directory, &format!("{stem}-copy"), &suffix, &mut reserved);
                 let settings = asset::read_audio_import_settings(&from)
                     .map_err(|err| format!("{}: {err}", from.display()))?
                     .map(|mut settings| {
@@ -1103,6 +1135,28 @@ pub(crate) fn duplicate_assets(
                     from: from.clone(),
                     to: to.clone(),
                     settings,
+                });
+                to
+            }
+            AssetKind::Particle => {
+                let stem = name.strip_suffix(".particle.ron").unwrap_or(name);
+                let to = pick_unique(
+                    &directory,
+                    &format!("{stem}-copy"),
+                    ".particle.ron",
+                    &mut reserved,
+                    false,
+                );
+                let text = fs::read_to_string(&from)
+                    .map_err(|err| format!("{}: {err}", from.display()))?;
+                let mut document =
+                    asset::particle::parse_effect(&text).map_err(|err| err.to_string())?;
+                document.guid = asset::new_guid();
+                let text =
+                    asset::particle::format_effect(&document).map_err(|err| err.to_string())?;
+                ops.push(DuplicateOp::Particle {
+                    to: to.clone(),
+                    text,
                 });
                 to
             }
@@ -1117,11 +1171,13 @@ pub(crate) fn duplicate_assets(
                 );
                 let text = fs::read_to_string(&from)
                     .map_err(|err| format!("{}: {err}", from.display()))?;
-                let mut document =
-                    asset::parse_document(&text).map_err(|err| err.to_string())?;
+                let mut document = asset::parse_document(&text).map_err(|err| err.to_string())?;
                 document.guid = asset::new_guid();
                 let text = asset::format_document(&document).map_err(|err| err.to_string())?;
-                ops.push(DuplicateOp::Scene { to: to.clone(), text });
+                ops.push(DuplicateOp::Scene {
+                    to: to.clone(),
+                    text,
+                });
                 to
             }
             AssetKind::Mesh => {
@@ -1171,11 +1227,10 @@ pub(crate) fn duplicate_assets(
                     .extension()
                     .and_then(|ext| ext.to_str())
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("gltf"))
-                    && asset::model_has_external_resources(&from)
-                        .map_err(|err| err.to_string())?
+                    && asset::model_has_external_resources(&from).map_err(|err| err.to_string())?
                 {
                     return Err(
-                        "duplicate model with external resources is not supported".to_string(),
+                        "duplicate model with external resources is not supported".to_string()
                     );
                 }
                 let stem = from
@@ -1230,7 +1285,7 @@ pub(crate) fn duplicate_assets(
                         created.push(asset::audio_import_path(&to));
                     }
                 }
-                DuplicateOp::Scene { to, text } => {
+                DuplicateOp::Scene { to, text } | DuplicateOp::Particle { to, text } => {
                     asset::write_atomic(&to, text.as_bytes())
                         .map_err(|err| format!("{}: {err}", to.display()))?;
                     created.push(to);
@@ -1264,12 +1319,14 @@ fn same_volume(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
         fn prefix(path: &Path) -> Option<String> {
-            path.components().next().and_then(|component| match component {
-                std::path::Component::Prefix(prefix) => {
-                    Some(prefix.as_os_str().to_string_lossy().to_lowercase())
-                }
-                _ => None,
-            })
+            path.components()
+                .next()
+                .and_then(|component| match component {
+                    std::path::Component::Prefix(prefix) => {
+                        Some(prefix.as_os_str().to_string_lossy().to_lowercase())
+                    }
+                    _ => None,
+                })
         }
         prefix(a) == prefix(b)
     }
@@ -1397,8 +1454,7 @@ pub(crate) fn apply_moves(roots: &Roots, plans: &[MovePlan]) -> Result<MoveOutco
         if let Some(parent) = entry.to.parent()
             && !parent.exists()
         {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("{}: {err}", parent.display()))?;
+            fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
         }
     }
     let change_map = refs::change_map(&changes);
@@ -1429,7 +1485,10 @@ pub(crate) fn apply_moves(roots: &Roots, plans: &[MovePlan]) -> Result<MoveOutco
         .filter(|entry| entry.main)
         .map(|entry| (entry.from.clone(), entry.to.clone()))
         .collect();
-    let rewritten = rewrites.iter().map(|rewrite| rewrite.path.clone()).collect();
+    let rewritten = rewrites
+        .iter()
+        .map(|rewrite| rewrite.path.clone())
+        .collect();
     Ok(MoveOutcome {
         change_map,
         rewritten,
@@ -1456,8 +1515,7 @@ pub(crate) fn delete_paths(roots: &Roots, paths: &[PathBuf]) -> Result<Vec<PathB
         if !abs.exists() {
             continue;
         }
-        let meta =
-            fs::symlink_metadata(&abs).map_err(|err| format!("{}: {err}", abs.display()))?;
+        let meta = fs::symlink_metadata(&abs).map_err(|err| format!("{}: {err}", abs.display()))?;
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(format!("{} is not a regular file", abs.display()));
         }
@@ -1491,10 +1549,8 @@ impl<P: game::Project> App<P> {
                                 editor.forget_asset(&path);
                                 editor.refresh_assets();
                             }
-                            self.file_status.set(format!(
-                                "Cooked {} ({id})",
-                                path.display()
-                            ));
+                            self.file_status
+                                .set(format!("Cooked {} ({id})", path.display()));
                         }
                         Err(err) => self.file_status.set(err),
                     }
@@ -1550,11 +1606,7 @@ impl<P: game::Project> App<P> {
                         line.push_str(&format!("; {}", warnings.join("; ")));
                     }
                     if !failed.is_empty() {
-                        line.push_str(&format!(
-                            "; {} failed: {}",
-                            failed.len(),
-                            failed.join("; ")
-                        ));
+                        line.push_str(&format!("; {} failed: {}", failed.len(), failed.join("; ")));
                     }
                     self.file_status.set(line);
                 }
@@ -1659,8 +1711,7 @@ impl<P: game::Project> App<P> {
                     match result {
                         Ok(removed) => {
                             let count = self.apply_deleted_state(&removed);
-                            self.file_status
-                                .set(format!("Deleted {count} file(s)"));
+                            self.file_status.set(format!("Deleted {count} file(s)"));
                         }
                         Err(err) => self.file_status.set(format!("Delete failed: {err}")),
                     }
@@ -1741,11 +1792,7 @@ impl<P: game::Project> App<P> {
             editor.refresh_assets();
         }
         let mut line = if moved.len() == 1 {
-            format!(
-                "Moved {} -> {}",
-                moved[0].0.display(),
-                moved[0].1.display()
-            )
+            format!("Moved {} -> {}", moved[0].0.display(), moved[0].1.display())
         } else {
             format!("Moved {} asset(s)", moved.len())
         };
@@ -1881,10 +1928,8 @@ mod tests {
 
         let project = root("job-import-audio");
         let roots = roots(&project);
-        let outside = std::env::temp_dir().join(format!(
-            "engine-jobs-import-job-{}",
-            std::process::id()
-        ));
+        let outside =
+            std::env::temp_dir().join(format!("engine-jobs-import-job-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&outside);
         std::fs::create_dir_all(&outside).unwrap();
         let source = outside.join("hit.ogg");
@@ -1905,9 +1950,7 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("an import job must finish");
         match done {
-            super::Done::ImportedFiles {
-                copied, failed, ..
-            } => {
+            super::Done::ImportedFiles { copied, failed, .. } => {
                 assert_eq!(copied, 1);
                 assert!(failed.is_empty(), "{failed:?}");
             }
@@ -1962,12 +2005,7 @@ mod tests {
         assert!(create_asset(&roots, &roots.assets, AssetKind::Script).is_err());
 
         std::fs::remove_dir_all(roots.project.join("scenes")).unwrap();
-        let scene = create_asset(
-            &roots,
-            &roots.project.join("scenes"),
-            AssetKind::Scene,
-        )
-        .unwrap();
+        let scene = create_asset(&roots, &roots.project.join("scenes"), AssetKind::Scene).unwrap();
         assert_eq!(scene, roots.project.join("scenes/new_scene.ron"));
         let document = asset::parse_document(&std::fs::read_to_string(&scene).unwrap()).unwrap();
         assert!(scene::AssetId::parse(&document.guid).is_some());
@@ -2000,22 +2038,21 @@ mod tests {
             meshes: Default::default(),
             game_camera: None,
             sounds: Default::default(),
+            particles: Default::default(),
         };
-        std::fs::write(
-            &scene,
-            asset::format_document(&source_doc).unwrap(),
-        )
-        .unwrap();
+        std::fs::write(&scene, asset::format_document(&source_doc).unwrap()).unwrap();
         let scene_copy = duplicate_assets(&roots, &[scene.clone()]).unwrap();
         assert_eq!(scene_copy, vec![roots.project.join("scenes/room-copy.ron")]);
         let copy_doc =
             asset::parse_document(&std::fs::read_to_string(&scene_copy[0]).unwrap()).unwrap();
         assert_ne!(copy_doc.guid, GUID_A);
-        assert!(!roots
-            .project
-            .join("scenes/cooked")
-            .join(format!("{}.scene", copy_doc.guid))
-            .exists());
+        assert!(
+            !roots
+                .project
+                .join("scenes/cooked")
+                .join(format!("{}.scene", copy_doc.guid))
+                .exists()
+        );
         let _ = std::fs::remove_dir_all(&project);
     }
 
@@ -2051,11 +2088,13 @@ mod tests {
         assert_eq!(copy_settings.max_extent, 1024);
         assert_eq!(copy_settings.ao, settings.ao);
         let copied_guid = scene::AssetId::parse(&copy_settings.guid).unwrap();
-        assert!(!roots
-            .assets
-            .join("cooked")
-            .join(format!("{}.ktx2", copied_guid.canonical()))
-            .exists());
+        assert!(
+            !roots
+                .assets
+                .join("cooked")
+                .join(format!("{}.ktx2", copied_guid.canonical()))
+                .exists()
+        );
         let _ = std::fs::remove_dir_all(&project);
     }
 
@@ -2122,10 +2161,8 @@ mod tests {
     fn importing_folders_is_recursive_unique_and_skips_build_output() {
         let project = root("import-folder");
         let roots = roots(&project);
-        let outside = std::env::temp_dir().join(format!(
-            "engine-jobs-import-src-{}",
-            std::process::id()
-        ));
+        let outside =
+            std::env::temp_dir().join(format!("engine-jobs-import-src-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&outside);
         let drop = outside.join("drop");
         for dir in ["sub", "cooked", "target", "src", ".hidden"] {
@@ -2211,8 +2248,8 @@ mod tests {
         assert_eq!(skipped.renamed, 0);
 
         let nested = roots.assets.join("drop/sub");
-        let err = import_files(&roots, &[roots.assets.join("drop")], &nested, &|_, _, _| {})
-            .unwrap_err();
+        let err =
+            import_files(&roots, &[roots.assets.join("drop")], &nested, &|_, _, _| {}).unwrap_err();
         assert!(err.contains("into itself"), "{err}");
         let err = import_files(
             &roots,
@@ -2240,10 +2277,8 @@ mod tests {
     fn importing_a_broken_model_reports_an_error_without_copying_it() {
         let project = root("import-model");
         let roots = roots(&project);
-        let outside = std::env::temp_dir().join(format!(
-            "engine-jobs-import-model-{}",
-            std::process::id()
-        ));
+        let outside =
+            std::env::temp_dir().join(format!("engine-jobs-import-model-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&outside);
         std::fs::create_dir_all(&outside).unwrap();
         let model = outside.join("broken.gltf");
@@ -2303,6 +2338,7 @@ mod tests {
             meshes: Default::default(),
             game_camera: None,
             sounds: Default::default(),
+            particles: Default::default(),
         };
         std::fs::write(&scene, asset::format_document(&document).unwrap()).unwrap();
         let before = std::fs::read_to_string(&scene).unwrap();
@@ -2409,11 +2445,22 @@ mod tests {
         assert!(!asset::texture_import_path(&texture).exists());
         assert!(!cooked.join(format!("{GUID_A}.ktx2")).exists());
         assert!(new_texture.is_file());
-        assert!(new_dir.join("cooked").join(format!("{GUID_A}.ktx2")).is_file());
-        assert!(outcome.moved.contains(&(texture.clone(), new_texture.clone())));
-        assert!(outcome
-            .rewritten
-            .contains(&asset::lexical_absolute(&material)));
+        assert!(
+            new_dir
+                .join("cooked")
+                .join(format!("{GUID_A}.ktx2"))
+                .is_file()
+        );
+        assert!(
+            outcome
+                .moved
+                .contains(&(texture.clone(), new_texture.clone()))
+        );
+        assert!(
+            outcome
+                .rewritten
+                .contains(&asset::lexical_absolute(&material))
+        );
         assert!(outcome.change_map.contains_key(&asset::path_key(&texture)));
         let settings = asset::read_import_settings(&new_texture).unwrap().unwrap();
         assert_eq!(settings.guid, GUID_A);
@@ -2547,16 +2594,15 @@ mod tests {
                 prefab: None,
                 audio_source: None,
                 audio_listener: None,
+                particle_emitter: None,
             }],
-            materials: [(
-                GUID_A.to_string(),
-                "materials/wood.mat.ron".to_string(),
-            )]
-            .into_iter()
-            .collect(),
+            materials: [(GUID_A.to_string(), "materials/wood.mat.ron".to_string())]
+                .into_iter()
+                .collect(),
             meshes: Default::default(),
             game_camera: None,
             sounds: Default::default(),
+            particles: Default::default(),
         };
         let scene_text = asset::format_document(&scene_doc).unwrap();
         // Material in the scene is resolved from the asset root (second root), not the scene folder.
@@ -2574,13 +2620,16 @@ mod tests {
             }],
         )
         .unwrap();
-        let rewritten =
-            asset::parse_document(&std::fs::read_to_string(&scene).unwrap()).unwrap();
+        let rewritten = asset::parse_document(&std::fs::read_to_string(&scene).unwrap()).unwrap();
         let stored = rewritten.materials.get(GUID_A).unwrap();
         assert_ne!(stored, "materials/wood.mat.ron");
         let loaded = crate::scene_io::read(&scene).expect("the rewritten scene loads");
         let cube = loaded.scene.find_named("Cube").expect("cube");
-        let mesh = loaded.scene.get::<scene::MeshRenderer>(cube).unwrap().unwrap();
+        let mesh = loaded
+            .scene
+            .get::<scene::MeshRenderer>(cube)
+            .unwrap()
+            .unwrap();
         assert_eq!(mesh.material, scene::AssetId::parse(GUID_A).unwrap());
         let _ = std::fs::remove_dir_all(&project);
     }
@@ -2591,10 +2640,10 @@ mod tests {
         let roots = roots(&project);
         let inside = roots.assets.join("wood.png");
         std::fs::write(&inside, b"png").unwrap();
-        let outside = project
-            .parent()
-            .unwrap()
-            .join(format!("engine-jobs-delete-outside-{}.png", std::process::id()));
+        let outside = project.parent().unwrap().join(format!(
+            "engine-jobs-delete-outside-{}.png",
+            std::process::id()
+        ));
         std::fs::write(&outside, b"outside").unwrap();
         let err = delete_paths(&roots, &[inside.clone(), outside.clone()]).unwrap_err();
         assert!(err.contains("outside the project"), "{err}");
@@ -2612,10 +2661,8 @@ mod tests {
     fn importing_audio_creates_its_sidecar_and_cooked_output() {
         let project = root("import-audio");
         let roots = roots(&project);
-        let outside = std::env::temp_dir().join(format!(
-            "engine-jobs-import-audio-{}",
-            std::process::id()
-        ));
+        let outside =
+            std::env::temp_dir().join(format!("engine-jobs-import-audio-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&outside);
         std::fs::create_dir_all(&outside).unwrap();
         let source = outside.join("hit.ogg");
@@ -2651,19 +2698,19 @@ mod tests {
         let copy = &copied[0];
         assert_eq!(copy, &roots.assets.join("hit-copy.ogg"));
         assert_eq!(std::fs::read(copy).unwrap(), OGG_BEEP);
-        let original = asset::read_audio_import_settings(&source)
-            .unwrap()
-            .unwrap();
+        let original = asset::read_audio_import_settings(&source).unwrap().unwrap();
         let copied_settings = asset::read_audio_import_settings(copy)
             .unwrap()
             .expect("copied sidecar");
         assert_ne!(copied_settings.guid, original.guid);
         assert!(scene::AssetId::parse(&copied_settings.guid).is_some());
-        assert!(!roots
-            .assets
-            .join("cooked")
-            .join(format!("{}.snd", copied_settings.guid))
-            .exists());
+        assert!(
+            !roots
+                .assets
+                .join("cooked")
+                .join(format!("{}.snd", copied_settings.guid))
+                .exists()
+        );
         assert!(
             roots
                 .assets

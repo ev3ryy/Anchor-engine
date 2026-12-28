@@ -204,12 +204,7 @@ impl TabViewer for Panels<'_> {
                     self.world,
                     self.selection,
                 );
-                crate::collider_wire::paint_lines(
-                    &painter,
-                    rect,
-                    self.camera,
-                    self.debug_lines,
-                );
+                crate::collider_wire::paint_lines(&painter, rect, self.camera, self.debug_lines);
                 let (pressed, pos) = ui.input(|input| {
                     (
                         input.pointer.button_pressed(egui::PointerButton::Primary),
@@ -244,7 +239,11 @@ impl TabViewer for Panels<'_> {
                 );
                 // A mesh dragged from the browser lands in front of the eye where it was dropped.
                 let drop = ui
-                    .interact(rect, egui::Id::new("viewport-asset-drop"), egui::Sense::hover())
+                    .interact(
+                        rect,
+                        egui::Id::new("viewport-asset-drop"),
+                        egui::Sense::hover(),
+                    )
                     .dnd_release_payload::<crate::browser::AssetDrag>()
                     .map(|payload| (*payload).clone());
                 if let Some(asset) = drop {
@@ -279,6 +278,7 @@ impl TabViewer for Panels<'_> {
                         | crate::browser::AssetKind::Texture
                         | crate::browser::AssetKind::Hdri
                         | crate::browser::AssetKind::Audio
+                        | crate::browser::AssetKind::Particle
                         | crate::browser::AssetKind::Scene => {
                             self.actions.push(EditorAction::Status(
                                 "this asset cannot be dropped into the viewport".to_string(),
@@ -717,7 +717,10 @@ fn drop_asset(
                 return;
             };
             let Some(id) = scene::AssetId::parse(&document.guid) else {
-                actions.push(EditorAction::Status(format!("asset guid: {}", document.guid)));
+                actions.push(EditorAction::Status(format!(
+                    "asset guid: {}",
+                    document.guid
+                )));
                 return;
             };
             history.record(world, selection, materials, None);
@@ -812,6 +815,11 @@ fn drop_asset(
                 "model: import it from the Assets preview or double-click it".to_string(),
             ));
         }
+        crate::browser::AssetKind::Particle => {
+            actions.push(EditorAction::Status(
+                "particle: assign it to a ParticleEmitter in the Inspector".to_string(),
+            ));
+        }
     }
 }
 
@@ -846,7 +854,8 @@ fn script_module_path(
             path.display()
         ));
     }
-    let resolved = game::resolve_module(&roots.scripts, &relative).map_err(|err| err.to_string())?;
+    let resolved =
+        game::resolve_module(&roots.scripts, &relative).map_err(|err| err.to_string())?;
     if asset::path_key(&resolved) != asset::path_key(path) {
         return Err(format!(
             "script: {} is outside the scripts folder",
@@ -968,8 +977,7 @@ fn copy_components(world: &mut scene::Scene, from: scene::Entity, to: scene::Ent
                 let _ = world.insert(to, collider);
             }
             scene::ComponentId::RigidBody => {
-                let Some(body) = world.get::<scene::RigidBody>(from).ok().flatten().copied()
-                else {
+                let Some(body) = world.get::<scene::RigidBody>(from).ok().flatten().copied() else {
                     continue;
                 };
                 let _ = world.insert(to, body);
@@ -1059,17 +1067,16 @@ pub(crate) fn inspector(
     let mask = world
         .components(entity)
         .unwrap_or(scene::ComponentMask::EMPTY);
-    let missing: Vec<scene::ComponentId> =
-        scene::Scene::registered_ids()
-            .filter(|id| !mask.contains(*id))
-            .filter(|id| {
-                scene::with_registry(|registry| {
-                    registry
-                        .schema(*id)
-                        .is_some_and(|schema| !schema.fields.is_empty())
-                })
+    let missing: Vec<scene::ComponentId> = scene::Scene::registered_ids()
+        .filter(|id| !mask.contains(*id))
+        .filter(|id| {
+            scene::with_registry(|registry| {
+                registry
+                    .schema(*id)
+                    .is_some_and(|schema| !schema.fields.is_empty())
             })
-            .collect();
+        })
+        .collect();
     if missing.is_empty() {
         ui.add_enabled(false, egui::Button::new("Add Component"));
         return;
@@ -1190,16 +1197,7 @@ fn edit_component(
                 return;
             };
             let mesh = edit_model(
-                ui,
-                history,
-                world,
-                selection,
-                materials,
-                entity,
-                mesh,
-                catalog,
-                thumbs,
-                actions,
+                ui, history, world, selection, materials, entity, mesh, catalog, thumbs, actions,
             );
             edit_material(
                 ui,
@@ -1239,9 +1237,9 @@ fn edit_component(
         scene::ComponentId::Character => {
             edit_character(ui, history, world, selection, materials, entity)
         }
-        scene::ComponentId::Script => {
-            edit_script(ui, history, world, selection, materials, roots, entity, actions)
-        }
+        scene::ComponentId::Script => edit_script(
+            ui, history, world, selection, materials, roots, entity, actions,
+        ),
         other => edit_schema_component(
             ui, history, world, selection, materials, entity, other, catalog, actions,
         ),
@@ -1508,11 +1506,7 @@ fn edit_plain_field_value(
 }
 
 fn component_row(ui: &mut egui::Ui, value: &mut f32) {
-    ui.add(
-        egui::DragValue::new(value)
-            .speed(0.01)
-            .fixed_decimals(2),
-    );
+    ui.add(egui::DragValue::new(value).speed(0.01).fixed_decimals(2));
 }
 
 fn flag_row<T: egui::emath::Numeric>(ui: &mut egui::Ui, label: &str, value: &mut T) {
@@ -1585,7 +1579,12 @@ fn edit_character(
     materials: &[MaterialBinding],
     entity: scene::Entity,
 ) {
-    let Some(character) = world.get::<scene::Character>(entity).ok().flatten().copied() else {
+    let Some(character) = world
+        .get::<scene::Character>(entity)
+        .ok()
+        .flatten()
+        .copied()
+    else {
         return;
     };
     let mut next = character;
@@ -1646,7 +1645,13 @@ fn edit_collider(
             half_height,
             radius,
         } => {
-            responses.push(scalar_row(ui, "Half height", half_height, 0.01, 0.01..=100.0));
+            responses.push(scalar_row(
+                ui,
+                "Half height",
+                half_height,
+                0.01,
+                0.01..=100.0,
+            ));
             responses.push(scalar_row(ui, "Radius", radius, 0.01, 0.01..=100.0));
         }
         scene::ColliderShape::Plane { normal, constant } => {
@@ -1703,7 +1708,12 @@ fn edit_rigid_body(
     materials: &[MaterialBinding],
     entity: scene::Entity,
 ) {
-    let Some(body) = world.get::<scene::RigidBody>(entity).ok().flatten().copied() else {
+    let Some(body) = world
+        .get::<scene::RigidBody>(entity)
+        .ok()
+        .flatten()
+        .copied()
+    else {
         return;
     };
     let mut next = body;
@@ -1735,7 +1745,13 @@ fn edit_rigid_body(
         next.mass = Some(mass);
     }
 
-    responses.push(scalar_row(ui, "Friction", &mut next.friction, 0.01, 0.0..=1.0));
+    responses.push(scalar_row(
+        ui,
+        "Friction",
+        &mut next.friction,
+        0.01,
+        0.0..=1.0,
+    ));
     responses.push(scalar_row(
         ui,
         "Restitution",
@@ -1934,7 +1950,9 @@ fn edit_model(
                     Some(entry.stamp),
                 ) {
                     if let crate::browser::thumbs::Thumb::Ready(texture) = thumb {
-                        ui.add(egui::Image::new(texture).fit_to_exact_size(egui::Vec2::splat(48.0)));
+                        ui.add(
+                            egui::Image::new(texture).fit_to_exact_size(egui::Vec2::splat(48.0)),
+                        );
                     }
                 }
             }
@@ -2091,9 +2109,7 @@ fn edit_material(
         );
         return;
     }
-    if make_unique
-        && let Some(binding) = binding
-    {
+    if make_unique && let Some(binding) = binding {
         let directory = binding.path.parent().unwrap_or_else(|| Path::new("."));
         let stem = binding
             .path
@@ -2343,21 +2359,18 @@ fn map_thumbnail(
     let size = egui::Vec2::splat(48.0);
     let Some(source) = source else {
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
-        ui.painter().rect_filled(rect, 2.0, egui::Color32::from_gray(28));
+        ui.painter()
+            .rect_filled(rect, 2.0, egui::Color32::from_gray(28));
         return response;
     };
-    match thumbs.thumb(
-        ui.ctx(),
-        source,
-        crate::browser::AssetKind::Texture,
-        stamp,
-    ) {
+    match thumbs.thumb(ui.ctx(), source, crate::browser::AssetKind::Texture, stamp) {
         Some(crate::browser::thumbs::Thumb::Ready(texture)) => ui
             .add(egui::Image::new(texture).fit_to_exact_size(size))
             .on_hover_text(source.to_string_lossy().to_string()),
         _ => {
             let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
-            ui.painter().rect_filled(rect, 2.0, egui::Color32::from_gray(34));
+            ui.painter()
+                .rect_filled(rect, 2.0, egui::Color32::from_gray(34));
             response
         }
     }
@@ -2491,10 +2504,7 @@ fn edit_camera(
     settle_drags(history, &[fov_drag, near_drag, far_drag]);
 
     let is_game_camera = game_camera == Some(entity);
-    if ui
-        .selectable_label(is_game_camera, "Game Camera")
-        .clicked()
-    {
+    if ui.selectable_label(is_game_camera, "Game Camera").clicked() {
         actions.push(EditorAction::SetGameCamera(
             (!is_game_camera).then_some(entity),
         ));
@@ -2782,7 +2792,6 @@ fn edit_environment(
     );
 }
 
-
 fn add_component(
     world: &mut scene::Scene,
     entity: scene::Entity,
@@ -2907,10 +2916,12 @@ fn component_label(id: scene::ComponentId) -> &'static str {
         scene::ComponentId::Script => "Script",
         scene::ComponentId::AudioSource => "Audio Source",
         scene::ComponentId::AudioListener => "Audio Listener",
-        other => scene::with_registry(|registry| registry
-            .key_of(other)
-            .map(|key| key.as_str())
-            .unwrap_or("unknown")),
+        other => scene::with_registry(|registry| {
+            registry
+                .key_of(other)
+                .map(|key| key.as_str())
+                .unwrap_or("unknown")
+        }),
     }
 }
 
@@ -3027,7 +3038,9 @@ mod tests {
         ensure_assets(&mut dock);
 
         let surface = dock.main_surface();
-        let (hierarchy, _) = surface.find_tab(&Tab::Hierarchy).expect("hierarchy survives");
+        let (hierarchy, _) = surface
+            .find_tab(&Tab::Hierarchy)
+            .expect("hierarchy survives");
         let (assets, _) = surface.find_tab(&Tab::Assets).expect("assets is added");
         assert_ne!(hierarchy, assets, "Assets gets its own leaf");
         let leaf = surface.leaf(assets).unwrap();
@@ -3313,7 +3326,8 @@ mod tests {
 
     #[test]
     fn a_script_outside_the_scripts_root_is_rejected() {
-        let root = std::env::temp_dir().join(format!("engine-script-outside-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("engine-script-outside-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("assets")).unwrap();
         let path = root.join("assets").join("stray.luau");

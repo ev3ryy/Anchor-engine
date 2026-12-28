@@ -12,6 +12,7 @@ pub struct Loaded {
     pub materials: BTreeMap<String, String>,
     pub meshes: BTreeMap<String, String>,
     pub sounds: BTreeMap<String, String>,
+    pub particles: BTreeMap<String, String>,
     pub skyboxes: HashMap<AssetId, PathBuf>,
     pub game_camera: Option<scene::Entity>,
     /// Project components the registry could not place; the scene keeps the rest.
@@ -30,6 +31,7 @@ pub fn read(path: &Path) -> Result<Loaded, String> {
     let materials = document.materials.clone();
     let meshes = document.meshes.clone();
     let sounds = document.sounds.clone();
+    let particles = document.particles.clone();
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
     let (assets, skyboxes) = scene_assets(&document, directory)?;
     let (scene, game_camera, warnings) = match cooked_scene(path, &document, &assets) {
@@ -52,6 +54,7 @@ pub fn read(path: &Path) -> Result<Loaded, String> {
         materials,
         meshes,
         sounds,
+        particles,
         skyboxes,
         game_camera,
         warnings,
@@ -70,6 +73,7 @@ pub fn write(
     materials: &[(AssetId, PathBuf)],
     meshes: &[(AssetId, PathBuf)],
     sounds: &[(AssetId, PathBuf)],
+    particles: &[(AssetId, PathBuf)],
     skyboxes: &HashMap<AssetId, PathBuf>,
     game_camera: Option<scene::Entity>,
     previous: Option<&asset::Document>,
@@ -78,6 +82,7 @@ pub fn write(
         .iter()
         .chain(meshes)
         .chain(sounds)
+        .chain(particles)
         .cloned()
         .chain(skyboxes.iter().map(|(id, path)| (*id, path.clone())))
         .collect();
@@ -88,9 +93,8 @@ pub fn write(
             .map(|(_, path)| path)?;
         Some(asset::scene_material_path(source, path).0)
     };
-    let mut document =
-        asset::scene_to_document_with_lookup(scene, guid, asset_path, game_camera)
-            .map_err(|err| err.to_string())?;
+    let mut document = asset::scene_to_document_with_lookup(scene, guid, asset_path, game_camera)
+        .map_err(|err| err.to_string())?;
     preserve_unknown(&mut document, previous);
     let mut outside = false;
     for (id, material_path) in materials {
@@ -128,6 +132,17 @@ pub fn write(
         let (stored, is_outside) = asset::scene_material_path(sound_path, path);
         outside |= is_outside;
         document.sounds.insert(id.canonical(), stored);
+    }
+    for (id, particle_path) in particles {
+        let referenced = scene
+            .iter::<scene::ParticleEmitter>()
+            .any(|(_, emitter)| emitter.effect == Some(*id));
+        if !referenced {
+            continue;
+        }
+        let (stored, is_outside) = asset::scene_material_path(particle_path, path);
+        outside |= is_outside;
+        document.particles.insert(id.canonical(), stored);
     }
     for node in &mut document.nodes {
         let Some(reference) = node
@@ -178,7 +193,10 @@ fn remove_cooked(path: &Path) {
     let Ok(document) = asset::parse_document(&text) else {
         return;
     };
-    let directory = path.parent().unwrap_or_else(|| Path::new(".")).join("cooked");
+    let directory = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("cooked");
     let _ = std::fs::remove_file(directory.join(format!("{}.scene", document.guid)));
 }
 
@@ -190,7 +208,10 @@ fn write_cooked(scene: &scene::Scene, path: &Path) -> Result<(), Box<dyn std::er
     let bytes = scene::cooked::write_scene(scene)?;
     let text = std::fs::read_to_string(path)?;
     let document = asset::parse_document(&text)?;
-    let directory = path.parent().unwrap_or_else(|| Path::new(".")).join("cooked");
+    let directory = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("cooked");
     std::fs::create_dir_all(&directory)?;
     asset::write_atomic(
         &directory.join(format!("{}.scene", document.guid)),
@@ -208,9 +229,16 @@ fn cooked_scene(
     path: &Path,
     document: &asset::Document,
     assets: &asset::Assets,
-) -> Option<(scene::Scene, Option<scene::Entity>, Vec<scene::values::ExtensionWarning>)> {
+) -> Option<(
+    scene::Scene,
+    Option<scene::Entity>,
+    Vec<scene::values::ExtensionWarning>,
+)> {
     let id = AssetId::parse(&document.guid)?;
-    let directory = path.parent().unwrap_or_else(|| Path::new(".")).join("cooked");
+    let directory = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("cooked");
     let blob = directory.join(format!("{}.scene", id.canonical()));
     let source_modified = std::fs::metadata(path).ok()?.modified().ok()?;
     let fresh = std::fs::metadata(&blob)
@@ -300,6 +328,13 @@ fn scene_assets(
                 .map_err(|err| err.to_string())?;
         }
     }
+    for (guid, stored) in &document.particles {
+        if AssetId::parse(guid).is_some() {
+            assets
+                .insert_material(stored, guid)
+                .map_err(|err| err.to_string())?;
+        }
+    }
     let mut skyboxes = HashMap::new();
     for node in &document.nodes {
         let Some(reference) = node
@@ -365,13 +400,16 @@ mod tests {
             &materials,
             &meshes,
             &[],
+            &[],
             &HashMap::new(),
             None,
             None,
         )
         .expect("the save must succeed");
         assert!(
-            warning.as_deref().is_some_and(|warning| warning.contains("cooked blob")),
+            warning
+                .as_deref()
+                .is_some_and(|warning| warning.contains("cooked blob")),
             "{warning:?}"
         );
         assert!(!root.join("cooked").join(format!("{guid}.scene")).exists());
@@ -403,7 +441,19 @@ mod tests {
             )
             .unwrap();
         scene.update();
-        write(&scene, guid, &path, &[], &[], &[], &HashMap::new(), None, None).unwrap();
+        write(
+            &scene,
+            guid,
+            &path,
+            &[],
+            &[],
+            &[],
+            &[],
+            &HashMap::new(),
+            None,
+            None,
+        )
+        .unwrap();
 
         // A fresh load uses the cooked blob the save wrote.
         let loaded = read(&path).expect("load");
@@ -447,7 +497,8 @@ mod tests {
 
     #[test]
     fn a_scene_reopens_without_cooked_blob_and_resolves_its_material_path() {
-        let root = std::env::temp_dir().join(format!("anchor-scene-materials-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("anchor-scene-materials-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let scene = root.join("main.ron");
@@ -477,20 +528,91 @@ mod tests {
                 prefab: None,
                 audio_source: None,
                 audio_listener: None,
+                particle_emitter: None,
             }],
-            materials: [(material_guid.to_string(), "materials/wood.mat.ron".to_string())]
-                .into_iter()
-                .collect(),
+            materials: [(
+                material_guid.to_string(),
+                "materials/wood.mat.ron".to_string(),
+            )]
+            .into_iter()
+            .collect(),
             meshes: Default::default(),
             game_camera: None,
             sounds: Default::default(),
+            particles: Default::default(),
         };
         std::fs::write(&scene, asset::format_document(&document).unwrap()).unwrap();
         assert!(!root.join("cooked").exists());
         let loaded = read(&scene).expect("a document-only scene opens");
         let cube = loaded.scene.find_named("Cube").expect("cube");
-        let mesh = loaded.scene.get::<scene::MeshRenderer>(cube).unwrap().unwrap();
+        let mesh = loaded
+            .scene
+            .get::<scene::MeshRenderer>(cube)
+            .unwrap()
+            .unwrap();
         assert_eq!(mesh.material, material_id);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn particle_emitter_and_particles_roundtrip_through_scene_io() {
+        let root =
+            std::env::temp_dir().join(format!("anchor-scene-particles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.ron");
+        let guid = "11111111-1111-4111-8111-111111111111";
+        let effect_guid = "22222222-2222-4222-8222-222222222222";
+        let effect_id = scene::AssetId::parse(effect_guid).unwrap();
+        let effect_path = root.join("particles/smoke.particle.ron");
+        let mut scene = scene::Scene::new();
+        let entity = scene.spawn();
+        scene.insert(entity, scene::Name::new("Smoke")).unwrap();
+        scene
+            .insert(
+                entity,
+                scene::ParticleEmitter {
+                    effect: Some(effect_id),
+                    seed: 5,
+                    playing: false,
+                    tint: scene::Vec4::new(0.8, 0.7, 0.6, 1.0),
+                    rate_scale: 2.0,
+                    time_scale: 0.5,
+                    size_scale: 1.5,
+                },
+            )
+            .unwrap();
+        scene.update();
+
+        write(
+            &scene,
+            guid,
+            &path,
+            &[],
+            &[],
+            &[],
+            &[(effect_id, effect_path.clone())],
+            &HashMap::new(),
+            None,
+            None,
+        )
+        .expect("save scene");
+
+        let loaded = read(&path).expect("load scene");
+        assert_eq!(
+            loaded.particles.get(effect_guid).map(String::as_str),
+            Some("particles/smoke.particle.ron")
+        );
+        let entity = loaded.scene.find_named("Smoke").expect("smoke");
+        let emitter = loaded
+            .scene
+            .get::<scene::ParticleEmitter>(entity)
+            .unwrap()
+            .unwrap();
+        assert_eq!(emitter.effect, Some(effect_id));
+        assert_eq!(emitter.seed, 5);
+        assert!(!emitter.playing);
+        assert_eq!(emitter.rate_scale, 2.0);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -517,7 +639,9 @@ mod tests {
                 },
             )
             .unwrap();
-        scene.insert(entity, scene::AudioListener::default()).unwrap();
+        scene
+            .insert(entity, scene::AudioListener::default())
+            .unwrap();
         scene.update();
 
         write(
@@ -527,6 +651,7 @@ mod tests {
             &[],
             &[],
             &[(sound_id, sound_path.clone())],
+            &[],
             &HashMap::new(),
             None,
             None,
@@ -546,11 +671,13 @@ mod tests {
             .unwrap();
         assert_eq!(source.clip, Some(sound_id));
         assert!(source.autoplay);
-        assert!(loaded
-            .scene
-            .get::<scene::AudioListener>(speaker)
-            .unwrap()
-            .is_some());
+        assert!(
+            loaded
+                .scene
+                .get::<scene::AudioListener>(speaker)
+                .unwrap()
+                .is_some()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

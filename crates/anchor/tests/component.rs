@@ -23,7 +23,10 @@ fn a_project_registers_and_uses_a_derived_component() {
         )
         .unwrap();
     assert_eq!(
-        scene.get::<Health>(entity).unwrap().map(|health| health.current),
+        scene
+            .get::<Health>(entity)
+            .unwrap()
+            .map(|health| health.current),
         Some(10.0)
     );
     let schema = Health::schema();

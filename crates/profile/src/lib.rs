@@ -47,7 +47,10 @@ mod enabled {
             tracy_client::plot_name!("textures.resident"),
             number.clone(),
         );
-        client.plot_config(tracy_client::plot_name!("textures.inflight"), number.clone());
+        client.plot_config(
+            tracy_client::plot_name!("textures.inflight"),
+            number.clone(),
+        );
         client.plot_config(tracy_client::plot_name!("audio.voices"), number.clone());
         client.plot_config(tracy_client::plot_name!("audio.streams"), number.clone());
         client.plot_config(

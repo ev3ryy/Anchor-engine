@@ -103,7 +103,10 @@ impl<T> Column<T> {
             .zip(self.values.iter_mut())
             .zip(self.changed.iter_mut())
             .map(move |(((slot, generation), value), stamp)| {
-                (Entity::new(*slot, *generation), Mut::new(value, stamp, epoch))
+                (
+                    Entity::new(*slot, *generation),
+                    Mut::new(value, stamp, epoch),
+                )
             })
     }
 

@@ -20,8 +20,14 @@ impl ViewportTarget {
         format: vk::Format,
         transfer_src: bool,
     ) -> Result<Self, Error> {
-        let (image, transfer_src) =
-            GpuImage::color_target(instance, physical_device, device, extent, format, transfer_src)?;
+        let (image, transfer_src) = GpuImage::color_target(
+            instance,
+            physical_device,
+            device,
+            extent,
+            format,
+            transfer_src,
+        )?;
         Ok(Self {
             image,
             extent,

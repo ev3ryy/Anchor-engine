@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::OnceLock;
 
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec3, Vec4};
 
 use crate::{
     Component, ComponentKey, ComponentSchema, Entity, Field, FieldKind, FieldSchema, FieldValue,
@@ -431,6 +431,32 @@ impl Default for AudioListener {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, crate::Component)]
+#[component(name = "particle_emitter", crate = crate, default = true)]
+pub struct ParticleEmitter {
+    pub effect: Option<AssetId>,
+    pub playing: bool,
+    pub seed: u32,
+    pub tint: Vec4,
+    pub rate_scale: f32,
+    pub time_scale: f32,
+    pub size_scale: f32,
+}
+
+impl Default for ParticleEmitter {
+    fn default() -> Self {
+        Self {
+            effect: None,
+            playing: true,
+            seed: 0,
+            tint: Vec4::ONE,
+            rate_scale: 1.0,
+            time_scale: 1.0,
+            size_scale: 1.0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MotionType {
     Static,
@@ -651,15 +677,10 @@ fn asset_id_of_value(value: &FieldValue) -> Option<AssetId> {
     }
 }
 
-
-
-
-
 impl Component for Light {
     const KEY: ComponentKey = ComponentKey::new("light");
     const FIELDS: &'static [FieldSchema] = &[
-        FieldSchema::new("kind", FieldKind::Enum)
-            .variants(&["directional", "point", "spot"]),
+        FieldSchema::new("kind", FieldKind::Enum).variants(&["directional", "point", "spot"]),
         FieldSchema::new("color", FieldKind::Vec3),
         FieldSchema::new("intensity", FieldKind::F32),
         FieldSchema::new("range", FieldKind::F32).optional(),
@@ -722,10 +743,12 @@ impl Component for Light {
             } => (color, intensity, range, inner_cone_cos, outer_cone_cos),
         };
         match field.name {
-            "kind" => kind = match value {
-                FieldValue::Enum(kind) => *kind,
-                _ => return Err(FieldValueError::Kind),
-            },
+            "kind" => {
+                kind = match value {
+                    FieldValue::Enum(kind) => *kind,
+                    _ => return Err(FieldValueError::Kind),
+                }
+            }
             "color" => color = vec3_of_value(value).ok_or(FieldValueError::Kind)?,
             "intensity" => intensity = f32_of_value(value)?,
             "range" => range = f32_of_value(value)?,
@@ -861,12 +884,6 @@ fn collider_layer_of_value(value: &FieldValue) -> Option<CollisionLayer> {
         _ => return None,
     })
 }
-
-
-
-
-
-
 
 fn f32_of_value(value: &FieldValue) -> Result<f32, FieldValueError> {
     match value {

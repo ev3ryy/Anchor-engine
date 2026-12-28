@@ -257,10 +257,7 @@ fn driver_runs_whole_ticks_and_drops_backlog() {
     assert_eq!(physics.advance(0.0).unwrap(), 0);
     assert_eq!(physics.advance(crate::TICK_INTERVAL * 0.5).unwrap(), 0);
     assert_eq!(physics.advance(crate::TICK_INTERVAL * 0.5).unwrap(), 1);
-    assert_eq!(
-        physics.advance(crate::TICK_INTERVAL * 10.0).unwrap(),
-        4
-    );
+    assert_eq!(physics.advance(crate::TICK_INTERVAL * 10.0).unwrap(), 4);
 }
 
 #[test]
@@ -391,7 +388,10 @@ fn character_walks_forward_and_stops_at_a_wall() {
         move_character(&mut physics, entity, Vec3::NEG_Z * 5.0);
     }
     let walked = physics.character_pose(entity).unwrap().position.z;
-    assert!(walked < -1.0, "character did not walk forward: z = {walked}");
+    assert!(
+        walked < -1.0,
+        "character did not walk forward: z = {walked}"
+    );
 
     for _ in 0..200 {
         move_character(&mut physics, entity, Vec3::NEG_Z * 5.0);
@@ -427,14 +427,20 @@ fn character_rises_with_an_upward_velocity_and_falls_back() {
         move_character(&mut physics, entity, Vec3::Y * 4.0);
     }
     let raised = physics.character_pose(entity).unwrap().position.y;
-    assert!(raised > resting + 0.3, "upward velocity did not lift: {resting} -> {raised}");
+    assert!(
+        raised > resting + 0.3,
+        "upward velocity did not lift: {resting} -> {raised}"
+    );
 
     // With no velocity the capsule stays put; the project owns gravity.
     for _ in 0..8 {
         move_character(&mut physics, entity, Vec3::ZERO);
     }
     let held = physics.character_pose(entity).unwrap().position.y;
-    assert!((held - raised).abs() < 0.05, "idle character drifted: {raised} -> {held}");
+    assert!(
+        (held - raised).abs() < 0.05,
+        "idle character drifted: {raised} -> {held}"
+    );
 }
 
 /// A scene authors a character as `collider` + `character`. The collider describes the controller's
@@ -475,7 +481,10 @@ fn a_character_entity_with_a_collider_does_not_become_a_body() {
         (resting - start).length() < 0.2,
         "character drifted while idle: {start} -> {resting}"
     );
-    assert!(resting.y > 0.0, "character fell through the floor: {resting}");
+    assert!(
+        resting.y > 0.0,
+        "character fell through the floor: {resting}"
+    );
 }
 
 #[test]
@@ -646,7 +655,10 @@ fn editing_character_tuning_rebuilds_the_character() {
         move_character(&mut physics, entity, Vec3::NEG_Z * 5.0);
     }
     let after = physics.character_pose(entity).unwrap().position;
-    assert!(after.z < before.z - 1.0, "character stopped moving after the rebuild");
+    assert!(
+        after.z < before.z - 1.0,
+        "character stopped moving after the rebuild"
+    );
     let mut hits = Vec::new();
     physics
         .overlaps_sphere_including_characters(
@@ -656,7 +668,11 @@ fn editing_character_tuning_rebuilds_the_character() {
             &mut hits,
         )
         .unwrap();
-    assert_eq!(hits, vec![entity], "the rebuilt capsule must be the new size");
+    assert_eq!(
+        hits,
+        vec![entity],
+        "the rebuilt capsule must be the new size"
+    );
 }
 
 /// A floor built from the unit collider and a world scale, which is how the editor authors one.
@@ -847,7 +863,10 @@ fn the_demo_scene_cube_lands_on_the_visible_floor() {
 
     // Floor top: -0.168 + 0.5 * 0.463 = 0.0635. The cube's centre rests half an extent higher.
     let y = scene.local(falling).unwrap().translation.y;
-    assert!((0.5..0.6).contains(&y), "cube rests at {y}, expected ~0.563");
+    assert!(
+        (0.5..0.6).contains(&y),
+        "cube rests at {y}, expected ~0.563"
+    );
 }
 
 #[test]
@@ -879,7 +898,10 @@ fn removing_a_floor_collider_drops_the_body_above_it() {
     physics.write_back(&mut scene);
     scene.update();
     let fallen = scene.local(falling).unwrap().translation.y;
-    assert!(fallen < -1.0, "cube stayed on the removed floor: y = {fallen}");
+    assert!(
+        fallen < -1.0,
+        "cube stayed on the removed floor: y = {fallen}"
+    );
 }
 
 #[test]
@@ -926,15 +948,28 @@ fn raycast_respects_the_layer_filter_and_the_length() {
     physics.sync(&scene);
 
     let through_cube = physics
-        .raycast(Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_Y, 100.0, Some(scene::CollisionLayer::World))
+        .raycast(
+            Vec3::new(0.0, 10.0, 0.0),
+            Vec3::NEG_Y,
+            100.0,
+            Some(scene::CollisionLayer::World),
+        )
         .unwrap()
         .expect("the world layer must see the floor");
     assert_eq!(through_cube.entity, ground);
 
     let prop_only = physics
-        .raycast(Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_Y, 2.0, Some(scene::CollisionLayer::Prop))
+        .raycast(
+            Vec3::new(0.0, 10.0, 0.0),
+            Vec3::NEG_Y,
+            2.0,
+            Some(scene::CollisionLayer::Prop),
+        )
         .unwrap();
-    assert!(prop_only.is_none(), "the cube is farther than the short ray");
+    assert!(
+        prop_only.is_none(),
+        "the cube is farther than the short ray"
+    );
 
     let short = physics
         .raycast(Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_Y, 1.0, None)
@@ -942,7 +977,12 @@ fn raycast_respects_the_layer_filter_and_the_length() {
     assert!(short.is_none());
 
     let prop = physics
-        .raycast(Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_Y, 100.0, Some(scene::CollisionLayer::Prop))
+        .raycast(
+            Vec3::new(0.0, 10.0, 0.0),
+            Vec3::NEG_Y,
+            100.0,
+            Some(scene::CollisionLayer::Prop),
+        )
         .unwrap()
         .expect("the prop layer must see the cube");
     assert_eq!(prop.entity, cube);
@@ -1005,8 +1045,12 @@ fn a_dynamic_body_pushes_a_sensor_and_the_contact_is_reported() {
             },
         )
         .unwrap();
-    scene.insert(sensor, RigidBody::new(MotionType::Static)).unwrap();
-    scene.set_local_position(sensor, Vec3::new(0.0, 1.0, 0.0)).unwrap();
+    scene
+        .insert(sensor, RigidBody::new(MotionType::Static))
+        .unwrap();
+    scene
+        .set_local_position(sensor, Vec3::new(0.0, 1.0, 0.0))
+        .unwrap();
     let falling = cube(&mut scene, Vec3::new(0.0, 4.0, 0.0));
     scene.update();
     let mut physics = Physics::new(&settings()).unwrap();
@@ -1063,16 +1107,25 @@ fn linear_velocity_reads_the_dynamic_body() {
     let mut scene = Scene::new();
     floor(&mut scene);
     let falling = cube(&mut scene, Vec3::new(0.0, 5.0, 0.0));
-    let ground = scene.iter::<Collider>().next().map(|(entity, _)| entity).unwrap();
+    let ground = scene
+        .iter::<Collider>()
+        .next()
+        .map(|(entity, _)| entity)
+        .unwrap();
     scene.update();
     let mut physics = Physics::new(&settings()).unwrap();
     physics.sync(&scene);
-    assert!(physics.linear_velocity(ground).is_none(), "static bodies have no velocity");
+    assert!(
+        physics.linear_velocity(ground).is_none(),
+        "static bodies have no velocity"
+    );
 
     for _ in 0..10 {
         physics.step().unwrap();
     }
-    let velocity = physics.linear_velocity(falling).expect("a falling body has velocity");
+    let velocity = physics
+        .linear_velocity(falling)
+        .expect("a falling body has velocity");
     assert!(velocity.y < 0.0, "{velocity:?}");
 }
 
@@ -1117,7 +1170,9 @@ fn free_body() -> (Scene, Physics, scene::Entity) {
             },
         )
         .unwrap();
-    scene.set_local_position(entity, Vec3::new(0.0, 10.0, 0.0)).unwrap();
+    scene
+        .set_local_position(entity, Vec3::new(0.0, 10.0, 0.0))
+        .unwrap();
     scene.update();
     let mut physics = Physics::new(&settings()).unwrap();
     physics.sync(&scene);
@@ -1133,7 +1188,9 @@ fn an_impulse_changes_velocity_immediately() {
     }]);
     physics.step().unwrap();
 
-    let velocity = physics.linear_velocity(entity).expect("a dynamic body has velocity");
+    let velocity = physics
+        .linear_velocity(entity)
+        .expect("a dynamic body has velocity");
     assert!((velocity.z - 10.0).abs() < 0.01, "{velocity:?}");
     assert!((velocity.y).abs() < 0.01, "{velocity:?}");
 }
@@ -1171,14 +1228,20 @@ fn an_impulse_at_a_point_spins_the_body() {
         physics.step().unwrap();
         physics.write_back(&mut scene);
         let rotation = scene.local(entity).unwrap().rotation;
-        (physics.linear_velocity(entity).unwrap(), rotation.to_array())
+        (
+            physics.linear_velocity(entity).unwrap(),
+            rotation.to_array(),
+        )
     }
 
     let centre = Vec3::new(0.0, 10.0, 0.0);
     let (off_linear, off_rotation) = after_hit(centre + Vec3::new(0.5, 0.0, 0.0));
     let (centre_linear, centre_rotation) = after_hit(centre);
 
-    assert!((off_linear - centre_linear).length() < 0.01, "{off_linear:?} vs {centre_linear:?}");
+    assert!(
+        (off_linear - centre_linear).length() < 0.01,
+        "{off_linear:?} vs {centre_linear:?}"
+    );
     assert!(
         off_rotation != centre_rotation,
         "an off-centre impulse must rotate the body"
@@ -1229,7 +1292,13 @@ fn body_commands_are_applied_deterministically_across_a_replay() {
             physics.step().unwrap();
         }
         let mut hash = state_hash(&physics, &scene);
-        for byte in physics.linear_velocity(entity).unwrap().to_array().iter().flat_map(|v| v.to_bits().to_le_bytes()) {
+        for byte in physics
+            .linear_velocity(entity)
+            .unwrap()
+            .to_array()
+            .iter()
+            .flat_map(|v| v.to_bits().to_le_bytes())
+        {
             hash ^= u64::from(byte);
             hash = hash.wrapping_mul(0x100_0000_01b3);
         }
@@ -1292,7 +1361,11 @@ fn a_tick_hook_runs_once_per_tick_and_its_writes_land_in_that_tick() {
         seen_ticks: 0,
     };
     let steps = physics
-        .advance_with(3.0 * crate::TICK_INTERVAL, Some(&mut scene), Some(&mut hook))
+        .advance_with(
+            3.0 * crate::TICK_INTERVAL,
+            Some(&mut scene),
+            Some(&mut hook),
+        )
         .unwrap();
     assert_eq!(steps, 3);
     assert_eq!(hook.seen_ticks, 3);
@@ -1313,12 +1386,17 @@ fn a_tick_hook_does_not_change_the_state_hash_of_an_empty_replay() {
     }
     let any = scene.live_entities().next().unwrap();
     for _ in 0..30 {
-        second.step_with(&mut scene, &mut Kick {
-            entity: any,
-            impulse: Vec3::ZERO,
-            fired: true,
-            seen_ticks: 0,
-        }).unwrap();
+        second
+            .step_with(
+                &mut scene,
+                &mut Kick {
+                    entity: any,
+                    impulse: Vec3::ZERO,
+                    fired: true,
+                    seen_ticks: 0,
+                },
+            )
+            .unwrap();
     }
     assert_eq!(state_hash(&first, &scene), state_hash(&second, &scene));
 }
@@ -1374,7 +1452,10 @@ fn a_body_spawned_in_a_tick_collides_in_that_same_tick() {
         2,
         "the spawned body is synced in the tick that created it, not the next frame"
     );
-    assert!(physics.linear_velocity(spawned).is_some(), "the spawned collider is a body");
+    assert!(
+        physics.linear_velocity(spawned).is_some(),
+        "the spawned collider is a body"
+    );
 }
 
 /// Despawns the floor on tick `at`, once the cube has settled on it.
@@ -1422,7 +1503,11 @@ fn a_despawned_body_stops_colliding_in_that_same_tick() {
         target: Some(ground),
     };
     physics.step_with(&mut scene, &mut hook).unwrap();
-    assert_eq!(physics.body_count(), 1, "the floor's body is gone this tick");
+    assert_eq!(
+        physics.body_count(),
+        1,
+        "the floor's body is gone this tick"
+    );
 
     // Without support the cube falls during the same tick's solve and every tick after it.
     for _ in 0..32 {
@@ -1523,16 +1608,29 @@ fn a_raycast_through_characters_hits_the_controller_capsule() {
     // Straight at the character from eye height, pointing down its body.
     let origin = Vec3::new(2.0, 1.0, 0.0);
     let plain = physics
-        .raycast(origin, Vec3::NEG_X, 10.0, Some(scene::CollisionLayer::Character))
+        .raycast(
+            origin,
+            Vec3::NEG_X,
+            10.0,
+            Some(scene::CollisionLayer::Character),
+        )
         .unwrap();
     assert!(plain.is_none(), "a character controller is not a body");
 
     let hit = physics
-        .raycast_including_characters(origin, Vec3::NEG_X, 10.0, Some(scene::CollisionLayer::Character))
+        .raycast_including_characters(
+            origin,
+            Vec3::NEG_X,
+            10.0,
+            Some(scene::CollisionLayer::Character),
+        )
         .unwrap()
         .expect("the ray must hit the capsule");
     assert_eq!(hit.entity, entity);
-    assert!((hit.distance - (2.0 - scene::Character::default().radius)).abs() < 0.05, "{hit:?}");
+    assert!(
+        (hit.distance - (2.0 - scene::Character::default().radius)).abs() < 0.05,
+        "{hit:?}"
+    );
     assert!(hit.normal.x > 0.9, "{hit:?}");
     assert!(hit.distance < 2.0);
 }
@@ -1552,8 +1650,12 @@ fn a_raycast_through_characters_still_prefers_a_nearer_body() {
             },
         )
         .unwrap();
-    scene.insert(wall, RigidBody::new(MotionType::Static)).unwrap();
-    scene.set_local_position(wall, Vec3::new(1.0, 1.0, 0.0)).unwrap();
+    scene
+        .insert(wall, RigidBody::new(MotionType::Static))
+        .unwrap();
+    scene
+        .set_local_position(wall, Vec3::new(1.0, 1.0, 0.0))
+        .unwrap();
     scene.update();
     let mut physics = Physics::new(&settings()).unwrap();
     physics.sync(&scene);
@@ -1574,11 +1676,21 @@ fn a_character_ray_is_bounded_by_its_length() {
 
     let origin = Vec3::new(5.0, 1.0, 0.0);
     let short = physics
-        .raycast_including_characters(origin, Vec3::NEG_X, 3.0, Some(scene::CollisionLayer::Character))
+        .raycast_including_characters(
+            origin,
+            Vec3::NEG_X,
+            3.0,
+            Some(scene::CollisionLayer::Character),
+        )
         .unwrap();
     assert!(short.is_none(), "the capsule is beyond the ray's length");
     let long = physics
-        .raycast_including_characters(origin, Vec3::NEG_X, 6.0, Some(scene::CollisionLayer::Character))
+        .raycast_including_characters(
+            origin,
+            Vec3::NEG_X,
+            6.0,
+            Some(scene::CollisionLayer::Character),
+        )
         .unwrap();
     assert!(long.is_some());
 }
@@ -1591,7 +1703,12 @@ fn overlapping_characters_are_reported_and_deduplicated() {
 
     let mut hits = Vec::new();
     physics
-        .overlaps_sphere_including_characters(Vec3::new(0.0, 0.9, 0.0), 1.0, Some(scene::CollisionLayer::Character), &mut hits)
+        .overlaps_sphere_including_characters(
+            Vec3::new(0.0, 0.9, 0.0),
+            1.0,
+            Some(scene::CollisionLayer::Character),
+            &mut hits,
+        )
         .unwrap();
     assert_eq!(hits, vec![entity]);
 
@@ -1646,18 +1763,19 @@ fn a_shape_cast_rejects_a_zero_direction() {
     scene.update();
     let mut physics = Physics::new(&settings()).unwrap();
     physics.sync(&scene);
-    assert!(physics
-        .shape_cast(
-            &ColliderShape::Sphere { radius: 0.25 },
-            Vec3::new(0.0, 5.0, 0.0),
-            scene::Quat::IDENTITY,
-            Vec3::ZERO,
-            10.0,
-            None,
-        )
-        .is_err());
+    assert!(
+        physics
+            .shape_cast(
+                &ColliderShape::Sphere { radius: 0.25 },
+                Vec3::new(0.0, 5.0, 0.0),
+                scene::Quat::IDENTITY,
+                Vec3::ZERO,
+                10.0,
+                None,
+            )
+            .is_err()
+    );
 }
-
 
 /// A shape cast is part of the tick and script surface, so it must be callable on a shared
 /// `&Physics` and reuse its built shape across calls.
@@ -1731,7 +1849,9 @@ fn a_blended_pose_reads_back_as_physics_own_write() {
     for _ in 0..16 {
         move_character(&mut physics, entity, Vec3::NEG_Z * 5.0);
     }
-    physics.advance_with(crate::TICK_INTERVAL * 0.5, None, None).unwrap();
+    physics
+        .advance_with(crate::TICK_INTERVAL * 0.5, None, None)
+        .unwrap();
     physics.write_back_interpolated(&mut scene, physics.interpolation_alpha());
     scene.update();
     let drawn = physics.character_pose_interpolated(entity, physics.interpolation_alpha());

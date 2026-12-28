@@ -563,8 +563,8 @@ impl AudioRuntime {
 
     #[cfg(test)]
     fn offline(settings: &AudioSettings) -> Self {
-        let audio = Audio::new_offline(settings.config())
-            .expect("default offline audio config is valid");
+        let audio =
+            Audio::new_offline(settings.config()).expect("default offline audio config is valid");
         let mut runtime = Self {
             audio,
             settings: settings.clone(),
@@ -794,13 +794,7 @@ impl AudioRuntime {
         std::mem::take(&mut self.preview_dirty)
     }
 
-    pub(crate) fn play_preview(
-        &mut self,
-        path: &Path,
-        volume: f32,
-        jobs: &Jobs,
-        generation: u64,
-    ) {
+    pub(crate) fn play_preview(&mut self, path: &Path, volume: f32, jobs: &Jobs, generation: u64) {
         self.stop_preview();
         if !self.preview_available() {
             let reason = self
@@ -1014,11 +1008,12 @@ impl AudioRuntime {
     pub(crate) fn apply_moves(&mut self, moved: &[(PathBuf, PathBuf)], rewritten: &[PathBuf]) {
         if let Some(path) = self.preview.path.clone() {
             let key = asset::path_key(&path);
-            if moved.iter().any(|(old, new)| {
-                asset::path_key(old) == key || asset::path_key(new) == key
-            }) || rewritten
+            if moved
                 .iter()
-                .any(|candidate| asset::path_key(candidate) == key)
+                .any(|(old, new)| asset::path_key(old) == key || asset::path_key(new) == key)
+                || rewritten
+                    .iter()
+                    .any(|candidate| asset::path_key(candidate) == key)
             {
                 self.stop_preview();
             }
@@ -1030,7 +1025,10 @@ impl AudioRuntime {
     pub(crate) fn remove_paths(&mut self, removed: &[PathBuf]) {
         if let Some(path) = self.preview.path.clone() {
             let key = asset::path_key(&path);
-            if removed.iter().any(|candidate| asset::path_key(candidate) == key) {
+            if removed
+                .iter()
+                .any(|candidate| asset::path_key(candidate) == key)
+            {
                 self.stop_preview();
             }
         }
@@ -1846,10 +1844,7 @@ fn canonical_with_existing_ancestor(path: &Path) -> PathBuf {
     asset::lexical_absolute(path)
 }
 
-pub(crate) fn resolve_scene_sound_path(
-    stored: &str,
-    roots: &[PathBuf],
-) -> Result<PathBuf, String> {
+pub(crate) fn resolve_scene_sound_path(stored: &str, roots: &[PathBuf]) -> Result<PathBuf, String> {
     let refs: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
     let resolved = asset::resolve_stored_in(stored, &refs);
     let canonical = canonical_with_existing_ancestor(&resolved);
@@ -1988,10 +1983,8 @@ mod tests {
     #[test]
     fn scene_sound_paths_cannot_escape_project_roots() {
         let root = temp_root("scene-path");
-        let outside = std::env::temp_dir().join(format!(
-            "engine-sounds-outside-{}.wav",
-            std::process::id()
-        ));
+        let outside =
+            std::env::temp_dir().join(format!("engine-sounds-outside-{}.wav", std::process::id()));
         std::fs::write(&outside, b"not audio").unwrap();
         let roots = vec![root.join("assets"), root.clone()];
         assert!(resolve_scene_sound_path("../../escape.wav", &roots).is_err());
@@ -2825,10 +2818,12 @@ return M
         let cooked = asset::prepare_audio(&source).unwrap();
         let mut runtime = AudioRuntime::offline(&AudioSettings::default());
         runtime.register_source(cooked.id, source.clone());
-        assert!(runtime
-            .files()
-            .iter()
-            .any(|(id, path)| *id == cooked.id && *path == source));
+        assert!(
+            runtime
+                .files()
+                .iter()
+                .any(|(id, path)| *id == cooked.id && *path == source)
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

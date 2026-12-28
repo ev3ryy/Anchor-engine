@@ -105,9 +105,9 @@ impl MaterialTable {
     }
 
     pub fn path_matches(&self, id: AssetId, path: &Path) -> bool {
-        self.entries.get(&id).is_some_and(|entry| {
-            asset::path_key(&entry.path) == asset::path_key(path)
-        })
+        self.entries
+            .get(&id)
+            .is_some_and(|entry| asset::path_key(&entry.path) == asset::path_key(path))
     }
 
     pub fn retain(&mut self, keep: impl Fn(AssetId, &Entry) -> bool) -> Vec<AssetId> {
@@ -229,11 +229,7 @@ impl MaterialTable {
         );
     }
 
-    pub fn apply_moves(
-        &mut self,
-        moved: &[(PathBuf, PathBuf)],
-        rewritten: &[PathBuf],
-    ) {
+    pub fn apply_moves(&mut self, moved: &[(PathBuf, PathBuf)], rewritten: &[PathBuf]) {
         let moved_map: HashMap<String, PathBuf> = moved
             .iter()
             .map(|(old, new)| (asset::path_key(old), new.clone()))
@@ -284,9 +280,7 @@ impl MaterialTable {
                 continue;
             };
             let new_path = asset::lexical_absolute(new_path);
-            if asset::path_key(&entry.path) == asset::path_key(&new_path)
-                && entry.error.is_none()
-            {
+            if asset::path_key(&entry.path) == asset::path_key(&new_path) && entry.error.is_none() {
                 continue;
             }
             entry.path = new_path;
@@ -305,8 +299,7 @@ impl MaterialTable {
             .entries
             .iter()
             .filter(|(_, entry)| {
-                !entry.path.as_os_str().is_empty()
-                    && keys.contains(&asset::path_key(&entry.path))
+                !entry.path.as_os_str().is_empty() && keys.contains(&asset::path_key(&entry.path))
             })
             .map(|(id, _)| *id)
             .collect();

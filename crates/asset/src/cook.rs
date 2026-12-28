@@ -49,7 +49,10 @@ pub fn instantiate_or_recook(
     }
     let cooked = CookedScene::validate(bytes).map_err(Error::Cook)?;
     match cooked.schema_status(registry) {
-        Ok(()) => Ok((cooked.instantiate_with(registry).map_err(Error::Cook)?, None)),
+        Ok(()) => Ok((
+            cooked.instantiate_with(registry).map_err(Error::Cook)?,
+            None,
+        )),
         Err(cooked::Error::SchemaHash) => {
             profile::message("cooked scene rebuilt: schema changed");
             eprintln!(
@@ -63,7 +66,9 @@ pub fn instantiate_or_recook(
                 .map_err(Error::Cook)?;
             Ok((scene, Some(fresh)))
         }
-        Err(other @ cooked::Error::SchemaVersion { .. }) => Err(Error::SchemaVersion(other.to_string())),
+        Err(other @ cooked::Error::SchemaVersion { .. }) => {
+            Err(Error::SchemaVersion(other.to_string()))
+        }
         Err(err) => Err(Error::Cook(err)),
     }
 }

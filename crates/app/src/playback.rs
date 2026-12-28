@@ -25,8 +25,8 @@ impl Playback {
         if next == self.state {
             return false;
         }
-        let entering = self.state == editor::PlaybackState::Stopped
-            && next == editor::PlaybackState::Playing;
+        let entering =
+            self.state == editor::PlaybackState::Stopped && next == editor::PlaybackState::Playing;
         if entering {
             self.snapshot = Some(scene.snapshot());
         }

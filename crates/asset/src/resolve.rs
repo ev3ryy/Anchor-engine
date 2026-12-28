@@ -2,13 +2,14 @@ use std::collections::HashMap;
 
 use scene::{
     AssetId, AudioBus, AudioListener, AudioSource, Camera, Character, Collider, ColliderShape,
-    CollisionLayer, Environment, Light, Model, MotionType, Quat, RigidBody, Transform, Vec3,
+    CollisionLayer, Environment, Light, Model, MotionType, ParticleEmitter, Quat, RigidBody,
+    Transform, Vec3, Vec4,
 };
 
 use crate::document::{
     AudioBusValue, AudioListenerValue, AudioSourceValue, CharacterValue, ColliderShapeValue,
-    ColliderValue, CollisionLayerValue, Document, MotionTypeValue, Node, Override, RigidBodyValue,
-    TransformValue,
+    ColliderValue, CollisionLayerValue, Document, MotionTypeValue, Node, Override,
+    ParticleEmitterValue, RigidBodyValue, TransformValue,
 };
 use crate::{Assets, Error};
 
@@ -36,6 +37,7 @@ pub struct ResolvedNode {
     pub script: Option<String>,
     pub audio_source: Option<AudioSource>,
     pub audio_listener: Option<AudioListener>,
+    pub particle_emitter: Option<ParticleEmitter>,
     /// The node's project components, by name and field. Untrusted until a registry validates it.
     pub extensions: scene::values::Extensions,
 }
@@ -135,6 +137,22 @@ pub fn resolve(
             audio_listener: node.audio_listener.map(|listener| AudioListener {
                 enabled: listener.enabled,
             }),
+            particle_emitter: match &node.particle_emitter {
+                None => None,
+                Some(emitter) => Some(ParticleEmitter {
+                    effect: match emitter.effect.as_deref() {
+                        None => None,
+                        Some(reference) if reference.trim().is_empty() => None,
+                        Some(reference) => Some(assets.material(reference)?),
+                    },
+                    playing: emitter.playing,
+                    seed: emitter.seed,
+                    tint: Vec4::from_array(emitter.tint),
+                    rate_scale: emitter.rate_scale,
+                    time_scale: emitter.time_scale,
+                    size_scale: emitter.size_scale,
+                }),
+            },
             extensions: node.extensions,
         });
     }
@@ -156,6 +174,7 @@ struct Expanded {
     script: Option<crate::document::ScriptValue>,
     audio_source: Option<AudioSourceValue>,
     audio_listener: Option<AudioListenerValue>,
+    particle_emitter: Option<ParticleEmitterValue>,
     extensions: scene::values::Extensions,
 }
 
@@ -182,12 +201,15 @@ fn script_path(id: u32, module: &str) -> Result<String, Error> {
         }
     }
     if !named || !path.extension().is_some_and(|ext| ext == "luau") {
-        return Err(Error::Script(format!("node {id}: module must be a .luau file")));
+        return Err(Error::Script(format!(
+            "node {id}: module must be a .luau file"
+        )));
     }
     Ok(module.to_string())
 }
 
-fn mesh_model(assets: &Assets, mesh: &crate::document::MeshValue) -> Result<Model, Error> {    if let Some(source) = &mesh.source {
+fn mesh_model(assets: &Assets, mesh: &crate::document::MeshValue) -> Result<Model, Error> {
+    if let Some(source) = &mesh.source {
         return Ok(Model::Mesh(assets.material(source)?));
     }
     Ok(Model::Primitive(mesh.primitive.to_primitive()))
@@ -264,6 +286,9 @@ fn place(
         if node.audio_listener.is_some() {
             root.audio_listener.clone_from(&node.audio_listener);
         }
+        if node.particle_emitter.is_some() {
+            root.particle_emitter.clone_from(&node.particle_emitter);
+        }
         for (name, fields) in &node.extensions {
             root.extensions.insert(name.clone(), fields.clone());
         }
@@ -277,6 +302,7 @@ fn place(
             materials: std::collections::BTreeMap::new(),
             meshes: std::collections::BTreeMap::new(),
             sounds: std::collections::BTreeMap::new(),
+            particles: std::collections::BTreeMap::new(),
             game_camera: None,
         };
         expand(&nested, assets, parent, stack, output)?;
@@ -299,6 +325,7 @@ fn place(
         script: node.script.clone(),
         audio_source: node.audio_source.clone(),
         audio_listener: node.audio_listener.clone(),
+        particle_emitter: node.particle_emitter.clone(),
         extensions: node.extensions.clone(),
     });
     for child in nodes
@@ -352,6 +379,9 @@ fn apply_override(nodes: &mut [Node], replacement: &Override) -> Result<(), Erro
     }
     if let Some(audio_listener) = &replacement.audio_listener {
         node.audio_listener = Some(audio_listener.clone());
+    }
+    if let Some(particle_emitter) = &replacement.particle_emitter {
+        node.particle_emitter = Some(particle_emitter.clone());
     }
     Ok(())
 }

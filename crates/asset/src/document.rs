@@ -17,6 +17,9 @@ pub struct Document {
     /// Audio asset guid → path relative to the scene file.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sounds: BTreeMap<String, String>,
+    /// Particle effect guid → path relative to the scene file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub particles: BTreeMap<String, String>,
     /// Node id of the camera the game renders from in play mode. Omitted when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game_camera: Option<u32>,
@@ -50,6 +53,8 @@ pub struct Node {
     pub audio_source: Option<AudioSourceValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_listener: Option<AudioListenerValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub particle_emitter: Option<ParticleEmitterValue>,
     /// Project components this node carries: component name → field name → value.
     ///
     /// The editor writes it from the schema; a name the loading process has not registered is
@@ -121,6 +126,41 @@ pub struct AudioListenerValue {
 impl Default for AudioListenerValue {
     fn default() -> Self {
         Self { enabled: true }
+    }
+}
+
+fn default_tint() -> [f32; 4] {
+    [1.0, 1.0, 1.0, 1.0]
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ParticleEmitterValue {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effect: Option<String>,
+    pub playing: bool,
+    pub seed: u32,
+    pub tint: [f32; 4],
+    pub rate_scale: f32,
+    pub time_scale: f32,
+    pub size_scale: f32,
+}
+
+impl Default for ParticleEmitterValue {
+    fn default() -> Self {
+        Self {
+            effect: None,
+            playing: true,
+            seed: 0,
+            tint: default_tint(),
+            rate_scale: default_one(),
+            time_scale: default_one(),
+            size_scale: default_one(),
+        }
     }
 }
 
@@ -268,10 +308,7 @@ pub struct ColliderValue {
     pub shape: ColliderShapeValue,
     #[serde(default, skip_serializing_if = "is_zero_vec3")]
     pub offset: [f32; 3],
-    #[serde(
-        default = "identity_quat",
-        skip_serializing_if = "is_identity_quat"
-    )]
+    #[serde(default = "identity_quat", skip_serializing_if = "is_identity_quat")]
     pub rotation: [f32; 4],
     #[serde(default, skip_serializing_if = "is_false")]
     pub sensor: bool,
@@ -294,7 +331,10 @@ pub struct RigidBodyValue {
     pub motion: MotionTypeValue,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mass: Option<f32>,
-    #[serde(default = "default_friction", skip_serializing_if = "is_default_friction")]
+    #[serde(
+        default = "default_friction",
+        skip_serializing_if = "is_default_friction"
+    )]
     pub friction: f32,
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub restitution: f32,
@@ -453,6 +493,8 @@ pub struct Override {
     pub audio_source: Option<AudioSourceValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_listener: Option<AudioListenerValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub particle_emitter: Option<ParticleEmitterValue>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extensions: BTreeMap<String, BTreeMap<String, ron::Value>>,
 }

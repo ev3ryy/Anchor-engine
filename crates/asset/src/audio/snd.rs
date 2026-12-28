@@ -257,8 +257,8 @@ fn decode_pcm(header: SndHeader, data: &[u8]) -> Result<SndClip, Error> {
 }
 
 pub fn load(path: &Path) -> Result<SndClip, Error> {
-    let mut file = File::open(path)
-        .map_err(|err| audio_error(format!("snd {}: {err}", path.display())))?;
+    let mut file =
+        File::open(path).map_err(|err| audio_error(format!("snd {}: {err}", path.display())))?;
     let len = file
         .metadata()
         .map_err(|err| audio_error(format!("snd {}: {err}", path.display())))?

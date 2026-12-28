@@ -189,15 +189,15 @@ fn prepare_creates_a_stable_guid_cooks_and_packs_audio() {
     let root = temp_root("prepare");
     let source = root.join("hit.wav");
     let samples = [0i16, 16384, -16384, 32767, -32768, 8192, -8192, 0];
-    fs::write(
-        &source,
-        wav(8000, 2, 16, 1, &pcm16(&samples)),
-    )
-    .unwrap();
+    fs::write(&source, wav(8000, 2, 16, 1, &pcm16(&samples))).unwrap();
 
     let first = prepare_audio(&source).expect("first cook");
     assert!(first.rebuilt);
-    assert_eq!(first.snd, root.join("cooked").join(format!("{}.snd", first.id.canonical())));
+    assert_eq!(
+        first.snd,
+        root.join("cooked")
+            .join(format!("{}.snd", first.id.canonical()))
+    );
     let saved = read_import_settings(&source).unwrap().expect("sidecar");
     assert_eq!(first.id, AssetId::parse(&saved.guid).unwrap());
 
@@ -209,7 +209,9 @@ fn prepare_creates_a_stable_guid_cooks_and_packs_audio() {
     assert_eq!(clip.loop_start, None);
     assert_eq!(clip.loop_end, None);
     assert_eq!(clip.pcm.len(), 8);
-    let expected = [0.0, 16384.0, -16384.0, 32767.0, -32768.0, 8192.0, -8192.0, 0.0];
+    let expected = [
+        0.0, 16384.0, -16384.0, 32767.0, -32768.0, 8192.0, -8192.0, 0.0,
+    ];
     for (actual, expected) in clip.pcm.iter().zip(expected) {
         assert!(close(*actual, expected), "{actual} vs {expected}");
     }
@@ -247,10 +249,7 @@ fn wav_decodes_every_supported_sample_format() {
         let clip = load_snd(&cooked.snd).expect(&name);
         assert_eq!(clip.pcm.len(), expected.len(), "{name}");
         for (actual, expected) in clip.pcm.iter().zip(expected) {
-            assert!(
-                close(*actual, *expected),
-                "{name}: {actual} vs {expected}"
-            );
+            assert!(close(*actual, *expected), "{name}: {actual} vs {expected}");
         }
     };
 
@@ -288,10 +287,7 @@ fn wav_decodes_every_supported_sample_format() {
         &[16384.0, -16384.0],
     );
     check(
-        wrap_wav(
-            &extensible_fmt(8000, 1, 32, 32, 3),
-            &float32(&[0.5, -0.5]),
-        ),
+        wrap_wav(&extensible_fmt(8000, 1, 32, 32, 3), &float32(&[0.5, -0.5])),
         &[16384.0, -16384.0],
     );
     cleanup(&root);
@@ -333,13 +329,7 @@ fn normalize_sidecar_scales_the_peak_to_full_scale() {
     let cooked = cook_source(
         &root,
         "quiet.wav",
-        &wav(
-            8000,
-            1,
-            32,
-            3,
-            &float32(&[0.25, -0.5, 0.125, -0.25]),
-        ),
+        &wav(8000, 1, 32, 3, &float32(&[0.25, -0.5, 0.125, -0.25])),
         &sidecar,
     )
     .expect("normalized cook");
@@ -379,8 +369,8 @@ fn loop_markers_are_resolved_stored_and_validated() {
     let data = pcm16(&vec![1000i16; 100]);
     let mut sidecar = settings(GUID);
     sidecar.loop_start = Some(10);
-    let cooked = cook_source(&root, "loop.wav", &wav(8000, 1, 16, 1, &data), &sidecar)
-        .expect("loop cook");
+    let cooked =
+        cook_source(&root, "loop.wav", &wav(8000, 1, 16, 1, &data), &sidecar).expect("loop cook");
     let clip = load_snd(&cooked.snd).unwrap();
     assert_eq!(clip.loop_start, Some(10));
     assert_eq!(clip.loop_end, Some(100));
@@ -398,7 +388,11 @@ fn loop_markers_are_resolved_stored_and_validated() {
     assert_eq!(clip.loop_start, Some(0));
     assert_eq!(clip.loop_end, Some(50));
 
-    for (start, end) in [(Some(50), Some(50)), (Some(60), Some(40)), (Some(0), Some(101))] {
+    for (start, end) in [
+        (Some(50), Some(50)),
+        (Some(60), Some(40)),
+        (Some(0), Some(101)),
+    ] {
         let mut bad = settings(GUID);
         bad.loop_start = start;
         bad.loop_end = end;
@@ -472,16 +466,10 @@ fn malformed_wav_files_are_rejected_without_panicking() {
     patch_u16(&mut bad_align, 32, 4);
     push("bad_align", bad_align);
     push("unaligned_data", wav(8000, 1, 16, 1, &[0u8; 3]));
-    push(
-        "short_extensible",
-        wav(8000, 1, 16, 0xFFFE, &pcm16(&[0])),
-    );
+    push("short_extensible", wav(8000, 1, 16, 0xFFFE, &pcm16(&[0])));
     let mut bad_guid_fmt = extensible_fmt(8000, 1, 16, 16, 1);
     bad_guid_fmt[27] ^= 0xff;
-    push(
-        "bad_extensible_guid",
-        wrap_wav(&bad_guid_fmt, &pcm16(&[0])),
-    );
+    push("bad_extensible_guid", wrap_wav(&bad_guid_fmt, &pcm16(&[0])));
     push(
         "zero_valid_bits",
         wrap_wav(&extensible_fmt(8000, 1, 16, 0, 1), &pcm16(&[0])),
@@ -512,13 +500,20 @@ fn malformed_wav_files_are_rejected_without_panicking() {
     if let Ok(entries) = fs::read_dir(root.join("cooked")) {
         assert_eq!(entries.count(), 0, "failed cooks must leave no output");
     }
-    assert!(!root.join("cooked").exists() || fs::read_dir(root.join("cooked")).unwrap().next().is_none());
+    assert!(
+        !root.join("cooked").exists()
+            || fs::read_dir(root.join("cooked")).unwrap().next().is_none()
+    );
     cleanup(&root);
 }
 
 #[test]
 fn sidecars_validate_guid_and_unknown_fields() {
-    assert!(read_import_settings(Path::new("missing.wav")).unwrap().is_none());
+    assert!(
+        read_import_settings(Path::new("missing.wav"))
+            .unwrap()
+            .is_none()
+    );
 
     let root = temp_root("sidecar-limit");
     let source = root.join("huge.wav");
@@ -526,7 +521,10 @@ fn sidecars_validate_guid_and_unknown_fields() {
     let mut text = format!(r#"(guid: "{GUID}")"#);
     text.push_str(&" ".repeat(super::MAX_SIDECAR_BYTES as usize + 1));
     fs::write(super::import_path(&source), text).unwrap();
-    assert!(matches!(read_import_settings(&source), Err(Error::Audio(_))));
+    assert!(matches!(
+        read_import_settings(&source),
+        Err(Error::Audio(_))
+    ));
     cleanup(&root);
 
     let parsed = parse_import_settings(&format!(r#"(guid: "{GUID}")"#)).unwrap();
@@ -564,7 +562,10 @@ fn ensure_import_settings_creates_only_a_missing_sidecar() {
 
     let created = ensure_import_settings(&source).expect("missing sidecar is created");
     assert!(AssetId::parse(&created.guid).is_some());
-    assert_eq!(read_import_settings(&source).unwrap(), Some(created.clone()));
+    assert_eq!(
+        read_import_settings(&source).unwrap(),
+        Some(created.clone())
+    );
     assert_eq!(ensure_import_settings(&source).unwrap(), created);
 
     let customized = AudioImportSettings {
@@ -579,12 +580,21 @@ fn ensure_import_settings_creates_only_a_missing_sidecar() {
 
     let broken = "(guid:";
     fs::write(super::import_path(&source), broken).unwrap();
-    assert!(matches!(ensure_import_settings(&source), Err(Error::Audio(_))));
-    assert_eq!(fs::read_to_string(super::import_path(&source)).unwrap(), broken);
+    assert!(matches!(
+        ensure_import_settings(&source),
+        Err(Error::Audio(_))
+    ));
+    assert_eq!(
+        fs::read_to_string(super::import_path(&source)).unwrap(),
+        broken
+    );
 
     let unsupported = root.join("clip.mp3");
     fs::write(&unsupported, b"mp3").unwrap();
-    assert!(matches!(ensure_import_settings(&unsupported), Err(Error::Audio(_))));
+    assert!(matches!(
+        ensure_import_settings(&unsupported),
+        Err(Error::Audio(_))
+    ));
     assert!(!super::import_path(&unsupported).exists());
     cleanup(&root);
 }
@@ -630,7 +640,11 @@ fn rebuild_tracks_revision_and_inputs_and_replaces_atomically() {
     assert_eq!(names.len(), 2, "{names:?}");
     assert!(names.iter().any(|name| name.ends_with(".snd")));
     assert!(names.iter().any(|name| name.ends_with(".rev")));
-    assert!(names.iter().all(|name| !name.ends_with(".tmp") && !name.ends_with(".bak")));
+    assert!(
+        names
+            .iter()
+            .all(|name| !name.ends_with(".tmp") && !name.ends_with(".bak"))
+    );
     cleanup(&root);
 }
 
@@ -713,7 +727,10 @@ fn snd1_parser_accepts_valid_clips_and_rejects_corrupt_blobs() {
     }
     let err = parse_snd(b"nope").unwrap_err();
     assert!(err.to_string().starts_with("audio: "), "{err}");
-    assert!(matches!(load_snd(Path::new("missing.snd")), Err(Error::Audio(_))));
+    assert!(matches!(
+        load_snd(Path::new("missing.snd")),
+        Err(Error::Audio(_))
+    ));
 
     let root = temp_root("snd-load");
     let truncated = root.join("truncated.snd");
@@ -735,7 +752,12 @@ fn ogg_streaming_cook_decodes_the_fixture() {
     assert_eq!(clip.frames, 1792);
     assert_eq!(clip.loop_start, None);
     assert_eq!(clip.loop_end, None);
-    let peak = clip.pcm.iter().map(|sample| sample.unsigned_abs()).max().unwrap();
+    let peak = clip
+        .pcm
+        .iter()
+        .map(|sample| sample.unsigned_abs())
+        .max()
+        .unwrap();
     assert!(peak > 8000, "fixture sine peak too quiet: {peak}");
     cleanup(&root);
 }
@@ -790,11 +812,7 @@ fn ogg_and_wav_reject_bombs_and_malformed_streams() {
 fn waveform_caps_decoded_frames_and_metadata_reads_the_cooked_header() {
     let root = temp_root("waveform");
     let source = root.join("tone.wav");
-    fs::write(
-        &source,
-        wav(8_000, 1, 16, 1, &pcm16(&[16_384; 160])),
-    )
-    .unwrap();
+    fs::write(&source, wav(8_000, 1, 16, 1, &pcm16(&[16_384; 160]))).unwrap();
     prepare_audio(&source).expect("cook");
 
     let meta = super::metadata(&source).expect("metadata");
@@ -830,6 +848,9 @@ fn waveform_reports_a_broken_source_without_panicking() {
         super::waveform(&source, 8, 1_000),
         Err(Error::Audio(_))
     ));
-    assert!(matches!(super::waveform(&source, 0, 1_000), Err(Error::Audio(_))));
+    assert!(matches!(
+        super::waveform(&source, 0, 1_000),
+        Err(Error::Audio(_))
+    ));
     cleanup(&root);
 }

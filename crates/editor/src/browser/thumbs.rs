@@ -6,9 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use egui::TextureHandle;
 
 use crate::browser::raster;
-use crate::browser::{
-    AssetKind, FileStamp, WAVEFORM_MAX_FRAMES, WakeSlot, wake,
-};
+use crate::browser::{AssetKind, FileStamp, WAVEFORM_MAX_FRAMES, WakeSlot, wake};
 
 /// Results uploaded to egui per frame. A folder of fresh images must not queue a hundred texture
 /// uploads into one frame.
@@ -70,11 +68,7 @@ impl Shared {
     }
 
     fn notify_wake(&self) {
-        let slot = self
-            .wake
-            .lock()
-            .ok()
-            .map(|slot| Arc::clone(&slot));
+        let slot = self.wake.lock().ok().map(|slot| Arc::clone(&slot));
         if let Some(slot) = slot {
             wake(&slot);
         }
@@ -179,33 +173,27 @@ impl Cache {
         }
         let thumbnailable = !matches!(
             kind,
-            AssetKind::Scene | AssetKind::Script | AssetKind::Model
+            AssetKind::Scene | AssetKind::Script | AssetKind::Model | AssetKind::Particle
         );
-        if thumbnailable
-            && !self.handles.contains_key(path)
-            && !self.active.contains(path)
-        {
+        if thumbnailable && !self.handles.contains_key(path) && !self.active.contains(path) {
             if self.pool.is_none() {
                 self.pool = Some(Pool::start(Arc::clone(&self.wake)));
             }
-            let queued = self
-                .pool
-                .as_ref()
-                .is_some_and(|pool| {
-                    pool.shared.queue.lock().is_ok_and(|mut queue| {
-                        if queue.stop || queue.jobs.len() >= MAX_QUEUE {
-                            false
-                        } else {
-                            queue.jobs.push_back(Job {
-                                key: path.to_path_buf(),
-                                stamp,
-                                kind,
-                            });
-                            pool.shared.ready.notify_one();
-                            true
-                        }
-                    })
-                });
+            let queued = self.pool.as_ref().is_some_and(|pool| {
+                pool.shared.queue.lock().is_ok_and(|mut queue| {
+                    if queue.stop || queue.jobs.len() >= MAX_QUEUE {
+                        false
+                    } else {
+                        queue.jobs.push_back(Job {
+                            key: path.to_path_buf(),
+                            stamp,
+                            kind,
+                        });
+                        pool.shared.ready.notify_one();
+                        true
+                    }
+                })
+            });
             if queued {
                 self.active.insert(path.to_path_buf());
                 self.handles.insert(path.to_path_buf(), Thumb::Pending);
@@ -298,18 +286,10 @@ fn worker(shared: Arc<Shared>) {
         };
         let key = job.key.clone();
         let stamp = job.stamp;
-        let image = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            render(&job, &mut sphere)
-        }))
-        .unwrap_or_else(|_| Err("thumbnail render panicked".to_string()));
-        let sent = shared
-            .results
-            .send(Finished {
-                key,
-                stamp,
-                image,
-            })
-            .is_ok();
+        let image =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render(&job, &mut sphere)))
+                .unwrap_or_else(|_| Err("thumbnail render panicked".to_string()));
+        let sent = shared.results.send(Finished { key, stamp, image }).is_ok();
         shared.notify_wake();
         if !sent {
             return;
@@ -351,7 +331,7 @@ fn render(job: &Job, sphere: &mut Option<scene::MeshData>) -> Result<egui::Color
             raster::render(sphere, 0.7, 0.3, THUMB_SIZE, &shade)
         }
         AssetKind::Audio => audio_thumbnail(&job.key)?,
-        AssetKind::Scene | AssetKind::Script | AssetKind::Model => {
+        AssetKind::Scene | AssetKind::Script | AssetKind::Model | AssetKind::Particle => {
             return Err("no thumbnail".to_string());
         }
     };
@@ -362,8 +342,8 @@ fn render(job: &Job, sphere: &mut Option<scene::MeshData>) -> Result<egui::Color
 }
 
 fn audio_thumbnail(path: &Path) -> Result<Vec<u8>, String> {
-    let waveform = asset::audio_waveform(path, 48, WAVEFORM_MAX_FRAMES)
-        .map_err(|err| err.to_string())?;
+    let waveform =
+        asset::audio_waveform(path, 48, WAVEFORM_MAX_FRAMES).map_err(|err| err.to_string())?;
     let extent = THUMB_SIZE as usize;
     let mut pixels = vec![24u8; extent * extent * 4];
     for pixel in pixels.chunks_exact_mut(4) {

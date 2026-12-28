@@ -85,6 +85,7 @@ pub fn import_model(source: &Path, output: &Path) -> Result<ImportReport, Error>
         meshes: importer.mesh_paths,
         game_camera: None,
         sounds: Default::default(),
+        particles: Default::default(),
     };
     fs::create_dir_all(output).map_err(|err| Error::Import(err.to_string()))?;
     let text = crate::format_document(&doc)?;
@@ -165,6 +166,7 @@ impl<'a> Importer<'a> {
             script: None,
             audio_source: None,
             audio_listener: None,
+            particle_emitter: None,
             extensions: Default::default(),
             prefab: None,
         });
@@ -193,6 +195,7 @@ impl<'a> Importer<'a> {
                     prefab: None,
                     audio_source: None,
                     audio_listener: None,
+                    particle_emitter: None,
                 });
             }
         }

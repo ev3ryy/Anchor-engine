@@ -17,8 +17,8 @@ pub use registry::{
 };
 pub use schema::{ComponentSchema, Error as SchemaError, FieldKind, FieldSchema};
 
-use crate::{Entity, Error, Scene};
 use crate::column::ErasedColumn;
+use crate::{Entity, Error, Scene};
 
 /// One field value in the dynamic path (inspector, `.ron` extensions, Lua).
 #[derive(Clone, Debug, PartialEq)]
@@ -188,11 +188,7 @@ pub trait Component: Clone + 'static {
     }
 
     /// Dynamic write by field name.
-    fn set_field_named(
-        &mut self,
-        name: &str,
-        value: &FieldValue,
-    ) -> Result<(), FieldValueError> {
+    fn set_field_named(&mut self, name: &str, value: &FieldValue) -> Result<(), FieldValueError> {
         let field = Self::schema()
             .field(name)
             .ok_or(FieldValueError::UnknownField)?;
@@ -243,7 +239,11 @@ pub struct Mut<'a, T> {
 
 impl<'a, T> Mut<'a, T> {
     pub(crate) fn new(value: &'a mut T, stamp: &'a mut u64, epoch: u64) -> Self {
-        Self { value, stamp, epoch }
+        Self {
+            value,
+            stamp,
+            epoch,
+        }
     }
 
     /// Marks the value changed without writing it, for a consumer that decides after inspection.
@@ -332,7 +332,9 @@ impl Scene {
         let id = T::id();
         self.ensure_column::<T>(id);
         let epoch = self.change_tick;
-        let column = self.column_mut::<T>(id).ok_or(Error::ComponentUnregistered)?;
+        let column = self
+            .column_mut::<T>(id)
+            .ok_or(Error::ComponentUnregistered)?;
         match column.insert(entity, value, epoch) {
             Ok(previous) => {
                 self.masks[slot].insert(id);
@@ -410,7 +412,10 @@ impl Scene {
             .downcast_ref::<crate::Column<T>>()
     }
 
-    pub(crate) fn column_mut<T: Component>(&mut self, id: ComponentId) -> Option<&mut crate::Column<T>> {
+    pub(crate) fn column_mut<T: Component>(
+        &mut self,
+        id: ComponentId,
+    ) -> Option<&mut crate::Column<T>> {
         self.columns
             .get_mut(id.index())?
             .as_mut()?
@@ -433,7 +438,4 @@ impl Scene {
     pub fn erased_column(&self, id: ComponentId) -> Option<&dyn ErasedColumn> {
         self.columns.get(id.index())?.as_deref()
     }
-
 }
-
-

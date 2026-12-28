@@ -91,11 +91,8 @@ impl History {
             self.kept = true;
         }
         self.redo.clear();
-        self.undo.push_back(Step::new(
-            scene,
-            selection,
-            snapshot_materials(materials),
-        ));
+        self.undo
+            .push_back(Step::new(scene, selection, snapshot_materials(materials)));
         self.trim();
     }
 

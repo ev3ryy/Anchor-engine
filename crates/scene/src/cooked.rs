@@ -257,19 +257,11 @@ impl CookedCollider {
             ColliderShape::Capsule {
                 half_height,
                 radius,
-            } => (
-                COLLIDER_CAPSULE,
-                [half_height, radius, 0.0, 0.0],
-                [0.0; 4],
-            ),
+            } => (COLLIDER_CAPSULE, [half_height, radius, 0.0, 0.0], [0.0; 4]),
             ColliderShape::Cylinder {
                 half_height,
                 radius,
-            } => (
-                COLLIDER_CYLINDER,
-                [half_height, radius, 0.0, 0.0],
-                [0.0; 4],
-            ),
+            } => (COLLIDER_CYLINDER, [half_height, radius, 0.0, 0.0], [0.0; 4]),
             ColliderShape::Plane { normal, constant } => (
                 COLLIDER_PLANE,
                 [constant, 0.0, 0.0, 0.0],
@@ -648,12 +640,10 @@ const _: () = assert!(size_of::<CookedCollider>() == 80 && align_of::<CookedColl
 const _: () = assert!(size_of::<CookedRigidBody>() == 48 && align_of::<CookedRigidBody>() == 16);
 const _: () = assert!(size_of::<CookedCharacter>() == 48 && align_of::<CookedCharacter>() == 16);
 const _: () = assert!(size_of::<CookedScript>() == 16 && align_of::<CookedScript>() == 16);
-const _: () = assert!(
-    size_of::<CookedAudioSource>() == 64 && align_of::<CookedAudioSource>() == 16
-);
-const _: () = assert!(
-    size_of::<CookedAudioListener>() == 16 && align_of::<CookedAudioListener>() == 16
-);
+const _: () =
+    assert!(size_of::<CookedAudioSource>() == 64 && align_of::<CookedAudioSource>() == 16);
+const _: () =
+    assert!(size_of::<CookedAudioListener>() == 16 && align_of::<CookedAudioListener>() == 16);
 const _: () = assert!(size_of::<CookedStr>() == 8 && align_of::<CookedStr>() == 4);
 const _: () = assert!(size_of::<ComponentEntry>() == 32 && align_of::<ComponentEntry>() == 8);
 const _: () = assert!(size_of::<Mat4>() == 64 && align_of::<Mat4>() == 16);
@@ -813,10 +803,7 @@ pub fn write_scene_with(scene: &Scene, registry: &Registry) -> Result<AlignedByt
     write_scene_registered(scene, &entries)
 }
 
-fn write_scene_registered(
-    scene: &Scene,
-    registry: &[Registered],
-) -> Result<AlignedBytes, Error> {
+fn write_scene_registered(scene: &Scene, registry: &[Registered]) -> Result<AlignedBytes, Error> {
     let order = scene_order(scene);
     let index_of = index_map(&order);
     let mut strings = Strings::default();
@@ -876,7 +863,10 @@ fn write_scene_registered(
     let mut audio_listeners = Vec::new();
     for (index, entity) in order.iter().enumerate() {
         let index = index as u32;
-        if let Some(mesh) = scene.get::<MeshRenderer>(*entity).map_err(|_| Error::Range)? {
+        if let Some(mesh) = scene
+            .get::<MeshRenderer>(*entity)
+            .map_err(|_| Error::Range)?
+        {
             let Model::Primitive(primitive) = mesh.model else {
                 return Err(Error::NotCookable);
             };
@@ -898,31 +888,30 @@ fn write_scene_registered(
             });
         }
         if let Some(light) = scene.get::<Light>(*entity).map_err(|_| Error::Range)? {
-            let (kind, color, intensity, range, inner_cone_cos, outer_cone_cos) =
-                match *light {
-                    Light::Directional { color, intensity } => {
-                        (LIGHT_DIRECTIONAL, color, intensity, 0.0, 0.0, 0.0)
-                    }
-                    Light::Point {
-                        color,
-                        intensity,
-                        range,
-                    } => (LIGHT_POINT, color, intensity, range, 0.0, 0.0),
-                    Light::Spot {
-                        color,
-                        intensity,
-                        range,
-                        inner_cone_cos,
-                        outer_cone_cos,
-                    } => (
-                        LIGHT_SPOT,
-                        color,
-                        intensity,
-                        range,
-                        inner_cone_cos,
-                        outer_cone_cos,
-                    ),
-                };
+            let (kind, color, intensity, range, inner_cone_cos, outer_cone_cos) = match *light {
+                Light::Directional { color, intensity } => {
+                    (LIGHT_DIRECTIONAL, color, intensity, 0.0, 0.0, 0.0)
+                }
+                Light::Point {
+                    color,
+                    intensity,
+                    range,
+                } => (LIGHT_POINT, color, intensity, range, 0.0, 0.0),
+                Light::Spot {
+                    color,
+                    intensity,
+                    range,
+                    inner_cone_cos,
+                    outer_cone_cos,
+                } => (
+                    LIGHT_SPOT,
+                    color,
+                    intensity,
+                    range,
+                    inner_cone_cos,
+                    outer_cone_cos,
+                ),
+            };
             lights.push(CookedLight {
                 entity: index,
                 kind,
@@ -934,7 +923,10 @@ fn write_scene_registered(
                 _pad: [0.0; 3],
             });
         }
-        if let Some(environment) = scene.get::<Environment>(*entity).map_err(|_| Error::Range)? {
+        if let Some(environment) = scene
+            .get::<Environment>(*entity)
+            .map_err(|_| Error::Range)?
+        {
             environments.push(CookedEnvironment {
                 entity: index,
                 _pad0: 0,
@@ -963,7 +955,10 @@ fn write_scene_registered(
                 _pad: [0; 8],
             });
         }
-        if let Some(audio) = scene.get::<AudioSource>(*entity).map_err(|_| Error::Range)? {
+        if let Some(audio) = scene
+            .get::<AudioSource>(*entity)
+            .map_err(|_| Error::Range)?
+        {
             audio_sources.push(CookedAudioSource::from_audio_source(index, audio));
         }
         if let Some(listener) = scene
@@ -1029,8 +1024,7 @@ fn write_scene_registered(
     header.meshes = write_section(&mut buf, align_of::<CookedMesh>(), &meshes)?;
     header.cameras = write_section(&mut buf, align_of::<CookedCamera>(), &cameras)?;
     header.lights = write_section(&mut buf, align_of::<CookedLight>(), &lights)?;
-    header.environments =
-        write_section(&mut buf, align_of::<CookedEnvironment>(), &environments)?;
+    header.environments = write_section(&mut buf, align_of::<CookedEnvironment>(), &environments)?;
     header.colliders = write_section(&mut buf, align_of::<CookedCollider>(), &colliders)?;
     header.rigid_bodies = write_section(&mut buf, align_of::<CookedRigidBody>(), &rigid_bodies)?;
     header.characters = write_section(&mut buf, align_of::<CookedCharacter>(), &characters)?;
@@ -1091,7 +1085,11 @@ fn engine_mask(scene: &Scene, entity: Entity) -> u32 {
 }
 
 /// One blob per project component present in the scene, and the concatenated blobs.
-type Registered = (ComponentId, &'static crate::ComponentSchema, Option<fn() -> Box<dyn crate::ErasedColumn>>);
+type Registered = (
+    ComponentId,
+    &'static crate::ComponentSchema,
+    Option<fn() -> Box<dyn crate::ErasedColumn>>,
+);
 
 fn project_entries(
     scene: &Scene,
@@ -1102,7 +1100,9 @@ fn project_entries(
     let mut entries = Vec::new();
     let mut blobs = Vec::new();
     for (id, schema, _) in registry {
-        if id.is_engine() {
+        // ParticleEmitter is an engine component serialized through the schema table so its
+        // `ComponentKey` and schema hash follow every other field-bearing component.
+        if id.is_engine() && *id != ComponentId::ParticleEmitter {
             continue;
         }
         let Some(column) = scene.erased_column(*id) else {
@@ -1323,7 +1323,9 @@ fn read_u32(blob: &[u8], cursor: &mut usize) -> Result<u32, Error> {
     let end = cursor.checked_add(4).ok_or(Error::Overflow)?;
     let raw = blob.get(*cursor..end).ok_or(Error::Truncated)?;
     *cursor = end;
-    Ok(u32::from_le_bytes(raw.try_into().map_err(|_| Error::Truncated)?))
+    Ok(u32::from_le_bytes(
+        raw.try_into().map_err(|_| Error::Truncated)?,
+    ))
 }
 
 fn read_f32(blob: &[u8], cursor: &mut usize) -> Result<f32, Error> {
@@ -1448,13 +1450,8 @@ impl<'a> CookedScene<'a> {
             &mut spans,
             len,
         )?;
-        let scripts = section::<CookedScript>(
-            bytes,
-            header.scripts,
-            header.script_count,
-            &mut spans,
-            len,
-        )?;
+        let scripts =
+            section::<CookedScript>(bytes, header.scripts, header.script_count, &mut spans, len)?;
         let audio_sources = section::<CookedAudioSource>(
             bytes,
             header.audio_sources,
@@ -1502,9 +1499,24 @@ impl<'a> CookedScene<'a> {
             }
             masks[index] |= 1 << ComponentId::Name.raw();
         }
-        column_of(meshes, header.entity_count, 1 << ComponentId::Mesh.raw(), &mut masks)?;
-        column_of(cameras, header.entity_count, 1 << ComponentId::Camera.raw(), &mut masks)?;
-        column_of(lights, header.entity_count, 1 << ComponentId::Light.raw(), &mut masks)?;
+        column_of(
+            meshes,
+            header.entity_count,
+            1 << ComponentId::Mesh.raw(),
+            &mut masks,
+        )?;
+        column_of(
+            cameras,
+            header.entity_count,
+            1 << ComponentId::Camera.raw(),
+            &mut masks,
+        )?;
+        column_of(
+            lights,
+            header.entity_count,
+            1 << ComponentId::Light.raw(),
+            &mut masks,
+        )?;
         column_of(
             environments,
             header.entity_count,
@@ -1585,11 +1597,6 @@ impl<'a> CookedScene<'a> {
                 return Err(Error::Kind);
             }
         }
-        for (index, entity) in entities.iter().enumerate() {
-            if entity.mask & !KNOWN_MASK != 0 || entity.mask != masks[index] {
-                return Err(Error::Mask);
-            }
-        }
         for string in strings {
             let start = string.offset as u64;
             let end = start
@@ -1614,13 +1621,26 @@ impl<'a> CookedScene<'a> {
             if end > header.blob_bytes {
                 return Err(Error::Range);
             }
+            let name = string_at(entry.name, strings, string_bytes).ok_or(Error::Range)?;
+            let engine_mask = match ComponentId::for_engine_name(name) {
+                Some(id) if id == ComponentId::ParticleEmitter => 1u32 << id.raw(),
+                Some(_) => return Err(Error::Component),
+                None => 0,
+            };
             validate_blob(
                 &blobs[entry.blob as usize..end as usize],
                 header.entity_count,
                 entry.count,
                 strings,
                 string_bytes,
+                engine_mask,
+                &mut masks,
             )?;
+        }
+        for (index, entity) in entities.iter().enumerate() {
+            if entity.mask & !KNOWN_MASK != 0 || entity.mask != masks[index] {
+                return Err(Error::Mask);
+            }
         }
         let mut names = vec![None; entities.len()];
         for (index, entity) in entities.iter().enumerate() {
@@ -1793,10 +1813,7 @@ impl<'a> CookedScene<'a> {
         self.instantiate_entries(&entries)
     }
 
-    fn instantiate_entries(
-        &self,
-        entries: &[Option<ResolvedEntry>],
-    ) -> Result<Scene, Error> {
+    fn instantiate_entries(&self, entries: &[Option<ResolvedEntry>]) -> Result<Scene, Error> {
         let mut scene = Scene::new();
         let mut spawned = Vec::with_capacity(self.entities.len());
         for (index, entity) in self.entities.iter().enumerate() {
@@ -1988,12 +2005,15 @@ impl<'a> CookedScene<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_blob(
     blob: &[u8],
     entity_count: u32,
     count: u32,
     strings: &[CookedStr],
     string_bytes: &[u8],
+    engine_mask: u32,
+    masks: &mut [u32],
 ) -> Result<(), Error> {
     let mut cursor = 0;
     if read_u32(blob, &mut cursor)? != count {
@@ -2009,6 +2029,9 @@ fn validate_blob(
             return Err(Error::Column);
         }
         previous = Some(entity);
+        if engine_mask != 0 {
+            masks[entity as usize] |= engine_mask;
+        }
         let field_count = read_u32(blob, &mut cursor)?;
         for _ in 0..field_count {
             let field = read_u32(blob, &mut cursor)?;

@@ -1,14 +1,14 @@
 use scene::{
     AssetId, AudioBus, AudioListener, AudioSource, Camera, Character, Collider, ColliderShape,
-    CollisionLayer, Environment, Light, MeshRenderer, Model, MotionType, Name, RigidBody, Scene,
-    Script,
+    CollisionLayer, Environment, Light, MeshRenderer, Model, MotionType, Name, ParticleEmitter,
+    RigidBody, Scene, Script,
 };
 
 use crate::document::{
     AudioBusValue, AudioListenerValue, AudioSourceValue, CameraValue, CharacterValue,
-    ColliderShapeValue, ColliderValue, CollisionLayerValue, Document, EnvironmentValue,
-    LightKind, LightValue, MeshValue, MotionTypeValue, Node, PrimitiveValue, RigidBodyValue,
-    ScriptValue,
+    ColliderShapeValue, ColliderValue, CollisionLayerValue, Document, EnvironmentValue, LightKind,
+    LightValue, MeshValue, MotionTypeValue, Node, ParticleEmitterValue, PrimitiveValue,
+    RigidBodyValue, ScriptValue,
 };
 use crate::resolve::{self, from_transform};
 use crate::{Assets, Error};
@@ -98,7 +98,12 @@ pub fn document_to_scene_with_report(
         }
         if let Some(module) = &node.script {
             scene
-                .insert(entity, Script { module: module.clone() })
+                .insert(
+                    entity,
+                    Script {
+                        module: module.clone(),
+                    },
+                )
                 .expect("fresh entity");
         }
         if let Some(audio_source) = node.audio_source {
@@ -106,6 +111,11 @@ pub fn document_to_scene_with_report(
         }
         if let Some(audio_listener) = node.audio_listener {
             scene.insert(entity, audio_listener).expect("fresh entity");
+        }
+        if let Some(particle_emitter) = node.particle_emitter {
+            scene
+                .insert(entity, particle_emitter)
+                .expect("fresh entity");
         }
         spawned.push(entity);
     }
@@ -329,6 +339,20 @@ fn scene_to_document_inner(
             .map(|listener| AudioListenerValue {
                 enabled: listener.enabled,
             });
+        let particle_emitter = scene
+            .get::<ParticleEmitter>(entity)
+            .expect("live entity")
+            .map(|emitter| ParticleEmitterValue {
+                effect: emitter
+                    .effect
+                    .map(|id| asset_path(id).unwrap_or_else(|| id.canonical())),
+                playing: emitter.playing,
+                seed: emitter.seed,
+                tint: emitter.tint.to_array(),
+                rate_scale: emitter.rate_scale,
+                time_scale: emitter.time_scale,
+                size_scale: emitter.size_scale,
+            });
         let extensions = scene::values::read_extensions(
             scene,
             entity,
@@ -353,6 +377,7 @@ fn scene_to_document_inner(
             script,
             audio_source,
             audio_listener,
+            particle_emitter,
             extensions,
             prefab: None,
         });
@@ -363,6 +388,7 @@ fn scene_to_document_inner(
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
         sounds: std::collections::BTreeMap::new(),
+        particles: std::collections::BTreeMap::new(),
         game_camera: game_camera.and_then(|entity| ids.get(&entity).copied()),
     })
 }

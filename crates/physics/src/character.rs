@@ -86,7 +86,11 @@ pub(crate) fn create(
     }
     let settings = oxijolt::CharacterSettings::humanoid(tuning.height, tuning.radius)?
         .user_data(entity.packed());
-    let id = world.create_character(&settings, shape::rvec3(feet), shape::quat(scene::Quat::IDENTITY))?;
+    let id = world.create_character(
+        &settings,
+        shape::rvec3(feet),
+        shape::quat(scene::Quat::IDENTITY),
+    )?;
     // A new character reports `InAir` until its contacts are first found, and stick-to-floor
     // only acts on a character that was supported before the update.
     world.refresh_character_contacts(id, &oxijolt::QueryFilter::new())?;

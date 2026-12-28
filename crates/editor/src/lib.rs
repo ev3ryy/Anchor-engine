@@ -1,5 +1,4 @@
 pub mod browser;
-pub mod shell;
 mod collider_wire;
 mod engine_settings;
 mod gizmo;
@@ -9,6 +8,7 @@ mod pick;
 mod scene_texture;
 mod selection;
 mod settings;
+pub mod shell;
 
 pub type Wake = std::sync::Arc<dyn Fn() + Send + Sync + 'static>;
 

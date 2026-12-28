@@ -16,7 +16,10 @@ impl Entity {
     /// The loader replaces it with the spawned entity before the value reaches a component; a
     /// value that somehow survives is a stale handle, which every scene call already rejects.
     pub fn from_saved(index: u32) -> Self {
-        Self { index, generation: 0 }
+        Self {
+            index,
+            generation: 0,
+        }
     }
 
     /// Slot index. Reused after despawn, so it is stable only while the entity is alive.

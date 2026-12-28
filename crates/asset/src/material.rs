@@ -146,10 +146,7 @@ pub fn resolve_stored_in(stored: &str, roots: &[&Path]) -> PathBuf {
     if path.is_absolute() {
         return absolute_path(&path);
     }
-    let first = roots
-        .first()
-        .copied()
-        .unwrap_or_else(|| Path::new("."));
+    let first = roots.first().copied().unwrap_or_else(|| Path::new("."));
     for root in roots {
         let candidate = absolute_path(&root.join(&path));
         if candidate.exists() {
@@ -226,6 +223,7 @@ mod tests {
             materials: std::collections::BTreeMap::new(),
             meshes: std::collections::BTreeMap::new(),
             sounds: Default::default(),
+            particles: Default::default(),
             game_camera: None,
         };
         document

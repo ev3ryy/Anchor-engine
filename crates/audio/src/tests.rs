@@ -295,12 +295,7 @@ fn spatial_pan_attenuation_and_listener_sanitization() {
     );
     assert!((huge.forward.length() - 1.0).abs() < 1.0e-3);
     assert!((huge.up.length() - 1.0).abs() < 1.0e-3);
-    let far = spatial::evaluate(
-        huge.frame(),
-        Vec3::new(3.0e38, 0.0, 0.0),
-        params,
-        48_000,
-    );
+    let far = spatial::evaluate(huge.frame(), Vec3::new(3.0e38, 0.0, 0.0), params, 48_000);
     assert_eq!(far.attenuation, 0.0);
     assert!(far.left.is_finite() && far.right.is_finite());
 
@@ -1201,14 +1196,10 @@ fn stream_unload_queue_full_keeps_clip_usable() {
 #[test]
 fn retired_clip_slot_is_reclaimed_without_manual_pump() {
     let mut audio = Audio::new_offline(config(1, 1)).unwrap();
-    let clip = audio
-        .add_clip(constant_clip(48_000, 4_800, 0.5))
-        .unwrap();
+    let clip = audio.add_clip(constant_clip(48_000, 4_800, 0.5)).unwrap();
     audio.unload_clip(clip).unwrap();
     let _ = render(&mut audio, 4);
-    let replacement = audio
-        .add_clip(constant_clip(48_000, 4_800, 0.5))
-        .unwrap();
+    let replacement = audio.add_clip(constant_clip(48_000, 4_800, 0.5)).unwrap();
     assert_ne!(replacement, clip);
     assert!(matches!(
         audio.play(clip, play_params()),
@@ -1218,13 +1209,7 @@ fn retired_clip_slot_is_reclaimed_without_manual_pump() {
 
 #[test]
 fn stream_high_resample_step_stays_playable() {
-    let path = write_snd(
-        "high-step",
-        1,
-        384_000,
-        &vec![16_384i16; 60_000],
-        None,
-    );
+    let path = write_snd("high-step", 1, 384_000, &vec![16_384i16; 60_000], None);
     // Output at 1 kHz with 384 kHz source and pitch 4 advances 1536 source frames per output
     // sample, far more than the 256-frame mixer window.
     let mut config = stream_config(1, 2, 1);
@@ -1400,7 +1385,11 @@ fn stress_command_flood_keeps_voice_events_and_latest_handle_consistent() {
     let _ = render(&mut audio, 4);
     audio.pump();
     assert_eq!(audio.stats().dropped_events, 0);
-    assert!(audio.set_volume(latest.expect("a voice started"), 0.5).is_ok());
+    assert!(
+        audio
+            .set_volume(latest.expect("a voice started"), 0.5)
+            .is_ok()
+    );
     let _ = render(&mut audio, 1_000);
     audio.pump();
     assert!(audio.stats().dropped_events == 0);

@@ -4,10 +4,11 @@
 //! allocated while they run. A system that changes structure records it in
 //! [`scene::CommandBuffer`]; the schedule applies the buffer between phases.
 
-use scene::{CommandBuffer, Scene};
+use particles::ParticleCommandBuffer;
 use physics::{BodyCommand, Physics, Tick};
+use scene::{CommandBuffer, Scene};
 
-use crate::Resources;
+use crate::{ParticleTick, Resources};
 
 /// What a per-frame system reads and writes.
 pub struct SystemContext<'a> {
@@ -35,6 +36,10 @@ pub struct TickContext<'a> {
     pub resources: &'a mut Resources,
     pub commands: &'a mut CommandBuffer,
     pub out: &'a mut Vec<BodyCommand>,
+    /// Read-only particle events and instance statuses from this tick.
+    pub particles: ParticleTick<'a>,
+    /// Commands queued here apply on the next fixed tick.
+    pub particle_commands: &'a mut ParticleCommandBuffer,
 }
 
 type System = fn(&mut SystemContext<'_>);

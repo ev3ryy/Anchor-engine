@@ -42,12 +42,7 @@ fn valid_scale(scale: scene::Vec3) -> bool {
 /// Scales compared across write-back and sync differ by float round-off when the world matrix is
 /// decomposed through a rotation; that must not rebuild the body and reset its velocity.
 fn scales_match(a: scene::Vec3, b: scene::Vec3) -> bool {
-    let tolerance = a
-        .max_element()
-        .abs()
-        .max(b.max_element().abs())
-        .max(1.0)
-        * 1.0e-5;
+    let tolerance = a.max_element().abs().max(b.max_element().abs()).max(1.0) * 1.0e-5;
     (a - b).max_element().abs() <= tolerance
 }
 
@@ -295,8 +290,9 @@ impl Physics {
         }
         // Creation order, not slot order: a despawned slot is handed to a later entity, and the
         // solver's body order must not depend on that history.
-        self.scratch
-            .sort_unstable_by_key(|entity| (scene.spawn_seq(*entity).unwrap_or(u64::MAX), entity.index()));
+        self.scratch.sort_unstable_by_key(|entity| {
+            (scene.spawn_seq(*entity).unwrap_or(u64::MAX), entity.index())
+        });
     }
 
     fn destroy_stale(&mut self, scene: &Scene) {
@@ -308,20 +304,20 @@ impl Physics {
                 .map(|dense| scene::world_scale(scene.world_dense(dense)));
             let keep = !is_character(scene, entry.entity)
                 && scene
-                .get::<Collider>(entry.entity)
-                .ok()
-                .flatten()
-                .is_some_and(|collider| {
-                    *collider == entry.collider
-                        && scene
-                            .get::<RigidBody>(entry.entity)
-                            .ok()
-                            .flatten()
-                            .copied()
-                            .unwrap_or_default()
-                            == entry.rigid
-                        && scale.is_some_and(|scale| scales_match(scale, entry.scale))
-                });
+                    .get::<Collider>(entry.entity)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|collider| {
+                        *collider == entry.collider
+                            && scene
+                                .get::<RigidBody>(entry.entity)
+                                .ok()
+                                .flatten()
+                                .copied()
+                                .unwrap_or_default()
+                                == entry.rigid
+                            && scale.is_some_and(|scale| scales_match(scale, entry.scale))
+                    });
             if keep {
                 index += 1;
                 continue;
@@ -480,12 +476,18 @@ impl Physics {
         let mut entities = std::mem::take(&mut self.character_scratch);
         entities.clear();
         entities.extend(scene.iter::<scene::Character>().map(|(entity, _)| entity));
-        entities.sort_unstable_by_key(|entity| (scene.spawn_seq(*entity).unwrap_or(u64::MAX), entity.index()));
+        entities.sort_unstable_by_key(|entity| {
+            (scene.spawn_seq(*entity).unwrap_or(u64::MAX), entity.index())
+        });
         for entity in entities.iter().copied() {
             if self.character_lookup.contains_key(&entity) {
                 continue;
             }
-            let Some(tuning) = scene.get::<scene::Character>(entity).ok().flatten().copied()
+            let Some(tuning) = scene
+                .get::<scene::Character>(entity)
+                .ok()
+                .flatten()
+                .copied()
             else {
                 continue;
             };
@@ -529,9 +531,10 @@ impl Physics {
             if pose.close_enough(&entry.written) {
                 continue;
             }
-            let _ = self.world.character_mut(entry.id).and_then(|mut character| {
-                character.set_position(shape::rvec3(pose.translation))
-            });
+            let _ = self
+                .world
+                .character_mut(entry.id)
+                .and_then(|mut character| character.set_position(shape::rvec3(pose.translation)));
             entry.state.position = pose.translation;
             entry.previous = pose.translation;
             entry.last_pose = pose;
@@ -549,7 +552,9 @@ impl Physics {
                 .iter()
                 .rev()
                 .find_map(|command| match command {
-                    BodyCommand::CharacterVelocity { entity, velocity } if *entity == entry.entity => {
+                    BodyCommand::CharacterVelocity { entity, velocity }
+                        if *entity == entry.entity =>
+                    {
                         Some(*velocity)
                     }
                     _ => None,
@@ -607,8 +612,8 @@ impl Physics {
                 }
                 Kind::ImpulseAt(impulse, point) => {
                     if impulse.is_finite() && point.is_finite() {
-                        let _ = body
-                            .add_impulse_at_point(shape::vec3(impulse), shape::rvec3(point));
+                        let _ =
+                            body.add_impulse_at_point(shape::vec3(impulse), shape::rvec3(point));
                     }
                 }
                 Kind::LinearVelocity(velocity) => {
@@ -701,11 +706,7 @@ impl Physics {
     /// a body a hook spawned collides in this tick and one it despawned stops colliding. The
     /// buffer is owned by `self` and reused across ticks, so a tick that records nothing allocates
     /// nothing.
-    pub fn step_with(
-        &mut self,
-        scene: &mut Scene,
-        hook: &mut dyn TickHook,
-    ) -> Result<(), Error> {
+    pub fn step_with(&mut self, scene: &mut Scene, hook: &mut dyn TickHook) -> Result<(), Error> {
         self.step_with_alpha(scene, hook, 1.0)
     }
 
@@ -770,11 +771,7 @@ impl Physics {
     ///
     /// A camera placed on the capsule uses this so it moves with the frame and not in 64 Hz steps;
     /// the ground state is the tick's, since it has no continuous form.
-    pub fn character_pose_interpolated(
-        &self,
-        entity: Entity,
-        alpha: f32,
-    ) -> Option<CharacterPose> {
+    pub fn character_pose_interpolated(&self, entity: Entity, alpha: f32) -> Option<CharacterPose> {
         let slot = *self.character_lookup.get(&entity)? as usize;
         let entry = self.characters.get(slot)?;
         Some(CharacterPose {
@@ -793,7 +790,8 @@ impl Physics {
     /// created, so changing it needs a restart.
     pub fn apply_settings(&mut self, settings: &PhysicsSettings) -> Result<(), Error> {
         self.set_gravity(scene::Vec3::from_array(settings.gravity))?;
-        self.driver.set_max_steps(settings.max_steps_per_frame.max(1));
+        self.driver
+            .set_max_steps(settings.max_steps_per_frame.max(1));
         self.settings = settings.clone();
         Ok(())
     }
@@ -843,7 +841,8 @@ impl Physics {
             };
             if written.close_enough(&entry.written) {
                 continue;
-            }            let Some(dense) = scene.dense_of(entry.entity) else {
+            }
+            let Some(dense) = scene.dense_of(entry.entity) else {
                 continue;
             };
             if scene
@@ -899,7 +898,10 @@ impl Physics {
     /// Entity indices in the order bodies were created. Exposed for determinism tests.
     #[cfg(test)]
     pub(crate) fn created_order(&self) -> Vec<u32> {
-        self.bodies.iter().map(|entry| entry.entity.index()).collect()
+        self.bodies
+            .iter()
+            .map(|entry| entry.entity.index())
+            .collect()
     }
 
     /// Chooses which events the world records; contacts only, by default. Exposed so a caller can

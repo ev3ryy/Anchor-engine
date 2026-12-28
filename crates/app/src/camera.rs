@@ -56,11 +56,7 @@ impl Viewer {
     /// The saved game camera if it still exists, otherwise the first camera in entity order.
     pub fn active_game(&self, scene: &scene::Scene) -> Option<scene::Entity> {
         if let Some(entity) = self.game
-            && scene
-                .get::<scene::Camera>(entity)
-                .ok()
-                .flatten()
-                .is_some()
+            && scene.get::<scene::Camera>(entity).ok().flatten().is_some()
         {
             return Some(entity);
         }

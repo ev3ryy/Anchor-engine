@@ -302,7 +302,10 @@ pub fn read_extensions(
                 let Some(index) = entity_index(*target) else {
                     continue;
                 };
-                fields.insert(field.name.to_string(), ron::Value::Number(u64::from(index).into()));
+                fields.insert(
+                    field.name.to_string(),
+                    ron::Value::Number(u64::from(index).into()),
+                );
                 continue;
             }
             if field.kind == FieldKind::AssetId {
@@ -430,7 +433,6 @@ fn push_component(
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,8 +496,6 @@ mod tests {
         });
         <Values as crate::Component>::schema()
     }
-
-
 
     #[test]
     fn every_field_kind_roundtrips_through_ron() {
@@ -562,9 +562,12 @@ mod tests {
         assert_eq!(values.ratio, 0.25);
         assert_eq!(values.target, Some(target));
 
-        let written = read_extensions(&scene, holder, |entity| Some(entity.index()), |id| {
-            Some(id.canonical())
-        });
+        let written = read_extensions(
+            &scene,
+            holder,
+            |entity| Some(entity.index()),
+            |id| Some(id.canonical()),
+        );
         assert_eq!(
             written
                 .get("test_values_dev")
@@ -599,7 +602,10 @@ mod tests {
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         // The known field still landed.
         assert_eq!(
-            scene.get::<Defaulted>(entity).unwrap().map(|values| values.ratio),
+            scene
+                .get::<Defaulted>(entity)
+                .unwrap()
+                .map(|values| values.ratio),
             Some(0.5)
         );
     }

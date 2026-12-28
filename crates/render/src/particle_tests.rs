@@ -11,9 +11,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::gpu::GpuBuffer;
 use crate::settings::{RenderSettings, TonemapMode};
-use crate::{
-    Camera, Context, DrawStatus, MaterialDesc, Outline, RenderTarget, SamplerId,
-};
+use crate::{Camera, Context, DrawStatus, MaterialDesc, Outline, RenderTarget, SamplerId};
 
 const WIDTH: u32 = 16;
 const HEIGHT: u32 = 16;
@@ -582,15 +580,7 @@ fn run_checks(window: &Window) -> Result<(), String> {
         }],
         ..ParticleFrame::default()
     };
-    render(
-        &mut context,
-        &camera,
-        &stretch_frame,
-        &[],
-        &[],
-        &[],
-        None,
-    )?;
+    render(&mut context, &camera, &stretch_frame, &[], &[], &[], None)?;
     let (stretch_pixels, srgb) = read_viewport(&mut context)?;
     let stretched = pixel(&stretch_pixels, WIDTH / 2 + 3, HEIGHT / 2, srgb);
     let narrow = pixel(&stretch_pixels, WIDTH / 2, HEIGHT / 2 + 3, srgb);

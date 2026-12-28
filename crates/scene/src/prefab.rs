@@ -139,9 +139,9 @@ impl Prefab {
         for (index, node) in self.nodes.iter().enumerate() {
             let entity = entities[index];
             let declared = node.parent.and_then(|parent| entities.get(parent)).copied();
-            let linked = declared.is_some_and(|parent| {
-                matches!(scene.parent(entity), Ok(Some(actual)) if actual == parent)
-            });
+            let linked = declared.is_some_and(
+                |parent| matches!(scene.parent(entity), Ok(Some(actual)) if actual == parent),
+            );
             let local = if linked {
                 node.local()
             } else {

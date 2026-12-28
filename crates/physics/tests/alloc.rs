@@ -7,8 +7,8 @@
 //! owns, and records the backend count for the phase report.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use physics::{BodyCommand, Physics, PhysicsSettings, TickHook};
 use scene::{CommandBuffer, Scene, TickAccess};
@@ -75,16 +75,22 @@ fn build_scene() -> Scene {
     scene
         .insert(floor, scene::RigidBody::new(scene::MotionType::Static))
         .unwrap();
-    scene.set_local_position(floor, scene::Vec3::new(0.0, -0.5, 0.0)).unwrap();
-    scene.set_local_scale(floor, scene::Vec3::new(20.0, 1.0, 20.0)).unwrap();
+    scene
+        .set_local_position(floor, scene::Vec3::new(0.0, -0.5, 0.0))
+        .unwrap();
+    scene
+        .set_local_scale(floor, scene::Vec3::new(20.0, 1.0, 20.0))
+        .unwrap();
     for index in 0..32 {
         let cube = scene.spawn();
         scene.insert(cube, scene::Collider::default()).unwrap();
         scene.insert(cube, scene::RigidBody::default()).unwrap();
-        scene.set_local_position(
-            cube,
-            scene::Vec3::new((index % 8) as f32, 2.0 + index as f32, (index / 8) as f32),
-        ).unwrap();
+        scene
+            .set_local_position(
+                cube,
+                scene::Vec3::new((index % 8) as f32, 2.0 + index as f32, (index / 8) as f32),
+            )
+            .unwrap();
     }
     scene.update();
     scene

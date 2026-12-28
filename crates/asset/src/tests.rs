@@ -46,6 +46,7 @@ fn plain(id: u32, parent: Option<u32>, name: &str, translation: [f32; 3]) -> Nod
         prefab: None,
         audio_source: None,
         audio_listener: None,
+        particle_emitter: None,
     }
 }
 
@@ -179,7 +180,8 @@ fn omitted_primitive_is_a_cube_and_named_primitives_roundtrip() {
     let cooked = cook::cook(&document, &assets, Some("shapes.scene")).unwrap();
     let instantiated = CookedScene::validate(cooked.as_slice())
         .unwrap()
-        .instantiate().unwrap();
+        .instantiate()
+        .unwrap();
     assert_same(&scene, &instantiated);
 }
 
@@ -242,7 +244,8 @@ fn environment_skybox_roundtrips_and_old_documents_default() {
     let cooked = cook::cook(&document, &assets, Some("sky.scene")).unwrap();
     let instantiated = CookedScene::validate(cooked.as_slice())
         .unwrap()
-        .instantiate().unwrap();
+        .instantiate()
+        .unwrap();
     assert_same(&scene, &instantiated);
 
     let mut bare = Scene::new();
@@ -322,6 +325,7 @@ fn prefab_override_replaces_nested_translation() {
                 meshes: std::collections::BTreeMap::new(),
                 game_camera: None,
                 sounds: Default::default(),
+                particles: Default::default(),
             },
         )
         .unwrap();
@@ -360,16 +364,19 @@ fn prefab_override_replaces_nested_translation() {
                         script: None,
                         audio_source: None,
                         audio_listener: None,
+                        particle_emitter: None,
                     }],
                 }),
                 audio_source: None,
                 audio_listener: None,
+                particle_emitter: None,
             },
         ],
         materials: std::collections::BTreeMap::new(),
         meshes: std::collections::BTreeMap::new(),
         game_camera: None,
         sounds: Default::default(),
+        particles: Default::default(),
     };
     let scene = document_to_scene(&document, &assets).unwrap();
     let root = scene.roots().next().unwrap();
@@ -410,6 +417,7 @@ fn prefab_cycle_and_unknown_material_fail() {
         meshes: std::collections::BTreeMap::new(),
         game_camera: None,
         sounds: Default::default(),
+        particles: Default::default(),
     };
     assets.insert_scene("loop.prefab", looping.clone()).unwrap();
     assert!(matches!(
@@ -432,6 +440,7 @@ fn prefab_cycle_and_unknown_material_fail() {
         meshes: std::collections::BTreeMap::new(),
         game_camera: None,
         sounds: Default::default(),
+        particles: Default::default(),
     };
     assert!(matches!(
         document_to_scene(&document, &assets),
@@ -459,6 +468,7 @@ fn cook_is_stable_and_matches_scene_worlds() {
         meshes: std::collections::BTreeMap::new(),
         game_camera: None,
         sounds: Default::default(),
+        particles: Default::default(),
     };
     let first = cook::cook(&document, &assets, Some("demo.scene")).unwrap();
     let second = cook::cook(&document, &assets, Some("demo.scene")).unwrap();
@@ -495,6 +505,7 @@ fn pak_roundtrip_rejects_a_bad_checksum_and_offset() {
         meshes: std::collections::BTreeMap::new(),
         game_camera: None,
         sounds: Default::default(),
+        particles: Default::default(),
     };
     let blob = cook::cook(&document, &assets, None).unwrap();
     let id = AssetId::parse(SCENE_GUID).unwrap();
@@ -548,6 +559,7 @@ fn parent_cycles_are_rejected() {
         meshes: std::collections::BTreeMap::new(),
         game_camera: None,
         sounds: Default::default(),
+        particles: Default::default(),
     };
     assert!(matches!(
         document_to_scene(&mutual, &Assets::default()),
@@ -560,6 +572,7 @@ fn parent_cycles_are_rejected() {
         meshes: std::collections::BTreeMap::new(),
         game_camera: None,
         sounds: Default::default(),
+        particles: Default::default(),
     };
     assert!(matches!(
         document_to_scene(&itself, &Assets::default()),
@@ -583,6 +596,7 @@ fn unnormalized_rotation_is_rejected_before_cooking() {
             meshes: std::collections::BTreeMap::new(),
             game_camera: None,
             sounds: Default::default(),
+            particles: Default::default(),
         };
         let assets = Assets::default();
         assert!(matches!(
@@ -601,6 +615,7 @@ fn unnormalized_rotation_is_rejected_before_cooking() {
         meshes: std::collections::BTreeMap::new(),
         game_camera: None,
         sounds: Default::default(),
+        particles: Default::default(),
     };
     assert!(cook::cook(&identity, &Assets::default(), None).is_ok());
 }
@@ -616,6 +631,7 @@ fn pak_rejects_a_duplicate_guid_and_finds_either_entry() {
             meshes: std::collections::BTreeMap::new(),
             game_camera: None,
             sounds: Default::default(),
+            particles: Default::default(),
         },
         &assets,
         None,
@@ -687,6 +703,7 @@ fn named(left: &str, right: &str) -> Document {
         meshes: std::collections::BTreeMap::new(),
         game_camera: None,
         sounds: Default::default(),
+        particles: Default::default(),
     }
 }
 
@@ -774,9 +791,7 @@ fn physics_components_roundtrip_through_document() {
             },
         )
         .unwrap();
-    scene
-        .insert(entity, scene::Character::default())
-        .unwrap();
+    scene.insert(entity, scene::Character::default()).unwrap();
     scene.update();
 
     let assets = Assets::default();
@@ -900,7 +915,8 @@ fn game_camera_roundtrips_and_defaults_to_none() {
     scene.update();
 
     let assets = Assets::default();
-    let document = scene_to_document_with_camera(&scene, SCENE_GUID, &assets, Some(camera)).unwrap();
+    let document =
+        scene_to_document_with_camera(&scene, SCENE_GUID, &assets, Some(camera)).unwrap();
     assert_eq!(document.game_camera, Some(2));
     let text = format_document(&document).unwrap();
     assert!(text.contains("game_camera"));
@@ -908,14 +924,17 @@ fn game_camera_roundtrips_and_defaults_to_none() {
     let (loaded, selected) = document_to_scene_with_camera(&parsed, &assets).unwrap();
     let selected = selected.expect("game camera survives the round trip");
     assert!(loaded.get::<scene::Camera>(selected).unwrap().is_some());
-    assert_eq!(loaded.local(selected).unwrap(), scene.local(camera).unwrap());
+    assert_eq!(
+        loaded.local(selected).unwrap(),
+        scene.local(camera).unwrap()
+    );
 
     let plain = scene_to_document(&scene, SCENE_GUID, &assets).unwrap();
     assert_eq!(plain.game_camera, None);
     let text = format_document(&plain).unwrap();
     assert!(!text.contains("game_camera"));
-    let (_, selected) = document_to_scene_with_camera(&parse_document(&text).unwrap(), &assets)
-        .unwrap();
+    let (_, selected) =
+        document_to_scene_with_camera(&parse_document(&text).unwrap(), &assets).unwrap();
     assert!(selected.is_none());
 }
 
@@ -936,11 +955,14 @@ fn script_roundtrips_through_document_and_cooked() {
     let assets = Assets::default();
     let document = scene_to_document(&scene, SCENE_GUID, &assets).unwrap();
     let text = format_document(&document).unwrap();
-    let (loaded, _) = document_to_scene_with_camera(&parse_document(&text).unwrap(), &assets)
-        .unwrap();
+    let (loaded, _) =
+        document_to_scene_with_camera(&parse_document(&text).unwrap(), &assets).unwrap();
     let root = loaded.roots().next().unwrap();
     assert_eq!(
-        loaded.get::<scene::Script>(root).unwrap().map(|s| s.module.as_str()),
+        loaded
+            .get::<scene::Script>(root)
+            .unwrap()
+            .map(|s| s.module.as_str()),
         Some("scripts/door.luau")
     );
 
@@ -987,8 +1009,14 @@ fn audio_components_and_sounds_roundtrip_through_document_and_cooked() {
         node.audio_source.as_ref().unwrap().clip.as_deref(),
         Some("audio/blip.wav")
     );
-    assert_eq!(node.audio_source.as_ref().unwrap().bus, crate::AudioBusValue::Ui);
-    assert_eq!(node.audio_listener, Some(crate::AudioListenerValue { enabled: false }));
+    assert_eq!(
+        node.audio_source.as_ref().unwrap().bus,
+        crate::AudioBusValue::Ui
+    );
+    assert_eq!(
+        node.audio_listener,
+        Some(crate::AudioListenerValue { enabled: false })
+    );
 
     let text = format_document(&document).unwrap();
     let parsed = parse_document(&text).unwrap();
@@ -1001,7 +1029,10 @@ fn audio_components_and_sounds_roundtrip_through_document_and_cooked() {
 
     let loaded = document_to_scene(&parsed, &assets).unwrap();
     let entity = loaded.roots().next().unwrap();
-    assert_eq!(loaded.get::<scene::AudioSource>(entity).unwrap(), Some(&source));
+    assert_eq!(
+        loaded.get::<scene::AudioSource>(entity).unwrap(),
+        Some(&source)
+    );
     assert_eq!(
         loaded.get::<scene::AudioListener>(entity).unwrap(),
         Some(&scene::AudioListener { enabled: false })
@@ -1017,6 +1048,75 @@ fn audio_components_and_sounds_roundtrip_through_document_and_cooked() {
         instantiated.get::<scene::AudioSource>(entity).unwrap(),
         Some(&source)
     );
+}
+
+#[test]
+fn particle_emitter_roundtrips_through_document_and_cooked() {
+    let effect_guid = "55555555-5555-4555-8555-555555555555";
+    let effect_id = AssetId::parse(effect_guid).unwrap();
+    let mut assets = Assets::default();
+    assets
+        .insert_material("particles/smoke.particle.ron", effect_guid)
+        .unwrap();
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    let emitter = scene::ParticleEmitter {
+        effect: Some(effect_id),
+        playing: false,
+        seed: 42,
+        tint: scene::Vec4::new(0.5, 0.25, 1.0, 0.75),
+        rate_scale: 2.0,
+        time_scale: 0.5,
+        size_scale: 3.0,
+    };
+    scene.insert(entity, emitter).unwrap();
+    scene.update();
+
+    let document = scene_to_document(&scene, SCENE_GUID, &assets).unwrap();
+    let node = &document.nodes[0];
+    assert_eq!(
+        node.particle_emitter.as_ref().unwrap().effect.as_deref(),
+        Some("particles/smoke.particle.ron")
+    );
+    let text = format_document(&document).unwrap();
+    let parsed = parse_document(&text).unwrap();
+    let loaded = document_to_scene(&parsed, &assets).unwrap();
+    let root = loaded.roots().next().unwrap();
+    assert_eq!(
+        loaded.get::<scene::ParticleEmitter>(root).unwrap(),
+        Some(&emitter)
+    );
+
+    let mut with_particles = parsed.clone();
+    with_particles.particles.insert(
+        effect_guid.to_string(),
+        "particles/smoke.particle.ron".to_string(),
+    );
+    let blob = cook(&with_particles, &assets, None).unwrap();
+    let cooked = CookedScene::validate(blob.as_slice()).unwrap();
+    assert!(
+        cooked
+            .component_entries()
+            .iter()
+            .any(|entry| cooked.component_name(entry) == Some("particle_emitter"))
+    );
+    let instantiated = cooked.instantiate().unwrap();
+    let root = instantiated.roots().next().unwrap();
+    assert_eq!(
+        instantiated.get::<scene::ParticleEmitter>(root).unwrap(),
+        Some(&emitter)
+    );
+
+    // Old documents without the field still load with the component absent.
+    let old = parse_document(
+        r#"(
+            guid: "11111111-1111-4111-8111-111111111111",
+            nodes: [(id: 1, transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)))],
+        )"#,
+    )
+    .unwrap();
+    assert!(old.particles.is_empty());
+    assert!(old.nodes[0].particle_emitter.is_none());
 }
 
 #[test]
@@ -1055,6 +1155,7 @@ fn script_module_outside_the_scene_folder_is_rejected() {
             meshes: std::collections::BTreeMap::new(),
             game_camera: None,
             sounds: Default::default(),
+            particles: Default::default(),
         };
         assert!(
             document_to_scene(&document, &assets).is_err(),
@@ -1110,6 +1211,7 @@ fn phase4_document(extensions: scene::values::Extensions) -> Document {
         meshes: std::collections::BTreeMap::new(),
         game_camera: None,
         sounds: Default::default(),
+        particles: Default::default(),
     }
 }
 
@@ -1145,8 +1247,7 @@ fn a_project_component_survives_the_document_roundtrip() {
         })
     );
 
-    let written =
-        scene_to_document_with_camera(&loaded.scene, SCENE_GUID, &assets, None).unwrap();
+    let written = scene_to_document_with_camera(&loaded.scene, SCENE_GUID, &assets, None).unwrap();
     let player_node = written.nodes.iter().find(|node| node.id == 2).unwrap();
     let roundtrip = player_node.extensions.get("test_phase4_health").unwrap();
     assert_eq!(
@@ -1220,11 +1321,13 @@ fn an_unknown_component_keeps_its_text_and_reports_a_warning() {
     let loaded = crate::document_to_scene_with_report(&document, &assets).unwrap();
     assert_eq!(loaded.warnings.len(), 1);
     assert_eq!(loaded.warnings[0].component, "from_another_build");
-    assert!(loaded
-        .scene
-        .get::<Phase4Health>(loaded.scene.find_named("Player").unwrap())
-        .unwrap()
-        .is_none());
+    assert!(
+        loaded
+            .scene
+            .get::<Phase4Health>(loaded.scene.find_named("Player").unwrap())
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -1249,9 +1352,11 @@ fn a_cooked_project_component_recooks_when_its_schema_hash_moves() {
     // A blob written by a build whose schema hash differs: the reader must not trust it.
     let mut stale = blob.as_slice().to_vec();
     let components_offset = std::mem::offset_of!(scene::cooked::Header, components);
-    let components =
-        u32::from_le_bytes(stale[components_offset..components_offset + 4].try_into().unwrap())
-            as usize;
+    let components = u32::from_le_bytes(
+        stale[components_offset..components_offset + 4]
+            .try_into()
+            .unwrap(),
+    ) as usize;
     // `ComponentEntry.schema_hash` sits at byte 8 of the row.
     stale[components + 8] ^= 0xff;
     let aligned = scene::cooked::AlignedBytes::from_slice(&stale);
@@ -1389,7 +1494,9 @@ fn fresh_thumbnail_never_cooks_or_writes() {
     assert!(!root.join("cooked").exists());
 
     crate::ensure_cooked(&source).unwrap();
-    let bytes = crate::fresh_thumbnail(&source).unwrap().expect("fresh thumb");
+    let bytes = crate::fresh_thumbnail(&source)
+        .unwrap()
+        .expect("fresh thumb");
     assert_eq!(bytes.len(), 128 * 128 * 4);
     let _ = std::fs::remove_dir_all(&root);
 }

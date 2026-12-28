@@ -152,9 +152,8 @@ impl ScriptHost {
         let queue_seed = Rc::new(RefCell::new(Vec::new()));
         let resolved_seed = Rc::new(RefCell::new(HashMap::new()));
         let audio = crate::audio::AudioShared::new();
-        let bridge = api.map(|api| {
-            crate::bridge::Bridge::new(api, &queue_seed, &resolved_seed, &audio)
-        });
+        let bridge =
+            api.map(|api| crate::bridge::Bridge::new(api, &queue_seed, &resolved_seed, &audio));
         if let Some(bridge) = bridge.as_ref() {
             let table = bridge.install(&lua).map_err(Error::from)?;
             lua.globals().set("game", table).map_err(Error::from)?;
@@ -248,7 +247,6 @@ impl ScriptHost {
         Ok(())
     }
 
-
     /// Points the host at a new script folder and drops every cached module.
     /// Loads `scripts/game.luau` if it exists and calls its `start`.
     ///
@@ -302,13 +300,8 @@ impl ScriptHost {
         let stop = table.get::<Option<mlua::Function>>("stop").ok().flatten();
         // `instance` is handed to the callbacks so a script can address its own entity without a
         // name lookup; it is the same `EntityRef` userdata scripts get from `world:find`.
-        let instance_ref = crate::api::entity_ref(
-            &self.lua,
-            entity,
-            &self.queue,
-            &self.resolved,
-            &self.audio,
-        )?;
+        let instance_ref =
+            crate::api::entity_ref(&self.lua, entity, &self.queue, &self.resolved, &self.audio)?;
         let outcome = match start {
             Some(start) => self.scoped(scene, queries, frame, |host, world| {
                 let state: Table = host.lua.registry_value(&state)?;
@@ -506,13 +499,8 @@ impl ScriptHost {
 /// Lines accumulate until the console drains them; past [`MAX_PRINT_LINES`] per frame the rest are
 /// dropped, so a print loop cannot grow the queue faster than the console can show it.
 fn install_print(lua: &Lua, printed: &Rc<RefCell<Vec<String>>>) -> Result<(), Error> {
-    let tostring: mlua::Function = lua
-        .globals()
-        .get("tostring")
-        .map_err(Error::from)?;
-    let tostring = lua
-        .create_registry_value(tostring)
-        .map_err(Error::from)?;
+    let tostring: mlua::Function = lua.globals().get("tostring").map_err(Error::from)?;
+    let tostring = lua.create_registry_value(tostring).map_err(Error::from)?;
     let printed = Rc::clone(printed);
     lua.globals()
         .set(

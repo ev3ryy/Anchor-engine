@@ -174,9 +174,7 @@ impl AudioShared {
         let Some(index) = state.commands.iter().rposition(|queued| {
             !matches!(
                 queued,
-                AudioCommand::Stop { .. }
-                    | AudioCommand::StopAll
-                    | AudioCommand::EntityStop { .. }
+                AudioCommand::Stop { .. } | AudioCommand::StopAll | AudioCommand::EntityStop { .. }
             )
         }) else {
             state.overflow = true;
@@ -242,7 +240,10 @@ impl UserData for SoundRef {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("stop", |_, this, ()| {
             this.require_live()?;
-            if !this.audio.push_critical(AudioCommand::Stop { sound: this.id }) {
+            if !this
+                .audio
+                .push_critical(AudioCommand::Stop { sound: this.id })
+            {
                 return Err(mlua::Error::runtime("audio: command queue is full"));
             }
             this.audio.invalidate(this.id);

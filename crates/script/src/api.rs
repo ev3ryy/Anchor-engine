@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
-use mlua::{AnyUserData, Lua, Scope, Table, UserData, UserDataFields, UserDataMethods, Value, Vector};
+use mlua::{
+    AnyUserData, Lua, Scope, Table, UserData, UserDataFields, UserDataMethods, Value, Vector,
+};
 use scene::{
     Character, Collider, ColliderShape, CollisionLayer, ComponentId, ComponentSchema, Entity,
     FieldKind, FieldSchema, FieldValue, Light, MotionType, Primitive, Quat, Scene, Vec3,
@@ -89,17 +91,20 @@ impl UserData for EntityRef {
             Ok(())
         });
 
-        methods.add_method("set_rotation", |_, this, (x, y, z, w): (f32, f32, f32, f32)| {
-            let rotation = Quat::from_xyzw(x, y, z, w);
-            if !rotation.is_finite() || rotation.length_squared() <= MIN_SCALE {
-                return Err(mlua::Error::runtime("entity: invalid rotation"));
-            }
-            this.push(crate::Command::SetRotation {
-                target: this.target,
-                value: rotation.normalize(),
-            });
-            Ok(())
-        });
+        methods.add_method(
+            "set_rotation",
+            |_, this, (x, y, z, w): (f32, f32, f32, f32)| {
+                let rotation = Quat::from_xyzw(x, y, z, w);
+                if !rotation.is_finite() || rotation.length_squared() <= MIN_SCALE {
+                    return Err(mlua::Error::runtime("entity: invalid rotation"));
+                }
+                this.push(crate::Command::SetRotation {
+                    target: this.target,
+                    value: rotation.normalize(),
+                });
+                Ok(())
+            },
+        );
 
         methods.add_method("set_scale", |_, this, value: Vector| {
             let scale = to_vec3(value);
@@ -184,24 +189,28 @@ impl UserData for EntityRef {
             Ok(())
         });
 
-        methods.add_method("set_component", |_, this, (name, table): (String, Table)| {
-            let id = component_id_lua(&name)?;
-            require_scriptable(id, &name)?;
-            let schema = Scene::schema(id)
-                .ok_or_else(|| mlua::Error::runtime(format!("entity: unknown component: {name}")))?;
-            let fields = read_fields(&table, schema)?;
-            if fields.is_empty() {
-                return Err(mlua::Error::runtime(format!(
-                    "entity: set_component({name}) names no field"
-                )));
-            }
-            this.push(crate::Command::SetComponent {
-                target: this.target,
-                id,
-                fields,
-            });
-            Ok(())
-        });
+        methods.add_method(
+            "set_component",
+            |_, this, (name, table): (String, Table)| {
+                let id = component_id_lua(&name)?;
+                require_scriptable(id, &name)?;
+                let schema = Scene::schema(id).ok_or_else(|| {
+                    mlua::Error::runtime(format!("entity: unknown component: {name}"))
+                })?;
+                let fields = read_fields(&table, schema)?;
+                if fields.is_empty() {
+                    return Err(mlua::Error::runtime(format!(
+                        "entity: set_component({name}) names no field"
+                    )));
+                }
+                this.push(crate::Command::SetComponent {
+                    target: this.target,
+                    id,
+                    fields,
+                });
+                Ok(())
+            },
+        );
 
         methods.add_method("remove", |_, this, name: String| {
             let id = component_id_lua(&name)?;
@@ -327,7 +336,10 @@ impl WorldView<'_> {
             .scene
             .dense_of(entity)
             .ok_or_else(|| mlua::Error::runtime("world: entity has no pose"))?;
-        let (_, rotation, translation) = self.scene.world_dense(dense).to_scale_rotation_translation();
+        let (_, rotation, translation) = self
+            .scene
+            .world_dense(dense)
+            .to_scale_rotation_translation();
         Ok((translation, rotation))
     }
 
@@ -448,23 +460,26 @@ impl UserData for WorldView<'_> {
             Ok(names)
         });
 
-        methods.add_method("get_component", |lua, world, (handle, name): (AnyUserData, String)| {
-            let entity = world.entity(handle)?;
-            let id = component_id_lua(&name)?;
-            require_scriptable(id, &name)?;
-            let Some(schema) = world.scene.schema_of(entity, id) else {
-                return Ok(Value::Nil);
-            };
-            let table = lua.create_table()?;
-            for field in schema.fields {
-                let Some(value) = world.scene.get_field(entity, id, field) else {
-                    continue;
+        methods.add_method(
+            "get_component",
+            |lua, world, (handle, name): (AnyUserData, String)| {
+                let entity = world.entity(handle)?;
+                let id = component_id_lua(&name)?;
+                require_scriptable(id, &name)?;
+                let Some(schema) = world.scene.schema_of(entity, id) else {
+                    return Ok(Value::Nil);
                 };
-                let lua_value = field_value_to_lua(lua, world, field, &value)?;
-                table.set(field.name, lua_value)?;
-            }
-            Ok(Value::Table(table))
-        });
+                let table = lua.create_table()?;
+                for field in schema.fields {
+                    let Some(value) = world.scene.get_field(entity, id, field) else {
+                        continue;
+                    };
+                    let lua_value = field_value_to_lua(lua, world, field, &value)?;
+                    table.set(field.name, lua_value)?;
+                }
+                Ok(Value::Table(table))
+            },
+        );
 
         methods.add_method("query", |lua, world, names: Table| {
             let ids = component_ids(&names)?;
@@ -491,7 +506,11 @@ impl UserData for WorldView<'_> {
 
         methods.add_method("mesh", |lua, world, handle: AnyUserData| {
             let entity = world.entity(handle)?;
-            let mesh = world.scene.get::<scene::MeshRenderer>(entity).ok().flatten();
+            let mesh = world
+                .scene
+                .get::<scene::MeshRenderer>(entity)
+                .ok()
+                .flatten();
             let Some(mesh) = mesh else {
                 return Ok(Value::Nil);
             };
@@ -582,12 +601,7 @@ impl UserData for WorldView<'_> {
 
         methods.add_method("character", |lua, world, handle: AnyUserData| {
             let entity = world.entity(handle)?;
-            let character = world
-                .scene
-                .get::<Character>(entity)
-                .ok()
-                .flatten()
-                .copied();
+            let character = world.scene.get::<Character>(entity).ok().flatten().copied();
             let Some(character) = character else {
                 return Ok(Value::Nil);
             };
@@ -638,10 +652,8 @@ impl UserData for WorldView<'_> {
                     .queries
                     .overlaps_sphere(to_vec3(center), radius, layer, &mut hits)
                     .map_err(|err| mlua::Error::runtime(format!("world: {err}")))?;
-                let handles: Vec<EntityRef> = hits
-                    .into_iter()
-                    .map(|hit| world.handle(hit))
-                    .collect();
+                let handles: Vec<EntityRef> =
+                    hits.into_iter().map(|hit| world.handle(hit)).collect();
                 Ok(handles)
             },
         );
@@ -710,10 +722,10 @@ impl UserData for WorldView<'_> {
             let Target::Token(token) = handle.target else {
                 return Err(mlua::Error::runtime("world: spawn handle was not a token"));
             };
-            world.queue.borrow_mut().push(crate::Command::Spawn {
-                token,
-                descriptor,
-            });
+            world
+                .queue
+                .borrow_mut()
+                .push(crate::Command::Spawn { token, descriptor });
             lua.create_userdata(handle)
         });
 
@@ -787,7 +799,10 @@ impl UserData for WorldView<'_> {
                     let color = to_vec3(color);
                     [color.x, color.y, color.z, 1.0]
                 });
-                world.queue.borrow_mut().push(crate::Command::DebugLine { a, b, color });
+                world
+                    .queue
+                    .borrow_mut()
+                    .push(crate::Command::DebugLine { a, b, color });
                 Ok(())
             },
         );
@@ -988,10 +1003,7 @@ fn read_fields(
     for pair in table.pairs::<String, Value>() {
         let (name, value) = pair?;
         let field = schema.field(&name).ok_or_else(|| {
-            mlua::Error::runtime(format!(
-                "component {}: no field named {name}",
-                schema.name
-            ))
+            mlua::Error::runtime(format!("component {}: no field named {name}", schema.name))
         })?;
         let value = field_value_from_lua(field, &value)?;
         fields.push((field, value));
@@ -1080,9 +1092,7 @@ fn field_value_from_lua(field: &FieldSchema, value: &Value) -> mlua::Result<Fiel
             _ => return Err(kind_error(field)),
         }),
         FieldKind::Entity => match value {
-            Value::UserData(handle) => {
-                FieldValue::Entity(handle.borrow::<EntityRef>()?.entity()?)
-            }
+            Value::UserData(handle) => FieldValue::Entity(handle.borrow::<EntityRef>()?.entity()?),
             _ => return Err(kind_error(field)),
         },
         FieldKind::Enum => {
@@ -1185,8 +1195,12 @@ fn read_spawn(table: &Table) -> mlua::Result<SpawnDescriptor> {
         scale: table
             .get::<Option<Vector>>("scale")?
             .map_or(Vec3::ONE, to_vec3),
-        mesh: optional_table(table, "mesh")?.map(|t| read_mesh(&t)).transpose()?,
-        light: optional_table(table, "light")?.map(|t| read_light(&t)).transpose()?,
+        mesh: optional_table(table, "mesh")?
+            .map(|t| read_mesh(&t))
+            .transpose()?,
+        light: optional_table(table, "light")?
+            .map(|t| read_light(&t))
+            .transpose()?,
         collider: optional_table(table, "collider")?
             .map(|t| read_collider(&t))
             .transpose()?,
@@ -1211,12 +1225,13 @@ fn read_mesh(table: &Table) -> mlua::Result<MeshDescriptor> {
         ),
         None => None,
     };
-    let material = match table.get::<Option<String>>("material")? {
-        Some(text) => Some(scene::AssetId::parse(&text).ok_or_else(|| {
-            mlua::Error::runtime(format!("mesh: invalid material id: {text}"))
-        })?),
-        None => None,
-    };
+    let material =
+        match table.get::<Option<String>>("material")? {
+            Some(text) => Some(scene::AssetId::parse(&text).ok_or_else(|| {
+                mlua::Error::runtime(format!("mesh: invalid material id: {text}"))
+            })?),
+            None => None,
+        };
     Ok(MeshDescriptor {
         primitive,
         material,
@@ -1280,7 +1295,9 @@ fn read_shape(table: &Table, kind: &str) -> mlua::Result<ColliderShape> {
             radius: table.get::<Option<f32>>("radius")?.unwrap_or(0.5),
         }),
         "plane" => Ok(ColliderShape::Plane {
-            normal: table.get::<Option<Vector>>("normal")?.map_or(Vec3::Y, to_vec3),
+            normal: table
+                .get::<Option<Vector>>("normal")?
+                .map_or(Vec3::Y, to_vec3),
             constant: table.get::<Option<f32>>("constant")?.unwrap_or(0.0),
         }),
         other => Err(mlua::Error::runtime(format!(
@@ -1290,14 +1307,13 @@ fn read_shape(table: &Table, kind: &str) -> mlua::Result<ColliderShape> {
 }
 
 fn read_rigid_body(table: &Table) -> mlua::Result<RigidBodyDescriptor> {
-    let motion = match table.get::<Option<String>>("motion")? {
-        Some(text) => Some(
-            motion_from(&text).ok_or_else(|| {
+    let motion =
+        match table.get::<Option<String>>("motion")? {
+            Some(text) => Some(motion_from(&text).ok_or_else(|| {
                 mlua::Error::runtime(format!("rigid_body: unknown motion: {text}"))
-            })?,
-        ),
-        None => None,
-    };
+            })?),
+            None => None,
+        };
     Ok(RigidBodyDescriptor {
         motion,
         mass: table.get::<Option<f32>>("mass")?,

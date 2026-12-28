@@ -18,12 +18,16 @@ pub struct SimView<'a> {
 impl SimView<'_> {
     /// Feet position of the character attached to `entity`, as last tick left it.
     pub fn character_position(&self, entity: scene::Entity) -> Option<scene::Vec3> {
-        self.physics.character_pose(entity).map(|pose| pose.position)
+        self.physics
+            .character_pose(entity)
+            .map(|pose| pose.position)
     }
 
     /// Whether the character attached to `entity` stands on ground.
     pub fn character_on_ground(&self, entity: scene::Entity) -> Option<bool> {
-        self.physics.character_pose(entity).map(|pose| pose.on_ground)
+        self.physics
+            .character_pose(entity)
+            .map(|pose| pose.on_ground)
     }
 
     /// The linear velocity the character attached to `entity` was last moved with.

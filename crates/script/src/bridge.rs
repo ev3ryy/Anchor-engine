@@ -51,7 +51,9 @@ impl BridgeValue {
             Value::Number(value) => Self::Number(*value),
             Value::String(value) => Self::Text(value.to_string_lossy()),
             Value::Vector(value) => Self::Vector([value.x(), value.y(), value.z()]),
-            Value::UserData(handle) => Self::Entity(handle.borrow::<crate::api::EntityRef>()?.entity()?),
+            Value::UserData(handle) => {
+                Self::Entity(handle.borrow::<crate::api::EntityRef>()?.entity()?)
+            }
             other => {
                 return Err(mlua::Error::runtime(format!(
                     "game: unsupported argument type {}",
@@ -162,18 +164,16 @@ impl Bridge {
         // `game:state(entity)`: a table of the fields the project published for that entity.
         table.set(
             "state",
-            lua.create_function(
-                move |lua, (_table, handle): (Value, mlua::AnyUserData)| {
-                    let entity = handle.borrow::<crate::api::EntityRef>()?.entity()?;
-                    let table = lua.create_table()?;
-                    for (owner, field, value) in snapshot.borrow().iter() {
-                        if *owner == entity {
-                            table.set(*field, value.to_lua(lua, &queue, &tokens, &audio)?)?;
-                        }
+            lua.create_function(move |lua, (_table, handle): (Value, mlua::AnyUserData)| {
+                let entity = handle.borrow::<crate::api::EntityRef>()?.entity()?;
+                let table = lua.create_table()?;
+                for (owner, field, value) in snapshot.borrow().iter() {
+                    if *owner == entity {
+                        table.set(*field, value.to_lua(lua, &queue, &tokens, &audio)?)?;
                     }
-                    Ok(table)
-                },
-            )?,
+                }
+                Ok(table)
+            })?,
         )?;
         Ok(table)
     }

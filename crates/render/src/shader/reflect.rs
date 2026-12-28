@@ -351,9 +351,7 @@ mod tests {
 
     use ash::vk;
 
-    use super::{
-        reflect_compute, reflect_graphics, validate_bindless, validate_particle,
-    };
+    use super::{reflect_compute, reflect_graphics, validate_bindless, validate_particle};
     use crate::shader::compile::{self, Optimize};
     use crate::shader::layout::{Binding, Limits};
     use crate::shader::words;
@@ -542,12 +540,17 @@ mod tests {
             &depth_path,
         )
         .expect("depth slangc");
-        let depth =
-            words::spirv_words(&fs::read(&depth_path).expect("read depth")).expect("words");
+        let depth = words::spirv_words(&fs::read(&depth_path).expect("read depth")).expect("words");
         let interface = reflect_compute(&depth, "depthMain", &limits).expect("reflect depth");
         validate_particle(&interface).expect("depth contract");
         assert_eq!(interface.sets.len(), 3);
-        assert_eq!(find_binding(&interface.sets[2], 11).ty, vk::DescriptorType::STORAGE_IMAGE);
-        assert_eq!(find_binding(&interface.sets[2], 13).ty, vk::DescriptorType::SAMPLED_IMAGE);
+        assert_eq!(
+            find_binding(&interface.sets[2], 11).ty,
+            vk::DescriptorType::STORAGE_IMAGE
+        );
+        assert_eq!(
+            find_binding(&interface.sets[2], 13).ty,
+            vk::DescriptorType::SAMPLED_IMAGE
+        );
     }
 }

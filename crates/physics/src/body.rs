@@ -121,10 +121,7 @@ pub(crate) fn layer_of(collider: &Collider, rigid: &RigidBody) -> oxijolt::Objec
     }
 }
 
-pub(crate) fn pose_of(
-    world: &oxijolt::PhysicsWorld,
-    body: oxijolt::BodyId,
-) -> Result<Pose, Error> {
+pub(crate) fn pose_of(world: &oxijolt::PhysicsWorld, body: oxijolt::BodyId) -> Result<Pose, Error> {
     let reference = world.body(body)?;
     Ok(Pose {
         translation: crate::shape::scene_rvec3(reference.position()),
@@ -147,4 +144,3 @@ pub(crate) fn blended_pose(
         Err(_) => entry.last_pose,
     }
 }
-

@@ -117,7 +117,11 @@ pub(crate) fn audio_error(message: impl Into<String>) -> Error {
     Error::Audio(message.into())
 }
 
-pub(crate) fn validate_format(limits: &Limits, channels: u16, sample_rate: u32) -> Result<(), Error> {
+pub(crate) fn validate_format(
+    limits: &Limits,
+    channels: u16,
+    sample_rate: u32,
+) -> Result<(), Error> {
     if channels == 0 || channels > limits.max_channels {
         return Err(audio_error(format!(
             "unsupported channel count {channels} (max {})",
@@ -133,11 +137,7 @@ pub(crate) fn validate_format(limits: &Limits, channels: u16, sample_rate: u32) 
     Ok(())
 }
 
-pub(crate) fn check_frames(
-    limits: &Limits,
-    sample_rate: u32,
-    frames: u64,
-) -> Result<(), Error> {
+pub(crate) fn check_frames(limits: &Limits, sample_rate: u32, frames: u64) -> Result<(), Error> {
     let max = limits.max_frames_for_rate(sample_rate);
     if frames > max {
         return Err(audio_error(format!(
@@ -239,14 +239,10 @@ fn read_sidecar_text(mut file: File, path: &Path) -> Result<String, Error> {
             path.display()
         )));
     }
-    String::from_utf8(bytes)
-        .map_err(|err| audio_error(format!("{}: {err}", path.display())))
+    String::from_utf8(bytes).map_err(|err| audio_error(format!("{}: {err}", path.display())))
 }
 
-pub fn write_import_settings(
-    source: &Path,
-    settings: &AudioImportSettings,
-) -> Result<(), Error> {
+pub fn write_import_settings(source: &Path, settings: &AudioImportSettings) -> Result<(), Error> {
     let path = import_path(source);
     let text = format_import_settings(settings)?;
     crate::write_atomic(&path, text.as_bytes())
@@ -277,8 +273,8 @@ pub fn prepare_audio(source: &Path) -> Result<CookedAudio, Error> {
 
 /// Reads the cooked header's format and total frame count without decoding the source.
 pub fn metadata(source: &Path) -> Result<AudioMetadata, Error> {
-    let settings = read_import_settings(source)?
-        .ok_or_else(|| audio_error("missing import settings"))?;
+    let settings =
+        read_import_settings(source)?.ok_or_else(|| audio_error("missing import settings"))?;
     let id = AssetId::parse(&settings.guid).ok_or_else(|| Error::Guid(settings.guid.clone()))?;
     let directory = source
         .parent()
@@ -442,12 +438,8 @@ pub fn ensure_cooked(source: &Path) -> Result<CookedAudio, Error> {
 }
 
 fn read_settings(source: &Path) -> Result<AudioImportSettings, Error> {
-    read_import_settings(source)?.ok_or_else(|| {
-        audio_error(format!(
-            "missing import settings for {}",
-            source.display()
-        ))
-    })
+    read_import_settings(source)?
+        .ok_or_else(|| audio_error(format!("missing import settings for {}", source.display())))
 }
 
 fn revision_stale(path: &Path) -> Result<bool, Error> {
@@ -519,8 +511,7 @@ fn write_snd_stream(
     let (format, frames) = {
         let mut sink = PcmSink::new(file, gain);
         let decoded = decode_audio(source, limits, &mut sink)?;
-        sink.flush()
-            .map_err(|err| io_error("write snd pcm", err))?;
+        sink.flush().map_err(|err| io_error("write snd pcm", err))?;
         decoded
     };
     let frames = u32::try_from(frames)
@@ -534,10 +525,7 @@ fn write_snd_stream(
     Ok(())
 }
 
-fn resolve_loop(
-    settings: &AudioImportSettings,
-    frames: u32,
-) -> Result<(u32, u32), Error> {
+fn resolve_loop(settings: &AudioImportSettings, frames: u32) -> Result<(u32, u32), Error> {
     match (settings.loop_start, settings.loop_end) {
         (None, None) => Ok((snd::NO_LOOP, snd::NO_LOOP)),
         (start, end) => {

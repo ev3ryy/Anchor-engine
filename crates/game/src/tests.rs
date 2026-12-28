@@ -62,8 +62,14 @@ fn play(folder: &std::path::Path, scene: &mut Scene, frames: usize) -> Game {
     game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
     for _ in 0..frames {
-        game.update(scene, None, &input::Input::default(), Capture::default(), 1.0 / 64.0)
-            .unwrap();
+        game.update(
+            scene,
+            None,
+            &input::Input::default(),
+            Capture::default(),
+            1.0 / 64.0,
+        )
+        .unwrap();
     }
     game
 }
@@ -109,8 +115,14 @@ return M
     let mut game = Game::new(&settings()).unwrap();
     game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
-    game.update(&mut scene, None, &input::Input::default(), Capture::default(), 1.0 / 64.0)
-        .unwrap();
+    game.update(
+        &mut scene,
+        None,
+        &input::Input::default(),
+        Capture::default(),
+        1.0 / 64.0,
+    )
+    .unwrap();
     assert!(scene.local(entity).unwrap().translation.y > 0.0);
 
     game.stop(&mut scene);
@@ -134,8 +146,14 @@ return M
         game.set_script_root(&folder.join(script::DEFAULT_ROOT));
         game.set_playing(true);
         for _ in 0..120 {
-            game.update(&mut scene, None, &input::Input::default(), Capture::default(), 1.0 / 64.0)
-                .unwrap();
+            game.update(
+                &mut scene,
+                None,
+                &input::Input::default(),
+                Capture::default(),
+                1.0 / 64.0,
+            )
+            .unwrap();
         }
         let hash = state_hash(&scene);
         let _ = std::fs::remove_dir_all(&folder);
@@ -163,8 +181,14 @@ return M
     let mut game = Game::new(&settings()).unwrap();
     game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
-    game.update(&mut scene, None, &input::Input::default(), Capture::default(), 1.0 / 64.0)
-        .unwrap();
+    game.update(
+        &mut scene,
+        None,
+        &input::Input::default(),
+        Capture::default(),
+        1.0 / 64.0,
+    )
+    .unwrap();
     assert_eq!(scene.len(), before + 1);
     let _ = std::fs::remove_dir_all(&folder);
 }
@@ -187,8 +211,14 @@ return M
     game.set_playing(true);
     let mut lines = Vec::new();
     for _ in 0..2 {
-        game.update(&mut scene, None, &input::Input::default(), Capture::default(), 1.0 / 64.0)
-            .unwrap();
+        game.update(
+            &mut scene,
+            None,
+            &input::Input::default(),
+            Capture::default(),
+            1.0 / 64.0,
+        )
+        .unwrap();
         game.take_console(&mut lines);
     }
     assert_eq!(lines, ["frame\t1", "frame\t2"]);
@@ -202,10 +232,19 @@ fn failing_script_is_quarantined_and_reported_once() {
     let mut game = Game::new(&settings()).unwrap();
     game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
-    game.update(&mut scene, None, &input::Input::default(), Capture::default(), 1.0 / 64.0)
-        .unwrap();
+    game.update(
+        &mut scene,
+        None,
+        &input::Input::default(),
+        Capture::default(),
+        1.0 / 64.0,
+    )
+    .unwrap();
     assert_eq!(game.failed_scripts().len(), 1);
-    assert!(game.take_status().is_none(), "start failures are per-entity");
+    assert!(
+        game.take_status().is_none(),
+        "start failures are per-entity"
+    );
     let _ = std::fs::remove_dir_all(&folder);
 }
 
@@ -217,8 +256,14 @@ fn disabled_scripts_never_start() {
     let mut game = Game::new(&settings).unwrap();
     game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
-    game.update(&mut scene, None, &input::Input::default(), Capture::default(), 1.0 / 64.0)
-        .unwrap();
+    game.update(
+        &mut scene,
+        None,
+        &input::Input::default(),
+        Capture::default(),
+        1.0 / 64.0,
+    )
+    .unwrap();
     assert!(game.failed_scripts().is_empty());
     let _ = std::fs::remove_dir_all(&folder);
 }
@@ -239,8 +284,14 @@ return M
     let mut game = Game::new(&settings()).unwrap();
     game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
-    game.update(&mut scene, None, &input::Input::default(), Capture::default(), 1.0 / 64.0)
-        .unwrap();
+    game.update(
+        &mut scene,
+        None,
+        &input::Input::default(),
+        Capture::default(),
+        1.0 / 64.0,
+    )
+    .unwrap();
 
     std::fs::write(
         folder.join("scripts/door.luau"),
@@ -254,8 +305,14 @@ return M
     )
     .unwrap();
     game.reload_scripts(&scene);
-    game.update(&mut scene, None, &input::Input::default(), Capture::default(), 1.0 / 64.0)
-        .unwrap();
+    game.update(
+        &mut scene,
+        None,
+        &input::Input::default(),
+        Capture::default(),
+        1.0 / 64.0,
+    )
+    .unwrap();
 
     let name = scene
         .get::<scene::Name>(entity)
@@ -283,9 +340,14 @@ return M
     scene.insert(parent, scene::Name::new("Parent")).unwrap();
     scene.set_local_scale(parent, Vec3::splat(2.0)).unwrap();
     let child = scene.spawn_child(parent).unwrap();
-    scene.set_local_position(child, Vec3::new(1.0, 0.0, 0.0)).unwrap();
+    scene
+        .set_local_position(child, Vec3::new(1.0, 0.0, 0.0))
+        .unwrap();
     scene.update();
-    assert_eq!(scene.world(child).unwrap().w_axis.truncate(), Vec3::new(2.0, 0.0, 0.0));
+    assert_eq!(
+        scene.world(child).unwrap().w_axis.truncate(),
+        Vec3::new(2.0, 0.0, 0.0)
+    );
 
     play(&folder, &mut scene, 1);
 
@@ -294,7 +356,10 @@ return M
         .find(|(_, name)| name.as_str() == "Door")
         .map(|(entity, _)| entity)
         .unwrap();
-    assert_eq!(scene.world(door).unwrap().w_axis.truncate(), Vec3::new(0.0, 10.0, 0.0));
+    assert_eq!(
+        scene.world(door).unwrap().w_axis.truncate(),
+        Vec3::new(0.0, 10.0, 0.0)
+    );
     let _ = std::fs::remove_dir_all(&folder);
 }
 
@@ -321,7 +386,10 @@ return M
         .find(|(_, name)| name.as_str() == "Part")
         .map(|(entity, _)| entity)
         .expect("the part spawned in start must exist");
-    assert_eq!(scene.world(part).unwrap().w_axis.truncate(), Vec3::new(0.0, 2.0, 0.0));
+    assert_eq!(
+        scene.world(part).unwrap().w_axis.truncate(),
+        Vec3::new(0.0, 2.0, 0.0)
+    );
     let _ = std::fs::remove_dir_all(&folder);
 }
 
@@ -456,13 +524,26 @@ return M
     let mut game = Game::new(&settings()).unwrap();
     game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
-    game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), 1.0 / 64.0)
-        .unwrap();
-    assert!(game.failed_scripts().is_empty(), "{:?}", game.failed_scripts());
+    game.update(
+        &mut scene,
+        Some(&physics),
+        &input::Input::default(),
+        Capture::default(),
+        1.0 / 64.0,
+    )
+    .unwrap();
+    assert!(
+        game.failed_scripts().is_empty(),
+        "{:?}",
+        game.failed_scripts()
+    );
 
     // The ray starts 5 m above the floor's top face at y = 0.
     let y = scene.local(entity).unwrap().translation.y;
-    assert!((y - 5.0).abs() < 0.01, "raycast reported the wrong distance: {y}");
+    assert!(
+        (y - 5.0).abs() < 0.01,
+        "raycast reported the wrong distance: {y}"
+    );
     let _ = std::fs::remove_dir_all(&folder);
 }
 
@@ -494,7 +575,9 @@ return M
             },
         )
         .unwrap();
-    scene.set_local_position(prop, Vec3::new(0.0, 10.0, 0.0)).unwrap();
+    scene
+        .set_local_position(prop, Vec3::new(0.0, 10.0, 0.0))
+        .unwrap();
     scene.update();
 
     let mut physics = physics::Physics::new(&physics::PhysicsSettings::default()).unwrap();
@@ -503,10 +586,24 @@ return M
     let mut game = Game::new(&settings()).unwrap();
     game.set_script_root(&folder.join(script::DEFAULT_ROOT));
     game.set_playing(true);
-    game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), 1.0 / 64.0)
-        .unwrap();
-    assert!(game.failed_scripts().is_empty(), "{:?}", game.failed_scripts());
-    assert_eq!(game.body_commands().len(), 1, "the impulse must reach the game queue");
+    game.update(
+        &mut scene,
+        Some(&physics),
+        &input::Input::default(),
+        Capture::default(),
+        1.0 / 64.0,
+    )
+    .unwrap();
+    assert!(
+        game.failed_scripts().is_empty(),
+        "{:?}",
+        game.failed_scripts()
+    );
+    assert_eq!(
+        game.body_commands().len(),
+        1,
+        "the impulse must reach the game queue"
+    );
 
     physics.queue_body_commands(game.body_commands());
     physics.step().unwrap();
@@ -643,10 +740,8 @@ return M
 /// hit `debug_assert!(!transforms_dirty)` inside `Scene::world`.
 #[test]
 fn two_scripts_move_two_entities_in_one_frame() {
-    let folder = std::env::temp_dir().join(format!(
-        "engine-game-{}-two-movers",
-        std::process::id()
-    ));
+    let folder =
+        std::env::temp_dir().join(format!("engine-game-{}-two-movers", std::process::id()));
     let _ = std::fs::remove_dir_all(&folder);
     let scripts = folder.join("scripts");
     std::fs::create_dir_all(&scripts).unwrap();
@@ -757,10 +852,8 @@ return M
 /// module. Both write the same field; the global module's write must win.
 #[test]
 fn instance_scripts_run_before_the_global_module() {
-    let folder = std::env::temp_dir().join(format!(
-        "engine-game-{}-global-order",
-        std::process::id()
-    ));
+    let folder =
+        std::env::temp_dir().join(format!("engine-game-{}-global-order", std::process::id()));
     let _ = std::fs::remove_dir_all(&folder);
     let scripts = folder.join("scripts");
     std::fs::create_dir_all(&scripts).unwrap();
@@ -831,7 +924,9 @@ return M
     let mut game = play(&folder, &mut scene, 1);
     let status = game.take_status();
     assert!(
-        status.as_deref().is_some_and(|text| text.contains("parent")),
+        status
+            .as_deref()
+            .is_some_and(|text| text.contains("parent")),
         "{status:?}"
     );
     let _ = std::fs::remove_dir_all(&folder);
@@ -862,7 +957,9 @@ return M
     let mut game = play(&folder, &mut scene, 3);
     let status = game.take_status();
     assert!(
-        status.as_deref().is_some_and(|text| text.contains("parent")),
+        status
+            .as_deref()
+            .is_some_and(|text| text.contains("parent")),
         "{status:?}"
     );
     let _ = std::fs::remove_dir_all(&folder);
@@ -891,18 +988,42 @@ return M
     // Two fixed ticks in one frame: the first script pass still sees t = 0, because scripts run
     // before the step.
     let step = 2.0 * physics::TICK_INTERVAL;
-    game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), step)
-        .unwrap();
+    game.update(
+        &mut scene,
+        Some(&physics),
+        &input::Input::default(),
+        Capture::default(),
+        step,
+    )
+    .unwrap();
     physics.advance(step).unwrap();
-    game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), step)
-        .unwrap();
+    game.update(
+        &mut scene,
+        Some(&physics),
+        &input::Input::default(),
+        Capture::default(),
+        step,
+    )
+    .unwrap();
     physics.advance(step).unwrap();
-    game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), step)
-        .unwrap();
+    game.update(
+        &mut scene,
+        Some(&physics),
+        &input::Input::default(),
+        Capture::default(),
+        step,
+    )
+    .unwrap();
 
     // A frame with a dt too small for a tick must not move the clock.
-    game.update(&mut scene, Some(&physics), &input::Input::default(), Capture::default(), 0.001)
-        .unwrap();
+    game.update(
+        &mut scene,
+        Some(&physics),
+        &input::Input::default(),
+        Capture::default(),
+        0.001,
+    )
+    .unwrap();
 
     let mut lines = Vec::new();
     game.take_console(&mut lines);
@@ -913,9 +1034,18 @@ return M
         .collect();
     assert_eq!(times.len(), 4, "{lines:?}");
     assert!(times[0].abs() < 1.0e-6, "{times:?}");
-    assert!((times[1] - 2.0 * physics::TICK_INTERVAL).abs() < 1.0e-6, "{times:?}");
-    assert!((times[2] - 4.0 * physics::TICK_INTERVAL).abs() < 1.0e-6, "{times:?}");
-    assert!((times[3] - 4.0 * physics::TICK_INTERVAL).abs() < 1.0e-6, "{times:?}");
+    assert!(
+        (times[1] - 2.0 * physics::TICK_INTERVAL).abs() < 1.0e-6,
+        "{times:?}"
+    );
+    assert!(
+        (times[2] - 4.0 * physics::TICK_INTERVAL).abs() < 1.0e-6,
+        "{times:?}"
+    );
+    assert!(
+        (times[3] - 4.0 * physics::TICK_INTERVAL).abs() < 1.0e-6,
+        "{times:?}"
+    );
     let _ = std::fs::remove_dir_all(&folder);
 }
 
@@ -954,8 +1084,12 @@ mod systems {
                 },
             )
             .unwrap();
-        scene.insert(floor, RigidBody::new(MotionType::Static)).unwrap();
-        scene.set_local_position(floor, Vec3::new(0.0, -0.5, 0.0)).unwrap();
+        scene
+            .insert(floor, RigidBody::new(MotionType::Static))
+            .unwrap();
+        scene
+            .set_local_position(floor, Vec3::new(0.0, -0.5, 0.0))
+            .unwrap();
         scene.update();
         scene
     }
@@ -1041,18 +1175,18 @@ mod systems {
         let mut physics = physics::Physics::new(&physics::PhysicsSettings::default()).unwrap();
         physics.sync(&scene);
         let mut resources = Resources::new();
+        let mut particles = crate::ParticleRuntime::new();
         let mut suite = Suite {
             schedule: Schedule::new().add_tick(start_of_tick),
         };
         let mut hook = ProjectHook {
             project: &mut suite,
             resources: &mut resources,
+            particles: &mut particles,
         };
         for _ in 0..2 {
             physics
-                .advance_with(physics::TICK_INTERVAL, Some(&mut scene),
-                    Some(&mut hook),
-                )
+                .advance_with(physics::TICK_INTERVAL, Some(&mut scene), Some(&mut hook))
                 .unwrap();
             physics.write_back(&mut scene);
             scene.update();
@@ -1111,12 +1245,18 @@ mod replay {
         scene
             .insert(floor, scene::RigidBody::new(scene::MotionType::Static))
             .unwrap();
-        scene.set_local_position(floor, scene::Vec3::new(0.0, -0.5, 0.0)).unwrap();
-        scene.set_local_scale(floor, scene::Vec3::new(20.0, 1.0, 20.0)).unwrap();
+        scene
+            .set_local_position(floor, scene::Vec3::new(0.0, -0.5, 0.0))
+            .unwrap();
+        scene
+            .set_local_scale(floor, scene::Vec3::new(20.0, 1.0, 20.0))
+            .unwrap();
         let falling = scene.spawn();
         scene.insert(falling, Collider::default()).unwrap();
         scene.insert(falling, scene::RigidBody::default()).unwrap();
-        scene.set_local_position(falling, scene::Vec3::new(0.0, 6.0, 0.0)).unwrap();
+        scene
+            .set_local_position(falling, scene::Vec3::new(0.0, 6.0, 0.0))
+            .unwrap();
         let hero = scene.spawn();
         scene.insert(hero, Health { current: 100.0 }).unwrap();
         scene.update();
@@ -1155,7 +1295,10 @@ mod replay {
                 hash = hash.wrapping_mul(0x100_0000_01b3);
             }
         }
-        let queued = ctx.resources.get::<FireQueue>().map_or(0, |queue| queue.events.len());
+        let queued = ctx
+            .resources
+            .get::<FireQueue>()
+            .map_or(0, |queue| queue.events.len());
         hash ^= queued as u64;
         if let Some(log) = ctx.resources.get_mut::<TickLog>() {
             log.0.push(hash);
@@ -1188,13 +1331,26 @@ mod replay {
         let mut resources = Resources::new();
         resources.insert(FireQueue {
             events: vec![
-                FireEvent { tick: 0, target: hero },
-                FireEvent { tick: 3, target: hero },
-                FireEvent { tick: 7, target: falling },
-                FireEvent { tick: 8, target: hero },
+                FireEvent {
+                    tick: 0,
+                    target: hero,
+                },
+                FireEvent {
+                    tick: 3,
+                    target: hero,
+                },
+                FireEvent {
+                    tick: 7,
+                    target: falling,
+                },
+                FireEvent {
+                    tick: 8,
+                    target: hero,
+                },
             ],
         });
         resources.insert(TickLog::default());
+        let mut particles = crate::ParticleRuntime::new();
         let mut suite = Suite {
             schedule: Schedule::new().add_tick(tick_system),
         };
@@ -1206,6 +1362,7 @@ mod replay {
             let mut hook = ProjectHook {
                 project: &mut suite,
                 resources: &mut resources,
+                particles: &mut particles,
             };
             let before = physics.tick().0;
             physics
@@ -1216,7 +1373,10 @@ mod replay {
             tick += physics.tick().0 - before;
             frame += 1;
         }
-        resources.get::<TickLog>().map(|log| log.0.clone()).unwrap_or_default()
+        resources
+            .get::<TickLog>()
+            .map(|log| log.0.clone())
+            .unwrap_or_default()
     }
 
     #[test]
@@ -1225,7 +1385,11 @@ mod replay {
         // the per-tick hash the tick system logs must match at every tick.
         let many = run_stressed(1);
         let four = run_stressed(4);
-        assert_eq!(many.len(), four.len(), "different number of simulated ticks");
+        assert_eq!(
+            many.len(),
+            four.len(),
+            "different number of simulated ticks"
+        );
         assert_eq!(many, four, "ticked state depends on frame batching");
         assert_eq!(many, run_stressed(1), "the same batching is not stable");
     }
@@ -1238,8 +1402,12 @@ mod replay {
         physics.sync(&scene);
         let mut resources = Resources::new();
         resources.insert(FireQueue {
-            events: vec![FireEvent { tick: 5, target: hero }],
+            events: vec![FireEvent {
+                tick: 5,
+                target: hero,
+            }],
         });
+        let mut particles = crate::ParticleRuntime::new();
         let mut suite = Suite {
             schedule: Schedule::new().add_tick(tick_system),
         };
@@ -1247,6 +1415,7 @@ mod replay {
             let mut hook = ProjectHook {
                 project: &mut suite,
                 resources: &mut resources,
+                particles: &mut particles,
             };
             physics
                 .advance_with(physics::TICK_INTERVAL, Some(&mut scene), Some(&mut hook))
@@ -1256,6 +1425,7 @@ mod replay {
         let mut hook = ProjectHook {
             project: &mut suite,
             resources: &mut resources,
+            particles: &mut particles,
         };
         // Ticks 1..=5; the event applied on tick 5 and left the queue then.
         for _ in 0..5 {
@@ -1303,7 +1473,11 @@ mod epochs {
 
         // A consumer that starts after that write does not.
         scene.begin_epoch();
-        assert!(!scene.changed_since::<Health>(hero, scene.change_tick()).unwrap());
+        assert!(
+            !scene
+                .changed_since::<Health>(hero, scene.change_tick())
+                .unwrap()
+        );
     }
 }
 
@@ -1317,7 +1491,9 @@ struct Stamina {
 /// character on the `Character` layer is hit by `world:raycast` without a layer filter.
 #[test]
 fn scripts_write_project_components_and_raycast_through_characters() {
-    let folder = std::env::temp_dir().join(format!("engine-game-{}", std::process::id())).join("component");
+    let folder = std::env::temp_dir()
+        .join(format!("engine-game-{}", std::process::id()))
+        .join("component");
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(folder.join("scripts")).unwrap();
     std::fs::write(
@@ -1368,7 +1544,11 @@ return M
         1.0 / 64.0,
     )
     .unwrap();
-    assert!(game.failed_scripts().is_empty(), "{:?}", game.failed_scripts());
+    assert!(
+        game.failed_scripts().is_empty(),
+        "{:?}",
+        game.failed_scripts()
+    );
     assert_eq!(
         scene.get::<Stamina>(player).unwrap(),
         Some(&Stamina { value: 3.5 })
@@ -1410,7 +1590,9 @@ return M
         "expected play, set_volume, play_audio and set_bus_volume: {commands:?}"
     );
     assert!(matches!(&commands[0], script::AudioCommand::Play { .. }));
-    assert!(matches!(&commands[1], script::AudioCommand::SetVolume { volume, .. } if *volume == 0.5));
+    assert!(
+        matches!(&commands[1], script::AudioCommand::SetVolume { volume, .. } if *volume == 0.5)
+    );
     assert!(matches!(
         &commands[2],
         script::AudioCommand::EntityPlay {
@@ -1507,7 +1689,10 @@ return M
     )
     .unwrap();
     let first = game.take_audio_commands();
-    assert!(matches!(first.as_slice(), [script::AudioCommand::Play { .. }]));
+    assert!(matches!(
+        first.as_slice(),
+        [script::AudioCommand::Play { .. }]
+    ));
     game.update(
         &mut scene,
         None,
@@ -1684,4 +1869,147 @@ return M
         script::AudioCommand::SetBusVolume { .. }
     ));
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+mod particle_replay {
+    use std::sync::Arc;
+
+    use particles::{CpuInstanceDesc, ParticleCommand, cook_text};
+    use scene::{Collider, ColliderShape, Quat, Scene, Vec3};
+
+    use crate::{ParticleRuntime, Project, ProjectHook, Resources, TickContext};
+
+    const RON: &str = r#"(
+        version: 1,
+        guid: "11111111-1111-4111-8111-111111111111",
+        simulation: cpu,
+        deterministic: true,
+        budget: (priority: 0),
+        blend: alpha,
+        render: billboard,
+        lighting: unlit,
+        texture: "textures/smoke.png",
+        atlas: (columns: 1, rows: 1, count: 1),
+        soft_distance: 0.0,
+        collision_layers: [world],
+        emitters: [(
+            name: "smoke",
+            max_particles: 64,
+            spawn: (rate: 35.0, bursts: [(time: 0.0, count: 6)], duration: 2.0, loop: true, delay: 0.0),
+            shape: (kind: sphere, radius: 0.2, surface: false),
+            velocity: (kind: cone, direction: [0, 1, 0], angle_deg: 30.0, speed: [0.5, 1.5]),
+            lifetime: (0.2, 0.5),
+            size: [(0.0, 0.2), (1.0, 0.1)],
+            color: [(0.0, [1.0, 1.0, 1.0, 1.0]), (1.0, [0.2, 0.2, 0.2, 0.0])],
+            rotation: (0.0, 1.0),
+            frame: random,
+            modules: [gravity(scale: 0.5), drag(linear: 0.2), collision(mode: bounce, restitution: 0.2, friction: 0.1, max_contacts: 2)],
+            events: [collision, death]
+        )]
+    )"#;
+
+    struct ParticleProject {
+        per_tick_events: Vec<u32>,
+    }
+
+    impl Project for ParticleProject {
+        fn tick(&mut self, ctx: &mut TickContext<'_>) {
+            self.per_tick_events
+                .push(ctx.particles.events().len() as u32);
+            if ctx.tick.0 == 2 {
+                let _ = ctx.particle_commands.push(ParticleCommand::Burst {
+                    instance: 1,
+                    emitter: 0,
+                    count: 5,
+                });
+                let _ = ctx.particle_commands.push(ParticleCommand::SetParams {
+                    instance: 1,
+                    params: particles::InstanceParams {
+                        playing: true,
+                        tint: [0.8, 0.6, 0.4, 1.0],
+                        rate_scale: 1.5,
+                        time_scale: 1.0,
+                        size_scale: 1.2,
+                    },
+                });
+            }
+        }
+    }
+
+    fn run(per_frame: u32, seed: u32) -> (u64, Vec<u32>, Vec<u32>) {
+        let mut scene = Scene::new();
+        let floor = scene.spawn();
+        scene
+            .insert(
+                floor,
+                Collider {
+                    shape: ColliderShape::Plane {
+                        normal: Vec3::Y,
+                        constant: 0.0,
+                    },
+                    rotation: Quat::IDENTITY,
+                    ..Collider::default()
+                },
+            )
+            .unwrap();
+        scene.update();
+        let mut physics = physics::Physics::new(&physics::PhysicsSettings::default()).unwrap();
+        physics.sync(&scene);
+        let mut resources = Resources::new();
+        let mut particles = ParticleRuntime::new();
+        let mut desc = CpuInstanceDesc::new(Arc::new(cook_text(RON).unwrap()));
+        desc.seed = seed;
+        desc.component_seed = seed;
+        desc.stable_order = 1;
+        let instance = particles.activate(desc).unwrap();
+        assert_eq!(instance, 1);
+        let mut project = ParticleProject {
+            per_tick_events: Vec::new(),
+        };
+        let mut tick = 0u64;
+        let mut frame = 0u32;
+        while tick < 10 {
+            let ticks = if per_frame == 1 || frame % 3 == 0 {
+                per_frame.min((10 - tick) as u32)
+            } else {
+                0
+            };
+            let dt = ticks as f32 * physics::TICK_INTERVAL;
+            let mut hook = ProjectHook {
+                project: &mut project,
+                resources: &mut resources,
+                particles: &mut particles,
+            };
+            let before = physics.tick().0;
+            physics
+                .advance_with(dt, Some(&mut scene), Some(&mut hook))
+                .unwrap();
+            physics.write_back(&mut scene);
+            scene.update();
+            tick += physics.tick().0 - before;
+            frame += 1;
+        }
+        (
+            particles.state_hash(),
+            project.per_tick_events,
+            particles
+                .commands
+                .pending()
+                .map(|queued| queued.tick as u32)
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn particle_simulation_replays_identically_at_any_frame_batching() {
+        let one = run(1, 7);
+        let four = run(4, 7);
+        assert_eq!(one.0, four.0, "hash depends on frame batching");
+        assert_eq!(one.1, four.1, "events differ across frame batching");
+        assert_eq!(one.0, run(1, 7).0, "same batching is not stable");
+
+        let other_seed = run(1, 8);
+        assert_ne!(one.0, other_seed.0, "a different seed must change the hash");
+        assert!(!one.1.is_empty());
+    }
 }

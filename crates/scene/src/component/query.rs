@@ -5,8 +5,8 @@
 //! Iteration follows the first element's column: two queries over the same components see the
 //! same entity sequence.
 
-use crate::column::ErasedColumn;
 use super::{Component, ComponentId, Mut};
+use crate::column::ErasedColumn;
 use crate::{Column, Entity, Scene};
 
 /// Most components one query may name.
@@ -84,11 +84,7 @@ pub trait ReadQuery {
 
     fn ids() -> [ComponentId; MAX_QUERY_ARITY];
     fn fetch<'a>(scene: &'a Scene, slots: &[usize; MAX_QUERY_ARITY]) -> Option<Self::Fetch<'a>>;
-    fn get<'a>(
-        fetch: Self::Fetch<'a>,
-        entity: Entity,
-        epoch: u64,
-    ) -> Option<Self::Item<'a>>;
+    fn get<'a>(fetch: Self::Fetch<'a>, entity: Entity, epoch: u64) -> Option<Self::Item<'a>>;
 }
 
 /// A query over any accessors, mutable ones included.
@@ -98,12 +94,9 @@ pub trait QueryMut {
     type Fetch<'a>;
 
     fn ids() -> [ComponentId; MAX_QUERY_ARITY];
-    fn fetch<'a>(scene: &'a mut Scene, slots: &[usize; MAX_QUERY_ARITY]) -> Option<Self::Fetch<'a>>;
-    fn get<'a>(
-        fetch: Self::Fetch<'a>,
-        entity: Entity,
-        epoch: u64,
-    ) -> Option<Self::Item<'a>>;
+    fn fetch<'a>(scene: &'a mut Scene, slots: &[usize; MAX_QUERY_ARITY])
+    -> Option<Self::Fetch<'a>>;
+    fn get<'a>(fetch: Self::Fetch<'a>, entity: Entity, epoch: u64) -> Option<Self::Item<'a>>;
 }
 
 #[allow(non_snake_case)]
@@ -252,10 +245,7 @@ impl Scene {
     }
 
     /// Every live entity holding every component in `ids`, in slot order.
-    pub fn query_ids<'a>(
-        &'a self,
-        ids: &'a [ComponentId],
-    ) -> impl Iterator<Item = Entity> + 'a {
+    pub fn query_ids<'a>(&'a self, ids: &'a [ComponentId]) -> impl Iterator<Item = Entity> + 'a {
         self.live_entities().filter(move |entity| {
             ids.iter().all(|id| {
                 self.columns
@@ -288,9 +278,10 @@ impl Scene {
 }
 
 fn distinct(slots: &[usize]) -> bool {
-    slots.iter().enumerate().all(|(index, slot)| {
-        *slot != usize::MAX && !slots[..index].contains(slot)
-    })
+    slots
+        .iter()
+        .enumerate()
+        .all(|(index, slot)| *slot != usize::MAX && !slots[..index].contains(slot))
 }
 
 pub struct QueryIter<'a, Q: ReadQuery> {

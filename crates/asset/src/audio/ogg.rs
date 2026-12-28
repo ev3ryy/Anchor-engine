@@ -6,17 +6,15 @@ use lewton::samples::InterleavedSamples;
 
 use crate::Error;
 
-use super::{
-    Format, Limits, Sink, audio_error, check_frames, sanitize, validate_format,
-};
+use super::{Format, Limits, Sink, audio_error, check_frames, sanitize, validate_format};
 
 pub(crate) fn decode(
     path: &Path,
     limits: &Limits,
     sink: &mut dyn Sink,
 ) -> Result<(Format, u64), Error> {
-    let file = File::open(path)
-        .map_err(|err| audio_error(format!("ogg {}: {err}", path.display())))?;
+    let file =
+        File::open(path).map_err(|err| audio_error(format!("ogg {}: {err}", path.display())))?;
     let mut reader = OggStreamReader::new(file)
         .map_err(|err| audio_error(format!("ogg {}: {err}", path.display())))?;
     let channels = u16::from(reader.ident_hdr.audio_channels);

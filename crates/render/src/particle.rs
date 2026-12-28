@@ -249,18 +249,14 @@ impl Particles {
         )?;
 
         let set_layout = create_set_layout(device)?;
-        let pipeline_layout = match create_pipeline_layout(
-            device,
-            bindless_layout,
-            frame_layout,
-            set_layout,
-        ) {
-            Ok(layout) => layout,
-            Err(err) => {
-                unsafe { device.destroy_descriptor_set_layout(set_layout, None) };
-                return Err(err);
-            }
-        };
+        let pipeline_layout =
+            match create_pipeline_layout(device, bindless_layout, frame_layout, set_layout) {
+                Ok(layout) => layout,
+                Err(err) => {
+                    unsafe { device.destroy_descriptor_set_layout(set_layout, None) };
+                    return Err(err);
+                }
+            };
         let pool = match create_pool(device) {
             Ok(pool) => pool,
             Err(err) => {
@@ -344,11 +340,7 @@ impl Particles {
         self.effect_count = 0;
     }
 
-    pub fn prepare(
-        &mut self,
-        frame: &ParticleFrame,
-        fallback_texture: u32,
-    ) -> Result<(), Error> {
+    pub fn prepare(&mut self, frame: &ParticleFrame, fallback_texture: u32) -> Result<(), Error> {
         self.effect_data.clear();
         for effect in &frame.effects {
             if self.effect_data.len() >= MAX_EFFECTS as usize {
@@ -483,8 +475,8 @@ impl Particles {
                 .buffer(self.cpu_upload.buffer)
                 .offset(0)
                 .size(vk::WHOLE_SIZE);
-            let prepare = vk::DependencyInfo::default()
-                .buffer_memory_barriers(std::slice::from_ref(&upload));
+            let prepare =
+                vk::DependencyInfo::default().buffer_memory_barriers(std::slice::from_ref(&upload));
             unsafe { device.cmd_pipeline_barrier2(command_buffer, &prepare) };
             let size = u64::from(self.cpu_count) * size_of::<RenderParticle>() as u64;
             let copy = vk::BufferCopy::default()
@@ -546,8 +538,7 @@ impl Particles {
             .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
             .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
             .dst_access_mask(
-                vk::AccessFlags2::SHADER_STORAGE_READ
-                    | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
             )
             .buffer(self.counters.buffer)
             .offset(0)
@@ -625,14 +616,7 @@ impl Particles {
             .buffer_memory_barriers(std::slice::from_ref(&indirect));
         unsafe { device.cmd_pipeline_barrier2(command_buffer, &ready) };
 
-        self.record_depth_resolve(
-            device,
-            command_buffer,
-            shaders,
-            &sets,
-            msaa_samples,
-            extent,
-        );
+        self.record_depth_resolve(device, command_buffer, shaders, &sets, msaa_samples, extent);
     }
 
     fn record_depth_resolve(
@@ -677,7 +661,11 @@ impl Particles {
             &shaders.depth_msaa
         };
         unsafe {
-            device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::COMPUTE, pipeline.pipeline);
+            device.cmd_bind_pipeline(
+                command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                pipeline.pipeline,
+            );
             device.cmd_bind_descriptor_sets(
                 command_buffer,
                 vk::PipelineBindPoint::COMPUTE,
@@ -686,7 +674,12 @@ impl Particles {
                 sets,
                 &[],
             );
-            device.cmd_dispatch(command_buffer, extent.width.div_ceil(8), extent.height.div_ceil(8), 1);
+            device.cmd_dispatch(
+                command_buffer,
+                extent.width.div_ceil(8),
+                extent.height.div_ceil(8),
+                1,
+            );
         }
         let to_sampled = color_barrier(
             image,
@@ -729,7 +722,11 @@ impl Particles {
         let sets = [bindless_set, frame_set, self.set];
         unsafe {
             device.cmd_begin_rendering(command_buffer, &rendering);
-            device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, shaders.draw.pipeline);
+            device.cmd_bind_pipeline(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                shaders.draw.pipeline,
+            );
             device.cmd_bind_descriptor_sets(
                 command_buffer,
                 vk::PipelineBindPoint::GRAPHICS,
@@ -811,7 +808,11 @@ fn dispatch(
         return;
     }
     unsafe {
-        device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::COMPUTE, pipeline.pipeline);
+        device.cmd_bind_pipeline(
+            command_buffer,
+            vk::PipelineBindPoint::COMPUTE,
+            pipeline.pipeline,
+        );
         device.cmd_bind_descriptor_sets(
             command_buffer,
             vk::PipelineBindPoint::COMPUTE,

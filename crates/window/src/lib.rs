@@ -27,4 +27,3 @@ pub fn release_cursor(window: &Window) {
     let _ = window.set_cursor_grab(CursorGrabMode::None);
     let _ = window.set_cursor_visible(true);
 }
-

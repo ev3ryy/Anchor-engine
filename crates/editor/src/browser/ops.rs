@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use scene::AssetId;
+
 use crate::browser::AssetKind;
 
 /// Every path a rename or move touches: the asset, then the sidecar or cooked output that follows it.
@@ -28,8 +30,9 @@ pub(crate) fn rename_plan(path: &Path, new_stem: &str, kind: AssetKind) -> MoveP
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let extension = path.extension().and_then(|extension| extension.to_str());
     let to = match (extension, kind) {
-        // `.mat.ron` has two components: the stem is everything before `.mat.ron`.
+        // `.mat.ron` and `.particle.ron` have two components: the stem is everything before them.
         (_, AssetKind::Material) => parent.join(format!("{new_stem}.mat.ron")),
+        (_, AssetKind::Particle) => parent.join(format!("{new_stem}.particle.ron")),
         (Some(extension), _) => parent.join(format!("{new_stem}.{extension}")),
         (None, _) => parent.join(new_stem),
     };
@@ -39,17 +42,14 @@ pub(crate) fn rename_plan(path: &Path, new_stem: &str, kind: AssetKind) -> MoveP
 fn plan_to(path: &Path, to: PathBuf, kind: AssetKind) -> MovePlan {
     let old_parent = path.parent().unwrap_or_else(|| Path::new("."));
     let new_parent = to.parent().unwrap_or_else(|| Path::new("."));
-    let different_folder =
-        asset::path_key(old_parent) != asset::path_key(new_parent);
+    let different_folder = asset::path_key(old_parent) != asset::path_key(new_parent);
     let mut follow = Vec::new();
     if matches!(kind, AssetKind::Texture | AssetKind::Hdri) {
         let sidecar = asset::texture_import_path(path);
         if sidecar.exists() {
             follow.push((sidecar, asset::texture_import_path(&to)));
         }
-        if different_folder
-            && let Some(id) = texture_id(path)
-        {
+        if different_folder && let Some(id) = texture_id(path) {
             let old_cooked = old_parent.join("cooked");
             let new_cooked = new_parent.join("cooked");
             for extension in ["ktx2", "thumb", "rev"] {
@@ -67,9 +67,7 @@ fn plan_to(path: &Path, to: PathBuf, kind: AssetKind) -> MovePlan {
         if sidecar.exists() {
             follow.push((sidecar, asset::audio_import_path(&to)));
         }
-        if different_folder
-            && let Some(id) = audio_id(path)
-        {
+        if different_folder && let Some(id) = audio_id(path) {
             let old_cooked = old_parent.join("cooked");
             let new_cooked = new_parent.join("cooked");
             for extension in ["snd", "rev"] {
@@ -80,6 +78,23 @@ fn plan_to(path: &Path, to: PathBuf, kind: AssetKind) -> MovePlan {
                         new_cooked.join(format!("{}.{extension}", id.canonical())),
                     ));
                 }
+            }
+        }
+    } else if kind == AssetKind::Particle
+        && different_folder
+        && let Ok(text) = std::fs::read_to_string(path)
+        && let Ok(document) = asset::particle::parse_effect(&text)
+        && let Some(id) = AssetId::parse(&document.guid)
+    {
+        let old_cooked = old_parent.join("cooked");
+        let new_cooked = new_parent.join("cooked");
+        for extension in ["ptcl", "rev"] {
+            let source = old_cooked.join(format!("{}.{extension}", id.canonical()));
+            if source.exists() {
+                follow.push((
+                    source,
+                    new_cooked.join(format!("{}.{extension}", id.canonical())),
+                ));
             }
         }
     } else if kind == AssetKind::Scene
@@ -158,6 +173,20 @@ pub(crate) fn delete_plan(path: &Path, kind: AssetKind) -> Vec<PathBuf> {
                     .unwrap_or_else(|| Path::new("."))
                     .join("cooked");
                 plan.push(cooked.join(format!("{}.scene", guid.canonical())));
+            }
+        }
+        AssetKind::Particle => {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && let Ok(document) = asset::particle::parse_effect(&text)
+                && let Some(id) = AssetId::parse(&document.guid)
+            {
+                let cooked = path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("cooked");
+                for extension in ["ptcl", "rev"] {
+                    plan.push(cooked.join(format!("{}.{extension}", id.canonical())));
+                }
             }
         }
         AssetKind::Material | AssetKind::Mesh | AssetKind::Script | AssetKind::Model => {}
@@ -246,10 +275,7 @@ mod tests {
         std::fs::write(&scene, format!("(guid: \"{GUID}\", nodes: [])")).unwrap();
         let plan = delete_plan(&scene, AssetKind::Scene);
         assert_eq!(plan.len(), 2);
-        assert_eq!(
-            plan[1],
-            root.join("cooked").join(format!("{GUID}.scene"))
-        );
+        assert_eq!(plan[1], root.join("cooked").join(format!("{GUID}.scene")));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -302,7 +328,12 @@ mod tests {
         let root = root("no-sidecar");
         let source = root.join("plain.png");
         std::fs::write(&source, b"png").unwrap();
-        assert_eq!(rename_plan(&source, "other", AssetKind::Texture).follow.len(), 0);
+        assert_eq!(
+            rename_plan(&source, "other", AssetKind::Texture)
+                .follow
+                .len(),
+            0
+        );
         assert_eq!(delete_plan(&source, AssetKind::Texture).len(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }

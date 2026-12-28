@@ -13,7 +13,9 @@ use syn::{Data, DeriveInput, Fields, LitInt, LitStr, parse_macro_input};
 #[proc_macro_derive(Component, attributes(component))]
 pub fn derive_component(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    expand(input).unwrap_or_else(|err| err.to_compile_error()).into()
+    expand(input)
+        .unwrap_or_else(|err| err.to_compile_error())
+        .into()
 }
 
 fn is_option(ty: &syn::Type) -> bool {
@@ -85,19 +87,22 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         field_names.push(ident.clone());
         field_types.push(field.ty.clone());
     }
-    let fields_schema = field_names.iter().zip(field_types.iter()).map(|(ident, ty)| {
-        let optional = is_option(ty);
-        quote! {
-            {
-                let field = #root::FieldSchema::new(
-                    stringify!(#ident),
-                    <#ty as #root::Field>::KIND,
-                )
-                .variants(<#ty as #root::Field>::VARIANTS);
-                if #optional { field.optional() } else { field }
-            },
-        }
-    });
+    let fields_schema = field_names
+        .iter()
+        .zip(field_types.iter())
+        .map(|(ident, ty)| {
+            let optional = is_option(ty);
+            quote! {
+                {
+                    let field = #root::FieldSchema::new(
+                        stringify!(#ident),
+                        <#ty as #root::Field>::KIND,
+                    )
+                    .variants(<#ty as #root::Field>::VARIANTS);
+                    if #optional { field.optional() } else { field }
+                },
+            }
+        });
     let schema_fields = quote! {
         &[#(#fields_schema)*]
     };
@@ -108,15 +113,18 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             }
         }
     });
-    let setters = field_names.iter().zip(field_types.iter()).map(|(ident, ty)| {
-        quote! {
-            if field.name == stringify!(#ident) {
-                self.#ident = <#ty as #root::Field>::from_value(value)
-                    .ok_or(#root::FieldValueError::Kind)?;
-                return Ok(());
+    let setters = field_names
+        .iter()
+        .zip(field_types.iter())
+        .map(|(ident, ty)| {
+            quote! {
+                if field.name == stringify!(#ident) {
+                    self.#ident = <#ty as #root::Field>::from_value(value)
+                        .ok_or(#root::FieldValueError::Kind)?;
+                    return Ok(());
+                }
             }
-        }
-    });
+        });
     let default_value = if default {
         quote! {
             fn default_value() -> Option<Self> {

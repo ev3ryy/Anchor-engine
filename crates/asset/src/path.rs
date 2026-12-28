@@ -52,14 +52,11 @@ fn strip_prefix_key(path: &Path, base: &Path) -> Option<PathBuf> {
     if path_parts.len() < base_parts.len() {
         return None;
     }
-    let matches = path_parts
-        .iter()
-        .zip(&base_parts)
-        .all(|(left, right)| {
-            left.as_os_str()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
-        });
+    let matches = path_parts.iter().zip(&base_parts).all(|(left, right)| {
+        left.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
+    });
     if !matches {
         return None;
     }
@@ -110,7 +107,8 @@ pub fn is_within(path: &Path, root: &Path) -> bool {
     if root.ends_with('/') {
         path.starts_with(&root)
     } else {
-        path.strip_prefix(&root).is_some_and(|rest| rest.starts_with('/'))
+        path.strip_prefix(&root)
+            .is_some_and(|rest| rest.starts_with('/'))
     }
 }
 

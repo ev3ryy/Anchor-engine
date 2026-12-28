@@ -27,13 +27,7 @@ impl Default for Shade {
 ///
 /// Pure: no clock, no RNG, so two calls with the same arguments are byte-identical. The eye sits
 /// on +Z looking at the origin, and the model is rotated by `yaw` around +Y then `pitch` around +X.
-pub(crate) fn render(
-    mesh: &MeshData,
-    yaw: f32,
-    pitch: f32,
-    size: u32,
-    shade: &Shade,
-) -> Vec<u8> {
+pub(crate) fn render(mesh: &MeshData, yaw: f32, pitch: f32, size: u32, shade: &Shade) -> Vec<u8> {
     let mut color = vec![0u8; (size * size * 4) as usize];
     if size == 0 || mesh.vertices.is_empty() || mesh.indices.len() < 3 {
         return color;
@@ -44,9 +38,12 @@ pub(crate) fn render(
         (mesh.aabb.min[1] + mesh.aabb.max[1]) * 0.5,
         (mesh.aabb.min[2] + mesh.aabb.max[2]) * 0.5,
     );
-    let extent = mesh.aabb.max.iter().zip(mesh.aabb.min).fold(0.0f32, |longest, (max, min)| {
-        longest.max(max - min)
-    });
+    let extent = mesh
+        .aabb
+        .max
+        .iter()
+        .zip(mesh.aabb.min)
+        .fold(0.0f32, |longest, (max, min)| longest.max(max - min));
     let scale = if extent > 1.0e-6 { 0.86 / extent } else { 1.0 };
 
     let placed: Vec<Screen> = mesh
@@ -147,8 +144,7 @@ fn shade_pixel(normal: Vec3, uv: Vec2, shade: &Shade, light: Vec3, view: Vec3) -
     let ambient = 0.28;
     let specular = if normal.dot(view) > 0.0 {
         let half = (light + view).normalize_or_zero();
-        let gloss = (1.0 - shade.roughness.clamp(0.0, 1.0)).powi(2) * 0.9
-            + shade.metallic * 0.5;
+        let gloss = (1.0 - shade.roughness.clamp(0.0, 1.0)).powi(2) * 0.9 + shade.metallic * 0.5;
         normal.dot(half).max(0.0).powf(8.0 + gloss * 56.0) * gloss
     } else {
         0.0
@@ -179,11 +175,7 @@ fn sample_albedo(uv: Vec2, albedo: Option<&asset::Preview>) -> [f32; 3] {
     };
     let rgba = &albedo.rgba;
     if at + 3 <= rgba.len() {
-        [
-            linear(rgba[at]),
-            linear(rgba[at + 1]),
-            linear(rgba[at + 2]),
-        ]
+        [linear(rgba[at]), linear(rgba[at + 1]), linear(rgba[at + 2])]
     } else {
         [1.0, 1.0, 1.0]
     }
@@ -218,7 +210,6 @@ pub(crate) fn primitive(primitive: scene::Primitive) -> MeshData {
 mod tests {
     use super::{Shade, render};
     use scene::{Aabb, MeshData, MeshVertex};
-
 
     fn triangle() -> MeshData {
         MeshData {

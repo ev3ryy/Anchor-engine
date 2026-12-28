@@ -17,15 +17,15 @@ pub use column::{Column, ErasedColumn, InsertError};
 pub use commands::{CommandBuffer, ComponentValue, Spawn};
 pub use component::query::{Element, QueryMut, ReadElement, ReadQuery};
 pub use component::{
-    Component, ComponentId, ComponentKey, ComponentMask, ComponentMaskIter, ComponentSchema,
-    Field, FieldKind, FieldSchema, FieldValue, FieldValueError, Mut, Registry, SchemaError, id_of,
+    Component, ComponentId, ComponentKey, ComponentMask, ComponentMaskIter, ComponentSchema, Field,
+    FieldKind, FieldSchema, FieldValue, FieldValueError, Mut, Registry, SchemaError, id_of,
     register_engine_components, with_registry, with_registry_mut,
 };
 pub use components::{
     AssetId, AudioBus, AudioListener, AudioSource, Camera, Character, Collider, ColliderShape,
-    CollisionLayer, Draw, Environment, Extract, ExtractedCamera, ExtractedEnvironment,
-    ExtractedLight, Light, MaterialRef, MeshRenderer, Model, MotionType, Name, Primitive,
-    RigidBody, Script, DEFAULT_MATERIAL,
+    CollisionLayer, DEFAULT_MATERIAL, Draw, Environment, Extract, ExtractedCamera,
+    ExtractedEnvironment, ExtractedLight, Light, MaterialRef, MeshRenderer, Model, MotionType,
+    Name, ParticleEmitter, Primitive, RigidBody, Script,
 };
 pub use entity::{Entity, Error};
 pub use glam::{Mat2, Mat4, Quat, Vec2, Vec3, Vec4};
@@ -514,7 +514,11 @@ impl Scene {
             parent_dense: Vec::new(),
             hierarchy: self.hierarchy.clone(),
             masks: self.masks.clone(),
-            columns: self.columns.iter().map(|column| column.as_ref().map(|c| c.clone_box())).collect(),
+            columns: self
+                .columns
+                .iter()
+                .map(|column| column.as_ref().map(|c| c.clone_box()))
+                .collect(),
             change_tick: self.change_tick,
             removed_log: self.removed_log.clone(),
             spawn_seq: self.spawn_seq.clone(),
@@ -721,8 +725,6 @@ impl Scene {
         self.dirty_tail = self.dirty_tail.min(dense);
     }
 
-
-
     fn clear_components(&mut self, entity: Entity) {
         let slot = entity.index() as usize;
         let mask = self.masks[slot];
@@ -822,7 +824,11 @@ impl Scene {
         mut f: impl FnMut(Entity, Mut<'_, T>),
     ) {
         let epoch = self.change_tick;
-        let Some(column) = self.columns.get_mut(T::id().index()).and_then(|c| c.as_mut()) else {
+        let Some(column) = self
+            .columns
+            .get_mut(T::id().index())
+            .and_then(|c| c.as_mut())
+        else {
             return;
         };
         let Some(column) = column.as_any_mut().downcast_mut::<Column<T>>() else {
@@ -830,7 +836,10 @@ impl Scene {
         };
         let count = column.len();
         for index in 0..count {
-            if column.changed_at_index(index).is_none_or(|stamp| stamp <= since) {
+            if column
+                .changed_at_index(index)
+                .is_none_or(|stamp| stamp <= since)
+            {
                 continue;
             }
             let Some(entity) = column.entity_at(index) else {

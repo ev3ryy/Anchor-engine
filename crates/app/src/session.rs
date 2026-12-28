@@ -18,6 +18,7 @@ impl<P: game::Project> App<P> {
             &self.materials.files(),
             &self.meshes.files(),
             &self.sounds.files(),
+            &self.particles.files(),
             &self.skyboxes,
             self.view.game,
             self.loaded_document.as_ref(),
@@ -51,7 +52,8 @@ impl<P: game::Project> App<P> {
             return;
         };
         let generation = self.session_generation;
-        self.file_status.set(format!("Importing {}…", source.display()));
+        self.file_status
+            .set(format!("Importing {}…", source.display()));
         self.submit_asset_job(crate::jobs::Job::ImportGltf {
             generation,
             source,
@@ -83,10 +85,13 @@ impl<P: game::Project> App<P> {
                 let wanted_materials = self.wanted_materials(&loaded, directory);
                 let wanted_meshes = self.wanted_meshes(&loaded, directory);
                 let wanted_sounds = self.wanted_sounds(&loaded, directory);
+                let wanted_particles = self.wanted_particles(&loaded, directory);
                 self.drop_unused_assets(&wanted_materials, &wanted_meshes);
                 self.load_materials(&wanted_materials);
                 self.load_meshes(&wanted_meshes);
                 self.sounds.scene_changed(wanted_sounds);
+                self.particles
+                    .scene_changed(wanted_particles, self.render.as_mut());
                 let assets = started.elapsed().saturating_sub(parsed);
                 let texture_count = {
                     let _guard = asset::lock_file_ops();
@@ -184,6 +189,24 @@ impl<P: game::Project> App<P> {
         wanted
     }
 
+    fn wanted_particles(
+        &mut self,
+        loaded: &scene_io::Loaded,
+        directory: &Path,
+    ) -> HashMap<scene::AssetId, PathBuf> {
+        let mut wanted = HashMap::new();
+        let roots = self.asset_roots(directory);
+        let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+        for (guid, stored) in &loaded.particles {
+            let Some(id) = scene::AssetId::parse(guid) else {
+                self.file_status.set(format!("particle guid: {guid}"));
+                continue;
+            };
+            wanted.insert(id, asset::resolve_stored_in(stored, &roots));
+        }
+        wanted
+    }
+
     fn wanted_sounds(
         &mut self,
         loaded: &scene_io::Loaded,
@@ -215,17 +238,17 @@ impl<P: game::Project> App<P> {
         meshes: &HashMap<scene::AssetId, PathBuf>,
     ) {
         let dropped_materials = self.materials.retain(|id, entry| {
-            materials.get(&id).is_some_and(|path| {
-                asset::path_key(&entry.path) == asset::path_key(path)
-            })
+            materials
+                .get(&id)
+                .is_some_and(|path| asset::path_key(&entry.path) == asset::path_key(path))
         });
         for id in dropped_materials {
             materials::release_slot_for(self.render.as_mut(), self.gpu.remove(&id));
         }
         let dropped_meshes = self.meshes.retain(|id, entry| {
-            meshes.get(&id).is_some_and(|path| {
-                asset::path_key(&entry.path) == asset::path_key(path)
-            })
+            meshes
+                .get(&id)
+                .is_some_and(|path| asset::path_key(&entry.path) == asset::path_key(path))
         });
         if let Some(render) = self.render.as_mut() {
             for id in dropped_meshes {
@@ -328,6 +351,7 @@ impl<P: game::Project> App<P> {
             | AssetKind::Texture
             | AssetKind::Hdri
             | AssetKind::Audio
+            | AssetKind::Particle
             | AssetKind::Mesh => {}
         }
     }
@@ -349,8 +373,7 @@ impl<P: game::Project> App<P> {
     /// Re-cooks one texture and refreshes every material that names it.
     pub(crate) fn recook_texture(&mut self, path: &Path) {
         let generation = self.session_generation;
-        self.file_status
-            .set(format!("Cooking {}…", path.display()));
+        self.file_status.set(format!("Cooking {}…", path.display()));
         self.submit_asset_job(crate::jobs::Job::Recook {
             generation,
             path: path.to_path_buf(),
@@ -358,12 +381,7 @@ impl<P: game::Project> App<P> {
     }
 
     /// Loads a mesh file and puts it on `entity`, so a browser drop or a model choice has a body.
-    pub(crate) fn assign_mesh(
-        &mut self,
-        entity: scene::Entity,
-        id: scene::AssetId,
-        path: PathBuf,
-    ) {
+    pub(crate) fn assign_mesh(&mut self, entity: scene::Entity, id: scene::AssetId, path: PathBuf) {
         let generation = self.session_generation;
         self.submit_asset_job(crate::jobs::Job::ReadMesh {
             generation,
@@ -376,8 +394,7 @@ impl<P: game::Project> App<P> {
     /// Copies dropped files into `folder`, cooks images, and reports one line.
     pub(crate) fn import_files(&mut self, paths: &[PathBuf], folder: &Path) {
         let Some(roots) = self.project_roots() else {
-            self.file_status
-                .set("Import failed: no project is open");
+            self.file_status.set("Import failed: no project is open");
             return;
         };
         let generation = self.session_generation;
@@ -406,7 +423,8 @@ impl<P: game::Project> App<P> {
                 }
                 editor::browser::Request::CreateFolder { parent } => {
                     let Some(roots) = self.project_roots() else {
-                        self.file_status.set("Create folder failed: no project is open");
+                        self.file_status
+                            .set("Create folder failed: no project is open");
                         continue;
                     };
                     match crate::jobs::create_folder(&roots, &parent) {
@@ -416,14 +434,13 @@ impl<P: game::Project> App<P> {
                             }
                             self.file_status.set(format!("Created {}", path.display()));
                         }
-                        Err(err) => self
-                            .file_status
-                            .set(format!("Create folder failed: {err}")),
+                        Err(err) => self.file_status.set(format!("Create folder failed: {err}")),
                     }
                 }
                 editor::browser::Request::CreateAsset { folder, kind } => {
                     let Some(roots) = self.project_roots() else {
-                        self.file_status.set("Create asset failed: no project is open");
+                        self.file_status
+                            .set("Create asset failed: no project is open");
                         continue;
                     };
                     match crate::jobs::create_asset(&roots, &folder, kind) {
@@ -433,9 +450,7 @@ impl<P: game::Project> App<P> {
                             }
                             self.file_status.set(format!("Created {}", path.display()));
                         }
-                        Err(err) => self
-                            .file_status
-                            .set(format!("Create asset failed: {err}")),
+                        Err(err) => self.file_status.set(format!("Create asset failed: {err}")),
                     }
                 }
                 editor::browser::Request::Duplicate { sources } => {
@@ -612,8 +627,7 @@ impl<P: game::Project> App<P> {
             Err(editor::SettingsError::Missing) => {
                 let Some(settings) = self.editor.as_ref().map(|editor| editor.export_settings())
                 else {
-                    self.file_status
-                        .set("Project failed: editor is not ready");
+                    self.file_status.set("Project failed: editor is not ready");
                     return;
                 };
                 if let Err(err) = editor::save_settings(&editor_path, &settings) {
@@ -652,8 +666,7 @@ impl<P: game::Project> App<P> {
             }
             Err(editor::EngineSettingsError::Invalid(err)) => {
                 eprintln!("failed to read engine settings: {err}");
-                self.sounds
-                    .apply_settings(&audio::AudioSettings::default());
+                self.sounds.apply_settings(&audio::AudioSettings::default());
                 if let Some(editor) = self.editor.as_mut() {
                     editor.apply_engine_settings(editor::EngineSettings::fallback());
                 }

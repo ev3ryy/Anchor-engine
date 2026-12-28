@@ -64,6 +64,7 @@ pub enum AssetKind {
     Audio,
     Script,
     Model,
+    Particle,
 }
 
 impl AssetKind {
@@ -77,6 +78,7 @@ impl AssetKind {
             Self::Audio => "A",
             Self::Script => "L",
             Self::Model => "G",
+            Self::Particle => "P",
         }
     }
 
@@ -87,6 +89,9 @@ impl AssetKind {
         }
         if name.ends_with(".mat.ron") {
             return Some(Self::Material);
+        }
+        if name.ends_with(".particle.ron") {
+            return Some(Self::Particle);
         }
         let extension = path.extension()?.to_str()?.to_ascii_lowercase();
         Some(match extension.as_str() {
@@ -370,10 +375,18 @@ impl Browser {
         let key = asset::path_key(path);
         self.selected
             .retain(|selected| asset::path_key(selected) != key);
-        if self.anchor.as_ref().is_some_and(|anchor| asset::path_key(anchor) == key) {
+        if self
+            .anchor
+            .as_ref()
+            .is_some_and(|anchor| asset::path_key(anchor) == key)
+        {
             self.anchor = None;
         }
-        if self.renaming.as_ref().is_some_and(|path| asset::path_key(path) == key) {
+        if self
+            .renaming
+            .as_ref()
+            .is_some_and(|path| asset::path_key(path) == key)
+        {
             self.renaming = None;
             self.rename_focus = false;
         }
@@ -565,9 +578,9 @@ impl Browser {
     }
 
     fn ensure_service(&mut self) -> index::IndexHandle {
-        let service = self.service.get_or_insert_with(|| {
-            index::IndexService::new(Arc::clone(&self.wake))
-        });
+        let service = self
+            .service
+            .get_or_insert_with(|| index::IndexService::new(Arc::clone(&self.wake)));
         service.handle.clone()
     }
 
@@ -660,7 +673,11 @@ impl Browser {
             {
                 self.visible_dirty = true;
             }
-            let problems = self.entries.iter().filter(|entry| entry.problem.is_some()).count();
+            let problems = self
+                .entries
+                .iter()
+                .filter(|entry| entry.problem.is_some())
+                .count();
             if problems > 0 {
                 ui.colored_label(
                     Color32::from_rgb(230, 160, 70),
@@ -733,7 +750,8 @@ impl Browser {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if let Some(entry) = self.selected_entry() {
-                            if entry.kind != AssetKind::Audio && audio_preview.active_path.is_some() {
+                            if entry.kind != AssetKind::Audio && audio_preview.active_path.is_some()
+                            {
                                 self.actions.push(EditorAction::AudioPreviewStop);
                             }
                             self.preview.show(
@@ -851,7 +869,12 @@ impl Browser {
             .filter(|(_, entry)| self.matches_visible(entry, &filter, folder))
             .map(|(index, _)| index)
             .collect();
-        sort_visible(&mut indices, &self.entries, self.sort_key, self.sort_ascending);
+        sort_visible(
+            &mut indices,
+            &self.entries,
+            self.sort_key,
+            self.sort_ascending,
+        );
         indices
     }
 
@@ -878,9 +901,7 @@ impl Browser {
                         if response.clicked() {
                             select_all = true;
                         }
-                        if let Some(payload) =
-                            response.dnd_release_payload::<AssetDrag>()
-                        {
+                        if let Some(payload) = response.dnd_release_payload::<AssetDrag>() {
                             drop_on = Some((None, drag_paths(payload.as_ref())));
                         }
                         continue;
@@ -901,9 +922,7 @@ impl Browser {
                         if response.clicked() {
                             chosen = Some(dir.clone());
                         }
-                        if let Some(payload) =
-                            response.dnd_release_payload::<AssetDrag>()
-                        {
+                        if let Some(payload) = response.dnd_release_payload::<AssetDrag>() {
                             drop_on = Some((Some(dir.clone()), drag_paths(payload.as_ref())));
                         }
                     });
@@ -947,12 +966,7 @@ impl Browser {
         }
     }
 
-    fn drop_assets_on_folder(
-        &mut self,
-        roots: &Roots,
-        target: Option<&str>,
-        paths: Vec<PathBuf>,
-    ) {
+    fn drop_assets_on_folder(&mut self, roots: &Roots, target: Option<&str>, paths: Vec<PathBuf>) {
         let target_folder = match target {
             Some(dir) => folder_path(roots, dir),
             None => roots.assets.clone(),
@@ -967,8 +981,10 @@ impl Browser {
                 continue;
             }
             let Some(name) = from.file_name() else {
-                self.actions
-                    .push(EditorAction::Status(format!("{}: invalid path", path.display())));
+                self.actions.push(EditorAction::Status(format!(
+                    "{}: invalid path",
+                    path.display()
+                )));
                 return;
             };
             let Some(kind) = AssetKind::from_path(&from) else {
@@ -983,13 +999,13 @@ impl Browser {
                 continue;
             }
             if !destinations.insert(asset::path_key(&to)) || to.exists() {
-                self.actions
-                    .push(EditorAction::Status(format!("{} already exists", to.display())));
+                self.actions.push(EditorAction::Status(format!(
+                    "{} already exists",
+                    to.display()
+                )));
                 return;
             }
-            if kind == AssetKind::Script
-                && !asset::is_within(&target_folder, &roots.scripts)
-            {
+            if kind == AssetKind::Script && !asset::is_within(&target_folder, &roots.scripts) {
                 self.actions.push(EditorAction::Status(format!(
                     "script: {} is outside the scripts folder",
                     to.display()
@@ -1055,10 +1071,8 @@ impl Browser {
                 ui.set_min_height(ROW_HEIGHT);
                 self.thumbnail(ui, &entry);
                 if renaming {
-                    let text = ui.add(
-                        egui::TextEdit::singleline(&mut self.rename_text)
-                            .desired_width(TILE),
-                    );
+                    let text = ui
+                        .add(egui::TextEdit::singleline(&mut self.rename_text).desired_width(TILE));
                     if self.rename_focus {
                         text.request_focus();
                         self.rename_focus = false;
@@ -1071,15 +1085,13 @@ impl Browser {
                     }
                 } else {
                     ui.add(
-                        egui::Label::new(
-                            RichText::new(file_label(&entry.path)).size(11.0).color(
-                                if selected {
-                                    Color32::LIGHT_YELLOW
-                                } else {
-                                    ui.visuals().text_color()
-                                },
-                            ),
-                        )
+                        egui::Label::new(RichText::new(file_label(&entry.path)).size(11.0).color(
+                            if selected {
+                                Color32::LIGHT_YELLOW
+                            } else {
+                                ui.visuals().text_color()
+                            },
+                        ))
                         .truncate(),
                     );
                 }
@@ -1139,6 +1151,7 @@ impl Browser {
                     | AssetKind::Texture
                     | AssetKind::Hdri
                     | AssetKind::Audio
+                    | AssetKind::Particle
                     | AssetKind::Mesh => None,
                 };
                 if let Some(label) = action
@@ -1199,7 +1212,8 @@ impl Browser {
         };
         if entry.problem.is_some() {
             let center = response.rect.right_top() + egui::vec2(-8.0, 8.0);
-            ui.painter().circle_filled(center, 8.0, Color32::from_rgb(190, 60, 40));
+            ui.painter()
+                .circle_filled(center, 8.0, Color32::from_rgb(190, 60, 40));
             ui.painter().text(
                 center,
                 egui::Align2::CENTER_CENTER,
@@ -1289,42 +1303,26 @@ impl Browser {
             .map(|folder| folder_path(roots, folder))
     }
 
-    fn shortcuts(
-        &mut self,
-        ui: &mut egui::Ui,
-        order: &[PathBuf],
-        columns: usize,
-        hovering: bool,
-    ) {
+    fn shortcuts(&mut self, ui: &mut egui::Ui, order: &[PathBuf], columns: usize, hovering: bool) {
         if !hovering || ui.ctx().text_edit_focused() {
             return;
         }
-        let (
-            delete,
-            rename,
-            open,
-            select_all,
-            duplicate,
-            left,
-            right,
-            up,
-            down,
-            shift,
-        ) = ui.input(|input| {
-            let mods = input.modifiers;
-            (
-                input.key_pressed(egui::Key::Delete),
-                input.key_pressed(egui::Key::F2),
-                input.key_pressed(egui::Key::Enter),
-                mods.command && input.key_pressed(egui::Key::A),
-                mods.command && input.key_pressed(egui::Key::D),
-                input.key_pressed(egui::Key::ArrowLeft),
-                input.key_pressed(egui::Key::ArrowRight),
-                input.key_pressed(egui::Key::ArrowUp),
-                input.key_pressed(egui::Key::ArrowDown),
-                mods.shift,
-            )
-        });
+        let (delete, rename, open, select_all, duplicate, left, right, up, down, shift) =
+            ui.input(|input| {
+                let mods = input.modifiers;
+                (
+                    input.key_pressed(egui::Key::Delete),
+                    input.key_pressed(egui::Key::F2),
+                    input.key_pressed(egui::Key::Enter),
+                    mods.command && input.key_pressed(egui::Key::A),
+                    mods.command && input.key_pressed(egui::Key::D),
+                    input.key_pressed(egui::Key::ArrowLeft),
+                    input.key_pressed(egui::Key::ArrowRight),
+                    input.key_pressed(egui::Key::ArrowUp),
+                    input.key_pressed(egui::Key::ArrowDown),
+                    mods.shift,
+                )
+            });
         if select_all {
             self.selected = order.to_vec();
             self.anchor = self.selected.first().cloned();
@@ -1342,11 +1340,8 @@ impl Browser {
         }
         if (left || right || up || down) && !order.is_empty() {
             let primary_key = self.primary().map(|path| asset::path_key(path));
-            let current = primary_key.and_then(|key| {
-                order
-                    .iter()
-                    .position(|path| asset::path_key(path) == key)
-            });
+            let current = primary_key
+                .and_then(|key| order.iter().position(|path| asset::path_key(path) == key));
             let Some(current) = current else {
                 self.select_only(&order[0]);
                 return;
@@ -1489,20 +1484,11 @@ fn hovering_of(ui: &egui::Ui) -> bool {
     ui.ui_contains_pointer()
 }
 
-fn paint_drag_preview(
-    ctx: &egui::Context,
-    tile_id: egui::Id,
-    pointer: egui::Pos2,
-    path: &Path,
-) {
+fn paint_drag_preview(ctx: &egui::Context, tile_id: egui::Id, pointer: egui::Pos2, path: &Path) {
     let layer = egui::LayerId::new(egui::Order::Tooltip, tile_id.with("drag-preview"));
     let painter = ctx.layer_painter(layer);
     let rect = egui::Rect::from_center_size(pointer, egui::vec2(TILE, ROW_HEIGHT));
-    painter.rect_filled(
-        rect,
-        4.0,
-        Color32::from_rgba_unmultiplied(24, 24, 24, 210),
-    );
+    painter.rect_filled(rect, 4.0, Color32::from_rgba_unmultiplied(24, 24, 24, 210));
     painter.rect_stroke(
         rect,
         4.0,
@@ -1518,9 +1504,16 @@ fn paint_drag_preview(
     );
 }
 
-fn placeholder(ui: &mut egui::Ui, size: egui::Vec2, glyph: &str, fill: u8, text: u8) -> egui::Response {
+fn placeholder(
+    ui: &mut egui::Ui,
+    size: egui::Vec2,
+    glyph: &str,
+    fill: u8,
+    text: u8,
+) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
-    ui.painter().rect_filled(rect, 2.0, Color32::from_gray(fill));
+    ui.painter()
+        .rect_filled(rect, 2.0, Color32::from_gray(fill));
     if !glyph.is_empty() {
         ui.painter().text(
             rect.center(),
@@ -1561,6 +1554,7 @@ fn kind_rank(kind: AssetKind) -> u8 {
         AssetKind::Script => 5,
         AssetKind::Model => 6,
         AssetKind::Audio => 7,
+        AssetKind::Particle => 8,
     }
 }
 
@@ -1611,8 +1605,8 @@ fn folder_path(roots: &Roots, folder: &str) -> PathBuf {
 
 fn import_folder_allowed(roots: &Roots, folder: &Path) -> Result<(), String> {
     let abs = asset::lexical_absolute(folder);
-    let allowed = [&roots.project, &roots.assets, &roots.scripts]
-        .map(|root| asset::lexical_absolute(root));
+    let allowed =
+        [&roots.project, &roots.assets, &roots.scripts].map(|root| asset::lexical_absolute(root));
     let mut within = false;
     for root in &allowed {
         if !asset::is_within(&abs, root) {
@@ -1645,6 +1639,7 @@ pub(crate) fn push_asset_action(actions: &mut Vec<EditorAction>, path: &Path, ki
         | AssetKind::Texture
         | AssetKind::Hdri
         | AssetKind::Audio
+        | AssetKind::Particle
         | AssetKind::Mesh => {
             actions.push(EditorAction::Reveal {
                 path: path.to_path_buf(),
@@ -1738,16 +1733,43 @@ mod tests {
 
     #[test]
     fn kinds_follow_the_extension_and_the_mat_suffix() {
-        assert_eq!(AssetKind::from_path(Path::new("a/b.mat.ron")), Some(AssetKind::Material));
+        assert_eq!(
+            AssetKind::from_path(Path::new("a/b.mat.ron")),
+            Some(AssetKind::Material)
+        );
         assert_eq!(AssetKind::from_path(Path::new("a/b.png.import.ron")), None);
-        assert_eq!(AssetKind::from_path(Path::new("a/b.ron")), Some(AssetKind::Scene));
-        assert_eq!(AssetKind::from_path(Path::new("a/b.MESH")), Some(AssetKind::Mesh));
-        assert_eq!(AssetKind::from_path(Path::new("a/b.png")), Some(AssetKind::Texture));
-        assert_eq!(AssetKind::from_path(Path::new("a/b.exr")), Some(AssetKind::Hdri));
-        assert_eq!(AssetKind::from_path(Path::new("a/b.wav")), Some(AssetKind::Audio));
-        assert_eq!(AssetKind::from_path(Path::new("a/b.OGG")), Some(AssetKind::Audio));
-        assert_eq!(AssetKind::from_path(Path::new("a/b.luau")), Some(AssetKind::Script));
-        assert_eq!(AssetKind::from_path(Path::new("a/glb.glb")), Some(AssetKind::Model));
+        assert_eq!(
+            AssetKind::from_path(Path::new("a/b.ron")),
+            Some(AssetKind::Scene)
+        );
+        assert_eq!(
+            AssetKind::from_path(Path::new("a/b.MESH")),
+            Some(AssetKind::Mesh)
+        );
+        assert_eq!(
+            AssetKind::from_path(Path::new("a/b.png")),
+            Some(AssetKind::Texture)
+        );
+        assert_eq!(
+            AssetKind::from_path(Path::new("a/b.exr")),
+            Some(AssetKind::Hdri)
+        );
+        assert_eq!(
+            AssetKind::from_path(Path::new("a/b.wav")),
+            Some(AssetKind::Audio)
+        );
+        assert_eq!(
+            AssetKind::from_path(Path::new("a/b.OGG")),
+            Some(AssetKind::Audio)
+        );
+        assert_eq!(
+            AssetKind::from_path(Path::new("a/b.luau")),
+            Some(AssetKind::Script)
+        );
+        assert_eq!(
+            AssetKind::from_path(Path::new("a/glb.glb")),
+            Some(AssetKind::Model)
+        );
         assert_eq!(AssetKind::from_path(Path::new("a/Cargo.toml")), None);
         assert_eq!(AssetKind::from_path(Path::new("a/notes.md")), None);
     }
@@ -1842,11 +1864,7 @@ mod tests {
             .collect();
         assert_eq!(
             rels,
-            vec![
-                "assets/older.png",
-                "assets/newer.png",
-                "assets/missing.png"
-            ]
+            vec!["assets/older.png", "assets/newer.png", "assets/missing.png"]
         );
         browser.sort_ascending = false;
         let rels: Vec<String> = browser
@@ -1856,11 +1874,7 @@ mod tests {
             .collect();
         assert_eq!(
             rels,
-            vec![
-                "assets/newer.png",
-                "assets/older.png",
-                "assets/missing.png"
-            ]
+            vec!["assets/newer.png", "assets/older.png", "assets/missing.png"]
         );
         browser.sort_key = SortKey::Name;
         browser.sort_ascending = false;
@@ -1871,11 +1885,7 @@ mod tests {
             .collect();
         assert_eq!(
             rels,
-            vec![
-                "assets/older.png",
-                "assets/newer.png",
-                "assets/missing.png"
-            ]
+            vec!["assets/older.png", "assets/newer.png", "assets/missing.png"]
         );
     }
 
@@ -1909,7 +1919,9 @@ mod tests {
         };
         assert!(super::import_folder_allowed(&roots, Path::new("C:/project/assets")).is_ok());
         assert!(super::import_folder_allowed(&roots, Path::new("D:/shared/scripts/sub")).is_ok());
-        assert!(super::import_folder_allowed(&roots, Path::new("C:/project/assets/cooked")).is_err());
+        assert!(
+            super::import_folder_allowed(&roots, Path::new("C:/project/assets/cooked")).is_err()
+        );
         assert!(super::import_folder_allowed(&roots, Path::new("C:/project/src")).is_err());
         assert!(super::import_folder_allowed(&roots, Path::new("C:/outside")).is_err());
     }
@@ -1976,12 +1988,18 @@ mod tests {
         std::fs::write(root.join("target/debug/engine.exe"), "").unwrap();
         std::fs::write(
             root.join("scenes/main.ron"),
-            format!("(guid: \"{}\", nodes: [])", "11111111-1111-4111-8111-111111111111"),
+            format!(
+                "(guid: \"{}\", nodes: [])",
+                "11111111-1111-4111-8111-111111111111"
+            ),
         )
         .unwrap();
         std::fs::write(
             root.join("assets/textures/wood.png.import.ron"),
-            format!("(guid: \"{}\", usage: Color, max_extent: 2048)", "22222222-2222-4222-8222-222222222222"),
+            format!(
+                "(guid: \"{}\", usage: Color, max_extent: 2048)",
+                "22222222-2222-4222-8222-222222222222"
+            ),
         )
         .unwrap();
         std::fs::write(root.join("assets/textures/wood.png"), b"png").unwrap();
@@ -1995,17 +2013,31 @@ mod tests {
         };
         let mut browser = Browser::default();
         browser.index(&roots);
-        let rels: Vec<&str> = browser.entries.iter().map(|entry| entry.rel.as_str()).collect();
+        let rels: Vec<&str> = browser
+            .entries
+            .iter()
+            .map(|entry| entry.rel.as_str())
+            .collect();
         assert!(rels.contains(&"scenes/main.ron"), "{rels:?}");
         assert!(rels.contains(&"assets/textures/wood.png"), "{rels:?}");
         assert!(rels.contains(&"scripts/player.luau"), "{rels:?}");
-        assert!(!rels.iter().any(|rel| rel.starts_with("target/")), "{rels:?}");
+        assert!(
+            !rels.iter().any(|rel| rel.starts_with("target/")),
+            "{rels:?}"
+        );
         assert!(!rels.iter().any(|rel| rel.starts_with("src/")), "{rels:?}");
         assert!(!rels.contains(&"project.ron"), "{rels:?}");
         assert!(!rels.contains(&"assets/notes.md"), "{rels:?}");
-        assert!(!rels.contains(&"assets/textures/wood.png.import.ron"), "{rels:?}");
+        assert!(
+            !rels.contains(&"assets/textures/wood.png.import.ron"),
+            "{rels:?}"
+        );
         assert!(!rels.contains(&"assets/.dotfile.png"), "{rels:?}");
-        assert!(browser.dirs.iter().any(|dir| dir == "assets/empty"), "{:?}", browser.dirs);
+        assert!(
+            browser.dirs.iter().any(|dir| dir == "assets/empty"),
+            "{:?}",
+            browser.dirs
+        );
         assert!(!browser.dirs.iter().any(|dir| dir.contains(".hidden")));
         assert!(!browser.dirs.iter().any(|dir| dir.starts_with("target")));
         let scene = browser
@@ -2014,14 +2046,20 @@ mod tests {
             .find(|entry| entry.rel == "scenes/main.ron")
             .unwrap();
         assert_eq!(scene.kind, AssetKind::Scene);
-        assert!(scene.id.is_some(), "a scene's guid is read from the document");
+        assert!(
+            scene.id.is_some(),
+            "a scene's guid is read from the document"
+        );
         let texture = browser
             .entries
             .iter()
             .find(|entry| entry.rel == "assets/textures/wood.png")
             .unwrap();
         assert_eq!(texture.kind, AssetKind::Texture);
-        assert!(texture.id.is_some(), "a texture's guid comes from its sidecar");
+        assert!(
+            texture.id.is_some(),
+            "a texture's guid comes from its sidecar"
+        );
         assert!(browser.catalog.materials.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2056,11 +2094,7 @@ mod tests {
 
     #[test]
     fn selection_supports_toggle_range_primary_and_prune() {
-        let entries = vec![
-            entry("a/1.png"),
-            entry("a/2.png"),
-            entry("a/3.png"),
-        ];
+        let entries = vec![entry("a/1.png"), entry("a/2.png"), entry("a/3.png")];
         let order: Vec<PathBuf> = entries.iter().map(|entry| entry.path.clone()).collect();
         let mut browser = browser(entries);
         browser.select_only(&order[0]);
@@ -2146,7 +2180,11 @@ mod tests {
             scripts: root.join("scripts"),
         };
         let mut browser = Browser::default();
-        browser.drop_assets_on_folder(&roots, Some("assets/moved"), vec![first.clone(), second.clone()]);
+        browser.drop_assets_on_folder(
+            &roots,
+            Some("assets/moved"),
+            vec![first.clone(), second.clone()],
+        );
         assert!(browser.requests.is_empty());
         assert!(browser.actions.iter().any(|action| matches!(
             action,

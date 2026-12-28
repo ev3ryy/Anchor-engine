@@ -4,9 +4,7 @@ use std::path::Path;
 
 use crate::Error;
 
-use super::{
-    Format, Limits, Sink, audio_error, check_frames, sanitize, validate_format,
-};
+use super::{Format, Limits, Sink, audio_error, check_frames, sanitize, validate_format};
 
 const MAX_CHUNKS: usize = 4_096;
 const WAVE_FORMAT_PCM: u16 = 1;
@@ -95,12 +93,12 @@ fn parse_format(bytes: &[u8], limits: &Limits) -> Result<WavFormat, Error> {
     let bits = read_u16(bytes, 14)?;
     validate_format(limits, channels, sample_rate)?;
     let encoding = match tag {
-        WAVE_FORMAT_PCM | WAVE_FORMAT_IEEE_FLOAT => {
-            Encoding::for_tag(u32::from(tag), bits)?
-        }
+        WAVE_FORMAT_PCM | WAVE_FORMAT_IEEE_FLOAT => Encoding::for_tag(u32::from(tag), bits)?,
         WAVE_FORMAT_EXTENSIBLE => {
             if bytes.len() < 40 {
-                return Err(audio_error("wav extensible fmt chunk shorter than 40 bytes"));
+                return Err(audio_error(
+                    "wav extensible fmt chunk shorter than 40 bytes",
+                ));
             }
             let cb_size = read_u16(bytes, 16)?;
             let declared = 18usize
@@ -125,9 +123,7 @@ fn parse_format(bytes: &[u8], limits: &Limits) -> Result<WavFormat, Error> {
             Encoding::for_tag(subformat_tag, bits)?
         }
         _ => {
-            return Err(audio_error(format!(
-                "unsupported wav format tag {tag}"
-            )));
+            return Err(audio_error(format!("unsupported wav format tag {tag}")));
         }
     };
     let bytes_per_sample = encoding.sample_bytes();
@@ -170,8 +166,7 @@ pub(crate) fn decode(
     let mut reader = BufReader::new(file);
     let mut header = [0u8; 12];
     reader.read_exact(&mut header).map_err(io_error)?;
-    if header.get(0..4) != Some(b"RIFF".as_slice())
-        || header.get(8..12) != Some(b"WAVE".as_slice())
+    if header.get(0..4) != Some(b"RIFF".as_slice()) || header.get(8..12) != Some(b"WAVE".as_slice())
     {
         return Err(audio_error("not a RIFF/WAVE file"));
     }
@@ -202,9 +197,7 @@ pub(crate) fn decode(
         if header_end > file_len {
             return Err(audio_error("truncated wav chunk header"));
         }
-        reader
-            .seek(SeekFrom::Start(offset))
-            .map_err(io_error)?;
+        reader.seek(SeekFrom::Start(offset)).map_err(io_error)?;
         let mut chunk = [0u8; 8];
         reader.read_exact(&mut chunk).map_err(io_error)?;
         let id = chunk
@@ -225,9 +218,7 @@ pub(crate) fn decode(
             if size < 16 || size > 1024 {
                 return Err(audio_error(format!("invalid wav fmt chunk size {size}")));
             }
-            reader
-                .seek(SeekFrom::Start(body_start))
-                .map_err(io_error)?;
+            reader.seek(SeekFrom::Start(body_start)).map_err(io_error)?;
             let mut bytes = vec![0u8; size as usize];
             reader.read_exact(&mut bytes).map_err(io_error)?;
             format = Some(parse_format(&bytes, limits)?);

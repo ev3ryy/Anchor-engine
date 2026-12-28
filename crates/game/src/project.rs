@@ -149,6 +149,7 @@ pub struct ProjectHook<'a, P: Project> {
     pub project: &'a mut P,
     /// Deterministic project state the tick phase reads and writes; persists across ticks.
     pub resources: &'a mut crate::Resources,
+    pub particles: &'a mut crate::ParticleRuntime,
 }
 
 impl<P: Project> physics::TickHook for ProjectHook<'_, P> {
@@ -159,6 +160,9 @@ impl<P: Project> physics::TickHook for ProjectHook<'_, P> {
         commands: &mut scene::CommandBuffer,
         out: &mut Vec<physics::BodyCommand>,
     ) {
+        let tick = sim.tick.0;
+        self.particles.step_tick(tick, &scene);
+        let (particles, particle_commands) = self.particles.tick_view();
         let mut ctx = TickContext {
             tick: sim.tick,
             physics: sim.physics,
@@ -166,6 +170,8 @@ impl<P: Project> physics::TickHook for ProjectHook<'_, P> {
             resources: &mut self.resources,
             commands,
             out,
+            particles,
+            particle_commands,
         };
         self.project.tick(&mut ctx);
     }

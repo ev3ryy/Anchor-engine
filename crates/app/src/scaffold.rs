@@ -269,7 +269,10 @@ mod tests {
             assert!(root.join(path).is_file(), "{path}");
         }
         let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
-        assert!(manifest.contains("path = \"C:/engine/crates/anchor\""), "{manifest}");
+        assert!(
+            manifest.contains("path = \"C:/engine/crates/anchor\""),
+            "{manifest}"
+        );
         // The scene must load through the same parser the editor uses, not just look like RON.
         let text = fs::read_to_string(root.join("scenes/main.ron")).unwrap();
         let document = asset::parse_document(&text).unwrap();
@@ -287,7 +290,8 @@ mod compile_tests {
     /// The scaffolded `main.rs` must build against the real engine API, not just exist.
     #[test]
     fn scaffolded_project_compiles_against_the_engine() {
-        let root = std::env::temp_dir().join(format!("anchor-scaffold-build-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("anchor-scaffold-build-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let engine = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -308,6 +312,10 @@ mod compile_tests {
         if result {
             let _ = fs::remove_dir_all(&root);
         }
-        assert!(result, "scaffolded project failed to build; left in {}", root.display());
+        assert!(
+            result,
+            "scaffolded project failed to build; left in {}",
+            root.display()
+        );
     }
 }

@@ -160,13 +160,7 @@ pub fn preview(source: &Path, max_extent: u32) -> Result<Preview, Error> {
             color::WorkingSpace::Linear,
         );
         let rgba = color::to_rgba8(&image, color::WorkingSpace::Linear);
-        (
-            source_width,
-            source_height,
-            image.width,
-            image.height,
-            rgba,
-        )
+        (source_width, source_height, image.width, image.height, rgba)
     } else {
         let (source_width, source_height, pixels) = load_rgba(source)?;
         let image = color::from_rgba8(
@@ -177,13 +171,7 @@ pub fn preview(source: &Path, max_extent: u32) -> Result<Preview, Error> {
         );
         let image = color::fit(image, max_extent, color::WorkingSpace::Srgb);
         let rgba = color::to_rgba8(&image, color::WorkingSpace::Srgb);
-        (
-            source_width,
-            source_height,
-            image.width,
-            image.height,
-            rgba,
-        )
+        (source_width, source_height, image.width, image.height, rgba)
     };
     let mut bytes = Vec::with_capacity((width * height * 4) as usize);
     for pixel in pixels {

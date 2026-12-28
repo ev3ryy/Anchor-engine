@@ -41,9 +41,11 @@ impl ComponentId {
     pub const AudioSource: Self = Self(9);
     #[allow(non_upper_case_globals)]
     pub const AudioListener: Self = Self(10);
+    #[allow(non_upper_case_globals)]
+    pub const ParticleEmitter: Self = Self(11);
 
     /// The engine's components in registration order. Ids match the associated constants.
-    pub const ENGINE: [Self; 11] = [
+    pub const ENGINE: [Self; 12] = [
         Self::Name,
         Self::Mesh,
         Self::Camera,
@@ -55,6 +57,7 @@ impl ComponentId {
         Self::Script,
         Self::AudioSource,
         Self::AudioListener,
+        Self::ParticleEmitter,
     ];
 
     pub const fn from_raw(raw: u16) -> Option<Self> {
@@ -95,7 +98,7 @@ impl ComponentId {
     }
 
     /// File-form names of the engine's components, indexed like [`Self::ENGINE`].
-    pub const ENGINE_NAMES: [&'static str; 11] = [
+    pub const ENGINE_NAMES: [&'static str; 12] = [
         "name",
         "mesh",
         "camera",
@@ -107,6 +110,7 @@ impl ComponentId {
         "script",
         "audio_source",
         "audio_listener",
+        "particle_emitter",
     ];
 
     /// The engine id a stored component name names, or `None` for a project component.
@@ -166,7 +170,10 @@ impl Registry {
         Ok(id)
     }
 
-    pub fn register_schema(&mut self, schema: &'static ComponentSchema) -> Result<ComponentId, Error> {
+    pub fn register_schema(
+        &mut self,
+        schema: &'static ComponentSchema,
+    ) -> Result<ComponentId, Error> {
         if let Some(engine) = engine_slot(schema.name) {
             let slot = self.schemas.get_mut(engine.index()).ok_or(Error::Full)?;
             if slot.is_some_and(|stored| stored.name != schema.name) {
@@ -229,7 +236,10 @@ impl Registry {
     }
 
     pub fn len(&self) -> usize {
-        self.schemas.iter().filter(|schema| schema.is_some()).count()
+        self.schemas
+            .iter()
+            .filter(|schema| schema.is_some())
+            .count()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -260,6 +270,7 @@ fn engine_slot(name: &str) -> Option<ComponentId> {
         "script" => 8,
         "audio_source" => 9,
         "audio_listener" => 10,
+        "particle_emitter" => 11,
         _ => return None,
     };
     Some(ComponentId(index))
@@ -270,7 +281,7 @@ fn engine_slot(name: &str) -> Option<ComponentId> {
 pub fn register_engine_components(registry: &mut Registry) {
     use crate::components::{
         AudioListener, AudioSource, Camera, Character, Collider, Environment, Light, MeshRenderer,
-        Name, RigidBody, Script,
+        Name, ParticleEmitter, RigidBody, Script,
     };
     let _ = registry.register::<Name>();
     let _ = registry.register::<MeshRenderer>();
@@ -283,6 +294,7 @@ pub fn register_engine_components(registry: &mut Registry) {
     let _ = registry.register::<Script>();
     let _ = registry.register::<AudioSource>();
     let _ = registry.register::<AudioListener>();
+    let _ = registry.register::<ParticleEmitter>();
 }
 
 fn global() -> &'static RwLock<Registry> {
@@ -304,7 +316,9 @@ pub fn with_registry<R>(f: impl FnOnce(&Registry) -> R) -> R {
 /// Registers components into the process registry. `app::run` calls this with
 /// [`crate::Project::register_components`]-style registration before the first scene exists.
 pub fn with_registry_mut<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
-    let mut guard = global().write().unwrap_or_else(|poison| poison.into_inner());
+    let mut guard = global()
+        .write()
+        .unwrap_or_else(|poison| poison.into_inner());
     f(&mut guard)
 }
 

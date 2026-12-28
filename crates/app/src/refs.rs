@@ -34,6 +34,8 @@ pub(crate) fn plan_rewrites(roots: &Roots, changes: &[(PathBuf, PathBuf)]) -> Ve
             rewrite_sidecar(&original, &path, &map)
         } else if name.ends_with(".mat.ron") {
             rewrite_material(&original, &path, &map)
+        } else if name.ends_with(".particle.ron") {
+            rewrite_particle(&original, &path, &map)
         } else if path.extension().is_some_and(|ext| ext == "ron") {
             rewrite_scene(&original, &path, roots, &map)
         } else {
@@ -126,7 +128,11 @@ fn rewrite_material(text: &str, path: &Path, map: &ChangeMap) -> Option<String> 
     let moved = asset::path_key(&old_path) != asset::path_key(&new_path);
     let new_dir = new_path.parent().unwrap_or_else(|| Path::new("."));
     let mut changed = false;
-    for field in [&mut material.albedo, &mut material.normal, &mut material.orm] {
+    for field in [
+        &mut material.albedo,
+        &mut material.normal,
+        &mut material.orm,
+    ] {
         let Some(stored) = field.as_deref() else {
             continue;
         };
@@ -149,6 +155,30 @@ fn rewrite_material(text: &str, path: &Path, map: &ChangeMap) -> Option<String> 
         return None;
     }
     asset::format_material(&material).ok()
+}
+
+fn rewrite_particle(text: &str, path: &Path, map: &ChangeMap) -> Option<String> {
+    let mut document = asset::particle::parse_effect(text).ok()?;
+    let old_path = asset::lexical_absolute(path);
+    let old_dir = old_path.parent().unwrap_or_else(|| Path::new("."));
+    let new_path = mapped_path(old_path.clone(), map);
+    let moved = asset::path_key(&old_path) != asset::path_key(&new_path);
+    let new_dir = new_path.parent().unwrap_or_else(|| Path::new("."));
+    if document.texture.starts_with('/') || document.texture.starts_with('\\') {
+        return None;
+    }
+    let old_abs = asset::resolve_stored_in(&document.texture, &[old_dir]);
+    let mapped = map.get(&asset::path_key(&old_abs)).cloned();
+    if !moved && mapped.is_none() {
+        return None;
+    }
+    let target = mapped.unwrap_or(old_abs);
+    let new_texture = asset::relative_to(&target, new_dir);
+    if new_texture == document.texture {
+        return None;
+    }
+    document.texture = new_texture;
+    asset::particle::format_effect(&document).ok()
 }
 
 fn rewrite_sidecar(text: &str, path: &Path, map: &ChangeMap) -> Option<String> {
@@ -210,6 +240,9 @@ fn rewrite_scene(text: &str, path: &Path, roots: &Roots, map: &ChangeMap) -> Opt
     for value in document.sounds.values_mut() {
         changed |= rewrite_scene_field(value, &scene_roots, &new_scene, map, scene_moved);
     }
+    for value in document.particles.values_mut() {
+        changed |= rewrite_scene_field(value, &scene_roots, &new_scene, map, scene_moved);
+    }
     for node in &mut document.nodes {
         rewrite_node(
             node,
@@ -222,13 +255,8 @@ fn rewrite_scene(text: &str, path: &Path, roots: &Roots, map: &ChangeMap) -> Opt
             &mut changed,
         );
         if let Some(prefab) = node.prefab.as_mut() {
-            changed |= rewrite_scene_field(
-                &mut prefab.source,
-                &[old_dir],
-                &new_scene,
-                map,
-                scene_moved,
-            );
+            changed |=
+                rewrite_scene_field(&mut prefab.source, &[old_dir], &new_scene, map, scene_moved);
             for replacement in &mut prefab.overrides {
                 if let Some(mesh) = replacement.mesh.as_mut() {
                     changed |= rewrite_path_value(
@@ -244,31 +272,23 @@ fn rewrite_scene(text: &str, path: &Path, roots: &Roots, map: &ChangeMap) -> Opt
                     .as_mut()
                     .and_then(|source| source.clip.as_mut())
                 {
-                    changed |= rewrite_path_value(
-                        clip,
-                        &scene_roots,
-                        &new_scene,
-                        map,
-                        scene_moved,
-                    );
+                    changed |= rewrite_path_value(clip, &scene_roots, &new_scene, map, scene_moved);
+                }
+                if let Some(effect) = replacement
+                    .particle_emitter
+                    .as_mut()
+                    .and_then(|emitter| emitter.effect.as_mut())
+                {
+                    changed |=
+                        rewrite_path_value(effect, &scene_roots, &new_scene, map, scene_moved);
                 }
                 if let Some(script) = replacement.script.as_mut() {
-                    changed |= rewrite_script_module(
-                        &mut script.module,
-                        &roots.scripts,
-                        map,
-                    );
+                    changed |= rewrite_script_module(&mut script.module, &roots.scripts, map);
                 }
                 if let Some(environment) = replacement.environment.as_mut()
                     && let Some(skybox) = environment.skybox.as_mut()
                 {
-                    changed |= rewrite_path_value(
-                        skybox,
-                        &[old_dir],
-                        &new_scene,
-                        map,
-                        scene_moved,
-                    );
+                    changed |= rewrite_path_value(skybox, &[old_dir], &new_scene, map, scene_moved);
                 }
             }
         }
@@ -291,13 +311,8 @@ fn rewrite_node(
     changed: &mut bool,
 ) {
     if let Some(mesh) = node.mesh.as_mut() {
-        *changed |= rewrite_path_value(
-            &mut mesh.material,
-            scene_roots,
-            new_scene,
-            map,
-            scene_moved,
-        );
+        *changed |=
+            rewrite_path_value(&mut mesh.material, scene_roots, new_scene, map, scene_moved);
     }
     if let Some(script) = node.script.as_mut() {
         *changed |= rewrite_script_module(&mut script.module, scripts, map);
@@ -308,6 +323,13 @@ fn rewrite_node(
         .and_then(|source| source.clip.as_mut())
     {
         *changed |= rewrite_path_value(clip, scene_roots, new_scene, map, scene_moved);
+    }
+    if let Some(effect) = node
+        .particle_emitter
+        .as_mut()
+        .and_then(|emitter| emitter.effect.as_mut())
+    {
+        *changed |= rewrite_path_value(effect, scene_roots, new_scene, map, scene_moved);
     }
     if let Some(environment) = node.environment.as_mut()
         && let Some(skybox) = environment.skybox.as_mut()
@@ -389,7 +411,13 @@ mod tests {
     fn root(tag: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!("engine-refs-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for dir in ["assets/textures", "assets/materials", "assets/meshes", "scenes", "scripts"] {
+        for dir in [
+            "assets/textures",
+            "assets/materials",
+            "assets/meshes",
+            "scenes",
+            "scripts",
+        ] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
         root
@@ -442,10 +470,7 @@ mod tests {
         let material = roots.assets.join("materials/wood.mat.ron");
         write_material(&material, MATERIAL_GUID, "../textures/wood.png");
         let new_texture = new_dir.join("wood.png");
-        apply(
-            &roots,
-            &[(texture.clone(), new_texture.clone())],
-        );
+        apply(&roots, &[(texture.clone(), new_texture.clone())]);
         let material_doc = asset::load_material(&material).unwrap();
         assert_eq!(material_doc.albedo.as_deref(), Some("../moved/wood.png"));
         let mut settings = asset::read_import_settings(&texture).unwrap().unwrap();
@@ -536,6 +561,7 @@ mod tests {
                     ..asset::AudioSourceValue::default()
                 }),
                 audio_listener: None,
+                particle_emitter: None,
             }],
             materials: [(
                 MATERIAL_GUID.to_string(),
@@ -553,6 +579,7 @@ mod tests {
             sounds: [(SOUND_GUID.to_string(), "audio/blip.wav".to_string())]
                 .into_iter()
                 .collect(),
+            particles: Default::default(),
         };
         std::fs::write(&old_scene, asset::format_document(&document).unwrap()).unwrap();
         apply(
@@ -568,33 +595,21 @@ mod tests {
             asset::parse_document(&std::fs::read_to_string(&old_scene).unwrap()).unwrap();
         let moved_material = roots.assets.join("moved/wood.mat.ron");
         let material_stored = asset::scene_material_path(&moved_material, &new_scene).0;
-        let skybox_stored = asset::scene_material_path(
-            &roots.assets.join("textures/sky.png"),
-            &new_scene,
-        )
-        .0;
+        let skybox_stored =
+            asset::scene_material_path(&roots.assets.join("textures/sky.png"), &new_scene).0;
         assert_eq!(
             rewritten.materials.get(MATERIAL_GUID),
             Some(&material_stored)
         );
         let node = &rewritten.nodes[0];
-        assert_eq!(
-            node.mesh.as_ref().unwrap().material,
-            material_stored
-        );
+        assert_eq!(node.mesh.as_ref().unwrap().material, material_stored);
         assert_eq!(
             node.environment.as_ref().unwrap().skybox.as_deref(),
             Some(skybox_stored.as_str())
         );
-        assert_eq!(
-            node.script.as_ref().unwrap().module,
-            "sub/moved.luau"
-        );
+        assert_eq!(node.script.as_ref().unwrap().module, "sub/moved.luau");
         let sound_stored = asset::scene_material_path(&moved_sound, &new_scene).0;
-        assert_eq!(
-            rewritten.sounds.get(SOUND_GUID),
-            Some(&sound_stored)
-        );
+        assert_eq!(rewritten.sounds.get(SOUND_GUID), Some(&sound_stored));
         assert_eq!(
             node.audio_source.as_ref().unwrap().clip.as_deref(),
             Some(sound_stored.as_str())
@@ -627,7 +642,10 @@ mod tests {
         let before = std::fs::read_to_string(&sidecar).unwrap();
         let target = roots.assets.join("moved/wood.png");
         apply(&roots, &[(texture, target)]);
-        assert_eq!(std::fs::read_to_string(&foreign).unwrap(), "not a valid document");
+        assert_eq!(
+            std::fs::read_to_string(&foreign).unwrap(),
+            "not a valid document"
+        );
         assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), before);
         let map = change_map(&[]);
         assert!(map.is_empty());
@@ -666,6 +684,7 @@ mod tests {
                 prefab: None,
                 audio_source: None,
                 audio_listener: None,
+                particle_emitter: None,
             }],
             materials: [(
                 MATERIAL_GUID.to_string(),
@@ -676,11 +695,11 @@ mod tests {
             meshes: Default::default(),
             game_camera: None,
             sounds: Default::default(),
+            particles: Default::default(),
         };
         std::fs::write(&scene, asset::format_document(&document).unwrap()).unwrap();
         apply(&roots, &[(material, moved_material.clone())]);
-        let rewritten =
-            asset::parse_document(&std::fs::read_to_string(&scene).unwrap()).unwrap();
+        let rewritten = asset::parse_document(&std::fs::read_to_string(&scene).unwrap()).unwrap();
         let expected = asset::scene_material_path(&moved_material, &scene).0;
         assert_eq!(rewritten.materials.get(MATERIAL_GUID), Some(&expected));
         assert_eq!(

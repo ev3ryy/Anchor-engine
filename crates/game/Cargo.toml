@@ -10,6 +10,7 @@ tracy = ["profile/tracy"]
 audio = { path = "../audio" }
 input = { path = "../input" }
 notify = "8"
+particles = { path = "../particles" }
 physics = { path = "../physics" }
 profile = { path = "../profile" }
 scene = { path = "../scene" }

@@ -292,7 +292,8 @@ impl FrameTargets {
             vk::Format::R16G16B16A16_SFLOAT,
             vk::ImageUsageFlags::STORAGE
                 | vk::ImageUsageFlags::SAMPLED
-                | vk::ImageUsageFlags::TRANSFER_DST,
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::COLOR_ATTACHMENT,
             vk::SampleCountFlags::TYPE_1,
             true,
             None,
@@ -393,7 +394,8 @@ impl FrameTargets {
                 vk::Format::R16G16B16A16_SFLOAT,
                 vk::ImageUsageFlags::STORAGE
                     | vk::ImageUsageFlags::SAMPLED
-                    | vk::ImageUsageFlags::TRANSFER_DST,
+                    | vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::COLOR_ATTACHMENT,
                 vk::SampleCountFlags::TYPE_1,
                 true,
                 None,

@@ -11,6 +11,9 @@ mod instances;
 mod lighting;
 mod material;
 mod meshes;
+mod particle;
+#[cfg(test)]
+mod particle_tests;
 mod pipeline;
 pub mod primitive;
 mod queue;
@@ -197,10 +200,12 @@ pub struct Overlay<'a> {
 }
 
 pub struct Context {
-    // Drop order: shaders, bindless, sync, commands, swapchain, viewport, retired viewports, depth, primitive cache, device, surface, instance.
+    // Drop order: shaders, particles, bindless, frame, sync, commands, swapchain, viewport,
+    // retired viewports, depth, primitive cache, device, surface, instance.
     // The window must outlive this context. ShaderSet drops while the device is still alive,
-    // and before the shared bindless pipeline layout.
+    // and before the particle/bindless pipeline layouts it borrows.
     shaders: shader::ShaderSet,
+    particles: particle::Particles,
     bindless: bindless::Bindless,
     frame: frame::FrameTargets,
     textures: texture_cache::TextureCache,
@@ -220,6 +225,7 @@ pub struct Context {
     sample_support: vk::SampleCountFlags,
     current_msaa: vk::SampleCountFlags,
     grain_time: f32,
+    particle_supported: bool,
     gpu: tracy_gpu::GpuProfiler,
     device: device::DeviceBundle,
     surface: surface::SurfaceBundle,
@@ -258,6 +264,23 @@ impl Context {
         )?;
         let sync = sync::create(&device.device)?;
         let depth_format = depth::choose_format(&instance.instance, device.physical_device)?;
+        let particle_supported = {
+            let properties = unsafe {
+                instance.instance.get_physical_device_format_properties(
+                    device.physical_device,
+                    vk::Format::R16G16B16A16_SFLOAT,
+                )
+            };
+            let needed = vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND;
+            let supported = properties.optimal_tiling_features.contains(needed);
+            if !supported {
+                eprintln!(
+                    "particle rendering disabled: R16G16B16A16_SFLOAT does not support color attachment blending"
+                );
+            }
+            supported
+        };
         let sample_support =
             query_sample_support(&instance.instance, device.physical_device, depth_format);
         let frame_layout = frame::FrameTargets::set_layout(&device.device)?;
@@ -288,6 +311,13 @@ impl Context {
             return Err(err);
         }
         bindless.finish_upload()?;
+        let particles = particle::Particles::create(
+            &instance.instance,
+            device.physical_device,
+            &device.device,
+            bindless.set_layout(),
+            frame_layout,
+        )?;
         let primitives =
             primitive::Cache::create(&instance.instance, device.physical_device, &device.device)?;
         let fullscreen_layout = frame::FrameTargets::fullscreen_layout(&device.device)?;
@@ -299,6 +329,8 @@ impl Context {
             depth_format,
             bindless.pipeline_layout(),
             fullscreen_layout,
+            particles.pipeline_layout(),
+            particle_supported,
         ) {
             Ok(shaders) => shaders,
             Err(err) => {
@@ -326,6 +358,7 @@ impl Context {
         );
         Ok(Self {
             shaders,
+            particles,
             bindless,
             frame,
             textures: texture_cache::TextureCache::new(),
@@ -345,6 +378,7 @@ impl Context {
             sample_support,
             current_msaa: vk::SampleCountFlags::TYPE_1,
             grain_time: 0.0,
+            particle_supported,
             gpu,
             device,
             surface,
@@ -819,6 +853,11 @@ impl Context {
                 bloom_up: self.shaders.pipeline("bloom_up", &[])?,
                 post: self.shaders.pipeline("post", &[])?,
                 fxaa: self.shaders.pipeline("fxaa", &[])?,
+                particle: if self.particle_supported {
+                    Some(particle::ParticleShaders::load(&mut self.shaders)?)
+                } else {
+                    None
+                },
             })
         } else {
             None
@@ -854,6 +893,18 @@ impl Context {
             self.grain_time += 1.0 / 60.0;
         }
         let grain_time = self.grain_time;
+        if scene.is_some() {
+            let error_texture = self.error_texture();
+            let fallback_texture = self.texture_index(error_texture)?;
+            self.particles.prepare(particles, fallback_texture)?;
+            if self.particles.is_active() {
+                let depth_view = depth.map(|pass| pass.view).ok_or(Error::NoDepthFormat)?;
+                self.particles.ensure_targets(frame_extent, depth_view)?;
+            }
+        } else {
+            self.particles.deactivate();
+        }
+        let particle_msaa = self.current_msaa != vk::SampleCountFlags::TYPE_1;
         let targets = &mut self.frame;
         let recorded = {
             let _span = profile::span!("record", profile::COLOR_RENDER);
@@ -885,7 +936,8 @@ impl Context {
                     &mut push,
                     &settings,
                     frame_extent,
-                    particles,
+                    &mut self.particles,
+                    particle_msaa,
                     &mut self.outline,
                     grain_time,
                     &mut self.gpu,
@@ -996,14 +1048,13 @@ impl Context {
         {
             return Ok(());
         }
-        let transfer_src = !self.swapchain.transfer_src;
         let next = viewport::ViewportTarget::create(
             &self.instance.instance,
             self.device.physical_device,
             &self.device.device,
             extent,
             format,
-            transfer_src,
+            true,
         )?;
         if let Some(previous) = self.viewport.replace(next) {
             self.retired_viewports.push(previous);
@@ -1071,6 +1122,7 @@ struct FrameShaders {
     bloom_up: shader::DrawBinding,
     post: shader::DrawBinding,
     fxaa: shader::DrawBinding,
+    particle: Option<particle::ParticleShaders>,
 }
 
 #[derive(Clone, Copy)]
@@ -1329,7 +1381,8 @@ fn record_frame(
     frame: &mut material::FramePush,
     settings: &RenderSettings,
     extent: vk::Extent2D,
-    particles: &particles::ParticleFrame,
+    particles: &mut particle::Particles,
+    particle_msaa: bool,
     outline: &Outline,
     grain_time: f32,
     gpu: &mut tracy_gpu::GpuProfiler,
@@ -1361,6 +1414,7 @@ fn record_frame(
             settings,
             extent,
             particles,
+            particle_msaa,
             outline,
             grain_time,
             gpu,
@@ -1493,7 +1547,8 @@ fn record_passes(
     frame: &mut material::FramePush,
     settings: &RenderSettings,
     extent: vk::Extent2D,
-    particles: &particles::ParticleFrame,
+    particles: &mut particle::Particles,
+    particle_msaa: bool,
     outline: &Outline,
     grain_time: f32,
     gpu: &mut tracy_gpu::GpuProfiler,
@@ -1542,7 +1597,20 @@ fn record_passes(
         descriptor_set,
     );
     gpu.end(&mut shade, device, command_buffer);
-    record_particles(device, command_buffer, particles);
+    record_particles(
+        device,
+        command_buffer,
+        particles,
+        drawn,
+        targets,
+        descriptor_set,
+        extent,
+        if particle_msaa {
+            vk::SampleCountFlags::TYPE_4
+        } else {
+            vk::SampleCountFlags::TYPE_1
+        },
+    );
     let mut bloom = profile::gpu_zone!(gpu, device, command_buffer, "bloom");
     let bloomed = record_bloom(
         device,
@@ -1982,13 +2050,75 @@ fn record_shade(
     targets.set_hdr_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_particles(
-    _device: &ash::Device,
-    _command_buffer: vk::CommandBuffer,
-    _particles: &particles::ParticleFrame,
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
+    particles: &mut particle::Particles,
+    drawn: FrameShaders,
+    targets: &mut frame::FrameTargets,
+    bindless_set: vk::DescriptorSet,
+    extent: vk::Extent2D,
+    msaa_samples: vk::SampleCountFlags,
 ) {
-    // Stage 1 fills this point: GPU compute runs before shadows, depth resolve and the shared
-    // particle draw run between shade and bloom.
+    if !particles.is_active() {
+        return;
+    }
+    let Some(particle_shaders) = drawn.particle else {
+        return;
+    };
+    let frame_set = targets.descriptor_set();
+    particles.record_compute(
+        device,
+        command_buffer,
+        &particle_shaders,
+        bindless_set,
+        frame_set,
+        msaa_samples,
+        extent,
+    );
+    let (hdr_image, hdr_view, hdr_layout) = targets.hdr();
+    let (src_stage, src_access) = if hdr_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+        (
+            vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            vk::AccessFlags2::SHADER_SAMPLED_READ,
+        )
+    } else {
+        (vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::NONE)
+    };
+    let to_attachment = image_barrier(
+        hdr_image,
+        color_range(),
+        src_stage,
+        src_access,
+        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        hdr_layout,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+    );
+    cmd_barriers(device, command_buffer, &[to_attachment]);
+    targets.set_hdr_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+    particles.record_draw(
+        device,
+        command_buffer,
+        &particle_shaders,
+        bindless_set,
+        frame_set,
+        hdr_view,
+        extent,
+    );
+    let to_sample = image_barrier(
+        hdr_image,
+        color_range(),
+        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        vk::PipelineStageFlags2::FRAGMENT_SHADER,
+        vk::AccessFlags2::SHADER_SAMPLED_READ,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+    );
+    cmd_barriers(device, command_buffer, &[to_sample]);
+    targets.set_hdr_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
 }
 
 fn record_bloom(

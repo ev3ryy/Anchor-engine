@@ -214,6 +214,10 @@ impl Bindless {
         self.pipeline_layout
     }
 
+    pub fn set_layout(&self) -> vk::DescriptorSetLayout {
+        self.set_layout
+    }
+
     pub fn descriptor_set(&self) -> vk::DescriptorSet {
         self.set
     }

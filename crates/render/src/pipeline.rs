@@ -190,12 +190,16 @@ pub fn create_graphics(
         .line_width(1.0);
     let multisample =
         vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples);
-    let mut color_attachment = vk::PipelineColorBlendAttachmentState::default().color_write_mask(
+    let write_mask = if state.blend == BlendMode::Premultiplied {
+        vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B
+    } else {
         vk::ColorComponentFlags::R
             | vk::ColorComponentFlags::G
             | vk::ColorComponentFlags::B
-            | vk::ColorComponentFlags::A,
-    );
+            | vk::ColorComponentFlags::A
+    };
+    let mut color_attachment =
+        vk::PipelineColorBlendAttachmentState::default().color_write_mask(write_mask);
     if state.blend == BlendMode::Alpha {
         color_attachment = color_attachment
             .blend_enable(true)
@@ -212,7 +216,16 @@ pub fn create_graphics(
             .dst_color_blend_factor(vk::BlendFactor::ONE)
             .color_blend_op(vk::BlendOp::ADD)
             .src_alpha_blend_factor(vk::BlendFactor::ONE)
-            .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_color_blend_factor(vk::BlendFactor::ONE)
+            .alpha_blend_op(vk::BlendOp::ADD);
+    } else if state.blend == BlendMode::Premultiplied {
+        color_attachment = color_attachment
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::ONE)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
             .alpha_blend_op(vk::BlendOp::ADD);
     }
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()

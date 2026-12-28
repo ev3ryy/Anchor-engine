@@ -3096,6 +3096,7 @@ dependencies = [
  "scene",
  "serde",
  "spirq",
+ "winit",
 ]
 
 [[package]]

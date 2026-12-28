@@ -5,8 +5,8 @@ use spirq::ty::{DescriptorType, Type};
 use spirq::var::Variable;
 
 use super::layout::{
-    Binding, FRAME_PUSH_BYTES, Limits, PushRange, SetPlan, StageBinding, StageInterval,
-    merge_push_ranges, plan_sets,
+    Binding, FRAME_PUSH_BYTES, Limits, PARTICLE_PUSH_BYTES, PushRange, SetPlan, StageBinding,
+    StageInterval, merge_push_ranges, plan_sets,
 };
 
 const BINDLESS_TEXTURES: u32 = 0;
@@ -220,6 +220,70 @@ pub fn validate_bindless(interface: &Interface) -> Result<(), String> {
     Ok(())
 }
 
+pub fn validate_particle(interface: &Interface) -> Result<(), String> {
+    if interface.sets.len() > 3 {
+        return Err(format!(
+            "particle shader declares descriptor set {}; only sets 0, 1 and 2 are available",
+            interface.sets.len() - 1
+        ));
+    }
+    if let Some(set) = interface.sets.first() {
+        for binding in set {
+            canonical(binding)?;
+        }
+    }
+    if let Some(set) = interface.sets.get(2) {
+        for binding in set {
+            particle_binding(binding)?;
+        }
+    }
+    for range in &interface.push {
+        let end = range
+            .offset
+            .checked_add(range.size)
+            .ok_or_else(|| "push constant range overflows".to_string())?;
+        if end > PARTICLE_PUSH_BYTES {
+            return Err(format!(
+                "particle push constant range {}..{end} is outside the particle block 0..{PARTICLE_PUSH_BYTES}",
+                range.offset
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn particle_binding(binding: &Binding) -> Result<(), String> {
+    let expected = match binding.binding {
+        0..=10 => vk::DescriptorType::STORAGE_BUFFER,
+        11 => vk::DescriptorType::STORAGE_IMAGE,
+        12 | 13 => vk::DescriptorType::SAMPLED_IMAGE,
+        other => {
+            return Err(format!(
+                "descriptor set 2 binding {other} is not part of the particle layout"
+            ));
+        }
+    };
+    if binding.ty != expected {
+        return Err(format!(
+            "descriptor set 2 binding {} has type {:?}, particle layout declares {expected:?}",
+            binding.binding, binding.ty
+        ));
+    }
+    if binding.runtime_array {
+        return Err(format!(
+            "descriptor set 2 binding {} cannot be a runtime array",
+            binding.binding
+        ));
+    }
+    if binding.count != 1 {
+        return Err(format!(
+            "descriptor set 2 binding {} count is {}, expected 1",
+            binding.binding, binding.count
+        ));
+    }
+    Ok(())
+}
+
 fn canonical(binding: &Binding) -> Result<(), String> {
     let (ty, runtime_array, count) = match binding.binding {
         BINDLESS_TEXTURES => (vk::DescriptorType::SAMPLED_IMAGE, true, 0),
@@ -287,7 +351,9 @@ mod tests {
 
     use ash::vk;
 
-    use super::{reflect_compute, reflect_graphics, validate_bindless};
+    use super::{
+        reflect_compute, reflect_graphics, validate_bindless, validate_particle,
+    };
     use crate::shader::compile::{self, Optimize};
     use crate::shader::layout::{Binding, Limits};
     use crate::shader::words;
@@ -395,5 +461,93 @@ mod tests {
         set.iter()
             .find(|slot| slot.binding == binding)
             .unwrap_or_else(|| panic!("missing binding {binding}"))
+    }
+
+    #[test]
+    fn reflects_the_particle_contract() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders");
+        let temp = std::env::temp_dir().join("engine-shader-reflect-particles");
+        fs::create_dir_all(&temp).expect("temp dir");
+        let limits = Limits {
+            max_push_constants_size: 128,
+            max_bound_descriptor_sets: 4,
+        };
+        let vertex_path = temp.join("particle.vert.spv");
+        let fragment_path = temp.join("particle.frag.spv");
+        compile::compile_stage(
+            &dir.join("particle.slang"),
+            "vertexMain",
+            "vertex",
+            &dir,
+            Optimize::Debug,
+            &vertex_path,
+        )
+        .expect("particle vertex slangc");
+        compile::compile_stage(
+            &dir.join("particle.slang"),
+            "fragmentMain",
+            "fragment",
+            &dir,
+            Optimize::Debug,
+            &fragment_path,
+        )
+        .expect("particle fragment slangc");
+        let vertex =
+            words::spirv_words(&fs::read(&vertex_path).expect("read vertex")).expect("words");
+        let fragment =
+            words::spirv_words(&fs::read(&fragment_path).expect("read fragment")).expect("words");
+        let graphics = reflect_graphics(
+            &vertex,
+            "vertexMain",
+            Some(&fragment),
+            Some("fragmentMain"),
+            &limits,
+        )
+        .expect("reflect particle");
+        validate_particle(&graphics).expect("particle contract");
+        assert!(graphics.vertex_inputs.is_empty());
+        assert_eq!(graphics.sets.len(), 3);
+        assert!(graphics.push.iter().any(|range| range.size <= 64));
+        let set2 = &graphics.sets[2];
+        assert_eq!(find_binding(set2, 1).ty, vk::DescriptorType::STORAGE_BUFFER);
+        assert_eq!(find_binding(set2, 2).ty, vk::DescriptorType::STORAGE_BUFFER);
+        assert_eq!(find_binding(set2, 5).ty, vk::DescriptorType::STORAGE_BUFFER);
+        assert_eq!(find_binding(set2, 12).ty, vk::DescriptorType::SAMPLED_IMAGE);
+
+        let compute_path = temp.join("particle_expand.comp.spv");
+        compile::compile_stage(
+            &dir.join("particle_expand.slang"),
+            "expandMain",
+            "compute",
+            &dir,
+            Optimize::Debug,
+            &compute_path,
+        )
+        .expect("expand slangc");
+        let compute =
+            words::spirv_words(&fs::read(&compute_path).expect("read expand")).expect("words");
+        let interface = reflect_compute(&compute, "expandMain", &limits).expect("reflect expand");
+        validate_particle(&interface).expect("expand contract");
+        assert_eq!(interface.sets.len(), 3);
+        assert!(interface.sets[2].iter().any(|binding| binding.binding == 0));
+        assert!(interface.push.iter().any(|range| range.size <= 64));
+
+        let depth_path = temp.join("particle_depth.comp.spv");
+        compile::compile_stage(
+            &dir.join("particle_depth.slang"),
+            "depthMain",
+            "compute",
+            &dir,
+            Optimize::Debug,
+            &depth_path,
+        )
+        .expect("depth slangc");
+        let depth =
+            words::spirv_words(&fs::read(&depth_path).expect("read depth")).expect("words");
+        let interface = reflect_compute(&depth, "depthMain", &limits).expect("reflect depth");
+        validate_particle(&interface).expect("depth contract");
+        assert_eq!(interface.sets.len(), 3);
+        assert_eq!(find_binding(&interface.sets[2], 11).ty, vk::DescriptorType::STORAGE_IMAGE);
+        assert_eq!(find_binding(&interface.sets[2], 13).ty, vk::DescriptorType::SAMPLED_IMAGE);
     }
 }

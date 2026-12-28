@@ -23,7 +23,9 @@ use notify as _;
 
 use crate::Error;
 use crate::pipeline::{self, Modules};
-use layout::{FRAME_PUSH_BYTES, FULLSCREEN_PUSH_BYTES, Limits, frame_push_stages};
+use layout::{
+    FRAME_PUSH_BYTES, FULLSCREEN_PUSH_BYTES, Limits, PARTICLE_PUSH_BYTES, frame_push_stages,
+};
 use source::Compiled;
 use state::GraphicsState;
 
@@ -101,6 +103,8 @@ pub struct ShaderSet {
     cache_path: Option<PathBuf>,
     pipeline_layout: vk::PipelineLayout,
     fullscreen_layout: vk::PipelineLayout,
+    particle_layout: vk::PipelineLayout,
+    particle_supported: bool,
     programs: HashMap<String, Program>,
     compute: HashMap<String, ComputeProgram>,
     retired: Vec<Retired>,
@@ -144,6 +148,8 @@ impl ShaderSet {
         depth_format: vk::Format,
         pipeline_layout: vk::PipelineLayout,
         fullscreen_layout: vk::PipelineLayout,
+        particle_layout: vk::PipelineLayout,
+        particle_supported: bool,
     ) -> Result<Self, Error> {
         let properties = unsafe { instance.get_physical_device_properties(physical_device) };
         let limits = Limits {
@@ -157,6 +163,8 @@ impl ShaderSet {
             cache_path: cache.path,
             pipeline_layout,
             fullscreen_layout,
+            particle_layout,
+            particle_supported,
             programs: HashMap::new(),
             compute: HashMap::new(),
             retired: Vec::new(),
@@ -262,6 +270,8 @@ impl ShaderSet {
             push_offset: 0,
             push_size: if state::is_fullscreen(name) {
                 FULLSCREEN_PUSH_BYTES
+            } else if state::is_particle_shader(name) {
+                PARTICLE_PUSH_BYTES
             } else {
                 FRAME_PUSH_BYTES
             },
@@ -278,7 +288,11 @@ impl ShaderSet {
             layout: program.layout,
             push_stages: frame_push_stages(),
             push_offset: 0,
-            push_size: FRAME_PUSH_BYTES,
+            push_size: if state::is_particle_shader(name) {
+                PARTICLE_PUSH_BYTES
+            } else {
+                FRAME_PUSH_BYTES
+            },
         })
     }
 
@@ -305,6 +319,9 @@ impl ShaderSet {
     }
 
     fn install(&mut self, compiled: Compiled) -> Result<(), Error> {
+        if !self.particle_supported && state::is_particle_shader(compiled.name()) {
+            return Ok(());
+        }
         match compiled {
             Compiled::Compute { name, entry, code } => self.install_compute(name, entry, code),
             Compiled::Graphics {
@@ -325,7 +342,16 @@ impl ShaderSet {
     ) -> Result<(), Error> {
         let interface = reflect::reflect_compute(&code, &entry, &self.limits)
             .map_err(Error::ShaderInterface)?;
-        reflect::validate_bindless(&interface).map_err(Error::ShaderInterface)?;
+        if state::is_particle_shader(&name) {
+            reflect::validate_particle(&interface).map_err(Error::ShaderInterface)?;
+        } else {
+            reflect::validate_bindless(&interface).map_err(Error::ShaderInterface)?;
+        }
+        let layout = if state::is_particle_shader(&name) {
+            self.particle_layout
+        } else {
+            self.pipeline_layout
+        };
         let module = pipeline::create_compute_module(&self.device, &code)?;
         let entry_name = match CString::new(entry.as_str()) {
             Ok(entry_name) => entry_name,
@@ -342,7 +368,7 @@ impl ShaderSet {
             .name(&entry_name);
         let info = vk::ComputePipelineCreateInfo::default()
             .stage(stage)
-            .layout(self.pipeline_layout);
+            .layout(layout);
         let pipeline = match unsafe {
             self.device
                 .create_compute_pipelines(self.cache, &[info], None)
@@ -367,7 +393,7 @@ impl ShaderSet {
                 _entry: entry,
                 module,
                 pipeline,
-                layout: self.pipeline_layout,
+                layout,
             },
         ) {
             unsafe {
@@ -394,7 +420,9 @@ impl ShaderSet {
             &self.limits,
         )
         .map_err(Error::ShaderInterface)?;
-        if !state::is_fullscreen(&name) {
+        if state::is_particle_shader(&name) {
+            reflect::validate_particle(&interface).map_err(Error::ShaderInterface)?;
+        } else if !state::is_fullscreen(&name) {
             reflect::validate_bindless(&interface).map_err(Error::ShaderInterface)?;
         }
         let vertex_layout = pipeline::mesh_vertex_layout(&name);
@@ -476,6 +504,8 @@ impl ShaderSet {
         let modules = pipeline::create_modules(&self.device, vertex, fragment)?;
         let layout = if state::is_fullscreen(name) {
             self.fullscreen_layout
+        } else if state::is_particle_shader(name) {
+            self.particle_layout
         } else {
             self.pipeline_layout
         };
@@ -498,7 +528,7 @@ impl ShaderSet {
             }
         };
         let color_format = program_color(name, self.color_format);
-        let depth_format = if state::is_fullscreen(name) {
+        let depth_format = if state::is_fullscreen(name) || state::is_particle_shader(name) {
             vk::Format::UNDEFINED
         } else {
             self.depth_format
@@ -571,7 +601,7 @@ impl ShaderSet {
             &state,
             vertex_layout.as_ref(),
             program_color(name, self.color_format),
-            if state::is_fullscreen(name) {
+            if state::is_fullscreen(name) || state::is_particle_shader(name) {
                 vk::Format::UNDEFINED
             } else {
                 self.depth_format
@@ -811,7 +841,7 @@ fn program_color(name: &str, swapchain: vk::Format) -> Option<vk::Format> {
     match name {
         "shadow" | "shadow_cutout" => None,
         "visibility" | "visibility_cutout" => Some(vk::Format::R32G32_UINT),
-        "bloom_down" | "bloom_up" => Some(vk::Format::R16G16B16A16_SFLOAT),
+        "bloom_down" | "bloom_up" | "particle" => Some(vk::Format::R16G16B16A16_SFLOAT),
         _ => Some(swapchain),
     }
 }

@@ -114,6 +114,26 @@ impl GpuImage {
         )
     }
 
+    pub fn storage_sampled(
+        instance: &Instance,
+        physical_device: vk::PhysicalDevice,
+        device: &Device,
+        extent: vk::Extent2D,
+        format: vk::Format,
+    ) -> Result<Self, Error> {
+        Self::create(
+            instance,
+            physical_device,
+            device,
+            extent,
+            format,
+            1,
+            vk::ImageCreateFlags::empty(),
+            vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED,
+            vk::FormatFeatureFlags::STORAGE_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE,
+        )
+    }
+
     pub fn color_target(
         instance: &Instance,
         physical_device: vk::PhysicalDevice,

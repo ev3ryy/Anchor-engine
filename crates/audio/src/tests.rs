@@ -1,4 +1,7 @@
+use std::fs;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rtrb::RingBuffer;
 use scene::{AudioBus, Vec3};
@@ -16,6 +19,56 @@ fn config(max_voices: usize, max_clips: usize) -> AudioConfig {
     AudioConfig {
         max_voices,
         max_clips,
+        max_streams: 4,
+        sample_rate: 48_000,
+    }
+}
+
+static TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+fn write_snd(
+    tag: &str,
+    channels: u16,
+    sample_rate: u32,
+    samples: &[i16],
+    loop_markers: Option<(u32, u32)>,
+) -> PathBuf {
+    let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "engine-audio-stream-{}-{tag}-{id}.snd",
+        std::process::id()
+    ));
+    let frames = (samples.len() / channels as usize) as u32;
+    let data_size = (samples.len() * 2) as u32;
+    let mut bytes = Vec::with_capacity(32 + samples.len() * 2);
+    bytes.extend_from_slice(b"SND1");
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&(channels as u32).to_le_bytes());
+    bytes.extend_from_slice(&sample_rate.to_le_bytes());
+    bytes.extend_from_slice(&frames.to_le_bytes());
+    bytes.extend_from_slice(&data_size.to_le_bytes());
+    match loop_markers {
+        Some((start, end)) => {
+            bytes.extend_from_slice(&start.to_le_bytes());
+            bytes.extend_from_slice(&end.to_le_bytes());
+        }
+        None => {
+            bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+            bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        }
+    }
+    for sample in samples {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+fn stream_config(max_voices: usize, max_clips: usize, max_streams: usize) -> AudioConfig {
+    AudioConfig {
+        max_voices,
+        max_clips,
+        max_streams,
         sample_rate: 48_000,
     }
 }
@@ -774,4 +827,363 @@ fn clip_from_sound_round_trips() {
     assert_eq!(clip.samples().len(), 6);
     assert!((clip.samples()[0]).abs() < 1.0e-6);
     assert!((clip.samples()[1] - 0.5).abs() < 1.0e-4);
+}
+
+#[test]
+fn stream_loops_whole_clip_seamlessly_and_keeps_stereo() {
+    let mono = vec![16_384i16; 1_200];
+    let path = write_snd("loop-mono", 1, 48_000, &mono, None);
+    let mut audio = Audio::new_offline(config(2, 4)).unwrap();
+    let clip = audio.add_stream(&path).unwrap();
+    let mut params = play_params();
+    params.loop_mode = LoopMode::Whole;
+    let _voice = audio.play(clip, params).unwrap();
+    let buffer = render(&mut audio, 4_000);
+    for frame in 600..3_900 {
+        let left = buffer[frame * 2];
+        assert!(
+            (left - 0.5).abs() < 0.02,
+            "loop gap at frame {frame}: {left}"
+        );
+    }
+    let _ = fs::remove_file(&path);
+
+    let mut stereo = Vec::with_capacity(2_400);
+    for _ in 0..1_200 {
+        stereo.push(16_384i16);
+        stereo.push(-16_384i16);
+    }
+    let path = write_snd("stereo", 2, 48_000, &stereo, None);
+    let mut audio = Audio::new_offline(config(2, 4)).unwrap();
+    let clip = audio.add_stream(&path).unwrap();
+    let mut params = play_params();
+    params.loop_mode = LoopMode::Whole;
+    let _voice = audio.play(clip, params).unwrap();
+    let buffer = render(&mut audio, 1_500);
+    let last = &buffer[buffer.len() - 2..];
+    assert!((last[0] - 0.5).abs() < 0.02, "left {}", last[0]);
+    assert!((last[1] + 0.5).abs() < 0.02, "right {}", last[1]);
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn stream_seek_and_marker_loop() {
+    let mut samples = vec![6_554i16; 2_500];
+    for sample in &mut samples[1_000..2_000] {
+        *sample = 26_214;
+    }
+    for sample in &mut samples[2_000..] {
+        *sample = 13_107;
+    }
+    let path = write_snd("markers", 1, 48_000, &samples, Some((1_000, 2_000)));
+    let mut audio = Audio::new_offline(config(2, 4)).unwrap();
+    let clip = audio.add_stream(&path).unwrap();
+    let mut params = play_params();
+    params.loop_mode = LoopMode::Markers;
+    let voice = audio.play(clip, params).unwrap();
+    let buffer = render(&mut audio, 1_500);
+    for frame in 400..900 {
+        let value = buffer[frame * 2];
+        assert!((value - 0.2).abs() < 0.03, "intro frame {frame}: {value}");
+    }
+    for frame in 1_200..1_450 {
+        let value = buffer[frame * 2];
+        assert!((value - 0.8).abs() < 0.03, "loop frame {frame}: {value}");
+    }
+
+    audio.seek(voice, 1_500).unwrap();
+    let buffer = render(&mut audio, 1_200);
+    for frame in 200..1_100 {
+        let value = buffer[frame * 2];
+        assert!((value - 0.8).abs() < 0.03, "seek in loop: {value}");
+    }
+
+    audio.seek(voice, 500).unwrap();
+    let buffer = render(&mut audio, 1_200);
+    for frame in 150..420 {
+        let value = buffer[frame * 2];
+        assert!(
+            (value - 0.2).abs() < 0.03,
+            "seek intro frame {frame}: {value}"
+        );
+    }
+    for frame in 750..1_000 {
+        let value = buffer[frame * 2];
+        assert!(
+            (value - 0.8).abs() < 0.03,
+            "seek loop frame {frame}: {value}"
+        );
+    }
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn stream_keeps_playing_after_loop_mode_changes() {
+    let path = write_snd("mode-change", 1, 48_000, &vec![16_384i16; 900], None);
+    let mut audio = Audio::new_offline(config(2, 4)).unwrap();
+    let clip = audio.add_stream(&path).unwrap();
+    let voice = audio.play(clip, play_params()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    audio.set_loop_mode(voice, LoopMode::Whole).unwrap();
+    let buffer = render(&mut audio, 2_500);
+    audio.pump();
+    let events = audio.take_events();
+    assert!(
+        !events.iter().any(
+            |event| matches!(event, AudioEvent::VoiceEnded { voice: ended } if *ended == voice)
+        )
+    );
+    let last = &buffer[buffer.len() - 2..];
+    assert!((last[0] - 0.5).abs() < 0.03);
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn stream_missing_file_reports_error_and_invalidates_clip() {
+    let samples = vec![16_384i16; 48_000];
+    let path = write_snd("vanish", 1, 48_000, &samples, None);
+    let mut audio = Audio::new_offline(config(2, 4)).unwrap();
+    let clip = audio.add_stream(&path).unwrap();
+    let mut params = play_params();
+    params.loop_mode = LoopMode::Whole;
+    let voice = audio.play(clip, params).unwrap();
+    let first = render(&mut audio, 1_000);
+    assert!(last_frame_level(&first) > 0.4);
+    fs::remove_file(&path).unwrap();
+    let _tail = render(&mut audio, 40_000);
+    audio.pump();
+    let events = audio.take_events();
+    assert!(events.iter().any(
+        |event| matches!(event, AudioEvent::StreamError { clip: failed, voice: failed_voice }
+            if *failed == clip && *failed_voice == voice)
+    ));
+    assert!(events.contains(&AudioEvent::VoiceEnded { voice }));
+    assert!(matches!(
+        audio.play(clip, play_params()),
+        Err(Error::ClipFailed(_))
+    ));
+    assert!(audio.take_status_message().is_some());
+}
+
+#[test]
+fn stream_rejects_truncated_and_replaced_files() {
+    let path = write_snd("truncated", 1, 4_000, &vec![0i16; 400], None);
+    let bytes = fs::read(&path).unwrap();
+    fs::write(&path, &bytes[..bytes.len() - 2]).unwrap();
+    let mut audio = Audio::new_offline(config(2, 4)).unwrap();
+    assert!(matches!(audio.add_stream(&path), Err(Error::Asset(_))));
+
+    let path = write_snd("replaced", 1, 48_000, &vec![16_384i16; 4_000], None);
+    let clip = audio.add_stream(&path).unwrap();
+    let replacement = write_snd("replacement", 1, 48_000, &vec![8_192i16; 1_000], None);
+    fs::copy(&replacement, &path).unwrap();
+    let _ = fs::remove_file(&replacement);
+    let mut params = play_params();
+    params.loop_mode = LoopMode::Whole;
+    let voice = audio.play(clip, params).unwrap();
+    let _ = render(&mut audio, 500);
+    audio.pump();
+    let events = audio.take_events();
+    assert!(events.iter().any(
+        |event| matches!(event, AudioEvent::StreamError { clip: failed, .. } if *failed == clip)
+    ));
+    assert!(events.contains(&AudioEvent::VoiceEnded { voice }));
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn stream_slots_are_limited_and_reused_after_stop() {
+    let path = write_snd("slots", 1, 48_000, &vec![16_384i16; 2_400], None);
+    let mut audio = Audio::new_offline(stream_config(2, 4, 1)).unwrap();
+    let clip = audio.add_stream(&path).unwrap();
+    let mut params = play_params();
+    params.loop_mode = LoopMode::Whole;
+    let voice = audio.play(clip, params).unwrap();
+    let _ = render(&mut audio, 200);
+    assert!(matches!(
+        audio.play(clip, params),
+        Err(Error::StreamCapacity)
+    ));
+    audio.stop(voice).unwrap();
+    let _ = render(&mut audio, 500);
+    audio.pump();
+    let voice = audio.play(clip, params).unwrap();
+    let _ = render(&mut audio, 500);
+    audio.stop(voice).unwrap();
+    let _ = render(&mut audio, 500);
+    audio.pump();
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn stream_recovers_after_device_loss_and_restarts_from_snapshot() {
+    let path = write_snd("recover", 1, 48_000, &vec![16_384i16; 48_000], None);
+    let mut audio = Audio::new_offline(config(2, 4)).unwrap();
+    let clip = audio.add_stream(&path).unwrap();
+    let mut params = play_params();
+    params.loop_mode = LoopMode::Whole;
+    let voice = audio.play(clip, params).unwrap();
+    let _ = render(&mut audio, 2_000);
+    let before = audio.source_frame_of(voice);
+    assert!(before > 100);
+    audio.simulate_output_loss();
+    let events = audio.take_events();
+    assert!(
+        !events.iter().any(
+            |event| matches!(event, AudioEvent::VoiceEnded { voice: ended } if *ended == voice)
+        )
+    );
+    assert!(audio.set_volume(voice, 0.5).is_ok());
+    let steady = render(&mut audio, 3_000);
+    let after = audio.source_frame_of(voice);
+    assert!(
+        after > before + 1_000,
+        "stream restarted at {after}, snapshot was {before}"
+    );
+    assert!((last_frame_level(&steady) - 0.25).abs() < 0.03);
+    audio.pump();
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn stream_one_shot_ends_on_device_loss() {
+    let path = write_snd("oneshot", 1, 48_000, &vec![16_384i16; 48_000], None);
+    let mut audio = Audio::new_offline(config(2, 4)).unwrap();
+    let clip = audio.add_stream(&path).unwrap();
+    let voice = audio.play(clip, play_params()).unwrap();
+    let _ = render(&mut audio, 1_000);
+    audio.simulate_output_loss();
+    let events = audio.take_events();
+    assert!(events.contains(&AudioEvent::VoiceEnded { voice }));
+    assert!(matches!(
+        audio.set_volume(voice, 0.5),
+        Err(Error::StaleVoice)
+    ));
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn stream_invalid_config_is_rejected() {
+    assert!(matches!(
+        Audio::new_offline(AudioConfig {
+            max_streams: 0,
+            ..AudioConfig::default()
+        }),
+        Err(Error::InvalidConfig(_))
+    ));
+}
+
+#[test]
+fn stream_refills_ring_buffers_beyond_capacity() {
+    let path = write_snd("long", 1, 48_000, &vec![16_384i16; 60_000], None);
+    let mut audio = Audio::new_offline(config(2, 4)).unwrap();
+    let clip = audio.add_stream(&path).unwrap();
+    let voice = audio.play(clip, play_params()).unwrap();
+    let first = render(&mut audio, 50_000);
+    assert!(first.iter().all(|value| value.is_finite()));
+    assert!((last_frame_level(&first) - 0.5).abs() < 0.03);
+    audio.pump();
+    let events = audio.take_events();
+    assert!(
+        !events.iter().any(
+            |event| matches!(event, AudioEvent::VoiceEnded { voice: ended } if *ended == voice)
+        )
+    );
+    let _ = render(&mut audio, 20_000);
+    audio.pump();
+    let events = audio.take_events();
+    assert!(events.contains(&AudioEvent::VoiceEnded { voice }));
+    assert!(matches!(
+        audio.set_volume(voice, 0.5),
+        Err(Error::StaleVoice)
+    ));
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn stream_replacement_with_same_header_is_detected() {
+    let path = write_snd("same-header", 1, 48_000, &vec![16_384i16; 4_000], None);
+    let mut audio = Audio::new_offline(config(2, 4)).unwrap();
+    let clip = audio.add_stream(&path).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let replacement = write_snd("same-header-new", 1, 48_000, &vec![8_192i16; 4_000], None);
+    fs::copy(&replacement, &path).unwrap();
+    let _ = fs::remove_file(&replacement);
+    let mut params = play_params();
+    params.loop_mode = LoopMode::Whole;
+    let voice = audio.play(clip, params).unwrap();
+    let _ = render(&mut audio, 500);
+    audio.pump();
+    let events = audio.take_events();
+    assert!(events.iter().any(
+        |event| matches!(event, AudioEvent::StreamError { clip: failed, .. } if *failed == clip)
+    ));
+    assert!(events.contains(&AudioEvent::VoiceEnded { voice }));
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn stream_unload_queue_full_keeps_clip_usable() {
+    let path = write_snd("unload-full", 1, 48_000, &vec![16_384i16; 48_000], None);
+    let mut audio = Audio::new_offline(config(1, 1)).unwrap();
+    let clip = audio.add_stream(&path).unwrap();
+    let mut params = play_params();
+    params.loop_mode = LoopMode::Whole;
+    let voice = audio.play(clip, params).unwrap();
+    let _ = render(&mut audio, 200);
+    let mut full = false;
+    for _ in 0..200 {
+        match audio.set_bus_volume(AudioBus::Master, 0.5) {
+            Ok(()) => {}
+            Err(Error::QueueFull) => {
+                full = true;
+                break;
+            }
+            Err(other) => panic!("unexpected error {other}"),
+        }
+    }
+    assert!(full, "command queue never overflowed");
+    assert!(matches!(audio.unload_clip(clip), Err(Error::QueueFull)));
+    let _ = render(&mut audio, 4);
+    assert!(audio.set_volume(voice, 0.5).is_ok());
+    assert!(
+        !audio
+            .events()
+            .iter()
+            .any(|event| matches!(event, AudioEvent::ClipRetired { .. }))
+    );
+    audio.unload_clip(clip).unwrap();
+    let _ = render(&mut audio, 2_000);
+    audio.pump();
+    let events = audio.take_events();
+    assert!(events.contains(&AudioEvent::VoiceEnded { voice }));
+    assert!(events.contains(&AudioEvent::ClipRetired { clip }));
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn stream_unload_stops_voice_and_retires_clip() {
+    let path = write_snd("unload", 1, 48_000, &vec![16_384i16; 48_000], None);
+    let mut audio = Audio::new_offline(config(2, 1)).unwrap();
+    let clip = audio.add_stream(&path).unwrap();
+    let mut params = play_params();
+    params.loop_mode = LoopMode::Whole;
+    let voice = audio.play(clip, params).unwrap();
+    let _ = render(&mut audio, 500);
+    audio.unload_clip(clip).unwrap();
+    let _ = render(&mut audio, 2_000);
+    audio.pump();
+    let events = audio.take_events();
+    assert!(events.contains(&AudioEvent::VoiceEnded { voice }));
+    assert!(events.contains(&AudioEvent::ClipRetired { clip }));
+    let replacement = write_snd(
+        "unload-replacement",
+        1,
+        48_000,
+        &vec![8_192i16; 1_000],
+        None,
+    );
+    assert!(audio.add_stream(&replacement).is_ok());
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(&replacement);
 }

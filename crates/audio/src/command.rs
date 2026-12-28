@@ -3,7 +3,7 @@ use std::sync::Arc;
 use scene::{AudioBus, Vec3};
 
 use crate::MAX_VOLUME;
-use crate::clip::{Clip, ClipId};
+use crate::clip::{Clip, ClipId, ClipMeta};
 use crate::resample::{MAX_PITCH, MIN_PITCH};
 use crate::spatial::SpatialParams;
 
@@ -106,14 +106,19 @@ impl VoiceParams {
     }
 }
 
+pub(crate) enum ClipUploadData {
+    Resident(Arc<Clip>),
+    Stream(ClipMeta),
+}
+
 pub(crate) struct ClipUpload {
     pub clip: ClipId,
-    pub data: Arc<Clip>,
+    pub data: ClipUploadData,
 }
 
 pub(crate) struct RetiredClip {
     pub clip: ClipId,
-    pub data: Arc<Clip>,
+    pub data: Option<Arc<Clip>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -123,6 +128,24 @@ pub(crate) enum Command {
         clip: ClipId,
         params: VoiceParams,
         start_cursor: u64,
+    },
+    PlayStream {
+        voice: VoiceId,
+        clip: ClipId,
+        slot: u32,
+        generation: u32,
+        start_source: u32,
+        params: VoiceParams,
+    },
+    Seek {
+        voice: VoiceId,
+        frame: u32,
+    },
+    StreamSeek {
+        voice: VoiceId,
+        slot: u32,
+        generation: u32,
+        start_source: u32,
     },
     Stop {
         voice: VoiceId,
@@ -179,4 +202,5 @@ pub(crate) enum Command {
 pub(crate) enum Event {
     VoiceStarted { voice: VoiceId },
     VoiceEnded { voice: VoiceId },
+    StreamError { clip: ClipId, voice: VoiceId },
 }

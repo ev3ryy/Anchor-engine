@@ -1,10 +1,11 @@
 use scene::{AudioBus, Vec3};
 
-use crate::clip::{Clip, ClipId, ClipLoop};
+use crate::clip::{Clip, ClipId, ClipLoop, ClipMeta};
 use crate::command::{LoopMode, VoiceGroup, VoiceId, VoiceParams};
 use crate::dsp::{Ramp, StereoBiquad, flush, sanitize};
 use crate::resample::{self, FRACTION_ONE, MAX_PITCH, MIN_PITCH, step_fixed};
 use crate::spatial::{self, ListenerFrame, SpatialParams};
+use crate::stream::StreamSlot;
 
 pub(crate) const FADE_SECONDS: f64 = 0.005;
 pub(crate) const PARAM_SMOOTH_SECONDS: f64 = 0.010;
@@ -44,6 +45,7 @@ pub(crate) struct Voice {
     pub position: Vec3,
     pub spatial: SpatialParams,
     pub bus: AudioBus,
+    pub stream_slot: Option<u32>,
     previous_bus: AudioBus,
     bus_blend: Ramp,
     env: f32,
@@ -63,21 +65,30 @@ impl Voice {
     pub(crate) fn new(
         id: VoiceId,
         clip_id: ClipId,
-        clip: &Clip,
+        meta: ClipMeta,
         params: VoiceParams,
         start_cursor: u64,
         output_rate: u32,
         listener: ListenerFrame,
         game_paused: bool,
+        stream_slot: Option<u32>,
     ) -> Self {
         let params = params.sanitized();
-        let loop_region = loop_region_for(clip, params.loop_mode);
-        let frames_fp = (clip.frames as u64) << 32;
-        let mut cursor = start_cursor.min(if frames_fp == 0 {
+        let loop_region = if stream_slot.is_some() {
+            None
+        } else {
+            loop_region_for(meta, params.loop_mode)
+        };
+        let frames_fp = (meta.frames as u64) << 32;
+        let mut cursor = if stream_slot.is_some() {
             0
         } else {
-            frames_fp.saturating_sub(1)
-        });
+            start_cursor.min(if frames_fp == 0 {
+                0
+            } else {
+                frames_fp.saturating_sub(1)
+            })
+        };
         let mut looped = false;
         if let Some((start, end)) = loop_region {
             if cursor >= end {
@@ -89,7 +100,7 @@ impl Voice {
                 }
                 looped = true;
             }
-        } else if cursor >= frames_fp {
+        } else if stream_slot.is_none() && cursor >= frames_fp {
             cursor = frames_fp;
         }
         let mode = if game_paused && params.group == VoiceGroup::Game {
@@ -117,6 +128,7 @@ impl Voice {
             position: params.position,
             spatial: params.spatial,
             bus: params.bus,
+            stream_slot,
             previous_bus: params.bus,
             bus_blend: Ramp::new(1.0),
             env: 0.0,
@@ -171,10 +183,13 @@ impl Voice {
         self.spatial = spatial.sanitized();
     }
 
-    pub(crate) fn set_loop_mode(&mut self, loop_mode: LoopMode, clip: &Clip) {
+    pub(crate) fn set_loop_mode(&mut self, loop_mode: LoopMode, meta: ClipMeta) {
         self.loop_mode = loop_mode;
-        self.loop_region = loop_region_for(clip, loop_mode);
-        let frames_fp = (clip.frames as u64) << 32;
+        if self.stream_slot.is_some() {
+            return;
+        }
+        self.loop_region = loop_region_for(meta, loop_mode);
+        let frames_fp = (meta.frames as u64) << 32;
         if let Some((start, end)) = self.loop_region {
             if self.cursor >= end {
                 let length = end.saturating_sub(start);
@@ -190,6 +205,38 @@ impl Voice {
         } else if self.cursor > frames_fp {
             self.cursor = frames_fp;
         }
+    }
+
+    pub(crate) fn reset_stream_playback(&mut self) {
+        self.cursor = 0;
+        self.looped = false;
+        self.low_pass.reset();
+    }
+
+    pub(crate) fn seek(&mut self, frame: u32, meta: ClipMeta) {
+        if self.stream_slot.is_some() {
+            self.reset_stream_playback();
+            return;
+        }
+        let frames_fp = (meta.frames as u64) << 32;
+        let mut cursor = ((frame as u64) << 32).min(frames_fp);
+        let mut looped = false;
+        if let Some((start, end)) = self.loop_region {
+            if cursor >= end {
+                let length = end.saturating_sub(start);
+                if length > 0 {
+                    cursor = start + (cursor - end) % length;
+                } else {
+                    cursor = start;
+                }
+                looped = true;
+            } else if cursor >= start && start > 0 {
+                looped = true;
+            }
+        }
+        self.cursor = cursor;
+        self.looped = looped;
+        self.low_pass.reset();
     }
 
     pub(crate) fn start_pause(&mut self) {
@@ -217,6 +264,10 @@ impl Voice {
         }
     }
 
+    pub(crate) fn is_stream_consuming(&self) -> bool {
+        self.mode != VoiceMode::Paused && !(self.mode == VoiceMode::Stopping && self.env <= 0.0)
+    }
+
     pub(crate) fn prepare_block(
         &mut self,
         listener: ListenerFrame,
@@ -240,6 +291,47 @@ impl Voice {
                     self.low_pass_active = false;
                 }
             }
+        }
+    }
+
+    fn finish_output(
+        &mut self,
+        left: f32,
+        right: f32,
+        natural_fade: f32,
+        env: f32,
+        volume: f32,
+        spatial_gain: f32,
+        pan_left: f32,
+        pan_right: f32,
+    ) -> (f32, f32) {
+        let gain = env * volume * spatial_gain * natural_fade;
+        let left = sanitize(left * gain * pan_left);
+        let right = sanitize(right * gain * pan_right);
+        self.block_peak = self.block_peak.max(left.abs()).max(right.abs());
+        (flush(left), flush(right))
+    }
+
+    fn advance_envelope(&mut self, env: f32, finished: &mut bool) {
+        match self.mode {
+            VoiceMode::Playing => {
+                self.env = (env + self.fade_step).min(1.0);
+            }
+            VoiceMode::Pausing => {
+                let next = (env - self.fade_step).max(0.0);
+                self.env = next;
+                if next <= 0.0 {
+                    self.mode = VoiceMode::Paused;
+                }
+            }
+            VoiceMode::Stopping => {
+                let next = (env - self.fade_step).max(0.0);
+                self.env = next;
+                if next <= 0.0 {
+                    *finished = true;
+                }
+            }
+            VoiceMode::Paused => {}
         }
     }
 
@@ -293,10 +385,16 @@ impl Voice {
             1.0
         };
         let env = self.env;
-        let gain = env * volume * spatial_gain * natural_fade;
-        let left = sanitize(left * gain * pan_left);
-        let right = sanitize(right * gain * pan_right);
-        self.block_peak = self.block_peak.max(left.abs()).max(right.abs());
+        let (left, right) = self.finish_output(
+            left,
+            right,
+            natural_fade,
+            env,
+            volume,
+            spatial_gain,
+            pan_left,
+            pan_right,
+        );
 
         let next_cursor = self.cursor.saturating_add(step);
         let mut finished = false;
@@ -319,31 +417,86 @@ impl Voice {
         } else {
             self.cursor = next_cursor;
         }
-
-        match self.mode {
-            VoiceMode::Playing => {
-                self.env = (env + self.fade_step).min(1.0);
-            }
-            VoiceMode::Pausing => {
-                let next = (env - self.fade_step).max(0.0);
-                self.env = next;
-                if next <= 0.0 {
-                    self.mode = VoiceMode::Paused;
-                }
-            }
-            VoiceMode::Stopping => {
-                let next = (env - self.fade_step).max(0.0);
-                self.env = next;
-                if next <= 0.0 {
-                    finished = true;
-                }
-            }
-            VoiceMode::Paused => {}
-        }
-
+        self.advance_envelope(env, &mut finished);
         VoiceFrame {
-            left: flush(left),
-            right: flush(right),
+            left,
+            right,
+            finished,
+        }
+    }
+
+    pub(crate) fn render_stream_sample(
+        &mut self,
+        stream: &mut StreamSlot,
+        meta: ClipMeta,
+        output_rate: u32,
+    ) -> VoiceFrame {
+        if self.mode == VoiceMode::Paused {
+            return VoiceFrame {
+                left: 0.0,
+                right: 0.0,
+                finished: false,
+            };
+        }
+        if self.mode == VoiceMode::Stopping && self.env <= 0.0 {
+            return VoiceFrame {
+                left: 0.0,
+                right: 0.0,
+                finished: true,
+            };
+        }
+        let pitch = self.pitch.next();
+        let step = step_fixed(meta.sample_rate, output_rate, pitch);
+        let volume = self.volume.next();
+        let spatial_gain = self.spatial_gain.next();
+        let pan_left = self.left_gain.next();
+        let pan_right = self.right_gain.next();
+        self.bus_blend.next();
+        let (mut left, mut right) = stream.sample(self.cursor, step);
+        if self.low_pass_active {
+            let filtered = self.low_pass.process(left, right);
+            left = filtered.0;
+            right = filtered.1;
+        }
+        let natural_fade = if self.loop_mode == LoopMode::None {
+            let source = stream.snapshot_source(self.cursor);
+            let remaining = meta.frames.saturating_sub(source) as f64;
+            let step_frames = step as f64 / FRACTION_ONE as f64;
+            let fade_span = (self.fade_samples_count as f64 * step_frames).max(1.0e-9);
+            if remaining < fade_span {
+                (remaining / fade_span).clamp(0.0, 1.0) as f32
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
+        let env = self.env;
+        let (left, right) = self.finish_output(
+            left,
+            right,
+            natural_fade,
+            env,
+            volume,
+            spatial_gain,
+            pan_left,
+            pan_right,
+        );
+        let next_cursor = self.cursor.saturating_add(step);
+        let mut finished = false;
+        if stream.ended() && !stream.ended_error() && (next_cursor >> 32) >= stream.end_seq() {
+            self.cursor = next_cursor.min(stream.end_seq().saturating_mul(FRACTION_ONE));
+            finished = true;
+        } else {
+            self.cursor = next_cursor;
+        }
+        if self.loop_mode != LoopMode::None && stream.ended_error() {
+            self.stop();
+        }
+        self.advance_envelope(env, &mut finished);
+        VoiceFrame {
+            left,
+            right,
             finished,
         }
     }
@@ -370,16 +523,16 @@ impl Voice {
     }
 }
 
-pub(crate) fn loop_region_for(clip: &Clip, loop_mode: LoopMode) -> Option<(u64, u64)> {
-    if clip.frames == 0 || loop_mode == LoopMode::None {
+pub(crate) fn loop_region_for(meta: ClipMeta, loop_mode: LoopMode) -> Option<(u64, u64)> {
+    if meta.frames == 0 || loop_mode == LoopMode::None {
         return None;
     }
-    let frames_fp = (clip.frames as u64) << 32;
+    let frames_fp = (meta.frames as u64) << 32;
     match loop_mode {
         LoopMode::None => None,
         LoopMode::Whole => Some((0, frames_fp)),
-        LoopMode::Markers => match clip.loop_region {
-            Some(ClipLoop { start, end }) if start < end && end <= clip.frames => {
+        LoopMode::Markers => match meta.loop_region {
+            Some(ClipLoop { start, end }) if start < end && end <= meta.frames => {
                 Some(((start as u64) << 32, (end as u64) << 32))
             }
             _ => Some((0, frames_fp)),

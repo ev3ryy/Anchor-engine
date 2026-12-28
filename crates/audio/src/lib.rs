@@ -11,6 +11,7 @@ mod mixer;
 mod resample;
 mod spatial;
 mod stats;
+mod stream;
 mod transport;
 mod voice;
 
@@ -28,14 +29,18 @@ pub const MIN_SAMPLE_RATE: u32 = 1_000;
 pub const MAX_SAMPLE_RATE: u32 = 384_000;
 pub const DEFAULT_MAX_VOICES: usize = 64;
 pub const DEFAULT_MAX_CLIPS: usize = 256;
+pub const DEFAULT_MAX_STREAMS: usize = 4;
 pub const MAX_VOICES: usize = 4096;
 pub const MAX_CLIPS: usize = 16_384;
+pub const MAX_STREAMS: usize = 64;
 pub const MAX_VOLUME: f32 = 4.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioConfig {
     pub max_voices: usize,
     pub max_clips: usize,
+    /// Maximum number of concurrent streamed voices (`SND1` readers).
+    pub max_streams: usize,
     pub sample_rate: u32,
 }
 
@@ -44,6 +49,7 @@ impl Default for AudioConfig {
         Self {
             max_voices: DEFAULT_MAX_VOICES,
             max_clips: DEFAULT_MAX_CLIPS,
+            max_streams: DEFAULT_MAX_STREAMS,
             sample_rate: 48_000,
         }
     }
@@ -61,6 +67,7 @@ pub enum AudioEvent {
     VoiceStarted { voice: VoiceId },
     VoiceEnded { voice: VoiceId },
     ClipRetired { clip: ClipId },
+    StreamError { clip: ClipId, voice: VoiceId },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,6 +82,9 @@ pub enum Error {
     NonFinite,
     NotOffline,
     InvalidBuffer,
+    Stream(String),
+    StreamCapacity,
+    ClipFailed(String),
     Device(String),
     Asset(asset::Error),
 }
@@ -94,6 +104,9 @@ impl std::fmt::Display for Error {
             Self::NonFinite => write!(f, "audio: non-finite value"),
             Self::NotOffline => write!(f, "audio: output is not offline"),
             Self::InvalidBuffer => write!(f, "audio: buffer length must be a multiple of two"),
+            Self::Stream(message) => write!(f, "audio: stream: {message}"),
+            Self::StreamCapacity => write!(f, "audio: stream slots are full"),
+            Self::ClipFailed(message) => write!(f, "audio: clip failed: {message}"),
             Self::Device(message) => write!(f, "audio: device: {message}"),
             Self::Asset(error) => write!(f, "{error}"),
         }
@@ -119,6 +132,12 @@ pub(crate) fn validate_config(config: &AudioConfig) -> Result<(), Error> {
         return Err(Error::InvalidConfig(format!(
             "max_clips {} outside 1..={MAX_CLIPS}",
             config.max_clips
+        )));
+    }
+    if config.max_streams == 0 || config.max_streams > MAX_STREAMS {
+        return Err(Error::InvalidConfig(format!(
+            "max_streams {} outside 1..={MAX_STREAMS}",
+            config.max_streams
         )));
     }
     if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&config.sample_rate) {

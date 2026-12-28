@@ -197,12 +197,13 @@ pub(crate) fn open_output(
     let channels = supported.channels();
     let sample_rate = supported.sample_rate();
     let stream_config = supported.config();
-    let (endpoints, thread_ends) = split_queues(config);
+    let (endpoints, mut thread_ends) = split_queues(config);
     let mixer_config = AudioConfig {
         sample_rate,
         ..config.clone()
     };
-    let mixer = Mixer::new(&mixer_config, shared);
+    let streams = std::mem::take(&mut thread_ends.streams);
+    let mixer = Mixer::new(&mixer_config, shared, streams);
     let thread = AudioThread::new(mixer, thread_ends, Arc::clone(&metrics));
     let latency_frames = thread.latency_frames();
     let lost = Arc::new(AtomicBool::new(false));

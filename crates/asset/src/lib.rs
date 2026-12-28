@@ -17,10 +17,11 @@ use std::path::Path;
 pub use atomic::{FileOpLock, file_op_lock, lock_file_ops, write_atomic};
 pub use audio::{
     AudioImportSettings, CookedAudio, MAX_CHANNELS, MAX_DURATION_SECONDS, MAX_FRAMES,
-    MAX_PCM_BYTES, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE, SndClip, ensure_cooked as ensure_audio_cooked,
-    format_import_settings as format_audio_import_settings, import_path as audio_import_path,
-    load_snd, parse_import_settings as parse_audio_import_settings, parse_snd, prepare_audio,
-    read_import_settings as read_audio_import_settings,
+    MAX_PCM_BYTES, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE, SND_HEADER_SIZE, SndClip, SndHeader,
+    ensure_cooked as ensure_audio_cooked, format_import_settings as format_audio_import_settings,
+    import_path as audio_import_path, load_snd,
+    parse_import_settings as parse_audio_import_settings, parse_snd, parse_snd_header, prepare_audio,
+    read_import_settings as read_audio_import_settings, read_snd_header,
     write_import_settings as write_audio_import_settings,
 };
 pub use convert::{

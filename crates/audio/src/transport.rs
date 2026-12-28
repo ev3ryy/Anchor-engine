@@ -7,6 +7,7 @@ use crate::AudioConfig;
 use crate::command::{ClipUpload, Command, Event, RetiredClip};
 use crate::mixer::Mixer;
 use crate::stats::Metrics;
+use crate::stream::{STREAM_RING_FRAMES, StreamItem};
 
 pub(crate) struct VoiceShared {
     positions: Box<[AtomicU64]>,
@@ -58,6 +59,7 @@ pub(crate) struct Endpoints {
     pub events: Consumer<Event>,
     pub uploads: Producer<ClipUpload>,
     pub retired: Consumer<RetiredClip>,
+    pub streams: Vec<(Producer<StreamItem>, Arc<AtomicU32>)>,
 }
 
 pub(crate) struct ThreadEnds {
@@ -65,6 +67,7 @@ pub(crate) struct ThreadEnds {
     pub events: Producer<Event>,
     pub uploads: Consumer<ClipUpload>,
     pub retired: Producer<RetiredClip>,
+    pub streams: Vec<(Consumer<StreamItem>, Arc<AtomicU32>)>,
 }
 
 pub(crate) fn split_queues(config: &AudioConfig) -> (Endpoints, ThreadEnds) {
@@ -81,18 +84,28 @@ pub(crate) fn split_queues(config: &AudioConfig) -> (Endpoints, ThreadEnds) {
     let (upload_producer, upload_consumer) = RingBuffer::new(upload_capacity);
     let (event_producer, event_consumer) = RingBuffer::new(event_capacity);
     let (retired_producer, retired_consumer) = RingBuffer::new(retired_capacity);
+    let mut stream_producers = Vec::with_capacity(config.max_streams);
+    let mut stream_consumers = Vec::with_capacity(config.max_streams);
+    for _ in 0..config.max_streams {
+        let (producer, consumer) = RingBuffer::new(STREAM_RING_FRAMES);
+        let ack = Arc::new(AtomicU32::new(0));
+        stream_producers.push((producer, Arc::clone(&ack)));
+        stream_consumers.push((consumer, ack));
+    }
     (
         Endpoints {
             commands: command_producer,
             events: event_consumer,
             uploads: upload_producer,
             retired: retired_consumer,
+            streams: stream_producers,
         },
         ThreadEnds {
             commands: command_consumer,
             events: event_producer,
             uploads: upload_consumer,
             retired: retired_producer,
+            streams: stream_consumers,
         },
     )
 }
@@ -158,17 +171,7 @@ impl AudioThread {
         self.mixer.publish_snapshots();
     }
 
-    pub(crate) fn render_interleaved(&mut self, out: &mut [f32]) {
-        self.prepare_block();
-        let mut chunks = out.chunks_exact_mut(2);
-        for frame in &mut chunks {
-            let (left, right) = self.next_frame();
-            frame[0] = left;
-            frame[1] = right;
-        }
-        for sample in chunks.into_remainder() {
-            *sample = 0.0;
-        }
-        self.finish_block();
+    pub(crate) fn stream_wait_needed(&mut self) -> bool {
+        self.mixer.stream_wait_needed()
     }
 }

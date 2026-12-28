@@ -14,7 +14,10 @@ use serde::{Deserialize, Serialize};
 use crate::Error;
 use scene::AssetId;
 
-pub use snd::{SndClip, load as load_snd, parse as parse_snd};
+pub use snd::{
+    HEADER_SIZE as SND_HEADER_SIZE, SndClip, SndHeader, load as load_snd, parse as parse_snd,
+    parse_header as parse_snd_header, read_header as read_snd_header,
+};
 
 pub const MAX_CHANNELS: u16 = 2;
 pub const MIN_SAMPLE_RATE: u32 = 1_000;

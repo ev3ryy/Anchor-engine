@@ -25,6 +25,14 @@ pub struct ClipLoop {
     pub end: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClipMeta {
+    pub channels: u8,
+    pub sample_rate: u32,
+    pub frames: u32,
+    pub loop_region: Option<ClipLoop>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Clip {
     pub(crate) channels: u8,
@@ -32,6 +40,22 @@ pub struct Clip {
     pub(crate) frames: u32,
     pub(crate) loop_region: Option<ClipLoop>,
     pub(crate) pcm: Vec<f32>,
+}
+
+impl ClipMeta {
+    pub(crate) fn from_header(header: &asset::SndHeader) -> Self {
+        let channels = if header.channels == 2 { 2 } else { 1 };
+        let loop_region = match (header.loop_start, header.loop_end) {
+            (Some(start), Some(end)) => Some(ClipLoop { start, end }),
+            _ => None,
+        };
+        Self {
+            channels,
+            sample_rate: header.sample_rate,
+            frames: header.frames,
+            loop_region,
+        }
+    }
 }
 
 impl Clip {
@@ -135,5 +159,14 @@ impl Clip {
 
     pub fn samples(&self) -> &[f32] {
         &self.pcm
+    }
+
+    pub(crate) fn meta(&self) -> ClipMeta {
+        ClipMeta {
+            channels: self.channels,
+            sample_rate: self.sample_rate,
+            frames: self.frames,
+            loop_region: self.loop_region,
+        }
     }
 }

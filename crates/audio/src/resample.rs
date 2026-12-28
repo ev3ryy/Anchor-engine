@@ -168,9 +168,17 @@ pub(crate) fn sample(
         loop_end: loop_region.map_or(frames, |(_, end)| end),
         looped,
     };
+    sample_provider(|index| source.frame(index), cursor, step)
+}
+
+/// Same polyphase kernel over an arbitrary frame provider, used by the streaming ring buffer.
+pub(crate) fn sample_provider<F>(frame_at: F, cursor: u64, step: u64) -> (f32, f32)
+where
+    F: Fn(i64) -> (f32, f32),
+{
     let fraction = cursor & FRACTION_MASK;
     if step == FRACTION_ONE && fraction == 0 {
-        return source.frame((cursor >> FRACTION_BITS) as i64);
+        return frame_at((cursor >> FRACTION_BITS) as i64);
     }
     let cutoff = cutoff_for_step(step);
     let bin = ((cutoff * CUTOFF_BINS as f32).round() as usize).clamp(1, CUTOFF_BINS);
@@ -202,7 +210,7 @@ pub(crate) fn sample(
         };
         let coeff = value0 + (value1 - value0) * blend;
         let tap_index = cursor32 - (HALF_TAPS - 1) + tap as i64;
-        let (sample_l, sample_r) = source.frame(tap_index);
+        let (sample_l, sample_r) = frame_at(tap_index);
         left += sample_l * coeff;
         right += sample_r * coeff;
     }

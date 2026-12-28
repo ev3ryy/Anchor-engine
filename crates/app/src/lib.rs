@@ -1019,6 +1019,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         .as_ref()
                         .map(|editor| editor.selected_entities())
                         .unwrap_or_default();
+                    let particle_frame = particles::ParticleFrame::default();
                     render.draw(
                         &self.view.free,
                         &self.extract.draws,
@@ -1026,6 +1027,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         &self.extract.lights,
                         self.extract.environment,
                         skybox_texture,
+                        &particle_frame,
                         target,
                         |queue| {
                             editor

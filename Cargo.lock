@@ -79,6 +79,7 @@ dependencies = [
  "audio",
  "game",
  "input",
+ "particles",
  "physics",
  "profile",
  "render",
@@ -128,6 +129,7 @@ dependencies = [
  "editor",
  "game",
  "input",
+ "particles",
  "physics",
  "profile",
  "rayon",
@@ -2733,6 +2735,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "particles"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam 0.30.10",
+ "profile",
+ "ron",
+ "scene",
+ "serde",
+]
+
+[[package]]
 name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3076,6 +3090,7 @@ dependencies = [
  "asset",
  "glam 0.30.10",
  "notify",
+ "particles",
  "profile",
  "raw-window-handle",
  "scene",

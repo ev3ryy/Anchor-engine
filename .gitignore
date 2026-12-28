@@ -37,3 +37,6 @@ cooked/
 perf.data
 perf.data.old
 flamegraph.svg
+
+# Local planning notes
+particles.md

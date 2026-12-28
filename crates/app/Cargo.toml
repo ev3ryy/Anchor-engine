@@ -13,6 +13,7 @@ tracy = [
     "physics/tracy",
     "game/tracy",
     "audio/tracy",
+    "particles/tracy",
 ]
 
 [dependencies]
@@ -22,6 +23,7 @@ profile = { path = "../profile" }
 editor = { path = "../editor" }
 game = { path = "../game" }
 input = { path = "../input" }
+particles = { path = "../particles" }
 physics = { path = "../physics" }
 rayon = "1.10"
 render = { path = "../render" }

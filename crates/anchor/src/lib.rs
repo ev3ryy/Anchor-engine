@@ -8,6 +8,7 @@ pub use app;
 pub use audio;
 pub use game;
 pub use input;
+pub use particles;
 pub use physics;
 pub use profile;
 pub use render;

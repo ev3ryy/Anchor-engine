@@ -518,6 +518,7 @@ impl Context {
         lights: &[scene::ExtractedLight],
         environment: Option<scene::ExtractedEnvironment>,
         skybox_texture: u32,
+        particles: &particles::ParticleFrame,
         target: RenderTarget,
         prepare: impl FnOnce(vk::Queue) -> Result<(), Error>,
         overlay: impl FnOnce(Overlay<'_>) -> Result<(), Error>,
@@ -884,6 +885,7 @@ impl Context {
                     &mut push,
                     &settings,
                     frame_extent,
+                    particles,
                     &mut self.outline,
                     grain_time,
                     &mut self.gpu,
@@ -1327,6 +1329,7 @@ fn record_frame(
     frame: &mut material::FramePush,
     settings: &RenderSettings,
     extent: vk::Extent2D,
+    particles: &particles::ParticleFrame,
     outline: &Outline,
     grain_time: f32,
     gpu: &mut tracy_gpu::GpuProfiler,
@@ -1357,6 +1360,7 @@ fn record_frame(
             frame,
             settings,
             extent,
+            particles,
             outline,
             grain_time,
             gpu,
@@ -1489,6 +1493,7 @@ fn record_passes(
     frame: &mut material::FramePush,
     settings: &RenderSettings,
     extent: vk::Extent2D,
+    particles: &particles::ParticleFrame,
     outline: &Outline,
     grain_time: f32,
     gpu: &mut tracy_gpu::GpuProfiler,
@@ -1537,6 +1542,7 @@ fn record_passes(
         descriptor_set,
     );
     gpu.end(&mut shade, device, command_buffer);
+    record_particles(device, command_buffer, particles);
     let mut bloom = profile::gpu_zone!(gpu, device, command_buffer, "bloom");
     let bloomed = record_bloom(
         device,
@@ -1974,6 +1980,15 @@ fn record_shade(
     );
     cmd_barriers(device, command_buffer, &[to_sample]);
     targets.set_hdr_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+}
+
+fn record_particles(
+    _device: &ash::Device,
+    _command_buffer: vk::CommandBuffer,
+    _particles: &particles::ParticleFrame,
+) {
+    // Stage 1 fills this point: GPU compute runs before shadows, depth resolve and the shared
+    // particle draw run between shade and bloom.
 }
 
 fn record_bloom(

@@ -13,6 +13,7 @@ ash-window = "0.13"
 glam = "0.30"
 scene = { path = "../scene" }
 asset = { path = "../asset" }
+particles = { path = "../particles" }
 notify = "8"
 raw-window-handle = { version = "0.6", features = ["std"] }
 serde = { version = "1", features = ["derive"] }

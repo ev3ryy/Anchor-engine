@@ -988,6 +988,12 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         .as_ref()
                         .map_or(0, |physics| physics.body_count()) as f64,
                 );
+                let audio_stats = self.sounds.stats();
+                profile::plot_audio_voices(f64::from(audio_stats.active_voices));
+                profile::plot_audio_streams(f64::from(audio_stats.active_streams));
+                profile::plot_audio_dropped_commands(audio_stats.dropped_commands as f64);
+                profile::plot_audio_dropped_events(audio_stats.dropped_events as f64);
+                profile::plot_audio_mix_ms(f64::from(audio_stats.last_mix_ms));
                 let skybox_texture = self.skybox_texture_index();
                 // Without the editor the scene fills the window: game mode has no dock, so there is
                 // no viewport rectangle to render into.
@@ -1095,6 +1101,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                             .is_some_and(|physics| physics.is_active()))
                     || (self.playback.playing() && self.game.active())
                     || self.sounds.preview_active()
+                    || self.sounds.busy()
                 {
                     let size = self
                         .window

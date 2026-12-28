@@ -109,13 +109,14 @@ impl AudioTable {
         }
     }
 
-    fn replace_sources(&mut self, sources: HashMap<AssetId, PathBuf>, audio: &mut Audio) {
+    fn replace_sources(&mut self, sources: HashMap<AssetId, PathBuf>) -> Vec<ClipId> {
+        let mut unload = Vec::new();
         let mut next = HashMap::new();
         for (id, source) in sources {
             let kept = self.entries.remove(&id).and_then(|mut entry| {
                 if asset::path_key(&entry.source) != asset::path_key(&source) {
                     if let LoadState::Ready(clip) = entry.state {
-                        let _ = audio.unload_clip(clip);
+                        unload.push(clip);
                     }
                     return None;
                 }
@@ -135,10 +136,11 @@ impl AudioTable {
         }
         for (_, entry) in self.entries.drain() {
             if let LoadState::Ready(clip) = entry.state {
-                let _ = audio.unload_clip(clip);
+                unload.push(clip);
             }
         }
         self.entries = next;
+        unload
     }
 
     fn reset_failed(&mut self) {
@@ -155,19 +157,21 @@ impl AudioTable {
         }
     }
 
-    fn insert_source(&mut self, id: AssetId, source: PathBuf, audio: &mut Audio) {
+    fn insert_source(&mut self, id: AssetId, source: PathBuf) -> Option<ClipId> {
         if let Some(entry) = self.entries.get_mut(&id) {
             if asset::path_key(&entry.source) == asset::path_key(&source) {
                 if matches!(entry.state, LoadState::Failed) {
                     entry.state = LoadState::Unloaded;
                 }
-                return;
+                return None;
             }
-            if let LoadState::Ready(clip) = entry.state {
-                let _ = audio.unload_clip(clip);
-            }
+            let replacement = match entry.state {
+                LoadState::Ready(clip) => Some(clip),
+                _ => None,
+            };
             entry.source = source;
             entry.state = LoadState::Unloaded;
+            replacement
         } else {
             self.entries.insert(
                 id,
@@ -176,6 +180,18 @@ impl AudioTable {
                     state: LoadState::Unloaded,
                 },
             );
+            None
+        }
+    }
+
+    fn mark_clip_failed(&mut self, failed: ClipId) {
+        for entry in self.entries.values_mut() {
+            if let LoadState::Ready(clip) = entry.state
+                && clip == failed
+            {
+                entry.state = LoadState::Failed;
+                return;
+            }
         }
     }
 
@@ -442,6 +458,10 @@ pub(crate) struct AudioRuntime {
     preview: PreviewState,
     preview_unavailable: Option<String>,
     preview_dirty: bool,
+    pending_unloads: Vec<ClipId>,
+    pending_stops: Vec<VoiceId>,
+    bus_volumes_dirty: bool,
+    reset_buses_pending: bool,
 }
 
 fn open_audio(settings: &AudioSettings) -> (Audio, Option<String>, Option<String>) {
@@ -501,8 +521,12 @@ impl AudioRuntime {
             preview: PreviewState::new(),
             preview_unavailable,
             preview_dirty: false,
+            pending_unloads: Vec::new(),
+            pending_stops: Vec::new(),
+            bus_volumes_dirty: true,
+            reset_buses_pending: false,
         };
-        runtime.settings.apply_bus_volumes(&mut runtime.audio);
+        runtime.flush_bus_volumes();
         runtime
     }
 
@@ -514,7 +538,7 @@ impl AudioRuntime {
                 Audio::new_silent(AudioConfig::default()).expect("default audio config is valid")
             }
         };
-        Self {
+        let mut runtime = Self {
             audio,
             settings: settings.clone(),
             table: AudioTable::default(),
@@ -528,14 +552,20 @@ impl AudioRuntime {
             preview: PreviewState::new(),
             preview_unavailable: Some("no audio output device".to_string()),
             preview_dirty: false,
-        }
+            pending_unloads: Vec::new(),
+            pending_stops: Vec::new(),
+            bus_volumes_dirty: true,
+            reset_buses_pending: false,
+        };
+        runtime.flush_bus_volumes();
+        runtime
     }
 
     #[cfg(test)]
     fn offline(settings: &AudioSettings) -> Self {
         let audio = Audio::new_offline(settings.config())
             .expect("default offline audio config is valid");
-        Self {
+        let mut runtime = Self {
             audio,
             settings: settings.clone(),
             table: AudioTable::default(),
@@ -549,7 +579,13 @@ impl AudioRuntime {
             preview: PreviewState::new(),
             preview_unavailable: None,
             preview_dirty: false,
-        }
+            pending_unloads: Vec::new(),
+            pending_stops: Vec::new(),
+            bus_volumes_dirty: true,
+            reset_buses_pending: false,
+        };
+        runtime.flush_bus_volumes();
+        runtime
     }
 
     pub(crate) fn audio_mut(&mut self) -> &mut Audio {
@@ -577,14 +613,116 @@ impl AudioRuntime {
             self.preview_unavailable = preview_unavailable;
             self.preview_dirty = true;
             self.tracks.clear();
+            self.finished_sounds
+                .extend(self.script_sounds.keys().copied());
             self.script_sounds.clear();
             self.forced_play.clear();
             self.forced_stop.clear();
-            self.finished_sounds.clear();
             self.last_listener = None;
             self.table.reset_for_new_output();
+            self.pending_unloads.clear();
+            self.pending_stops.clear();
+            self.reset_buses_pending = false;
         }
-        self.settings.apply_bus_volumes(&mut self.audio);
+        self.bus_volumes_dirty = true;
+        self.flush_bus_volumes();
+    }
+
+    fn flush_bus_volumes(&mut self) {
+        if !self.bus_volumes_dirty && !self.reset_buses_pending {
+            return;
+        }
+        if self.reset_buses_pending {
+            match self.audio.reset_buses() {
+                Ok(()) => self.reset_buses_pending = false,
+                Err(audio::Error::QueueFull) => return,
+                Err(err) => {
+                    self.reset_buses_pending = false;
+                    self.note_audio(err.to_string());
+                }
+            }
+        }
+        if !self.bus_volumes_dirty {
+            return;
+        }
+        for bus in AudioBus::ALL {
+            let volume = self.settings.bus_volume(bus);
+            let volume = if volume.is_finite() {
+                volume.clamp(0.0, MAX_VOLUME)
+            } else {
+                1.0
+            };
+            match self.audio.set_bus_volume(bus, volume) {
+                Ok(()) => {}
+                Err(audio::Error::QueueFull) => return,
+                Err(err) => self.note_audio(err.to_string()),
+            }
+        }
+        self.bus_volumes_dirty = false;
+    }
+
+    fn queue_stop_voice(&mut self, voice: VoiceId) {
+        match self.audio.stop(voice) {
+            Ok(()) | Err(audio::Error::StaleVoice) => {}
+            Err(audio::Error::QueueFull) => {
+                if !self.pending_stops.contains(&voice) {
+                    self.pending_stops.push(voice);
+                }
+            }
+            Err(err) => self.note_audio(err.to_string()),
+        }
+    }
+
+    fn flush_pending_stops(&mut self) {
+        if self.pending_stops.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_stops);
+        for voice in pending {
+            match self.audio.stop(voice) {
+                Ok(()) | Err(audio::Error::StaleVoice) => {}
+                Err(audio::Error::QueueFull) => self.pending_stops.push(voice),
+                Err(err) => self.note_audio(err.to_string()),
+            }
+        }
+    }
+
+    fn tracked_voices(&self, group: Option<VoiceGroup>) -> Vec<VoiceId> {
+        let mut voices = Vec::new();
+        let game = group.is_none_or(|group| group == VoiceGroup::Game);
+        let preview = group.is_none_or(|group| group == VoiceGroup::Preview);
+        if game {
+            voices.extend(self.tracks.values().filter_map(|track| track.voice));
+            for sound in self.script_sounds.values() {
+                if let ScriptSoundState::Active { voice, .. } = sound.state {
+                    voices.push(voice);
+                }
+            }
+        }
+        if preview && let Some(voice) = self.preview.voice {
+            voices.push(voice);
+        }
+        voices
+    }
+
+    fn stop_all_group(&mut self, group: Option<VoiceGroup>) {
+        let tracked = self.tracked_voices(group);
+        match self.audio.stop_all(group) {
+            Ok(()) => {}
+            Err(audio::Error::QueueFull) => {
+                for voice in tracked {
+                    self.queue_stop_voice(voice);
+                }
+            }
+            Err(err) => self.note_audio(err.to_string()),
+        }
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.bus_volumes_dirty
+            || self.reset_buses_pending
+            || !self.pending_stops.is_empty()
+            || !self.pending_unloads.is_empty()
     }
 
     pub(crate) fn files(&self) -> Vec<(AssetId, PathBuf)> {
@@ -602,7 +740,31 @@ impl AudioRuntime {
     }
 
     pub(crate) fn register_source(&mut self, id: AssetId, source: PathBuf) {
-        self.table.insert_source(id, source, &mut self.audio);
+        if let Some(clip) = self.table.insert_source(id, source) {
+            self.unload_or_queue(clip);
+        }
+    }
+
+    pub(crate) fn stats(&self) -> audio::AudioStats {
+        self.audio.stats()
+    }
+
+    fn unload_or_queue(&mut self, clip: ClipId) {
+        match self.audio.unload_clip(clip) {
+            Ok(()) | Err(audio::Error::StaleClip) => {}
+            Err(audio::Error::QueueFull) => self.pending_unloads.push(clip),
+            Err(err) => self.note_audio(err.to_string()),
+        }
+    }
+
+    fn flush_unloads(&mut self) {
+        if self.pending_unloads.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_unloads);
+        for clip in pending {
+            self.unload_or_queue(clip);
+        }
     }
 
     pub(crate) fn preview_available(&self) -> bool {
@@ -675,10 +837,10 @@ impl AudioRuntime {
         self.preview.loading = false;
         self.preview.path = None;
         if let Some(voice) = self.preview.voice.take() {
-            let _ = self.audio.stop(voice);
+            self.queue_stop_voice(voice);
         }
         if let Some(clip) = self.preview.clip.take() {
-            let _ = self.audio.unload_clip(clip);
+            self.unload_or_queue(clip);
         }
         self.preview_dirty = true;
     }
@@ -762,7 +924,7 @@ impl AudioRuntime {
                 self.preview.clip = Some(clip);
             }
             Err(err) => {
-                let _ = self.audio.unload_clip(clip);
+                self.unload_or_queue(clip);
                 self.preview.path = None;
                 self.note_audio(err.to_string());
             }
@@ -784,10 +946,11 @@ impl AudioRuntime {
     }
 
     pub(crate) fn begin_play(&mut self, scene: &Scene, jobs: &Jobs, generation: u64) {
-        let _ = self.audio.stop_all(Some(VoiceGroup::Game));
+        self.stop_all_group(Some(VoiceGroup::Game));
         let _ = self.audio.set_paused(false);
-        let _ = self.audio.reset_buses();
-        self.settings.apply_bus_volumes(&mut self.audio);
+        self.reset_buses_pending = true;
+        self.bus_volumes_dirty = true;
+        self.flush_bus_volumes();
         self.tracks.clear();
         self.script_sounds.clear();
         self.forced_play.clear();
@@ -815,7 +978,7 @@ impl AudioRuntime {
 
     pub(crate) fn stop_game(&mut self) {
         let _ = self.audio.set_paused(false);
-        let _ = self.audio.stop_all(Some(VoiceGroup::Game));
+        self.stop_all_group(Some(VoiceGroup::Game));
         self.tracks.clear();
         self.script_sounds.clear();
         self.forced_play.clear();
@@ -825,7 +988,7 @@ impl AudioRuntime {
     pub(crate) fn scene_changed(&mut self, sources: HashMap<AssetId, PathBuf>) {
         self.stop_preview();
         let _ = self.audio.set_paused(false);
-        let _ = self.audio.stop_all(None);
+        self.stop_all_group(None);
         self.tracks.clear();
         self.script_sounds.clear();
         self.forced_play.clear();
@@ -834,7 +997,8 @@ impl AudioRuntime {
         self.last_listener = None;
         self.status = None;
         self.table.status = None;
-        self.table.replace_sources(sources, &mut self.audio);
+        let clips = self.table.replace_sources(sources);
+        self.unload_clips(&clips);
     }
 
     pub(crate) fn complete_load(
@@ -876,10 +1040,11 @@ impl AudioRuntime {
 
     fn unload_clips(&mut self, clips: &[ClipId]) {
         for &clip in clips {
+            let mut stops = Vec::new();
             for track in self.tracks.values_mut() {
                 if track.clip_id == Some(clip) {
                     if let Some(voice) = track.voice.take() {
-                        let _ = self.audio.stop(voice);
+                        stops.push(voice);
                     }
                     track.clear_voice();
                     track.wants = false;
@@ -894,14 +1059,17 @@ impl AudioRuntime {
                 })
                 .collect();
             for id in removed {
-                if let Some(sound) = self.script_sounds.remove(&id)
-                    && let ScriptSoundState::Active { voice, .. } = sound.state
-                {
-                    let _ = self.audio.stop(voice);
+                if let Some(sound) = self.script_sounds.remove(&id) {
+                    if let ScriptSoundState::Active { voice, .. } = sound.state {
+                        stops.push(voice);
+                    }
+                    self.finished_sounds.push(id);
                 }
-                self.finished_sounds.push(id);
             }
-            let _ = self.audio.unload_clip(clip);
+            for voice in stops {
+                self.queue_stop_voice(voice);
+            }
+            self.unload_or_queue(clip);
         }
     }
 
@@ -917,14 +1085,24 @@ impl AudioRuntime {
         commands: &[AudioCommand],
         resolve: impl Fn(Target) -> Option<Entity>,
     ) {
+        self.flush_pending_stops();
+        self.flush_unloads();
+        self.flush_bus_volumes();
+        let desired_paused = state == editor::PlaybackState::Paused;
+        if self.audio.is_paused() != desired_paused
+            && let Err(err) = self.audio.set_paused(desired_paused)
+        {
+            self.note(err.to_string());
+        }
         let listener = resolve_listener(scene, camera);
         if listener != self.last_listener {
-            if let Some(listener) = listener
-                && let Err(err) = self.audio.set_listener(listener)
-            {
-                self.note(err.to_string());
+            match listener {
+                Some(listener) => match self.audio.set_listener(listener) {
+                    Ok(()) => self.last_listener = Some(listener),
+                    Err(err) => self.note(err.to_string()),
+                },
+                None => self.last_listener = None,
             }
-            self.last_listener = listener;
         }
         if state == editor::PlaybackState::Stopped {
             return;
@@ -939,10 +1117,10 @@ impl AudioRuntime {
         for entity in stale {
             self.forced_play.remove(&entity);
             self.forced_stop.remove(&entity);
-            if let Some(mut track) = self.tracks.remove(&entity) {
-                if let Some(voice) = track.voice.take() {
-                    let _ = self.audio.stop(voice);
-                }
+            if let Some(mut track) = self.tracks.remove(&entity)
+                && let Some(voice) = track.voice.take()
+            {
+                self.queue_stop_voice(voice);
             }
         }
         let mut sources: Vec<(Entity, AudioSource)> = scene
@@ -965,7 +1143,7 @@ impl AudioRuntime {
             let force_stop = self.forced_stop.remove(&entity);
             if force_play {
                 if let Some(voice) = track.voice.take() {
-                    let _ = self.audio.stop(voice);
+                    self.queue_stop_voice(voice);
                 }
                 track.clear_voice();
                 track.autoplay_pending = false;
@@ -974,7 +1152,7 @@ impl AudioRuntime {
             }
             if force_stop {
                 if let Some(voice) = track.voice.take() {
-                    let _ = self.audio.stop(voice);
+                    self.queue_stop_voice(voice);
                 }
                 track.clear_voice();
                 track.autoplay_pending = false;
@@ -1008,7 +1186,7 @@ impl AudioRuntime {
         if track.clip != source.clip {
             track.clip = source.clip;
             if let Some(voice) = track.voice.take() {
-                let _ = self.audio.stop(voice);
+                self.queue_stop_voice(voice);
             }
             track.clip_id = None;
             track.sent = None;
@@ -1024,7 +1202,6 @@ impl AudioRuntime {
                 }
                 Err(UpdateError::Note(message)) => {
                     self.note_audio(message);
-                    track.last_position = position;
                 }
             }
             return;
@@ -1113,7 +1290,7 @@ impl AudioRuntime {
                     if let Some(old) = self.script_sounds.remove(sound)
                         && let ScriptSoundState::Active { voice, .. } = old.state
                     {
-                        let _ = self.audio.stop(voice);
+                        self.queue_stop_voice(voice);
                     }
                     let parent = match parent {
                         Some(target) => match resolve(*target) {
@@ -1191,7 +1368,7 @@ impl AudioRuntime {
                     }
                 }
                 AudioCommand::StopAll => {
-                    let _ = self.audio.stop_all(Some(VoiceGroup::Game));
+                    self.stop_all_group(Some(VoiceGroup::Game));
                     self.script_sounds.clear();
                     for track in self.tracks.values_mut() {
                         track.clear_voice();
@@ -1205,7 +1382,7 @@ impl AudioRuntime {
                     if let Some(sound) = self.script_sounds.remove(sound)
                         && let ScriptSoundState::Active { voice, .. } = sound.state
                     {
-                        let _ = self.audio.stop(voice);
+                        self.queue_stop_voice(voice);
                     }
                 }
                 AudioCommand::SetVolume { sound, volume } => {
@@ -1303,11 +1480,6 @@ impl AudioRuntime {
                             self.script_sounds.insert(id, sound);
                         }
                         LoadResult::Ready(clip_id) => {
-                            if sound.spatial && listener.is_none() {
-                                sound.state = ScriptSoundState::Pending { deadline };
-                                self.script_sounds.insert(id, sound);
-                                continue;
-                            }
                             if let Some(parent) = sound.parent {
                                 match scene.world(parent).ok() {
                                     Some(world) => {
@@ -1349,7 +1521,11 @@ impl AudioRuntime {
                                 }
                                 Err(err) => {
                                     self.note_audio(err.to_string());
-                                    sound.state = ScriptSoundState::Inert;
+                                    sound.state = if matches!(err, audio::Error::QueueFull) {
+                                        ScriptSoundState::Pending { deadline }
+                                    } else {
+                                        ScriptSoundState::Inert
+                                    };
                                 }
                             }
                             self.script_sounds.insert(id, sound);
@@ -1371,7 +1547,7 @@ impl AudioRuntime {
                                 }
                             }
                             None => {
-                                let _ = self.audio.stop(voice);
+                                self.queue_stop_voice(voice);
                                 self.finished_sounds.push(id);
                                 continue;
                             }
@@ -1406,7 +1582,6 @@ impl AudioRuntime {
                         }
                         Err(UpdateError::Note(message)) => {
                             self.note_audio(message);
-                            last_position = position;
                             sound.state = ScriptSoundState::Active {
                                 voice,
                                 clip_id,
@@ -1499,7 +1674,7 @@ impl AudioRuntime {
                     track.warned = Some(clip_asset);
                     self.note(err.to_string());
                 }
-                track.wants = false;
+                track.wants = matches!(err, audio::Error::QueueFull);
             }
         }
     }
@@ -1514,7 +1689,7 @@ impl AudioRuntime {
                         self.preview.path = None;
                         self.preview.loading = false;
                         if let Some(clip) = self.preview.clip.take() {
-                            let _ = self.audio.unload_clip(clip);
+                            self.unload_or_queue(clip);
                         }
                         self.preview_dirty = true;
                     }
@@ -1539,7 +1714,9 @@ impl AudioRuntime {
                         self.finished_sounds.push(id);
                     }
                 }
-                AudioEvent::StreamError { .. } => {
+                AudioEvent::StreamError { clip, .. } => {
+                    self.table.mark_clip_failed(clip);
+                    self.unload_or_queue(clip);
                     self.note("audio: stream read failed".to_string());
                 }
                 AudioEvent::VoiceStarted { .. } | AudioEvent::ClipRetired { .. } => {}
@@ -1641,6 +1818,51 @@ fn extract_listener(scene: &Scene, entity: Entity) -> Option<Listener> {
         return None;
     }
     Some(Listener::new(position, forward, up))
+}
+
+fn canonical_with_existing_ancestor(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return asset::absolute_path(&canonical);
+    }
+    let mut suffix = Vec::new();
+    let mut cursor = path;
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(cursor) {
+            let mut out = asset::absolute_path(&canonical);
+            for part in suffix.iter().rev() {
+                out.push(part);
+            }
+            return asset::lexical_absolute(&out);
+        }
+        let Some(name) = cursor.file_name() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        cursor = parent;
+    }
+    asset::lexical_absolute(path)
+}
+
+pub(crate) fn resolve_scene_sound_path(
+    stored: &str,
+    roots: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let refs: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+    let resolved = asset::resolve_stored_in(stored, &refs);
+    let canonical = canonical_with_existing_ancestor(&resolved);
+    let allowed = roots
+        .iter()
+        .any(|root| asset::is_within(&canonical, &asset::absolute_path(root)));
+    if !allowed {
+        return Err(format!("audio outside project: {stored}"));
+    }
+    if std::fs::symlink_metadata(&resolved).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(format!("audio symlink rejected: {stored}"));
+    }
+    Ok(canonical)
 }
 
 pub(crate) fn scan_sources(roots: &Roots) -> HashMap<AssetId, PathBuf> {
@@ -1760,6 +1982,26 @@ mod tests {
         let loaded = load_audio(&source).expect("beep cooks and decodes");
         assert!(!loaded.streaming);
         assert!(loaded.clip.as_ref().is_some_and(|clip| clip.frames() > 0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scene_sound_paths_cannot_escape_project_roots() {
+        let root = temp_root("scene-path");
+        let outside = std::env::temp_dir().join(format!(
+            "engine-sounds-outside-{}.wav",
+            std::process::id()
+        ));
+        std::fs::write(&outside, b"not audio").unwrap();
+        let roots = vec![root.join("assets"), root.clone()];
+        assert!(resolve_scene_sound_path("../../escape.wav", &roots).is_err());
+        assert!(resolve_scene_sound_path(&outside.display().to_string(), &roots).is_err());
+        let inside = root.join("assets/audio/clip.wav");
+        assert_eq!(
+            resolve_scene_sound_path("audio/clip.wav", &roots).unwrap(),
+            asset::absolute_path(&inside)
+        );
+        let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2088,6 +2330,92 @@ return M
             |target| game.resolve_target(target),
         );
         assert!(runtime.script_sounds.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn spatial_script_sound_starts_silent_without_listener_and_regains_volume() {
+        let root = temp_root("script-spatial-listener");
+        let source = root.join("assets/audio/beep.ogg");
+        std::fs::write(&source, OGG_BEEP).unwrap();
+        let cooked = asset::prepare_audio(&source).unwrap();
+        let script = format!(
+            r#"
+local M = {{}}
+function M.update(world, self, dt)
+    if world.tick == 0 then
+        audio.play("{}", {{ spatial = true, volume = 0.75 }})
+    end
+end
+return M
+"#,
+            cooked.id.canonical()
+        );
+        std::fs::write(root.join("scripts/audio.luau"), script).unwrap();
+        let mut scene = Scene::new();
+        let entity = scene.spawn();
+        scene
+            .insert(
+                entity,
+                scene::Script {
+                    module: "audio.luau".to_string(),
+                },
+            )
+            .unwrap();
+        scene.update();
+        let mut game = game::Game::new(&game::GameSettings::default()).unwrap();
+        game.set_script_root(&root.join(script::DEFAULT_ROOT));
+        game.set_playing(true);
+        let mut runtime = loaded_runtime(&source, &cooked);
+        let jobs = jobs();
+        game.update(
+            &mut scene,
+            None,
+            &input::Input::default(),
+            game::Capture::default(),
+            1.0 / 64.0,
+        )
+        .unwrap();
+        let commands = game.take_audio_commands();
+        runtime.sync(
+            editor::PlaybackState::Playing,
+            &scene,
+            None,
+            &jobs,
+            0,
+            1.0 / 64.0,
+            &commands,
+            |target| game.resolve_target(target),
+        );
+        let sound = *runtime.script_sounds.keys().next().expect("sound queued");
+        let state = &runtime.script_sounds.get(&sound).unwrap().state;
+        match state {
+            ScriptSoundState::Active { sent, .. } => {
+                assert_eq!(sent.map(|sent| sent.volume), Some(0.0));
+            }
+            _ => panic!("spatial sound should start silently without a listener"),
+        }
+
+        let listener = scene.spawn();
+        scene.insert(listener, AudioListener::default()).unwrap();
+        scene.update();
+        runtime.sync(
+            editor::PlaybackState::Playing,
+            &scene,
+            None,
+            &jobs,
+            0,
+            1.0 / 64.0,
+            &[],
+            |target| game.resolve_target(target),
+        );
+        let state = &runtime.script_sounds.get(&sound).unwrap().state;
+        match state {
+            ScriptSoundState::Active { sent, .. } => {
+                assert_eq!(sent.map(|sent| sent.volume), Some(0.75));
+            }
+            _ => panic!("sound should stay active once a listener exists"),
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2427,6 +2755,56 @@ return M
         assert!(!silent.preview_available());
         assert!(silent.preview_unavailable_reason().is_some());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn queue_full_stop_retries_and_finishes_the_voice() {
+        let mut runtime = AudioRuntime::offline(&AudioSettings::default());
+        let clip = runtime
+            .audio_mut()
+            .add_clip(Clip::from_samples(1, 48_000, vec![0.5; 48_000], None).unwrap())
+            .unwrap();
+        let voice = runtime
+            .audio_mut()
+            .play(clip, VoiceParams::default())
+            .unwrap();
+        let mut full = false;
+        for _ in 0..500 {
+            match runtime.audio_mut().set_bus_volume(AudioBus::Master, 0.5) {
+                Ok(()) => {}
+                Err(audio::Error::QueueFull) => {
+                    full = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error {other}"),
+            }
+        }
+        assert!(full, "command queue never filled");
+        runtime.queue_stop_voice(voice);
+        assert_eq!(runtime.pending_stops, vec![voice]);
+        let mut drain = vec![0.0f32; 4];
+        runtime.audio_mut().render_offline(&mut drain).unwrap();
+        let scene = Scene::new();
+        let jobs = jobs();
+        runtime.sync(
+            editor::PlaybackState::Stopped,
+            &scene,
+            None,
+            &jobs,
+            0,
+            0.0,
+            &[],
+            |_| None,
+        );
+        assert!(runtime.pending_stops.is_empty());
+        let mut fade = vec![0.0f32; 2_400];
+        runtime.audio_mut().render_offline(&mut fade).unwrap();
+        runtime.audio_mut().pump();
+        runtime.handle_events();
+        assert!(matches!(
+            runtime.audio_mut().set_volume(voice, 0.5),
+            Err(audio::Error::StaleVoice)
+        ));
     }
 
     #[test]

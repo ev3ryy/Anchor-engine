@@ -21,6 +21,23 @@ impl Default for Listener {
     }
 }
 
+fn normalized(v: Vec3, fallback: Vec3) -> Vec3 {
+    if !v.is_finite() {
+        return fallback;
+    }
+    let scale = v.x.abs().max(v.y.abs()).max(v.z.abs());
+    if scale <= 0.0 || !scale.is_finite() {
+        return fallback;
+    }
+    let scaled = v / scale;
+    let length = scaled.length();
+    if !length.is_finite() || length <= 1.0e-6 {
+        return fallback;
+    }
+    let out = scaled / length;
+    if out.is_finite() { out } else { fallback }
+}
+
 impl Listener {
     pub fn new(position: Vec3, forward: Vec3, up: Vec3) -> Self {
         Self {
@@ -37,17 +54,8 @@ impl Listener {
         } else {
             Vec3::ZERO
         };
-        let forward =
-            if self.forward.is_finite() && self.forward.length_squared() > DIRECTION_EPSILON {
-                self.forward.normalize()
-            } else {
-                DEFAULT_FORWARD
-            };
-        let up_hint = if self.up.is_finite() && self.up.length_squared() > DIRECTION_EPSILON {
-            self.up
-        } else {
-            DEFAULT_UP
-        };
+        let forward = normalized(self.forward, DEFAULT_FORWARD);
+        let up_hint = normalized(self.up, DEFAULT_UP);
         let mut right = forward.cross(up_hint);
         if !right.is_finite() || right.length_squared() <= DIRECTION_EPSILON {
             let fallback = if forward.x.abs() < 0.9 {
@@ -57,17 +65,8 @@ impl Listener {
             };
             right = forward.cross(fallback);
         }
-        let right = if right.length_squared() > DIRECTION_EPSILON {
-            right.normalize()
-        } else {
-            Vec3::X
-        };
-        let mut up = right.cross(forward);
-        up = if up.length_squared() > DIRECTION_EPSILON {
-            up.normalize()
-        } else {
-            DEFAULT_UP
-        };
+        let right = normalized(right, Vec3::X);
+        let up = normalized(right.cross(forward), DEFAULT_UP);
         Self {
             position,
             forward,
@@ -77,12 +76,7 @@ impl Listener {
 
     pub(crate) fn frame(self) -> ListenerFrame {
         let sanitized = self.sanitized();
-        let right = sanitized.forward.cross(sanitized.up);
-        let right = if right.length_squared() > DIRECTION_EPSILON {
-            right.normalize()
-        } else {
-            Vec3::X
-        };
+        let right = normalized(sanitized.forward.cross(sanitized.up), Vec3::X);
         ListenerFrame {
             position: sanitized.position,
             right,
@@ -196,11 +190,16 @@ pub(crate) fn evaluate(
     };
     let delta = position - listener.position;
     let distance = if delta.is_finite() {
-        delta.length()
+        let length = delta.length();
+        if length.is_finite() {
+            length
+        } else {
+            f32::INFINITY
+        }
     } else {
-        0.0
+        f32::INFINITY
     };
-    let pan = if distance > 1.0e-5 && delta.is_finite() {
+    let pan = if distance.is_finite() && distance > 1.0e-5 {
         (delta / distance).dot(listener.right).clamp(-1.0, 1.0)
     } else {
         0.0

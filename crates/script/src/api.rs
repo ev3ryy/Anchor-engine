@@ -268,9 +268,14 @@ impl UserData for EntityRef {
         });
 
         methods.add_method("stop_audio", |_, this, ()| {
-            this.audio.push(crate::audio::AudioCommand::EntityStop {
-                target: this.target,
-            });
+            if !this
+                .audio
+                .push_critical(crate::audio::AudioCommand::EntityStop {
+                    target: this.target,
+                })
+            {
+                return Err(mlua::Error::runtime("audio: command queue is full"));
+            }
             Ok(())
         });
     }

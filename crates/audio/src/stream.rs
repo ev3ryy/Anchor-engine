@@ -3,7 +3,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
 
@@ -17,6 +17,7 @@ use crate::resample;
 pub(crate) const STREAM_RING_FRAMES: usize = 16_384;
 pub(crate) const STREAM_WINDOW_FRAMES: usize = 256;
 const STREAM_CHUNK_FRAMES: usize = 4_096;
+const STREAM_MESSAGE_CAPACITY: usize = 256;
 const END_KIND: bool = true;
 
 #[derive(Clone, Copy, Debug)]
@@ -77,26 +78,45 @@ pub(crate) enum StreamMessage {
     },
     Stop {
         slot: u32,
+        generation: u32,
     },
 }
 
 pub(crate) struct StreamWorker {
-    sender: Option<Sender<StreamMessage>>,
+    sender: Option<SyncSender<StreamMessage>>,
     join: Option<JoinHandle<()>>,
 }
 
 impl StreamWorker {
+    /// Returns the readers back on failure so the caller can restore its stream slots.
     pub(crate) fn spawn(
         inputs: Vec<(Producer<StreamItem>, Arc<AtomicU32>)>,
-    ) -> Result<Self, Error> {
-        let (sender, receiver) = channel();
-        let join = thread::Builder::new()
+    ) -> Result<Self, (Error, Vec<(Producer<StreamItem>, Arc<AtomicU32>)>)> {
+        let (sender, receiver) = sync_channel(STREAM_MESSAGE_CAPACITY);
+        let (start_tx, start_rx) =
+            std::sync::mpsc::channel::<Vec<(Producer<StreamItem>, Arc<AtomicU32>)>>();
+        let join = match thread::Builder::new()
             .name("audio-stream".to_string())
             .spawn(move || {
+                let Ok(inputs) = start_rx.recv() else {
+                    return;
+                };
                 let (producers, acks): (Vec<_>, Vec<_>) = inputs.into_iter().unzip();
                 run_worker(producers, acks, receiver);
-            })
-            .map_err(|error| Error::Stream(format!("spawn reader: {error}")))?;
+            }) {
+            Ok(join) => join,
+            Err(error) => {
+                return Err((Error::Stream(format!("spawn reader: {error}")), inputs));
+            }
+        };
+        if let Err(error) = start_tx.send(inputs) {
+            let inputs = error.0;
+            let _ = join.join();
+            return Err((
+                Error::Stream("spawn reader: worker exited before start".to_string()),
+                inputs,
+            ));
+        }
         Ok(Self {
             sender: Some(sender),
             join: Some(join),
@@ -106,7 +126,7 @@ impl StreamWorker {
     pub(crate) fn send(&self, message: StreamMessage) -> bool {
         self.sender
             .as_ref()
-            .is_some_and(|sender| sender.send(message).is_ok())
+            .is_some_and(|sender| sender.try_send(message).is_ok())
     }
 
     pub(crate) fn shutdown(&mut self) {
@@ -433,12 +453,16 @@ fn apply_message(jobs: &mut [Option<Job>], message: StreamMessage) {
             };
             job.set_loop(generation, loop_mode);
         }
-        StreamMessage::Stop { slot } => {
-            if let Some(job) = usize::try_from(slot)
-                .ok()
-                .and_then(|index| jobs.get_mut(index))
-            {
-                *job = None;
+        StreamMessage::Stop { slot, generation } => {
+            let Some(index) = usize::try_from(slot).ok() else {
+                return;
+            };
+            let matches = jobs
+                .get(index)
+                .and_then(|job| job.as_ref())
+                .is_some_and(|job| job.generation == generation);
+            if matches && let Some(entry) = jobs.get_mut(index) {
+                *entry = None;
             }
         }
     }
@@ -659,6 +683,11 @@ impl StreamSlot {
             }
             let seq = self.next_seq;
             self.next_seq = self.next_seq.saturating_add(1);
+            // Large pitch or sample-rate ratios advance the cursor faster than the window refills;
+            // drop frames behind the window instead of letting the sequence run away from it.
+            if seq < keep_from {
+                continue;
+            }
             let frame = BufferedFrame {
                 seq,
                 source_frame: item.source_frame,

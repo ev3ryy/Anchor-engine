@@ -194,13 +194,17 @@ impl<P: game::Project> App<P> {
             .map(|roots| crate::sounds::scan_sources(&roots))
             .unwrap_or_default();
         let roots = self.asset_roots(directory);
-        let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
         for (guid, stored) in &loaded.sounds {
             let Some(id) = scene::AssetId::parse(guid) else {
                 self.file_status.set(format!("audio guid: {guid}"));
                 continue;
             };
-            wanted.insert(id, asset::resolve_stored_in(stored, &roots));
+            match crate::sounds::resolve_scene_sound_path(stored, &roots) {
+                Ok(resolved) => {
+                    wanted.insert(id, resolved);
+                }
+                Err(message) => self.file_status.set(message),
+            }
         }
         wanted
     }

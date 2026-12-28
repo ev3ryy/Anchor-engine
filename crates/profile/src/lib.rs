@@ -47,7 +47,18 @@ mod enabled {
             tracy_client::plot_name!("textures.resident"),
             number.clone(),
         );
-        client.plot_config(tracy_client::plot_name!("textures.inflight"), number);
+        client.plot_config(tracy_client::plot_name!("textures.inflight"), number.clone());
+        client.plot_config(tracy_client::plot_name!("audio.voices"), number.clone());
+        client.plot_config(tracy_client::plot_name!("audio.streams"), number.clone());
+        client.plot_config(
+            tracy_client::plot_name!("audio.dropped_commands"),
+            number.clone(),
+        );
+        client.plot_config(
+            tracy_client::plot_name!("audio.dropped_events"),
+            number.clone(),
+        );
+        client.plot_config(tracy_client::plot_name!("audio.mix_ms"), number);
         client.plot_config(tracy_client::plot_name!("gpu.device_bytes"), memory.clone());
         client.plot_config(tracy_client::plot_name!("gpu.host_bytes"), memory);
     }
@@ -178,6 +189,26 @@ mod enabled {
         plot(tracy_client::plot_name!("textures.inflight"), value);
     }
 
+    pub fn plot_audio_voices(value: f64) {
+        plot(tracy_client::plot_name!("audio.voices"), value);
+    }
+
+    pub fn plot_audio_streams(value: f64) {
+        plot(tracy_client::plot_name!("audio.streams"), value);
+    }
+
+    pub fn plot_audio_dropped_commands(value: f64) {
+        plot(tracy_client::plot_name!("audio.dropped_commands"), value);
+    }
+
+    pub fn plot_audio_dropped_events(value: f64) {
+        plot(tracy_client::plot_name!("audio.dropped_events"), value);
+    }
+
+    pub fn plot_audio_mix_ms(value: f64) {
+        plot(tracy_client::plot_name!("audio.mix_ms"), value);
+    }
+
     pub fn track_gpu_memory(delta: i64, device_local: bool) {
         let cell = if device_local {
             &DEVICE_BYTES
@@ -258,6 +289,16 @@ mod enabled {
     pub fn plot_textures_resident(_value: f64) {}
 
     pub fn plot_textures_inflight(_value: f64) {}
+
+    pub fn plot_audio_voices(_value: f64) {}
+
+    pub fn plot_audio_streams(_value: f64) {}
+
+    pub fn plot_audio_dropped_commands(_value: f64) {}
+
+    pub fn plot_audio_dropped_events(_value: f64) {}
+
+    pub fn plot_audio_mix_ms(_value: f64) {}
 
     pub fn track_gpu_memory(_delta: i64, _device_local: bool) {}
 

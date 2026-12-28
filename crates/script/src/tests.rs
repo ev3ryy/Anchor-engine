@@ -1959,7 +1959,13 @@ return M
         r#"
 local M = {}
 function M.update(world, self, dt)
-    for i = 1, 129 do
+    local count = self.count or 0
+    if count < 2 then
+        for i = 1, 64 do
+            audio.play("11111111-1111-4111-8111-111111111111")
+        end
+        self.count = count + 1
+    else
         audio.play("11111111-1111-4111-8111-111111111111")
     end
 end
@@ -1971,8 +1977,149 @@ return M
     let instance = second
         .start_instance(&scene, &no_query(), entity, "many.luau", frame(0.0))
         .unwrap();
+    second
+        .update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    assert_eq!(drain_audio(&second).len(), crate::audio::MAX_AUDIO_COMMANDS);
+    second
+        .update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    assert_eq!(drain_audio(&second).len(), crate::audio::MAX_AUDIO_COMMANDS);
     let err = second
         .update_instance(&instance, &scene, &no_query(), frame(0.0))
         .unwrap_err();
     assert!(err.to_string().contains("too many live sounds"), "{err}");
+}
+
+#[test]
+fn audio_play_queue_full_is_an_error_without_leaking_a_handle() {
+    let root = temp_root("audio-play-full");
+    write(
+        &root,
+        "full.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    local phase = self.phase or 0
+    if phase == 0 then
+        for i = 1, 64 do
+            audio.set_bus_volume("sfx", 0.5)
+        end
+        local ok, err = pcall(audio.play, "11111111-1111-4111-8111-111111111111")
+        if ok or not tostring(err):find("command queue is full") then
+            error("expected a command queue error, got: " .. tostring(err))
+        end
+        self.phase = 1
+    elseif phase == 1 then
+        audio.play("11111111-1111-4111-8111-111111111111")
+        self.phase = 2
+    end
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "full.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    assert_eq!(drain_audio(&host).len(), crate::audio::MAX_AUDIO_COMMANDS);
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    let commands = drain_audio(&host);
+    assert!(
+        matches!(commands.as_slice(), [crate::AudioCommand::Play { .. }]),
+        "{commands:?}"
+    );
+}
+
+#[test]
+fn audio_stop_all_survives_a_queue_full_of_stop_commands() {
+    let root = temp_root("audio-stop-all-full");
+    write(
+        &root,
+        "stopallfull.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    local phase = self.phase or 0
+    if phase == 0 then
+        self.sounds = {}
+        for i = 1, 64 do
+            self.sounds[i] = audio.play("11111111-1111-4111-8111-111111111111")
+        end
+        self.phase = 1
+    elseif phase == 1 then
+        for i = 1, 64 do
+            self.sounds[i]:stop()
+        end
+        audio.stop_all()
+        self.phase = 2
+    end
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "stopallfull.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    assert_eq!(drain_audio(&host).len(), crate::audio::MAX_AUDIO_COMMANDS);
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    let commands = drain_audio(&host);
+    assert_eq!(commands.len(), crate::audio::MAX_AUDIO_COMMANDS);
+    assert_eq!(
+        commands.last(),
+        Some(&crate::AudioCommand::StopAll)
+    );
+    assert!(host.take_audio_overflow());
+}
+
+#[test]
+fn stop_commands_survive_audio_command_queue_overflow() {
+    let root = temp_root("audio-critical-stop");
+    write(
+        &root,
+        "stop.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    local sound = audio.play("11111111-1111-4111-8111-111111111111")
+    for i = 1, 63 do
+        audio.set_bus_volume("sfx", 0.5)
+    end
+    sound:stop()
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "stop.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    let commands = drain_audio(&host);
+    assert_eq!(commands.len(), crate::audio::MAX_AUDIO_COMMANDS);
+    let sound = match &commands[0] {
+        crate::AudioCommand::Play { sound, .. } => *sound,
+        other => panic!("expected play, got {other:?}"),
+    };
+    assert_eq!(
+        commands.last(),
+        Some(&crate::AudioCommand::Stop { sound })
+    );
+    let set_bus = commands
+        .iter()
+        .filter(|command| matches!(command, crate::AudioCommand::SetBusVolume { .. }))
+        .count();
+    assert_eq!(set_bus, crate::audio::MAX_AUDIO_COMMANDS - 2);
+    assert!(host.take_audio_overflow());
 }

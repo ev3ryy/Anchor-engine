@@ -407,15 +407,19 @@ fn parse_file(path: &Path, kind: AssetKind) -> (Option<AssetId>, Meta) {
             }
             Err(err) => (None, Meta::Texture(Err(err.to_string()))),
         },
-        AssetKind::Audio => match asset::read_audio_import_settings(path) {
-            Ok(settings) => {
-                let id = settings
-                    .as_ref()
-                    .and_then(|settings| AssetId::parse(&settings.guid));
-                (id, Meta::Audio(Ok(settings)))
+        AssetKind::Audio => {
+            let ensured = {
+                let _guard = asset::lock_file_ops();
+                asset::ensure_audio_import_settings(path)
+            };
+            match ensured {
+                Ok(settings) => {
+                    let id = AssetId::parse(&settings.guid);
+                    (id, Meta::Audio(Ok(Some(settings))))
+                }
+                Err(err) => (None, Meta::Audio(Err(err.to_string()))),
             }
-            Err(err) => (None, Meta::Audio(Err(err.to_string()))),
-        },
+        }
         AssetKind::Script => (None, Meta::None),
     }
 }
@@ -747,6 +751,8 @@ mod tests {
             },
         )
         .unwrap();
+        std::fs::write(roots.assets.join("raw.ogg"), b"ogg").unwrap();
+        assert!(!asset::audio_import_path(&roots.assets.join("raw.ogg")).exists());
         std::fs::write(roots.assets.join("broken.ogg"), b"ogg").unwrap();
         std::fs::write(
             roots.assets.join("broken.ogg.import.ron"),
@@ -766,6 +772,14 @@ mod tests {
             Some(scene::AssetId::parse("44444444-4444-4444-8444-444444444444").unwrap())
         );
         assert_eq!(problem(&snapshot, "assets/hit.wav"), None);
+        let raw = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.rel == "assets/raw.ogg")
+            .expect("raw audio is indexed");
+        assert!(raw.id.is_some(), "a missing sidecar is created with a fresh guid");
+        assert_eq!(problem(&snapshot, "assets/raw.ogg"), None);
+        assert!(asset::audio_import_path(&roots.assets.join("raw.ogg")).is_file());
         assert!(problem(&snapshot, "assets/broken.ogg").is_some());
         let _ = std::fs::remove_dir_all(&root);
     }

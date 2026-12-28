@@ -6,7 +6,7 @@ mod wav;
 mod tests;
 
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,8 @@ pub const MAX_SAMPLE_RATE: u32 = 384_000;
 pub const MAX_DURATION_SECONDS: u64 = 900;
 pub const MAX_PCM_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_FRAMES: u32 = (MAX_PCM_BYTES / (MAX_CHANNELS as usize * 2)) as u32;
+pub const MAX_WAVEFORM_BUCKETS: usize = 4_096;
+const MAX_SIDECAR_BYTES: u64 = 64 * 1024;
 
 /// Bump when the cooked `SND1` layout or sample conversion changes so fresh files are rebuilt.
 const COOK_REVISION: &str = "snd1-pcm16-v1";
@@ -205,34 +207,71 @@ pub fn format_import_settings(settings: &AudioImportSettings) -> Result<String, 
 
 /// `None` when the source has no sidecar: it was never imported as an asset.
 pub fn read_import_settings(source: &Path) -> Result<Option<AudioImportSettings>, Error> {
-    match fs::read_to_string(import_path(source)) {
-        Ok(text) => parse_import_settings(&text).map(Some),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(Error::Audio(err.to_string())),
+    let path = import_path(source);
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(audio_error(format!("{}: {err}", path.display()))),
+    };
+    let text = read_sidecar_text(file, &path)?;
+    parse_import_settings(&text).map(Some)
+}
+
+fn read_sidecar_text(mut file: File, path: &Path) -> Result<String, Error> {
+    let len = file
+        .metadata()
+        .map_err(|err| audio_error(format!("{}: {err}", path.display())))?
+        .len();
+    if len > MAX_SIDECAR_BYTES {
+        return Err(audio_error(format!(
+            "{}: sidecar exceeds {MAX_SIDECAR_BYTES} bytes",
+            path.display()
+        )));
     }
+    let mut bytes = Vec::with_capacity(len as usize);
+    let mut limited = io::Read::take(&mut file, MAX_SIDECAR_BYTES + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|err| audio_error(format!("{}: {err}", path.display())))?;
+    if bytes.len() as u64 > MAX_SIDECAR_BYTES {
+        return Err(audio_error(format!(
+            "{}: sidecar exceeds {MAX_SIDECAR_BYTES} bytes",
+            path.display()
+        )));
+    }
+    String::from_utf8(bytes)
+        .map_err(|err| audio_error(format!("{}: {err}", path.display())))
 }
 
 pub fn write_import_settings(
     source: &Path,
     settings: &AudioImportSettings,
 ) -> Result<(), Error> {
+    let path = import_path(source);
     let text = format_import_settings(settings)?;
-    crate::write_atomic(&import_path(source), text.as_bytes())
-        .map_err(|err| Error::Audio(err.to_string()))
+    crate::write_atomic(&path, text.as_bytes())
+        .map_err(|err| Error::Audio(format!("{}: {err}", path.display())))
+}
+
+/// Returns the sidecar settings, writing a default sidecar when the source has none.
+pub fn ensure_import_settings(source: &Path) -> Result<AudioImportSettings, Error> {
+    source_kind(source)?;
+    if let Some(settings) = read_import_settings(source)? {
+        return Ok(settings);
+    }
+    let settings = AudioImportSettings {
+        guid: crate::fresh_guid(),
+        normalize: false,
+        loop_start: None,
+        loop_end: None,
+    };
+    write_import_settings(source, &settings)?;
+    Ok(settings)
 }
 
 /// Writes an import sidecar when the source has none, then cooks it.
 pub fn prepare_audio(source: &Path) -> Result<CookedAudio, Error> {
-    source_kind(source)?;
-    if !import_path(source).exists() {
-        let settings = AudioImportSettings {
-            guid: crate::fresh_guid(),
-            normalize: false,
-            loop_start: None,
-            loop_end: None,
-        };
-        write_import_settings(source, &settings)?;
-    }
+    ensure_import_settings(source)?;
     ensure_cooked(source)
 }
 
@@ -255,8 +294,10 @@ pub fn metadata(source: &Path) -> Result<AudioMetadata, Error> {
 
 /// Decodes at most `max_frames` frames and reduces their peak amplitude into `buckets` bars.
 pub fn waveform(source: &Path, buckets: usize, max_frames: u64) -> Result<AudioWaveform, Error> {
-    if buckets == 0 {
-        return Err(audio_error("waveform bucket count must be positive"));
+    if buckets == 0 || buckets > MAX_WAVEFORM_BUCKETS {
+        return Err(audio_error(format!(
+            "waveform bucket count {buckets} outside 1..={MAX_WAVEFORM_BUCKETS}"
+        )));
     }
     let mut sink = WaveformSink::new(buckets, max_frames);
     let (format, _) = decode_audio(source, &DEFAULT_LIMITS, &mut sink)?;
@@ -401,9 +442,12 @@ pub fn ensure_cooked(source: &Path) -> Result<CookedAudio, Error> {
 }
 
 fn read_settings(source: &Path) -> Result<AudioImportSettings, Error> {
-    let sidecar = import_path(source);
-    let text = fs::read_to_string(&sidecar).map_err(|err| Error::Audio(err.to_string()))?;
-    parse_import_settings(&text)
+    read_import_settings(source)?.ok_or_else(|| {
+        audio_error(format!(
+            "missing import settings for {}",
+            source.display()
+        ))
+    })
 }
 
 fn revision_stale(path: &Path) -> Result<bool, Error> {
@@ -440,7 +484,11 @@ fn cook_to(
     let gain = if settings.normalize {
         let mut peak = PeakSink::default();
         decode_audio(source, limits, &mut peak)?;
-        if peak.peak > 0.0 { 1.0 / peak.peak } else { 1.0 }
+        if peak.peak > 0.0 && peak.peak.is_finite() {
+            1.0 / f64::from(peak.peak)
+        } else {
+            1.0
+        }
     } else {
         1.0
     };
@@ -462,7 +510,7 @@ fn write_snd_stream(
     source: &Path,
     settings: &AudioImportSettings,
     limits: &Limits,
-    gain: f32,
+    gain: f64,
     file: &mut File,
 ) -> Result<(), Error> {
     let io_error = |context: &str, err: io::Error| Error::Audio(format!("{context}: {err}"));
@@ -553,25 +601,25 @@ impl Tpdf {
     }
 }
 
-fn quantize(sample: f32, rng: &mut Tpdf) -> i16 {
+fn quantize(sample: f32, gain: f64, rng: &mut Tpdf) -> i16 {
     let dither = rng.tpdf();
     let value = if sample.is_finite() {
-        sample * 32768.0 + dither
+        f64::from(sample) * gain * 32768.0 + f64::from(dither)
     } else {
-        dither
+        f64::from(dither)
     };
     value.round().clamp(-32768.0, 32767.0) as i16
 }
 
 struct PcmSink<'a> {
     writer: BufWriter<&'a mut File>,
-    gain: f32,
+    gain: f64,
     rng: Tpdf,
     scratch: Vec<u8>,
 }
 
 impl<'a> PcmSink<'a> {
-    fn new(file: &'a mut File, gain: f32) -> Self {
+    fn new(file: &'a mut File, gain: f64) -> Self {
         Self {
             writer: BufWriter::new(file),
             gain,
@@ -596,7 +644,7 @@ impl Sink for PcmSink<'_> {
 
     fn samples(&mut self, samples: &[f32]) -> Result<(), Error> {
         for &sample in samples {
-            let value = quantize(sample * self.gain, &mut self.rng);
+            let value = quantize(sample, self.gain, &mut self.rng);
             self.scratch.extend_from_slice(&value.to_le_bytes());
             if self.scratch.len() >= 8192 {
                 self.writer

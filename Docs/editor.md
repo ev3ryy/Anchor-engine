@@ -59,7 +59,7 @@ Each indexed asset is checked against the current files, without waiting for the
 | Kind | Checked |
 |---|---|
 | Texture, HDRI | The import sidecar parses and has a valid GUID; ORM `ao`, `roughness` and `metallic` files exist relative to the texture folder. A missing sidecar is valid. |
-| Audio | The import sidecar parses and has a valid GUID. A missing sidecar is valid. |
+| Audio | The import sidecar parses and has a valid GUID. A missing sidecar gets a fresh GUID and is written when the asset is indexed. |
 | Material | The file parses, has a valid GUID, and every `albedo`, `normal`, `orm` path resolves to an existing file relative to the material file. |
 | Scene | The file parses, has a valid GUID, material and mesh table keys are valid GUIDs, their paths and node material/mesh/skybox paths exist, and every non-empty script module resolves inside the scripts folder. Canonical GUID references are not treated as paths. |
 | Mesh | The file name is a valid GUID. |
@@ -100,7 +100,6 @@ A tile is a drag source. The payload carries the primary file path and kind, plu
 | Inspector model field | — | Sets the entity's model | — | — | — |
 | Inspector Albedo / Normal / ORM row | — | — | Sets that map | — | — |
 | Inspector AudioSource clip field | — | — | — | Sets the clip | — |
-| Inspector audio drop area | — | — | — | Adds an AudioSource with the clip | — |
 | Inspector Script module field | — | — | — | — | Sets the module |
 | Viewport | — | Spawns an entity two metres in front of the eye | — | — | Spawns an entity with the script |
 
@@ -142,11 +141,11 @@ An image with no sidecar is still listed and previewed; it becomes an asset once
 
 ## Audio assets
 
-An audio asset's import settings live in `<name>.import.ron` beside the source. `wav` and `ogg` files dropped into the project get one with a fresh `guid` and a cooked `SND1` file on arrival.
+An audio asset's import settings live in `<name>.import.ron` beside the source. `wav` and `ogg` files dropped into the project get one with a fresh `guid` and a cooked `SND1` file on arrival. An audio file already in the project without a sidecar gets one with a fresh `guid` when the asset browser indexes it or when it is assigned to an `AudioSource`.
 
 The preview pane shows the duration, channel count and sample rate, a waveform computed on the background worker, and **Play** / **Stop** and **Volume** controls. The waveform decodes only a bounded prefix of a long file and says so when it is truncated. Preview playback uses the `ui` mixer bus and its own voice group, so it keeps playing across Play, Pause and Stop of the game and stops when another asset is selected, the file changes, the scene or project changes, or the editor closes. When no audio output device is open the button is disabled and the pane shows the device error.
 
-The Inspector edits `AudioSource` and `AudioListener` fields through their component schema; the `clip` field lists project audio assets and also accepts a dragged audio tile. Dropping an audio tile on a hierarchy row or on the Inspector adds an `AudioSource` with that clip when the entity has none, otherwise replaces its clip and keeps the other fields.
+The Inspector edits `AudioSource` and `AudioListener` fields through their component schema; the `clip` field lists project audio assets and also accepts a dragged audio tile. Dropping an audio tile on a hierarchy row adds an `AudioSource` with that clip when the entity has none, otherwise replaces its clip and keeps the other fields; the `clip` field accepts the same drop.
 
 ## Material fields
 

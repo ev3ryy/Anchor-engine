@@ -8,6 +8,7 @@ use super::{
     Format, Limits, Sink, audio_error, check_frames, sanitize, validate_format,
 };
 
+const MAX_CHUNKS: usize = 4_096;
 const WAVE_FORMAT_PCM: u16 = 1;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
@@ -187,7 +188,14 @@ pub(crate) fn decode(
     let mut format: Option<WavFormat> = None;
     let mut data: Option<(u64, u64)> = None;
     let mut offset = 12u64;
+    let mut chunks = 0usize;
     while offset < file_len {
+        chunks += 1;
+        if chunks > MAX_CHUNKS {
+            return Err(audio_error(format!(
+                "wav has more than {MAX_CHUNKS} chunks"
+            )));
+        }
         let header_end = offset
             .checked_add(8)
             .ok_or_else(|| audio_error("wav chunk offset overflow"))?;

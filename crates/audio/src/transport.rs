@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::Instant;
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -73,13 +74,18 @@ pub(crate) struct ThreadEnds {
 pub(crate) fn split_queues(config: &AudioConfig) -> (Endpoints, ThreadEnds) {
     let command_capacity = config.max_voices.saturating_add(64).max(64);
     let upload_capacity = config.max_clips.saturating_add(64).max(64);
+    // One command can emit two events (replacing a pending voice) and one block can end every
+    // active voice with a stream error plus a completion, so size for the command worst case.
     let event_capacity = config
         .max_voices
-        .saturating_add(64)
-        .saturating_mul(2)
-        .saturating_add(64)
+        .saturating_mul(5)
+        .saturating_add(192)
         .max(64);
-    let retired_capacity = config.max_clips.saturating_add(64).max(64);
+    let retired_capacity = config
+        .max_clips
+        .saturating_mul(3)
+        .saturating_add(128)
+        .max(64);
     let (command_producer, command_consumer) = RingBuffer::new(command_capacity);
     let (upload_producer, upload_consumer) = RingBuffer::new(upload_capacity);
     let (event_producer, event_consumer) = RingBuffer::new(event_capacity);
@@ -133,6 +139,8 @@ pub(crate) struct AudioThread {
     uploads: Consumer<ClipUpload>,
     events: EventBus,
     retired: Producer<RetiredClip>,
+    metrics: Arc<Metrics>,
+    block_start: Option<Instant>,
 }
 
 impl AudioThread {
@@ -141,8 +149,10 @@ impl AudioThread {
             mixer,
             commands: ends.commands,
             uploads: ends.uploads,
-            events: EventBus::new(ends.events, metrics),
+            events: EventBus::new(ends.events, Arc::clone(&metrics)),
             retired: ends.retired,
+            metrics,
+            block_start: None,
         }
     }
 
@@ -151,6 +161,7 @@ impl AudioThread {
     }
 
     pub(crate) fn prepare_block(&mut self) {
+        self.block_start = Some(Instant::now());
         while let Ok(upload) = self.uploads.pop() {
             self.mixer.install_clip(upload, &mut self.retired);
         }
@@ -169,6 +180,11 @@ impl AudioThread {
     pub(crate) fn finish_block(&mut self) {
         self.mixer.retire_pending(&mut self.retired);
         self.mixer.publish_snapshots();
+        let (voices, streams) = self.mixer.counts();
+        self.metrics.set_counts(voices, streams);
+        if let Some(started) = self.block_start.take() {
+            self.metrics.record_mix(started.elapsed());
+        }
     }
 
     pub(crate) fn stream_wait_needed(&mut self) -> bool {

@@ -9,8 +9,9 @@ use crate::{Entry, Error, Kind, write_pak};
 
 use super::{
     AudioImportSettings, CookedAudio, DEFAULT_LIMITS, Limits, MAX_FRAMES, MAX_SAMPLE_RATE,
-    MIN_SAMPLE_RATE, PeakSink, SndClip, ensure_cooked, format_import_settings, load_snd,
-    parse_import_settings, parse_snd, prepare_audio, read_import_settings, write_import_settings,
+    MIN_SAMPLE_RATE, PeakSink, SndClip, ensure_cooked, ensure_import_settings,
+    format_import_settings, load_snd, parse_import_settings, parse_snd, prepare_audio,
+    read_import_settings, write_import_settings,
 };
 
 const GUID: &str = "12345678-1234-4234-8234-123456789abc";
@@ -351,6 +352,28 @@ fn normalize_sidecar_scales_the_peak_to_full_scale() {
 }
 
 #[test]
+fn normalize_handles_a_subnormal_peak() {
+    let root = temp_root("normalize-subnormal");
+    let mut sidecar = settings(GUID);
+    sidecar.normalize = true;
+    let sample = f32::from_bits(1);
+    let cooked = cook_source(
+        &root,
+        "tiny.wav",
+        &wav(8000, 1, 32, 3, &float32(&[sample, 0.0])),
+        &sidecar,
+    )
+    .expect("normalized subnormal cook");
+    let clip = load_snd(&cooked.snd).unwrap();
+    assert!(
+        clip.pcm.iter().any(|value| value.abs() > 30_000),
+        "normalized subnormal stayed quiet: {:?}",
+        clip.pcm
+    );
+    cleanup(&root);
+}
+
+#[test]
 fn loop_markers_are_resolved_stored_and_validated() {
     let root = temp_root("loops");
     let data = pcm16(&vec![1000i16; 100]);
@@ -467,6 +490,14 @@ fn malformed_wav_files_are_rejected_without_panicking() {
         "supported_but_too_long",
         wav(1000, 1, 16, 1, &pcm16(&vec![0i16; 900_001])),
     );
+    let mut too_many_chunks = wav(8000, 1, 16, 1, &pcm16(&[0]));
+    for _ in 0..5_000 {
+        too_many_chunks.extend_from_slice(b"JUNK");
+        push_u32(&mut too_many_chunks, 0);
+    }
+    let riff_size = (too_many_chunks.len() - 8) as u32;
+    patch_u32(&mut too_many_chunks, 4, riff_size);
+    push("too_many_chunks", too_many_chunks);
 
     for (name, bytes) in cases {
         let result = cook_source(&root, &format!("{name}.wav"), &bytes, &settings(GUID));
@@ -488,6 +519,15 @@ fn malformed_wav_files_are_rejected_without_panicking() {
 #[test]
 fn sidecars_validate_guid_and_unknown_fields() {
     assert!(read_import_settings(Path::new("missing.wav")).unwrap().is_none());
+
+    let root = temp_root("sidecar-limit");
+    let source = root.join("huge.wav");
+    fs::write(&source, b"").unwrap();
+    let mut text = format!(r#"(guid: "{GUID}")"#);
+    text.push_str(&" ".repeat(super::MAX_SIDECAR_BYTES as usize + 1));
+    fs::write(super::import_path(&source), text).unwrap();
+    assert!(matches!(read_import_settings(&source), Err(Error::Audio(_))));
+    cleanup(&root);
 
     let parsed = parse_import_settings(&format!(r#"(guid: "{GUID}")"#)).unwrap();
     assert_eq!(parsed, settings(GUID));
@@ -512,6 +552,40 @@ fn sidecars_validate_guid_and_unknown_fields() {
     fs::write(source.with_file_name("x.wav.import.ron"), "(guid: \"\"").unwrap();
     let result = ensure_cooked(&source);
     assert!(matches!(result, Err(Error::Audio(_))));
+    cleanup(&root);
+}
+
+#[test]
+fn ensure_import_settings_creates_only_a_missing_sidecar() {
+    let root = temp_root("ensure-sidecar");
+    let source = root.join("music.ogg");
+    fs::write(&source, b"ogg").unwrap();
+    assert!(read_import_settings(&source).unwrap().is_none());
+
+    let created = ensure_import_settings(&source).expect("missing sidecar is created");
+    assert!(AssetId::parse(&created.guid).is_some());
+    assert_eq!(read_import_settings(&source).unwrap(), Some(created.clone()));
+    assert_eq!(ensure_import_settings(&source).unwrap(), created);
+
+    let customized = AudioImportSettings {
+        guid: GUID.to_string(),
+        normalize: true,
+        loop_start: Some(4),
+        loop_end: Some(64),
+    };
+    write_import_settings(&source, &customized).unwrap();
+    assert_eq!(ensure_import_settings(&source).unwrap(), customized);
+    assert_eq!(read_import_settings(&source).unwrap(), Some(customized));
+
+    let broken = "(guid:";
+    fs::write(super::import_path(&source), broken).unwrap();
+    assert!(matches!(ensure_import_settings(&source), Err(Error::Audio(_))));
+    assert_eq!(fs::read_to_string(super::import_path(&source)).unwrap(), broken);
+
+    let unsupported = root.join("clip.mp3");
+    fs::write(&unsupported, b"mp3").unwrap();
+    assert!(matches!(ensure_import_settings(&unsupported), Err(Error::Audio(_))));
+    assert!(!super::import_path(&unsupported).exists());
     cleanup(&root);
 }
 
@@ -640,6 +714,12 @@ fn snd1_parser_accepts_valid_clips_and_rejects_corrupt_blobs() {
     let err = parse_snd(b"nope").unwrap_err();
     assert!(err.to_string().starts_with("audio: "), "{err}");
     assert!(matches!(load_snd(Path::new("missing.snd")), Err(Error::Audio(_))));
+
+    let root = temp_root("snd-load");
+    let truncated = root.join("truncated.snd");
+    fs::write(&truncated, &valid[..valid.len() - 2]).unwrap();
+    assert!(matches!(load_snd(&truncated), Err(Error::Audio(_))));
+    cleanup(&root);
 }
 
 #[test]
@@ -734,6 +814,10 @@ fn waveform_caps_decoded_frames_and_metadata_reads_the_cooked_header() {
     assert_eq!(capped.decoded_frames, 32);
     assert!(capped.truncated);
     assert!(capped.peaks.iter().all(|peak| *peak > 0.4 && *peak <= 1.0));
+    assert!(matches!(
+        super::waveform(&source, super::MAX_WAVEFORM_BUCKETS + 1, 1_000),
+        Err(Error::Audio(_))
+    ));
     cleanup(&root);
 }
 

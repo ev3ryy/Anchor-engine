@@ -776,12 +776,12 @@ fn drop_asset(
             Err(err) => actions.push(EditorAction::Status(err)),
         },
         crate::browser::AssetKind::Audio => {
-            let Some(id) = audio_asset_id(&asset.path) else {
-                actions.push(EditorAction::Status(format!(
-                    "audio: {} has no valid import settings",
-                    asset.path.display()
-                )));
-                return;
+            let id = match audio_asset_id(&asset.path) {
+                Ok(id) => id,
+                Err(err) => {
+                    actions.push(EditorAction::Status(err));
+                    return;
+                }
             };
             history.record(world, selection, materials, None);
             let mut source = world
@@ -815,11 +815,13 @@ fn drop_asset(
     }
 }
 
-fn audio_asset_id(path: &Path) -> Option<scene::AssetId> {
-    asset::read_audio_import_settings(path)
-        .ok()
-        .flatten()
-        .and_then(|settings| scene::AssetId::parse(&settings.guid))
+fn audio_asset_id(path: &Path) -> Result<scene::AssetId, String> {
+    let settings = {
+        let _guard = asset::lock_file_ops();
+        asset::ensure_audio_import_settings(path).map_err(|err| err.to_string())?
+    };
+    scene::AssetId::parse(&settings.guid)
+        .ok_or_else(|| format!("audio: {}: invalid guid {}", path.display(), settings.guid))
 }
 
 /// Resolves a dragged `.luau` file to the module path the script host accepts.
@@ -1052,55 +1054,6 @@ pub(crate) fn inspector(
             catalog,
             thumbs,
         );
-    }
-    if world
-        .get::<scene::AudioSource>(entity)
-        .ok()
-        .flatten()
-        .is_none()
-    {
-        let (rect, response) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), 28.0),
-            egui::Sense::hover(),
-        );
-        ui.painter().rect_stroke(
-            rect,
-            2.0,
-            egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
-            egui::StrokeKind::Inside,
-        );
-        ui.painter().text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "Drop audio here to add AudioSource",
-            egui::FontId::proportional(12.0),
-            ui.visuals().text_color(),
-        );
-        if let Some(payload) = response.dnd_release_payload::<crate::browser::AssetDrag>() {
-            if payload.kind != crate::browser::AssetKind::Audio {
-                actions.push(EditorAction::Status(
-                    "audio: drop an audio asset on the entity".to_string(),
-                ));
-            } else if let Some(id) = audio_asset_id(&payload.path) {
-                history.record(world, selection, materials, None);
-                let _ = world.insert(
-                    entity,
-                    scene::AudioSource {
-                        clip: Some(id),
-                        ..scene::AudioSource::default()
-                    },
-                );
-                actions.push(EditorAction::AssignAudio {
-                    id,
-                    path: payload.path.clone(),
-                });
-            } else {
-                actions.push(EditorAction::Status(format!(
-                    "audio: {} has no valid import settings",
-                    payload.path.display()
-                )));
-            }
-        }
     }
     ui.separator();
     let mask = world
@@ -1404,17 +1357,16 @@ fn edit_audio_clip(
                 actions.push(EditorAction::Status(
                     "audio clip: drop an audio asset".to_string(),
                 ));
-            } else if let Some(id) = audio_asset_id(&payload.path) {
-                chosen = Some(id);
-                chosen_path = Some(payload.path.clone());
             } else {
-                actions.push(EditorAction::Status(format!(
-                    "audio: {} has no valid import settings",
-                    payload.path.display()
-                )));
+                match audio_asset_id(&payload.path) {
+                    Ok(id) => {
+                        chosen = Some(id);
+                        chosen_path = Some(payload.path.clone());
+                    }
+                    Err(err) => actions.push(EditorAction::Status(err)),
+                }
             }
         }
-        ui.label("(drop audio)");
     });
     if clear {
         return Some(scene::FieldValue::Option(None));
@@ -3292,6 +3244,70 @@ mod tests {
         assert_eq!(source.clip, Some(expected));
         assert!(source.looping);
         assert_eq!(source.volume, 0.25);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dropping_audio_without_sidecar_creates_import_settings() {
+        let root = std::env::temp_dir().join(format!("engine-audio-raw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        let path = root.join("assets/music.ogg");
+        std::fs::write(&path, b"ogg").unwrap();
+        assert!(!asset::audio_import_path(&path).exists());
+        let roots = crate::browser::Roots {
+            project: root.clone(),
+            assets: root.join("assets"),
+            scripts: root.join("scripts"),
+        };
+        let mut world = scene::Scene::new();
+        let entity = world.spawn();
+        let mut history = History::default();
+        let selection = Selection::default();
+        let materials = Vec::new();
+        let mut actions = Vec::new();
+        let asset = crate::browser::AssetDrag {
+            path: path.clone(),
+            kind: crate::browser::AssetKind::Audio,
+            paths: vec![path.clone()],
+        };
+        drop_asset(
+            &mut world,
+            &mut history,
+            &selection,
+            &materials,
+            Some(&roots),
+            entity,
+            &asset,
+            &mut actions,
+        );
+        let settings = asset::read_audio_import_settings(&path)
+            .unwrap()
+            .expect("the drop writes the import sidecar");
+        let expected = scene::AssetId::parse(&settings.guid).expect("fresh valid guid");
+        let source = world
+            .get::<scene::AudioSource>(entity)
+            .unwrap()
+            .expect("the drop adds AudioSource");
+        assert_eq!(source.clip, Some(expected));
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            EditorAction::AssignAudio { id, .. } if *id == expected
+        )));
+
+        let mut overwritten_actions = Vec::new();
+        drop_asset(
+            &mut world,
+            &mut history,
+            &selection,
+            &materials,
+            Some(&roots),
+            entity,
+            &asset,
+            &mut overwritten_actions,
+        );
+        let settings_again = asset::read_audio_import_settings(&path).unwrap().unwrap();
+        assert_eq!(settings_again.guid, settings.guid);
         let _ = std::fs::remove_dir_all(&root);
     }
 

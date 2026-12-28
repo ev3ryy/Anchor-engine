@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
@@ -229,6 +229,10 @@ pub fn parse(bytes: &[u8]) -> Result<SndClip, Error> {
     let data = bytes
         .get(HEADER_SIZE..total)
         .ok_or_else(|| audio_error("truncated SND1 data"))?;
+    decode_pcm(header, data)
+}
+
+fn decode_pcm(header: SndHeader, data: &[u8]) -> Result<SndClip, Error> {
     let sample_count = (header.frames as usize)
         .checked_mul(header.channels as usize)
         .ok_or_else(|| audio_error("SND1 sample count overflow"))?;
@@ -253,7 +257,21 @@ pub fn parse(bytes: &[u8]) -> Result<SndClip, Error> {
 }
 
 pub fn load(path: &Path) -> Result<SndClip, Error> {
-    let bytes =
-        fs::read(path).map_err(|err| audio_error(format!("snd {}: {err}", path.display())))?;
-    parse(&bytes)
+    let mut file = File::open(path)
+        .map_err(|err| audio_error(format!("snd {}: {err}", path.display())))?;
+    let len = file
+        .metadata()
+        .map_err(|err| audio_error(format!("snd {}: {err}", path.display())))?
+        .len();
+    let mut header_bytes = [0u8; HEADER_SIZE];
+    file.read_exact(&mut header_bytes)
+        .map_err(|err| audio_error(format!("snd {}: {err}", path.display())))?;
+    let header = SndHeader::parse(&header_bytes)?;
+    header.validate_file_len(len)?;
+    let data_size = usize::try_from(header.data_size)
+        .map_err(|_| audio_error("SND1 data size exceeds address space"))?;
+    let mut data = vec![0u8; data_size];
+    file.read_exact(&mut data)
+        .map_err(|err| audio_error(format!("snd {}: {err}", path.display())))?;
+    decode_pcm(header, &data)
 }

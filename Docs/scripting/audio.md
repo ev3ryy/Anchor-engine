@@ -14,7 +14,7 @@ Audio never affects the simulation. A replay with the same inputs and scene prod
 audio.play(clip: string, opts: AudioPlayOptions?): Sound
 ```
 
-**Returns** a `Sound` handle for the started voice. **Throws** on an invalid clip GUID, an unknown bus, a non-finite number, `position` combined with `parent`, or when 128 `Sound` handles are already live.
+**Returns** a `Sound` handle for the started voice. **Throws** on an invalid clip GUID, an unknown bus, a non-finite number, `position` combined with `parent`, when 128 `Sound` handles are already live, or when the per-frame audio command queue is full.
 
 | Option | Type | Default | Meaning |
 |---|---|---|---|
@@ -28,6 +28,8 @@ audio.play(clip: string, opts: AudioPlayOptions?): Sound
 | `min_distance` | `number?` | `1` | Distance with no attenuation, finite, clamped to `0..100000`. |
 | `max_distance` | `number?` | `50` | Distance where attenuation reaches zero, finite, clamped and kept above `min_distance`. |
 | `priority` | `number?` | `0` | Non-negative integer; higher priorities survive voice stealing. |
+
+With `spatial = true` and no active listener the voice starts silent and gains its spatial volume once a listener exists.
 
 A missing asset, a failed cook or an expired load request logs a warning and leaves the returned handle inert: its methods are accepted and do nothing until stopped or invalidated.
 
@@ -80,7 +82,7 @@ audio.stop_all()
 sound:stop(): ()
 ```
 
-**Returns** nothing. **Throws** if the handle is stale. Fades out the voice and invalidates the handle immediately.
+**Returns** nothing. **Throws** if the handle is stale or the per-frame audio command queue is full of stop commands. Fades out the voice and invalidates the handle immediately.
 
 ```lua
 local beep = audio.play("11111111-1111-4111-8111-111111111111")
@@ -164,7 +166,7 @@ A `Sound` is a generational token returned by `audio.play`. It becomes stale aft
 
 - Clips load and cook in the background. A `Sound` whose clip is still loading waits in the pending queue; when the clip is ready the voice starts from the beginning.
 - The pending queue holds at most 16 sounds; each waits at most 5 seconds. A stopped sound is removed from the queue and never starts.
-- A script frame may queue at most 64 audio commands. Extra commands are dropped and reported in the status bar.
+- A script frame may queue at most 64 audio commands. Non-critical commands that do not fit are dropped and reported in the status bar; `audio.play` and stop calls raise a Lua error instead. `audio.stop_all` always queues and supersedes queued stop commands.
 - At most 128 `Sound` handles may be live at once; `audio.play` raises a Lua error when the handle list is full.
 
 ## Entity audio

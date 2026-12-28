@@ -122,21 +122,27 @@ impl Mixer {
                 index: upload.clip.index,
                 generation: slot.generation,
             };
-            let (old_data, restored) = match old {
+            match old {
                 ClipData::Resident(data) => {
-                    let retired = Arc::clone(&data);
-                    (Some(retired), ClipData::Resident(data))
+                    if let Err(PushError::Full(retired_clip)) = retired.push(RetiredClip {
+                        clip: old_id,
+                        data: Some(data),
+                    }) {
+                        slot.data = retired_clip.data.map(ClipData::Resident);
+                        return;
+                    }
                 }
-                ClipData::Stream(meta) => (None, ClipData::Stream(meta)),
-            };
-            match retired.push(RetiredClip {
-                clip: old_id,
-                data: old_data,
-            }) {
-                Ok(()) => {}
-                Err(PushError::Full(_)) => {
-                    slot.data = Some(restored);
-                    return;
+                ClipData::Stream(meta) => {
+                    if retired
+                        .push(RetiredClip {
+                            clip: old_id,
+                            data: None,
+                        })
+                        .is_err()
+                    {
+                        slot.data = Some(ClipData::Stream(meta));
+                        return;
+                    }
                 }
             }
         }
@@ -154,6 +160,9 @@ impl Mixer {
 
     pub(crate) fn retire_pending(&mut self, retired: &mut Producer<RetiredClip>) {
         for index in 0..self.clips.len() {
+            if retired.slots() == 0 {
+                break;
+            }
             let Some(slot) = self.clips.get(index) else {
                 continue;
             };
@@ -655,6 +664,24 @@ impl Mixer {
         left *= master;
         right *= master;
         self.limiter.process_frame(left, right)
+    }
+
+    pub(crate) fn counts(&self) -> (u32, u32) {
+        let mut voices = 0u32;
+        let mut streams = 0u32;
+        for slot in &self.voices {
+            let active = slot.active.as_ref();
+            let pending = slot.pending.as_ref();
+            if active.is_some() || pending.is_some() {
+                voices = voices.saturating_add(1);
+            }
+            let has_stream = active.is_some_and(|voice| voice.stream_slot.is_some())
+                || pending.is_some_and(|voice| voice.stream_slot.is_some());
+            if has_stream {
+                streams = streams.saturating_add(1);
+            }
+        }
+        (voices, streams)
     }
 
     pub(crate) fn publish_snapshots(&mut self) {

@@ -14,13 +14,11 @@ pub(crate) fn stereo_channel(left: f32, right: f32, channels: u16, channel: u16)
     match channels {
         0 => 0.0,
         1 => (left + right) * MONO_GAIN,
-        2 => {
-            if channel == 0 {
-                left
-            } else {
-                right
-            }
-        }
+        2 => match channel {
+            0 => left,
+            1 => right,
+            _ => 0.0,
+        },
         _ => match channel {
             0 => left,
             1 => right,
@@ -114,11 +112,11 @@ pub(crate) trait OutputSample: Copy {
 }
 
 macro_rules! impl_output_sample {
-    ($($ty:ty: $convert:ident),* $(,)?) => {
+    ($($ty:ty: $convert:ident, $silence:expr;)*) => {
         $(
             impl OutputSample for $ty {
                 fn silence() -> Self {
-                    0 as $ty
+                    $silence
                 }
 
                 fn from_stereo(left: f32, right: f32, channels: u16, channel: u16) -> Self {
@@ -131,14 +129,14 @@ macro_rules! impl_output_sample {
 }
 
 impl_output_sample!(
-    i8: to_i8,
-    i16: to_i16,
-    i32: to_i32,
-    i64: to_i64,
-    u8: to_u8,
-    u16: to_u16,
-    u32: to_u32,
-    u64: to_u64,
+    i8: to_i8, 0;
+    i16: to_i16, 0;
+    i32: to_i32, 0;
+    i64: to_i64, 0;
+    u8: to_u8, 128;
+    u16: to_u16, 32_768;
+    u32: to_u32, 2_147_483_648;
+    u64: to_u64, 1u64 << 63;
 );
 
 impl OutputSample for f32 {

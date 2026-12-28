@@ -124,6 +124,7 @@ pub struct Audio {
     voices: Vec<VoiceSlotFront>,
     streams: Vec<StreamSlotState>,
     stream_worker: Option<StreamWorker>,
+    pending_stream_stops: Vec<(u32, u32)>,
     next_stream_generation: u32,
     listener: Listener,
     bus_volumes: [f32; BUS_COUNT],
@@ -173,6 +174,7 @@ impl Audio {
             voices,
             streams,
             stream_worker: None,
+            pending_stream_stops: Vec::new(),
             next_stream_generation: 1,
             listener: Listener::default(),
             bus_volumes: [1.0; BUS_COUNT],
@@ -244,20 +246,35 @@ impl Audio {
         if self.stream_worker.is_some() {
             return Ok(());
         }
-        let Some(session) = self.session.as_mut() else {
-            return Err(Error::Stream("no output session".to_string()));
+        let inputs = {
+            let Some(session) = self.session.as_mut() else {
+                return Err(Error::Stream("no output session".to_string()));
+            };
+            if session.streams.is_empty() || session.streams.iter().any(|slot| slot.is_none()) {
+                return Err(Error::Stream("stream reader unavailable".to_string()));
+            }
+            session
+                .streams
+                .iter_mut()
+                .filter_map(|slot| slot.take())
+                .collect()
         };
-        if session.streams.is_empty() || session.streams.iter().any(|slot| slot.is_none()) {
-            return Err(Error::Stream("stream reader unavailable".to_string()));
+        match StreamWorker::spawn(inputs) {
+            Ok(worker) => {
+                self.stream_worker = Some(worker);
+                Ok(())
+            }
+            Err((error, inputs)) => {
+                if let Some(session) = self.session.as_mut() {
+                    for (slot, input) in session.streams.iter_mut().zip(inputs) {
+                        if slot.is_none() {
+                            *slot = Some(input);
+                        }
+                    }
+                }
+                Err(error)
+            }
         }
-        let inputs = session
-            .streams
-            .iter_mut()
-            .filter_map(|slot| slot.take())
-            .collect();
-        let worker = StreamWorker::spawn(inputs)?;
-        self.stream_worker = Some(worker);
-        Ok(())
     }
 
     fn send_stream(&self, message: StreamMessage) -> bool {
@@ -266,7 +283,44 @@ impl Audio {
             .is_some_and(|worker| worker.send(message))
     }
 
+    fn send_stream_stop(&mut self, slot: u32, generation: u32) {
+        if self.send_stream(StreamMessage::Stop { slot, generation }) {
+            return;
+        }
+        if let Some(entry) = self
+            .pending_stream_stops
+            .iter_mut()
+            .find(|(pending, _)| *pending == slot)
+        {
+            entry.1 = generation;
+        } else {
+            self.pending_stream_stops.push((slot, generation));
+        }
+    }
+
+    fn clear_pending_stream_stop(&mut self, slot: u32) {
+        self.pending_stream_stops
+            .retain(|(pending, _)| *pending != slot);
+    }
+
+    fn flush_pending_stream_stops(&mut self) {
+        if self.stream_worker.is_none() {
+            self.pending_stream_stops.clear();
+            return;
+        }
+        let mut index = 0;
+        while index < self.pending_stream_stops.len() {
+            let (slot, generation) = self.pending_stream_stops[index];
+            if self.send_stream(StreamMessage::Stop { slot, generation }) {
+                self.pending_stream_stops.swap_remove(index);
+            } else {
+                index += 1;
+            }
+        }
+    }
+
     fn stop_stream_worker(&mut self) {
+        self.pending_stream_stops.clear();
         self.stream_worker = None;
     }
 
@@ -360,16 +414,18 @@ impl Audio {
 
     fn release_stream_for_voice(&mut self, voice: VoiceId) {
         for index in 0..self.streams.len() {
-            let owned = matches!(
-                self.streams.get(index),
-                Some(StreamSlotState::Active { owner, .. }) if *owner == voice
-            );
-            if owned {
-                if let Some(slot) = self.streams.get_mut(index) {
-                    *slot = StreamSlotState::Free;
-                }
-                let _ = self.send_stream(StreamMessage::Stop { slot: index as u32 });
+            let Some(StreamSlotState::Active { owner, generation }) =
+                self.streams.get(index).copied()
+            else {
+                continue;
+            };
+            if owner != voice {
+                continue;
             }
+            if let Some(slot) = self.streams.get_mut(index) {
+                *slot = StreamSlotState::Free;
+            }
+            self.send_stream_stop(index as u32, generation);
         }
     }
 
@@ -432,6 +488,7 @@ impl Audio {
         self.poll_queues();
         self.check_device_loss();
         self.poll_queues();
+        self.flush_pending_stream_stops();
     }
 
     pub fn pump(&mut self) {
@@ -452,19 +509,23 @@ impl Audio {
         pushed
     }
 
-    fn ensure_command_space(&mut self) -> bool {
+    fn ensure_command_slots(&mut self, needed: usize) -> bool {
         if self.is_silent() {
             return true;
         }
         if self
             .session
             .as_ref()
-            .is_some_and(|session| session.commands.slots() > 0)
+            .is_some_and(|session| session.commands.slots() >= needed)
         {
             return true;
         }
         self.metrics.drop_command();
         false
+    }
+
+    fn ensure_command_space(&mut self) -> bool {
+        self.ensure_command_slots(1)
     }
 
     fn push_upload(&mut self, clip: ClipId, data: ClipUploadData) -> bool {
@@ -493,6 +554,7 @@ impl Audio {
     }
 
     pub fn add_clip(&mut self, clip: Clip) -> Result<ClipId, Error> {
+        self.poll_queues();
         let Some((index, generation)) = self.allocate_clip_slot() else {
             return Err(Error::ClipLimit);
         };
@@ -520,6 +582,7 @@ impl Audio {
         let modified = std::fs::metadata(&path)
             .and_then(|meta| meta.modified())
             .ok();
+        self.poll_queues();
         let Some((index, generation)) = self.allocate_clip_slot() else {
             return Err(Error::ClipLimit);
         };
@@ -543,6 +606,7 @@ impl Audio {
     }
 
     pub fn unload_clip(&mut self, clip: ClipId) -> Result<(), Error> {
+        self.poll_queues();
         let is_stream = match self.clips.get(clip.index as usize) {
             Some(entry) if entry.generation == clip.generation => match &entry.state {
                 ClipState::Resident(_) => false,
@@ -558,30 +622,39 @@ impl Audio {
             self.events.push(AudioEvent::ClipRetired { clip });
             return Ok(());
         }
-        if is_stream {
-            for index in 0..self.voices.len() {
-                let voice = self
-                    .voices
-                    .get(index)
-                    .and_then(|slot| slot.voice.as_ref())
-                    .filter(|mirror| mirror.clip == clip && !mirror.stopping)
-                    .map(|mirror| mirror.id);
-                if let Some(voice) = voice {
-                    if !self.try_command(Command::Stop { voice }) {
-                        return Err(Error::QueueFull);
-                    }
-                    if let Some(mirror) = self
-                        .voices
-                        .get_mut(index)
-                        .and_then(|slot| slot.voice.as_mut())
-                    {
-                        mirror.stopping = true;
-                    }
-                }
+        let stop_voices: Vec<(usize, VoiceId)> = if is_stream {
+            self.voices
+                .iter()
+                .enumerate()
+                .filter_map(|(index, slot)| {
+                    slot.voice
+                        .as_ref()
+                        .filter(|mirror| mirror.clip == clip && !mirror.stopping)
+                        .map(|mirror| (index, mirror.id))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !self.ensure_command_slots(stop_voices.len() + 1) {
+            return Err(Error::QueueFull);
+        }
+        for (_, voice) in &stop_voices {
+            if !self.try_command(Command::Stop { voice: *voice }) {
+                return Err(Error::QueueFull);
             }
         }
         if !self.try_command(Command::RemoveClip { clip }) {
             return Err(Error::QueueFull);
+        }
+        for (index, _) in &stop_voices {
+            if let Some(mirror) = self
+                .voices
+                .get_mut(*index)
+                .and_then(|slot| slot.voice.as_mut())
+            {
+                mirror.stopping = true;
+            }
         }
         if let Some(entry) = self.clips.get_mut(clip.index as usize) {
             entry.state = ClipState::Retiring;
@@ -699,16 +772,21 @@ impl Audio {
                 }
                 let start_seq = self.next_start_seq;
                 self.next_start_seq = self.next_start_seq.wrapping_add(1);
-                if let Some(slot) = self.voices.get_mut(slot_index) {
+                let replaced = self.voices.get_mut(slot_index).and_then(|slot| {
                     slot.generation = generation;
-                    slot.voice = Some(VoiceMirror {
-                        id: voice,
-                        clip,
-                        params,
-                        start_seq,
-                        stopping: false,
-                        stream_slot: None,
-                    });
+                    slot.voice
+                        .replace(VoiceMirror {
+                            id: voice,
+                            clip,
+                            params,
+                            start_seq,
+                            stopping: false,
+                            stream_slot: None,
+                        })
+                        .map(|old| old.id)
+                });
+                if let Some(old) = replaced {
+                    self.events.push(AudioEvent::VoiceEnded { voice: old });
                 }
                 Ok(voice)
             }
@@ -723,6 +801,7 @@ impl Audio {
                 let (slot_index, generation) = self.allocate_voice(params.priority)?;
                 let voice = VoiceId::new(slot_index as u32, generation);
                 let stream_generation = self.fresh_stream_generation();
+                self.clear_pending_stream_stop(stream_slot as u32);
                 let started = self.send_stream(StreamMessage::Start(StreamStart {
                     slot: stream_slot as u32,
                     generation: stream_generation,
@@ -743,9 +822,7 @@ impl Audio {
                     start_source: 0,
                     params,
                 }) {
-                    let _ = self.send_stream(StreamMessage::Stop {
-                        slot: stream_slot as u32,
-                    });
+                    self.send_stream_stop(stream_slot as u32, stream_generation);
                     return Err(Error::QueueFull);
                 }
                 let start_seq = self.next_start_seq;
@@ -756,16 +833,21 @@ impl Audio {
                         generation: stream_generation,
                     };
                 }
-                if let Some(slot) = self.voices.get_mut(slot_index) {
+                let replaced = self.voices.get_mut(slot_index).and_then(|slot| {
                     slot.generation = generation;
-                    slot.voice = Some(VoiceMirror {
-                        id: voice,
-                        clip,
-                        params,
-                        start_seq,
-                        stopping: false,
-                        stream_slot: Some(stream_slot as u32),
-                    });
+                    slot.voice
+                        .replace(VoiceMirror {
+                            id: voice,
+                            clip,
+                            params,
+                            start_seq,
+                            stopping: false,
+                            stream_slot: Some(stream_slot as u32),
+                        })
+                        .map(|old| old.id)
+                });
+                if let Some(old) = replaced {
+                    self.events.push(AudioEvent::VoiceEnded { voice: old });
                 }
                 Ok(voice)
             }
@@ -958,6 +1040,18 @@ impl Audio {
                     _ => None,
                 })
         };
+        if let Some((slot, generation)) = stream {
+            if !self.ensure_command_space() {
+                return Err(Error::QueueFull);
+            }
+            if !self.send_stream(StreamMessage::SetLoop {
+                slot,
+                generation,
+                loop_mode,
+            }) {
+                return Err(Error::Stream("reader unavailable".to_string()));
+            }
+        }
         if !self.try_command(Command::SetLoopMode { voice, loop_mode }) {
             return Err(Error::QueueFull);
         }
@@ -967,15 +1061,6 @@ impl Audio {
             .and_then(|slot| slot.voice.as_mut())
         {
             mirror.params.loop_mode = loop_mode;
-        }
-        if let Some((slot, generation)) = stream
-            && !self.send_stream(StreamMessage::SetLoop {
-                slot,
-                generation,
-                loop_mode,
-            })
-        {
-            return Err(Error::Stream("reader unavailable".to_string()));
         }
         Ok(())
     }
@@ -1054,6 +1139,10 @@ impl Audio {
     }
 
     pub fn reset_buses(&mut self) -> Result<(), Error> {
+        let needed = AudioBus::ALL.len() * 2;
+        if !self.ensure_command_slots(needed) {
+            return Err(Error::QueueFull);
+        }
         for bus in AudioBus::ALL {
             self.set_bus_volume(bus, 1.0)?;
             self.set_bus_mute(bus, false)?;
@@ -1275,6 +1364,7 @@ impl Audio {
                     };
                     let generation = self.fresh_stream_generation();
                     let normalized = normalize_frame(&spec.header, params.loop_mode, *source_frame);
+                    self.clear_pending_stream_stop(stream_slot as u32);
                     let started = self.send_stream(StreamMessage::Start(StreamStart {
                         slot: stream_slot as u32,
                         generation,
@@ -1297,9 +1387,7 @@ impl Audio {
                         params: *params,
                     });
                     if !pushed {
-                        let _ = self.send_stream(StreamMessage::Stop {
-                            slot: stream_slot as u32,
-                        });
+                        self.send_stream_stop(stream_slot as u32, generation);
                         self.finish_restore_voice(*voice);
                         continue;
                     }

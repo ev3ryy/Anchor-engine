@@ -1,4 +1,4 @@
-use crate::dsp::sanitize;
+use crate::dsp::{flush, sanitize};
 
 pub(crate) const LOOKAHEAD_MS: f32 = 1.5;
 pub(crate) const RELEASE_SECONDS: f32 = 0.1;
@@ -66,8 +66,8 @@ impl Limiter {
     }
 
     pub(crate) fn process_frame(&mut self, left: f32, right: f32) -> (f32, f32) {
-        let left = sanitize(left);
-        let right = sanitize(right);
+        let left = flush(sanitize(left));
+        let right = flush(sanitize(right));
         let peak = left.abs().max(right.abs());
         self.peak = if peak > self.peak {
             peak
@@ -94,8 +94,8 @@ impl Limiter {
         if self.position >= self.delay.len() {
             self.position = 0;
         }
-        let out_left = sanitize(delayed_left * gain).clamp(-1.0, 1.0);
-        let out_right = sanitize(delayed_right * gain).clamp(-1.0, 1.0);
+        let out_left = flush(sanitize(delayed_left * gain).clamp(-1.0, 1.0));
+        let out_right = flush(sanitize(delayed_right * gain).clamp(-1.0, 1.0));
         (out_left, out_right)
     }
 }

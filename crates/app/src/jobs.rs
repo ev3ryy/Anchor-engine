@@ -272,7 +272,6 @@ fn run(job: Job, progress: &ProgressSlot, wake: &Wake) -> Done {
             paths,
             folder,
         } => {
-            let _guard = asset::lock_file_ops();
             let slot = Arc::clone(progress);
             let report = |current: usize, total: usize, file: &str| {
                 set_progress(
@@ -1873,6 +1872,53 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn importing_files_job_finishes_and_copies_audio() {
+        use super::{JobProgress, Wake, run};
+        use std::sync::{Arc, Mutex};
+
+        let project = root("job-import-audio");
+        let roots = roots(&project);
+        let outside = std::env::temp_dir().join(format!(
+            "engine-jobs-import-job-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        let source = outside.join("hit.ogg");
+        std::fs::write(&source, OGG_BEEP).unwrap();
+        let job = Job::ImportFiles {
+            generation: 1,
+            roots: roots.clone(),
+            paths: vec![source],
+            folder: roots.assets.clone(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let progress: Arc<Mutex<Option<JobProgress>>> = Arc::new(Mutex::new(None));
+            let wake: Wake = Arc::new(|| {});
+            let _ = tx.send(run(job, &progress, &wake));
+        });
+        let done = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("an import job must finish");
+        match done {
+            super::Done::ImportedFiles {
+                copied, failed, ..
+            } => {
+                assert_eq!(copied, 1);
+                assert!(failed.is_empty(), "{failed:?}");
+            }
+            _ => panic!("expected ImportedFiles"),
+        }
+        let imported = roots.assets.join("hit.ogg");
+        assert!(imported.is_file());
+        assert!(asset::audio_import_path(&imported).is_file());
+        assert!(roots.assets.join("cooked").is_dir());
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]

@@ -140,11 +140,7 @@ impl AudioShared {
     }
 
     pub(crate) fn invalidate(&self, sound: SoundId) {
-        if let Some(slot) = self.state.borrow_mut().slots.get_mut(sound.index as usize)
-            && slot.generation == sound.generation
-        {
-            slot.live = false;
-        }
+        invalidate_in_state(&mut self.state.borrow_mut(), sound);
     }
 
     fn clear_live(&self) {
@@ -160,6 +156,38 @@ impl AudioShared {
             return false;
         }
         state.commands.push(command);
+        true
+    }
+
+    pub(crate) fn push_critical(&self, command: AudioCommand) -> bool {
+        let mut state = self.state.borrow_mut();
+        if state.commands.len() < MAX_AUDIO_COMMANDS {
+            state.commands.push(command);
+            return true;
+        }
+        if matches!(command, AudioCommand::StopAll) {
+            state.commands.pop();
+            state.commands.push(command);
+            state.overflow = true;
+            return true;
+        }
+        let Some(index) = state.commands.iter().rposition(|queued| {
+            !matches!(
+                queued,
+                AudioCommand::Stop { .. }
+                    | AudioCommand::StopAll
+                    | AudioCommand::EntityStop { .. }
+            )
+        }) else {
+            state.overflow = true;
+            return false;
+        };
+        let removed = state.commands.remove(index);
+        if let AudioCommand::Play { sound, .. } = removed {
+            invalidate_in_state(&mut state, sound);
+        }
+        state.commands.push(command);
+        state.overflow = true;
         true
     }
 
@@ -187,6 +215,14 @@ fn next_generation(generation: u32) -> u32 {
     if next == 0 { 1 } else { next }
 }
 
+fn invalidate_in_state(state: &mut AudioState, sound: SoundId) {
+    if let Some(slot) = state.slots.get_mut(sound.index as usize)
+        && slot.generation == sound.generation
+    {
+        slot.live = false;
+    }
+}
+
 struct SoundRef {
     id: SoundId,
     audio: Rc<AudioShared>,
@@ -206,7 +242,9 @@ impl UserData for SoundRef {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("stop", |_, this, ()| {
             this.require_live()?;
-            this.audio.push(AudioCommand::Stop { sound: this.id });
+            if !this.audio.push_critical(AudioCommand::Stop { sound: this.id }) {
+                return Err(mlua::Error::runtime("audio: command queue is full"));
+            }
             this.audio.invalidate(this.id);
             Ok(())
         });
@@ -266,11 +304,17 @@ pub(crate) fn install(lua: &Lua, audio: &Rc<AudioShared>) -> mlua::Result<()> {
                 .ok_or_else(|| mlua::Error::runtime("audio: invalid clip id"))?;
             let opts = AudioPlayOptions::read(opts.as_ref())?;
             let sound = play_audio.alloc_sound()?;
-            let handle = lua.create_userdata(SoundRef {
+            let handle = match lua.create_userdata(SoundRef {
                 id: sound,
                 audio: Rc::clone(&play_audio),
-            })?;
-            play_audio.push(AudioCommand::Play {
+            }) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    play_audio.invalidate(sound);
+                    return Err(err);
+                }
+            };
+            if !play_audio.push(AudioCommand::Play {
                 sound,
                 clip,
                 bus: opts.bus,
@@ -283,7 +327,10 @@ pub(crate) fn install(lua: &Lua, audio: &Rc<AudioShared>) -> mlua::Result<()> {
                 min_distance: opts.min_distance,
                 max_distance: opts.max_distance,
                 priority: opts.priority,
-            });
+            }) {
+                play_audio.invalidate(sound);
+                return Err(mlua::Error::runtime("audio: command queue is full"));
+            }
             Ok(handle)
         })?,
     )?;
@@ -304,7 +351,7 @@ pub(crate) fn install(lua: &Lua, audio: &Rc<AudioShared>) -> mlua::Result<()> {
     table.set(
         "stop_all",
         lua.create_function(move |_, ()| {
-            stop_audio.push(AudioCommand::StopAll);
+            stop_audio.push_critical(AudioCommand::StopAll);
             stop_audio.clear_live();
             Ok(())
         })?,

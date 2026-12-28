@@ -288,6 +288,22 @@ fn spatial_pan_attenuation_and_listener_sanitization() {
     let output = spatial::evaluate(parallel.frame(), Vec3::new(5.0, 0.0, 0.0), params, 48_000);
     assert!(output.left.is_finite() && output.right.is_finite());
 
+    let huge = Listener::new(
+        Vec3::new(-3.0e38, 0.0, 0.0),
+        Vec3::new(f32::MAX, 0.0, 0.0),
+        Vec3::new(0.0, f32::MAX, 0.0),
+    );
+    assert!((huge.forward.length() - 1.0).abs() < 1.0e-3);
+    assert!((huge.up.length() - 1.0).abs() < 1.0e-3);
+    let far = spatial::evaluate(
+        huge.frame(),
+        Vec3::new(3.0e38, 0.0, 0.0),
+        params,
+        48_000,
+    );
+    assert_eq!(far.attenuation, 0.0);
+    assert!(far.left.is_finite() && far.right.is_finite());
+
     let spread_zero = spatial::evaluate(
         listener.frame(),
         Vec3::new(5.0, 0.0, 0.0),
@@ -755,6 +771,7 @@ fn output_conversion_handles_all_formats_and_channels() {
     let mut surround = [0.0f32; 6];
     write_frame(&mut surround, 0.25, -0.5, 6);
     assert_eq!(surround, [0.25, -0.5, 0.0, 0.0, 0.0, 0.0]);
+    assert_eq!(crate::convert::stereo_channel(0.25, -0.5, 2, 2), 0.0);
 
     let mut clamped = [0.0f32; 2];
     write_frame(&mut clamped, 5.0, f32::NAN, 2);
@@ -785,8 +802,28 @@ fn output_conversion_handles_all_formats_and_channels() {
     let mut u16_frame = [0u16; 2];
     write_frame(&mut u16_frame, 0.0, 0.0, 2);
     assert_eq!(u16_frame, [32_768, 32_768]);
-    assert_eq!(<u8 as OutputSample>::silence(), 0);
+    assert_eq!(<i8 as OutputSample>::silence(), 0);
+    assert_eq!(<u8 as OutputSample>::silence(), 128);
+    assert_eq!(<u16 as OutputSample>::silence(), 32_768);
+    assert_eq!(<u32 as OutputSample>::silence(), 2_147_483_648);
+    assert_eq!(<u64 as OutputSample>::silence(), 1u64 << 63);
     assert_eq!(<f32 as OutputSample>::silence(), 0.0);
+    assert_eq!(
+        <u8 as OutputSample>::silence(),
+        <u8 as OutputSample>::from_stereo(0.0, 0.0, 2, 0)
+    );
+    assert_eq!(
+        <u16 as OutputSample>::silence(),
+        <u16 as OutputSample>::from_stereo(0.0, 0.0, 2, 0)
+    );
+    assert_eq!(
+        <u32 as OutputSample>::silence(),
+        <u32 as OutputSample>::from_stereo(0.0, 0.0, 2, 0)
+    );
+    assert_eq!(
+        <u64 as OutputSample>::silence(),
+        <u64 as OutputSample>::from_stereo(0.0, 0.0, 2, 0)
+    );
     assert!(crate::convert::to_i24_value(1.0) == 8_388_607);
     assert!(crate::convert::to_i24_value(-1.0) == -8_388_608);
     assert!(crate::convert::to_u24_value(1.0) == 16_777_215);
@@ -1162,6 +1199,52 @@ fn stream_unload_queue_full_keeps_clip_usable() {
 }
 
 #[test]
+fn retired_clip_slot_is_reclaimed_without_manual_pump() {
+    let mut audio = Audio::new_offline(config(1, 1)).unwrap();
+    let clip = audio
+        .add_clip(constant_clip(48_000, 4_800, 0.5))
+        .unwrap();
+    audio.unload_clip(clip).unwrap();
+    let _ = render(&mut audio, 4);
+    let replacement = audio
+        .add_clip(constant_clip(48_000, 4_800, 0.5))
+        .unwrap();
+    assert_ne!(replacement, clip);
+    assert!(matches!(
+        audio.play(clip, play_params()),
+        Err(Error::StaleClip)
+    ));
+}
+
+#[test]
+fn stream_high_resample_step_stays_playable() {
+    let path = write_snd(
+        "high-step",
+        1,
+        384_000,
+        &vec![16_384i16; 60_000],
+        None,
+    );
+    // Output at 1 kHz with 384 kHz source and pitch 4 advances 1536 source frames per output
+    // sample, far more than the 256-frame mixer window.
+    let mut config = stream_config(1, 2, 1);
+    config.sample_rate = 1_000;
+    let mut audio = Audio::new_offline(config).unwrap();
+    let clip = audio.add_stream(&path).unwrap();
+    let mut params = play_params();
+    params.pitch = MAX_PITCH;
+    params.loop_mode = LoopMode::Whole;
+    audio.play(clip, params).unwrap();
+    let buffer = render(&mut audio, 64);
+    let last = &buffer[buffer.len() - 2..];
+    assert!(
+        last[0].abs() > 0.2,
+        "high-ratio stream fell silent: {last:?}"
+    );
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
 fn stream_unload_stops_voice_and_retires_clip() {
     let path = write_snd("unload", 1, 48_000, &vec![16_384i16; 48_000], None);
     let mut audio = Audio::new_offline(config(2, 1)).unwrap();
@@ -1186,4 +1269,196 @@ fn stream_unload_stops_voice_and_retires_clip() {
     assert!(audio.add_stream(&replacement).is_ok());
     let _ = fs::remove_file(&path);
     let _ = fs::remove_file(&replacement);
+}
+
+#[test]
+fn stolen_voice_reports_ended_and_frees_its_stream_slot() {
+    let path = write_snd("steal-event", 1, 48_000, &vec![16_384i16; 4_800], None);
+    let mut audio = Audio::new_offline(stream_config(1, 2, 1)).unwrap();
+    let resident = audio.add_clip(constant_clip(48_000, 4_800, 0.5)).unwrap();
+    let stream = audio.add_stream(&path).unwrap();
+    let mut looped = play_params();
+    looped.loop_mode = LoopMode::Whole;
+    let stolen = audio.play(stream, looped).unwrap();
+    let _ = render(&mut audio, 200);
+
+    let replacement = audio.play(resident, play_params()).unwrap();
+    let events = audio.take_events();
+    assert!(
+        events.contains(&AudioEvent::VoiceEnded { voice: stolen }),
+        "stealing must report the old voice as ended: {events:?}"
+    );
+    assert!(matches!(
+        audio.set_volume(stolen, 0.5),
+        Err(Error::StaleVoice)
+    ));
+
+    let _ = render(&mut audio, 1_000);
+    audio.pump();
+    let later = audio.take_events();
+    assert!(
+        !later.contains(&AudioEvent::VoiceEnded { voice: stolen }),
+        "the ended event must not be emitted twice: {later:?}"
+    );
+    assert!(audio.set_volume(replacement, 0.5).is_ok());
+    let again = audio.play(stream, looped).unwrap();
+    assert!(audio.set_volume(again, 0.5).is_ok());
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn stream_unload_queue_full_is_atomic_for_every_voice() {
+    let path = write_snd("unload-atomic", 1, 48_000, &vec![16_384i16; 48_000], None);
+    let mut audio = Audio::new_offline(stream_config(2, 2, 2)).unwrap();
+    let clip = audio.add_stream(&path).unwrap();
+    let mut looped = play_params();
+    looped.loop_mode = LoopMode::Whole;
+    let first = audio.play(clip, looped).unwrap();
+    let second = audio.play(clip, looped).unwrap();
+    let _ = render(&mut audio, 200);
+    audio.take_events();
+
+    let capacity = 2 + 64;
+    for index in 0..capacity - 1 {
+        audio
+            .set_bus_volume(AudioBus::Master, 0.5)
+            .unwrap_or_else(|err| panic!("command {index} must fit: {err}"));
+    }
+    assert!(matches!(audio.unload_clip(clip), Err(Error::QueueFull)));
+
+    let _ = render(&mut audio, 1_000);
+    audio.pump();
+    let events = audio.take_events();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AudioEvent::VoiceEnded { .. })),
+        "a failed unload must not stop any voice: {events:?}"
+    );
+    assert!(audio.set_volume(first, 0.4).is_ok());
+    assert!(audio.set_volume(second, 0.4).is_ok());
+
+    audio.unload_clip(clip).unwrap();
+    let _ = render(&mut audio, 2_000);
+    audio.pump();
+    let events = audio.take_events();
+    assert!(events.contains(&AudioEvent::VoiceEnded { voice: first }));
+    assert!(events.contains(&AudioEvent::VoiceEnded { voice: second }));
+    assert!(events.contains(&AudioEvent::ClipRetired { clip }));
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn stats_report_voice_stream_counts_and_mix_time() {
+    let path = write_snd("stats", 1, 48_000, &vec![16_384i16; 4_800], None);
+    let mut audio = Audio::new_offline(stream_config(2, 4, 1)).unwrap();
+    assert_eq!(audio.stats().active_voices, 0);
+    let resident = audio.add_clip(constant_clip(48_000, 4_800, 0.5)).unwrap();
+    let stream = audio.add_stream(&path).unwrap();
+    audio.play(resident, play_params()).unwrap();
+    let _ = render(&mut audio, 300);
+    let stats = audio.stats();
+    assert_eq!(stats.active_voices, 1);
+    assert_eq!(stats.active_streams, 0);
+    assert!(stats.last_mix_ms > 0.0);
+    assert!(stats.max_mix_ms >= stats.last_mix_ms);
+
+    let mut looped = play_params();
+    looped.loop_mode = LoopMode::Whole;
+    audio.play(stream, looped).unwrap();
+    let _ = render(&mut audio, 300);
+    let stats = audio.stats();
+    assert_eq!(stats.active_voices, 2);
+    assert_eq!(stats.active_streams, 1);
+
+    audio.stop_all(None).unwrap();
+    let _ = render(&mut audio, 3_000);
+    audio.pump();
+    let stats = audio.stats();
+    assert_eq!(stats.active_voices, 0);
+    assert_eq!(stats.active_streams, 0);
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn stress_command_flood_keeps_voice_events_and_latest_handle_consistent() {
+    let mut audio = Audio::new_offline(config(1, 2)).unwrap();
+    let clip = audio.add_clip(constant_clip(48_000, 4_800, 0.5)).unwrap();
+    let mut latest = None;
+    let mut accepted = 0;
+    for _ in 0..500 {
+        match audio.play(clip, play_params()) {
+            Ok(voice) => {
+                latest = Some(voice);
+                accepted += 1;
+            }
+            Err(Error::QueueFull) => break,
+            Err(other) => panic!("unexpected error {other}"),
+        }
+    }
+    assert!(accepted > 0);
+    let _ = render(&mut audio, 4);
+    audio.pump();
+    assert_eq!(audio.stats().dropped_events, 0);
+    assert!(audio.set_volume(latest.expect("a voice started"), 0.5).is_ok());
+    let _ = render(&mut audio, 1_000);
+    audio.pump();
+    assert!(audio.stats().dropped_events == 0);
+    assert_eq!(audio.stats().active_voices, 1);
+    audio.stop_all(None).unwrap();
+    let _ = render(&mut audio, 1_000);
+    audio.pump();
+    assert_eq!(audio.stats().active_voices, 0);
+}
+
+#[test]
+fn stress_full_voice_pool_and_streams_stays_bounded() {
+    let mut samples = Vec::with_capacity(8_000 * 2);
+    for index in 0..8_000 {
+        let value = if index % 2 == 0 { 12_000 } else { -12_000 };
+        samples.push(value);
+        samples.push(-value / 2);
+    }
+    let path = write_snd("stress", 2, 48_000, &samples, None);
+    let mut audio = Audio::new_offline(AudioConfig {
+        max_voices: 64,
+        max_clips: 8,
+        max_streams: 4,
+        sample_rate: 48_000,
+    })
+    .unwrap();
+    let resident = audio
+        .add_clip(Clip::from_samples(2, 48_000, vec![0.25; 48_000 * 2], None).unwrap())
+        .unwrap();
+    let stream = audio.add_stream(&path).unwrap();
+    let mut looped = play_params();
+    looped.loop_mode = LoopMode::Whole;
+    for _ in 0..4 {
+        audio.play(stream, looped).unwrap();
+    }
+    for index in 0..60 {
+        let mut params = play_params();
+        params.volume = 0.05;
+        params.pitch = 0.5 + index as f32 * 0.05;
+        params.spatial.enabled = true;
+        params.spatial.max_distance = 100.0;
+        params.position = Vec3::new(index as f32, 0.0, -2.0);
+        audio.play(resident, params).unwrap();
+    }
+    let buffer = render(&mut audio, 4_800);
+    assert!(buffer.iter().all(|value| value.is_finite()));
+    assert!(max_abs(&buffer) <= 1.0);
+    let stats = audio.stats();
+    assert_eq!(stats.active_voices, 64);
+    assert_eq!(stats.active_streams, 4);
+    assert!(stats.last_mix_ms > 0.0);
+    assert!(stats.max_mix_ms >= stats.last_mix_ms);
+
+    audio.stop_all(None).unwrap();
+    let _ = render(&mut audio, 3_000);
+    audio.pump();
+    let stats = audio.stats();
+    assert_eq!(stats.active_voices, 0);
+    assert_eq!(stats.active_streams, 0);
+    let _ = fs::remove_file(&path);
 }

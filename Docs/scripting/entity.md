@@ -254,7 +254,7 @@ me:play_audio()
 handle:stop_audio(): ()
 ```
 
-Stops the entity's currently playing `AudioSource` voice with a short fade. Autoplay does not restart it until the next Play or `play_audio` call.
+Stops the entity's currently playing `AudioSource` voice with a short fade. Autoplay does not restart it until the next Play or `play_audio` call. **Throws** when the per-frame audio command queue is full of stop commands.
 
 **Example**
 

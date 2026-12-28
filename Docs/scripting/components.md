@@ -12,7 +12,7 @@ Scripts read components as tables and write them with descriptor tables. Both us
 | motion | `static`, `kinematic`, `dynamic` |
 | collision layer | `world`, `prop`, `character` |
 | audio bus | `master`, `music`, `sfx`, `ui` |
-| component | any registered name: `name`, `mesh`, `light`, `collider`, `rigid_body`, `character`, `audio_source`, `audio_listener`, and the project's own |
+| component | any registered name: `name`, `mesh`, `light`, `collider`, `rigid_body`, `character`, `audio_source`, `audio_listener`, `particle_emitter`, and the project's own |
 
 An unknown value raises a Lua error naming the field and the value.
 
@@ -69,6 +69,20 @@ Read from `world:get_component(entity, "audio_source")`: the same fields. `clip`
 Read from `world:get_component(entity, "audio_listener")`: `enabled` (`boolean`, default `true`). The first enabled listener is the audio listener; without one the active game camera is used, and without either spatial sources stay silent while 2D sounds still play.
 
 A component that a script adds through `set_component` is created on the first write if the type has a default.
+
+## Particle components
+
+`particle_emitter` is an engine component, readable and writable through `world:get_component` and `Entity:set_component`. The dedicated [`particles`](particles.md) table starts one-shot visual instances; the component owns a persistent scene emitter.
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `effect` | `string?` | `nil` | Particle effect GUID (AssetId). |
+| `playing` | `boolean` | `true` | `false` pauses while keeping particles visible. |
+| `seed` | `number` | `0` | Seed; changing it recreates the instance on the next tick/frame. |
+| `tint` | `{ x, y, z, w }` | `(1, 1, 1, 1)` | Linear RGB and alpha multiplier. |
+| `rate_scale` | `number` | `1` | Emission rate scale, clamped to `0..64` on apply. |
+| `time_scale` | `number` | `1` | Time scale, clamped to `0..4` on apply. |
+| `size_scale` | `number` | `1` | Size scale, clamped to `0..1024` on apply. |
 
 ## MeshDescriptor
 

@@ -2013,3 +2013,197 @@ mod particle_replay {
         assert!(!one.1.is_empty());
     }
 }
+
+mod script_particles {
+    use super::*;
+    use crate::Capture;
+
+    fn particle_scene(name: &str, text: &str) -> (std::path::PathBuf, Scene, scene::Entity) {
+        let folder = std::env::temp_dir().join(format!("engine-game-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let scripts = folder.join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(scripts.join("effects.luau"), text).unwrap();
+        let mut scene = Scene::new();
+        let entity = scene.spawn();
+        scene.insert(entity, scene::Name::new("Root")).unwrap();
+        scene
+            .insert(
+                entity,
+                scene::Script {
+                    module: "effects.luau".to_string(),
+                },
+            )
+            .unwrap();
+        scene.update();
+        (folder, scene, entity)
+    }
+
+    #[test]
+    fn script_particle_commands_reach_the_frame_queue() {
+        let (folder, mut scene, _) = particle_scene(
+            "particles-queue",
+            r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local effect = particles.play("11111111-1111-4111-8111-111111111111", { parent = me, seed = 3 })
+    effect:set_tint(vector.create(1, 0.5, 0.25), 0.5)
+    effect:set_rate_scale(2)
+    effect:set_time_scale(0.5)
+    particles.stop_all()
+end
+return M
+"#,
+        );
+        let mut game = Game::new(&settings()).unwrap();
+        game.set_script_root(&folder.join(script::DEFAULT_ROOT));
+        game.set_playing(true);
+        game.update(
+            &mut scene,
+            None,
+            &input::Input::default(),
+            Capture::default(),
+            1.0 / 64.0,
+        )
+        .unwrap();
+        let commands = game.take_particle_commands();
+        assert_eq!(commands.len(), 5, "{commands:?}");
+        assert!(matches!(&commands[0], script::ParticleCommand::Play { .. }));
+        assert!(matches!(&commands[1], script::ParticleCommand::SetTint { .. }));
+        assert!(matches!(&commands[2], script::ParticleCommand::SetRateScale { .. }));
+        assert!(matches!(&commands[3], script::ParticleCommand::SetTimeScale { .. }));
+        assert!(matches!(&commands[4], script::ParticleCommand::StopAll));
+        assert!(game.take_particle_commands().is_empty());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn script_particle_handle_becomes_stale_after_finish() {
+        let (folder, mut scene, _) = particle_scene(
+            "particles-finished",
+            r#"
+local M = { effect = nil }
+function M.start(world, self, dt)
+    self.effect = particles.play("11111111-1111-4111-8111-111111111111")
+end
+function M.update(world, self, dt)
+    self.effect:set_rate_scale(2)
+end
+return M
+"#,
+        );
+        let mut game = Game::new(&settings()).unwrap();
+        game.set_script_root(&folder.join(script::DEFAULT_ROOT));
+        game.set_playing(true);
+        game.start(&mut scene, None).unwrap();
+        let commands = game.take_particle_commands();
+        let effect = match commands.as_slice() {
+            [script::ParticleCommand::Play { effect, .. }] => *effect,
+            other => panic!("expected one play, got {other:?}"),
+        };
+        game.particle_finished(effect);
+        game.update(
+            &mut scene,
+            None,
+            &input::Input::default(),
+            Capture::default(),
+            1.0 / 64.0,
+        )
+        .unwrap();
+        let status = game.take_status().expect("stale handle reported");
+        assert!(status.contains("stale particle effect handle"), "{status}");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn deterministic_particle_effect_rejected_through_game_catalog() {
+        const RON: &str = r#"(
+            version: 1,
+            guid: "11111111-1111-4111-8111-111111111111",
+            simulation: cpu,
+            deterministic: true,
+            budget: (priority: 0),
+            blend: alpha,
+            render: billboard,
+            lighting: unlit,
+            texture: "textures/smoke.png",
+            atlas: (columns: 1, rows: 1, count: 1),
+            soft_distance: 0.0,
+            collision_layers: [],
+            emitters: [(
+                name: "smoke",
+                max_particles: 16,
+                spawn: (rate: 0.0, bursts: [], duration: 1.0, loop: false, delay: 0.0),
+                shape: (kind: point),
+                velocity: (kind: cone, direction: [0, 1, 0], angle_deg: 0.0, speed: [1.0, 1.0]),
+                lifetime: (1.0, 1.0),
+                size: [(0.0, 0.5)],
+                color: [(0.0, [1.0, 1.0, 1.0, 1.0])],
+                rotation: (0.0, 0.0),
+                frame: random,
+                modules: [],
+                events: []
+            )]
+        )"#;
+        let (folder, mut scene, _) = particle_scene(
+            "particles-deterministic",
+            r#"
+local M = {}
+function M.update(world, self, dt)
+    particles.play("11111111-1111-4111-8111-111111111111")
+end
+return M
+"#,
+        );
+        let mut game = Game::new(&settings()).unwrap();
+        let id = scene::AssetId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+        game.particles_mut()
+            .register_effect(id, std::sync::Arc::new(particles::cook_text(RON).unwrap()));
+        game.set_script_root(&folder.join(script::DEFAULT_ROOT));
+        game.set_playing(true);
+        game.update(
+            &mut scene,
+            None,
+            &input::Input::default(),
+            Capture::default(),
+            1.0 / 64.0,
+        )
+        .unwrap();
+        let status = game.take_status().expect("script failure reported");
+        assert!(status.contains("deterministic"), "{status}");
+        assert!(game.take_particle_commands().is_empty());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn particle_command_overflow_is_reported_in_the_status_line() {
+        let (folder, mut scene, _) = particle_scene(
+            "particles-overflow",
+            r#"
+local M = {}
+function M.update(world, self, dt)
+    local effect = particles.play("11111111-1111-4111-8111-111111111111")
+    for i = 1, 100 do
+        effect:set_rate_scale(0.5)
+    end
+end
+return M
+"#,
+        );
+        let mut game = Game::new(&settings()).unwrap();
+        game.set_script_root(&folder.join(script::DEFAULT_ROOT));
+        game.set_playing(true);
+        game.update(
+            &mut scene,
+            None,
+            &input::Input::default(),
+            Capture::default(),
+            1.0 / 64.0,
+        )
+        .unwrap();
+        assert_eq!(game.take_particle_commands().len(), 64);
+        let status = game.take_status().expect("overflow reported");
+        assert!(status.contains("particle command queue limit"), "{status}");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+}

@@ -4,6 +4,7 @@ mod bridge;
 mod command;
 mod host;
 mod input;
+mod particles;
 mod query;
 
 #[cfg(test)]
@@ -18,4 +19,8 @@ pub use command::{
 };
 pub use host::{DEFAULT_ROOT, Error, Frame, GLOBAL_MODULE, Instance, SandboxConfig, ScriptHost};
 pub use input::{InputState, KEY_NAMES, MOUSE_NAMES, key_index, mouse_index};
+pub use particles::{
+    MAX_LIVE_PARTICLE_EFFECTS, MAX_PARTICLE_COMMANDS, MAX_RATE_SCALE, MAX_SIZE_SCALE,
+    MAX_TIME_SCALE, ParticleCommand, ParticleEffectId,
+};
 pub use query::Query;

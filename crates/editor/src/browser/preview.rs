@@ -404,6 +404,13 @@ pub(crate) struct Pane {
     audio: Option<Result<AudioPreviewData, String>>,
     audio_pending: Option<u64>,
     audio_volume: f32,
+    particle: Option<particles::EffectDocument>,
+    particle_error: Option<String>,
+    particle_preview: ParticlePreview,
+    particle_texture: Option<TextureHandle>,
+    particle_playing: bool,
+    particle_stretch: bool,
+    particle_dirty: bool,
     preview_stop: bool,
     worker: Option<Worker>,
     wake: WakeSlot,
@@ -435,6 +442,13 @@ impl Default for Pane {
             audio: None,
             audio_pending: None,
             audio_volume: 1.0,
+            particle: None,
+            particle_error: None,
+            particle_preview: ParticlePreview::default(),
+            particle_texture: None,
+            particle_playing: true,
+            particle_stretch: false,
+            particle_dirty: false,
             preview_stop: false,
             worker: None,
             wake: Arc::new(OnceLock::new()),
@@ -495,6 +509,13 @@ impl Pane {
         self.script_pending = None;
         self.audio = None;
         self.audio_pending = None;
+        self.particle = None;
+        self.particle_error = None;
+        self.particle_preview = ParticlePreview::default();
+        self.particle_texture = None;
+        self.particle_playing = true;
+        self.particle_stretch = false;
+        self.particle_dirty = false;
         self.error = None;
         self.stale = true;
     }
@@ -710,9 +731,7 @@ impl Pane {
             AssetKind::Scene => self.scene_pane(ui, path),
             AssetKind::Script => self.script_pane(ui, path),
             AssetKind::Audio => self.audio_pane(ui, path, actions, audio_preview),
-            AssetKind::Particle => {
-                ui.label(format!("Particle effect {}", path.display()));
-            }
+            AssetKind::Particle => self.particle_pane(ui, path, actions),
         }
     }
 
@@ -1136,6 +1155,369 @@ impl Pane {
             ui.label(format!("Preview unavailable: {reason}"));
         }
     }
+
+    fn particle_pane(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: &Path,
+        actions: &mut Vec<EditorAction>,
+    ) {
+        if self.particle.is_none() && self.particle_error.is_none() {
+            match asset::particle::load_effect(path) {
+                Ok(document) => {
+                    self.particle = Some(document);
+                    self.particle_dirty = true;
+                }
+                Err(err) => self.particle_error = Some(err.to_string()),
+            }
+        }
+        if let Some(err) = &self.particle_error {
+            ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
+            return;
+        }
+        let Some(_) = self.particle.as_ref() else {
+            return;
+        };
+        ui.label("GPU preview unavailable in the asset pane; using CPU-visual preview");
+        ui.horizontal(|ui| {
+            let label = if self.particle_playing { "Pause" } else { "Play" };
+            if ui.button(label).clicked() {
+                self.particle_playing = !self.particle_playing;
+            }
+            if ui.button("Restart").clicked() {
+                self.particle_dirty = true;
+            }
+            let mut stretch = self.particle_stretch;
+            egui::ComboBox::from_id_salt("particle-preview-mode")
+                .selected_text(if stretch {
+                    "stretch"
+                } else {
+                    "camera-facing"
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut stretch, false, "camera-facing");
+                    ui.selectable_value(&mut stretch, true, "stretch");
+                });
+            if stretch != self.particle_stretch {
+                self.particle_stretch = stretch;
+                self.particle_dirty = true;
+            }
+        });
+        let dt = ui.input(|input| input.stable_dt.min(0.1));
+        if self.particle_dirty {
+            if let Some(document) = self.particle.as_ref() {
+                self.particle_preview
+                    .rebuild(document, self.particle_stretch);
+            }
+            self.particle_dirty = false;
+        }
+        if let Some(document) = self.particle.as_ref() {
+            if self.particle_playing {
+                ui.ctx().request_repaint();
+            }
+            self.particle_preview
+                .advance(dt, self.particle_playing, document);
+        }
+        if let Some(err) = &self.particle_preview.error {
+            ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
+        }
+        if let Some(image) = self.particle_preview.image.take() {
+            match self.particle_texture.as_mut() {
+                Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+                None => {
+                    self.particle_texture = Some(ui.ctx().load_texture(
+                        format!("particle-preview:{}", path.display()),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+        }
+        if let Some(texture) = self.particle_texture.as_ref() {
+            let width = ui.available_width().max(1.0);
+            let height = width * 2.0 / 3.0;
+            ui.add(
+                egui::Image::new(texture)
+                    .fit_to_exact_size(egui::vec2(width, height))
+                    .sense(egui::Sense::hover()),
+            );
+        }
+        if let Some(document) = self.particle.as_ref() {
+            ui.label(format!(
+                "Atlas: {} columns x {} rows, {} frame(s)",
+                document.atlas.columns, document.atlas.rows, document.atlas.count
+            ));
+            atlas_grid(ui, &document.atlas);
+        }
+        ui.separator();
+        let id = egui::Id::new(("browser-particle", path));
+        let mut changed = false;
+        if let Some(document) = self.particle.as_mut() {
+            changed = crate::panels::particle_body(ui, id, path, document);
+        }
+        if changed {
+            self.particle_dirty = true;
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("Save and recook").clicked()
+                && let Some(document) = self.particle.as_ref()
+            {
+                actions.push(EditorAction::ParticleEdited {
+                    path: path.to_path_buf(),
+                    document: document.clone(),
+                    write_disk: true,
+                });
+                self.particle_dirty = true;
+            }
+            if ui.button("Revert").clicked() {
+                self.particle = None;
+                self.particle_error = None;
+                self.particle_dirty = true;
+            }
+        });
+    }
+}
+
+const PREVIEW_WIDTH: usize = 240;
+const PREVIEW_HEIGHT: usize = 160;
+
+#[derive(Default)]
+struct ParticlePreview {
+    runtime: Option<particles::CpuRuntime>,
+    commands: particles::ParticleCommandBuffer,
+    instance: Option<u64>,
+    tick: u64,
+    accumulator: f32,
+    error: Option<String>,
+    pixels: Vec<u8>,
+    image: Option<egui::ColorImage>,
+}
+
+impl ParticlePreview {
+    fn rebuild(&mut self, document: &particles::EffectDocument, stretch: bool) {
+        self.runtime = None;
+        self.instance = None;
+        self.commands.clear();
+        self.tick = 0;
+        self.accumulator = 0.0;
+        self.error = None;
+        self.image = None;
+        let mut preview = document.clone();
+        preview.simulation = particles::SimulationMode::Cpu;
+        preview.deterministic = false;
+        preview.render = if stretch {
+            particles::RenderMode::Stretch
+        } else {
+            particles::RenderMode::Billboard
+        };
+        if let Err(err) = preview.validate() {
+            self.error = Some(err.to_string());
+            return;
+        }
+        let cooked = match particles::cook_document(&preview, 0) {
+            Ok(cooked) => cooked,
+            Err(err) => {
+                self.error = Some(err.to_string());
+                return;
+            }
+        };
+        let mut runtime = particles::CpuRuntime::new();
+        let mut desc = particles::CpuInstanceDesc::new(Arc::new(cooked));
+        desc.seed = 1;
+        desc.component_seed = 1;
+        desc.stable_order = 1;
+        match runtime.activate(desc) {
+            Ok(id) => self.instance = Some(id),
+            Err(particles::AdmissionRejection::BudgetExhausted) => {
+                self.error = Some("preview budget_exhausted on CPU pool (16384 slots)".to_string());
+                return;
+            }
+            Err(particles::AdmissionRejection::Unsupported) => {
+                self.error = Some("preview effect is unsupported".to_string());
+                return;
+            }
+        }
+        self.runtime = Some(runtime);
+        self.pixels = vec![0; PREVIEW_WIDTH * PREVIEW_HEIGHT * 4];
+        for pixel in self.pixels.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[16, 18, 22, 255]);
+        }
+        self.raster(&[]);
+        self.image = Some(egui::ColorImage::from_rgba_unmultiplied(
+            [PREVIEW_WIDTH, PREVIEW_HEIGHT],
+            &self.pixels,
+        ));
+    }
+
+    fn advance(&mut self, dt: f32, playing: bool, _document: &particles::EffectDocument) {
+        let Some(runtime) = self.runtime.as_mut() else {
+            return;
+        };
+        if self.instance.is_none() {
+            return;
+        }
+        if playing {
+            self.accumulator += dt.clamp(0.0, 0.1);
+            let mut steps = 0;
+            while self.accumulator >= particles::SIM_TICK && steps < 4 {
+                let snapshot = particles::ColliderSnapshot::default();
+                runtime.step(self.tick, &snapshot, &mut self.commands);
+                self.tick += 1;
+                self.accumulator -= particles::SIM_TICK;
+                steps += 1;
+            }
+            if steps == 4 {
+                self.accumulator = 0.0;
+            }
+        }
+        let mut frame = Vec::new();
+        runtime.pack_into(1.0, &[0], &mut frame);
+        self.raster(&frame);
+        self.image = Some(egui::ColorImage::from_rgba_unmultiplied(
+            [PREVIEW_WIDTH, PREVIEW_HEIGHT],
+            &self.pixels,
+        ));
+    }
+
+    fn raster(&mut self, particles: &[particles::RenderParticle]) {
+        if self.pixels.len() != PREVIEW_WIDTH * PREVIEW_HEIGHT * 4 {
+            self.pixels = vec![0; PREVIEW_WIDTH * PREVIEW_HEIGHT * 4];
+        }
+        for pixel in self.pixels.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[16, 18, 22, 255]);
+        }
+        if particles.is_empty() {
+            return;
+        }
+        let mut min = glam::Vec2::splat(f32::MAX);
+        let mut max = glam::Vec2::splat(f32::MIN);
+        for particle in particles {
+            let p = glam::Vec2::new(particle.position[0], particle.position[1]);
+            if p.is_finite() {
+                min = min.min(p);
+                max = max.max(p);
+            }
+        }
+        let extent = (max - min).max_element().max(0.5) * 1.25;
+        let center = (min + max) * 0.5;
+        let scale = (PREVIEW_WIDTH.min(PREVIEW_HEIGHT) as f32 * 0.8) / extent;
+        let mut order: Vec<usize> = (0..particles.len()).collect();
+        order.sort_by(|&a, &b| {
+            particles[a].position[2]
+                .total_cmp(&particles[b].position[2])
+                .then(a.cmp(&b))
+        });
+        let mut accum = vec![0.0f32; PREVIEW_WIDTH * PREVIEW_HEIGHT * 4];
+        for &index in &order {
+            let particle = &particles[index];
+            let px = (particle.position[0] - center.x) * scale + PREVIEW_WIDTH as f32 * 0.5;
+            let py = PREVIEW_HEIGHT as f32 * 0.5 - (particle.position[1] - center.y) * scale;
+            if !px.is_finite() || !py.is_finite() {
+                continue;
+            }
+            let radius = (particle.size * scale * 0.5).clamp(0.6, 64.0);
+            let stretch = particle.flags & particles::PARTICLE_FLAG_STRETCH != 0;
+            let additive = particle.flags & particles::PARTICLE_FLAG_ADDITIVE != 0;
+            let mut dir = glam::Vec2::new(particle.velocity[0], particle.velocity[1]);
+            if stretch && dir.length_squared() > 1.0e-4 {
+                dir = dir.normalize();
+            }
+            let major = if stretch && dir.length_squared() > 1.0e-4 {
+                radius * 2.0
+            } else {
+                radius
+            };
+            let minor = if stretch { radius * 0.65 } else { radius };
+            let bounds = (major.max(minor) + 1.0).ceil() as i32;
+            let cx = px.round() as i32;
+            let cy = py.round() as i32;
+            let color = particle.color;
+            let r = color[0].clamp(0.0, 8.0);
+            let g = color[1].clamp(0.0, 8.0);
+            let b = color[2].clamp(0.0, 8.0);
+            let a = color[3].clamp(0.0, 1.0);
+            for oy in -bounds..=bounds {
+                let y = cy + oy;
+                if y < 0 || y >= PREVIEW_HEIGHT as i32 {
+                    continue;
+                }
+                for ox in -bounds..=bounds {
+                    let x = cx + ox;
+                    if x < 0 || x >= PREVIEW_WIDTH as i32 {
+                        continue;
+                    }
+                    let dx = x as f32 + 0.5 - px;
+                    let dy = y as f32 + 0.5 - py;
+                    let (along, across) = if stretch && dir.length_squared() > 1.0e-4 {
+                        (dx * dir.x + dy * dir.y, -dx * dir.y + dy * dir.x)
+                    } else {
+                        (dx, dy)
+                    };
+                    let dist = ((along / major).powi(2) + (across / minor).powi(2)).sqrt();
+                    if dist >= 1.0 {
+                        continue;
+                    }
+                    let coverage = (1.0 - dist).clamp(0.0, 1.0);
+                    let offset = ((y as usize) * PREVIEW_WIDTH + x as usize) * 4;
+                    if additive {
+                        accum[offset] += r * coverage;
+                        accum[offset + 1] += g * coverage;
+                        accum[offset + 2] += b * coverage;
+                    } else {
+                        let alpha = a * coverage;
+                        accum[offset] += r * alpha;
+                        accum[offset + 1] += g * alpha;
+                        accum[offset + 2] += b * alpha;
+                        accum[offset + 3] = accum[offset + 3] * (1.0 - alpha) + alpha;
+                    }
+                }
+            }
+        }
+        for (index, pixel) in self.pixels.chunks_exact_mut(4).enumerate() {
+            let base = index * 4;
+            pixel[0] = ((accum[base] * 255.0).min(255.0)) as u8;
+            pixel[1] = ((accum[base + 1] * 255.0).min(255.0)) as u8;
+            pixel[2] = ((accum[base + 2] * 255.0).min(255.0)) as u8;
+            pixel[3] = 255;
+        }
+    }
+}
+
+fn atlas_grid(ui: &mut egui::Ui, atlas: &particles::AtlasSpec) {
+    let columns = atlas.columns.max(1) as usize;
+    let rows = atlas.rows.max(1) as usize;
+    let count = atlas.count as usize;
+    let cell = (ui.available_width() / columns as f32).min(32.0).max(8.0);
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(cell * columns as f32, cell * rows as f32),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+    for row in 0..rows {
+        for column in 0..columns {
+            let index = row * columns + column;
+            if index >= count {
+                continue;
+            }
+            let min = rect.min + egui::vec2(column as f32 * cell, row as f32 * cell);
+            let cell_rect = egui::Rect::from_min_size(min, egui::vec2(cell - 2.0, cell - 2.0));
+            painter.rect_filled(cell_rect, 1.0, egui::Color32::from_gray(48));
+            painter.rect_stroke(
+                cell_rect,
+                1.0,
+                egui::Stroke::new(1.0, egui::Color32::from_gray(110)),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                cell_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("{index}"),
+                egui::FontId::monospace(10.0),
+                egui::Color32::from_gray(210),
+            );
+        }
+    }
 }
 
 fn channel_label(channels: u16) -> &'static str {
@@ -1329,8 +1711,56 @@ fn relative(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{SCRIPT_LIMIT, audio_preview, format_duration, format_size, truncate_script};
+    use super::{
+        ParticlePreview, SCRIPT_LIMIT, audio_preview, format_duration, format_size, truncate_script,
+    };
     const OGG_BEEP: &[u8] = include_bytes!("../../../asset/src/audio/testdata/beep.ogg");
+
+    #[test]
+    fn particle_preview_simulates_and_draws_a_cpu_visual_frame() {
+        let ron = r#"(
+            version: 1,
+            guid: "11111111-1111-4111-8111-111111111111",
+            simulation: gpu,
+            deterministic: false,
+            budget: (priority: 0),
+            blend: alpha,
+            render: billboard,
+            lighting: unlit,
+            texture: "textures/smoke.png",
+            atlas: (columns: 1, rows: 1, count: 1),
+            soft_distance: 0.0,
+            collision_layers: [],
+            emitters: [(
+                name: "smoke",
+                max_particles: 16,
+                spawn: (rate: 0.0, bursts: [(time: 0.0, count: 4)], duration: 1.0, loop: false, delay: 0.0),
+                shape: (kind: point),
+                velocity: (kind: cone, direction: [0, 1, 0], angle_deg: 0.0, speed: [1.0, 1.0]),
+                lifetime: (1.0, 1.0),
+                size: [(0.0, 0.5)],
+                color: [(0.0, [1.0, 0.5, 0.25, 1.0])],
+                rotation: (0.0, 0.0),
+                frame: random,
+                modules: [],
+                events: []
+            )]
+        )"#;
+        let document = particles::parse_effect(ron).unwrap();
+        let mut preview = ParticlePreview::default();
+        preview.rebuild(&document, false);
+        assert!(preview.error.is_none(), "{:?}", preview.error);
+        preview.advance(1.0 / 64.0, true, &document);
+        let image = preview.image.as_ref().expect("preview image");
+        assert_eq!(image.size, [super::PREVIEW_WIDTH, super::PREVIEW_HEIGHT]);
+        assert!(
+            preview
+                .pixels
+                .chunks_exact(4)
+                .any(|pixel| pixel[0] > 30 || pixel[1] > 30),
+            "preview must draw at least one particle"
+        );
+    }
 
     #[test]
     fn script_preview_truncates_on_a_utf8_boundary_and_marks_it() {

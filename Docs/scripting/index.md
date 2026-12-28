@@ -98,6 +98,8 @@ Scripts never hold `&mut Scene`; they queue commands. A command that targets an 
 
 The global [`audio`](audio.md) table queues presentation commands the same way. Scripts never observe playback state, so audio cannot make deterministic gameplay depend on the sound device; audio is applied after physics and pumped before rendering. `Entity:play_audio` and `Entity:stop_audio` control an entity's `AudioSource`.
 
+The global [`particles`](particles.md) table starts and adjusts visual particle effects. Deterministic particle effects and their collision/death events stay in Rust `Project::tick`; scripts cannot start them or read particle state.
+
 ## Sandbox
 
 - `os`, `io`, `dofile`, `loadfile` are unavailable.
@@ -112,9 +114,10 @@ The global [`audio`](audio.md) table queues presentation commands the same way. 
 - [`entity.md`](entity.md) — writes: handles returned by `world:find`, `world:spawn`, `world:children`.
 - [`components.md`](components.md) — component descriptor tables and which fields each accepts.
 - [`audio.md`](audio.md) — sounds, `Sound` handles and audio buses.
+- [`particles.md`](particles.md) — visual particle effects, `ParticleEffect` handles and the `particle_emitter` fields.
 - [`modules.md`](modules.md) — module contract details, `require`, lifecycle and errors.
 - `crates/script/defs/engine.d.luau` — the same types, checked by `luau-analyze --defs` in strict mode.
 
-Not exposed to scripts: mouse cursor position, audio playback state, and the Camera, Environment and Script components. These need `physics` or `app` changes first.
+Not exposed to scripts: mouse cursor position, audio/particle playback state, deterministic particle events or tick commands, budget diagnostics, and the Camera, Environment and Script components. These need `physics` or `app` changes first.
 
 A project's components are part of the scripting surface: register them with `Project::register_components`, derive `Component` with `default = true` when a script may create them, and they are readable and writable by name exactly like the engine's own. Deterministic gameplay still belongs in a Rust tick system, not in a script; Lua is the content layer.

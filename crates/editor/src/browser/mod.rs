@@ -127,10 +127,11 @@ enum KindFilter {
     Audio,
     Script,
     Model,
+    Particle,
 }
 
 impl KindFilter {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::All,
         Self::Scene,
         Self::Material,
@@ -139,6 +140,7 @@ impl KindFilter {
         Self::Audio,
         Self::Script,
         Self::Model,
+        Self::Particle,
     ];
 
     fn label(self) -> &'static str {
@@ -151,6 +153,7 @@ impl KindFilter {
             Self::Audio => "Audio",
             Self::Script => "Scripts",
             Self::Model => "Models",
+            Self::Particle => "Particles",
         }
     }
 
@@ -164,6 +167,7 @@ impl KindFilter {
             Self::Audio => kind == AssetKind::Audio,
             Self::Script => kind == AssetKind::Script,
             Self::Model => kind == AssetKind::Model,
+            Self::Particle => kind == AssetKind::Particle,
         }
     }
 }
@@ -222,9 +226,11 @@ pub struct Catalog {
     pub materials: Vec<Entry>,
     pub meshes: Vec<Entry>,
     pub audios: Vec<Entry>,
+    pub particles: Vec<Entry>,
     material_index: HashMap<AssetId, usize>,
     mesh_index: HashMap<AssetId, usize>,
     audio_index: HashMap<AssetId, usize>,
+    particle_index: HashMap<AssetId, usize>,
     stamps: HashMap<PathBuf, FileStamp>,
 }
 
@@ -245,6 +251,12 @@ impl Catalog {
         self.audio_index
             .get(&id)
             .and_then(|index| self.audios.get(*index))
+    }
+
+    pub fn particle(&self, id: AssetId) -> Option<&Entry> {
+        self.particle_index
+            .get(&id)
+            .and_then(|index| self.particles.get(*index))
     }
 
     pub(crate) fn stamp(&self, path: &Path) -> Option<FileStamp> {
@@ -618,6 +630,10 @@ impl Browser {
                 }
                 if ui.button("New Material").clicked() {
                     self.new_asset(&roots, AssetKind::Material);
+                    ui.close();
+                }
+                if ui.button("New Particle").clicked() {
+                    self.new_asset(&roots, AssetKind::Particle);
                     ui.close();
                 }
                 if ui.button("New Script").clicked() {
@@ -1261,6 +1277,10 @@ impl Browser {
                 .strip_suffix(".mat.ron")
                 .map(str::to_string)
                 .unwrap_or_else(|| text.clone()),
+            AssetKind::Particle => text
+                .strip_suffix(".particle.ron")
+                .map(str::to_string)
+                .unwrap_or_else(|| text.clone()),
             _ => Path::new(&text)
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().to_string())
@@ -1287,7 +1307,9 @@ impl Browser {
     fn new_asset(&mut self, roots: &Roots, kind: AssetKind) {
         let current = self.current_folder_path(roots);
         let folder = match kind {
-            AssetKind::Material => current.unwrap_or_else(|| roots.assets.clone()),
+            AssetKind::Material | AssetKind::Particle => {
+                current.unwrap_or_else(|| roots.assets.clone())
+            }
             AssetKind::Script => current
                 .filter(|folder| asset::is_within(folder, &roots.scripts))
                 .unwrap_or_else(|| roots.scripts.clone()),
@@ -1681,6 +1703,14 @@ fn catalog_of(entries: &[Entry]) -> Catalog {
                 {
                     catalog.audio_index.insert(id, catalog.audios.len());
                     catalog.audios.push(entry.clone());
+                }
+            }
+            AssetKind::Particle => {
+                if let Some(id) = entry.id
+                    && !catalog.particle_index.contains_key(&id)
+                {
+                    catalog.particle_index.insert(id, catalog.particles.len());
+                    catalog.particles.push(entry.clone());
                 }
             }
             _ => {}

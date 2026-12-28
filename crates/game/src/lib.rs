@@ -208,6 +208,10 @@ pub struct Game {
     audio_commands: Vec<script::AudioCommand>,
     /// Audio commands queued by `start` callbacks are kept for the first frame's queue.
     audio_from_start: bool,
+    /// Particle presentation commands scripts queued this frame, applied by `app`.
+    particle_commands: Vec<script::ParticleCommand>,
+    /// Particle commands queued by `start` callbacks are kept for the first frame's queue.
+    particle_from_start: bool,
     playing: bool,
     script_root: PathBuf,
     host: Option<ScriptHost>,
@@ -234,6 +238,8 @@ impl Game {
             body_commands: Vec::new(),
             audio_commands: Vec::new(),
             audio_from_start: false,
+            particle_commands: Vec::new(),
+            particle_from_start: false,
             playing: false,
             script_root: PathBuf::from(script::DEFAULT_ROOT),
             host: None,
@@ -321,6 +327,8 @@ impl Game {
         self.resolved.clear();
         self.audio_commands.clear();
         self.audio_from_start = false;
+        self.particle_commands.clear();
+        self.particle_from_start = false;
         self.tick = 0;
         self.status = None;
         self.host = None;
@@ -333,6 +341,7 @@ impl Game {
         scene.update();
         let root = self.script_root.clone();
         let mut host = ScriptHost::with_bridge(&root, &self.settings.sandbox(), api)?;
+        host.set_particle_catalog(self.particles.deterministic_catalog());
         host.reset_tokens();
         let frame = Frame {
             dt: 0.0,
@@ -362,6 +371,14 @@ impl Game {
             );
         }
         self.audio_from_start = !self.audio_commands.is_empty();
+        host.drain_particle_commands(&mut self.particle_commands);
+        if host.take_particle_overflow() {
+            note(
+                &mut self.status,
+                "script: particle command queue limit reached; extra commands dropped",
+            );
+        }
+        self.particle_from_start = !self.particle_commands.is_empty();
         let mut out = Vec::new();
         host.drain_commands(&mut out);
         let mut lines = Vec::new();
@@ -394,6 +411,8 @@ impl Game {
         self.body_commands.clear();
         self.audio_commands.clear();
         self.audio_from_start = false;
+        self.particle_commands.clear();
+        self.particle_from_start = false;
         self.particles.reset();
     }
 
@@ -448,6 +467,11 @@ impl Game {
             self.audio_from_start = false;
         } else {
             self.audio_commands.clear();
+        }
+        if self.particle_from_start {
+            self.particle_from_start = false;
+        } else {
+            self.particle_commands.clear();
         }
         if self.host.is_none() {
             if !self.settings.scripts_enabled {
@@ -542,6 +566,13 @@ impl Game {
                     "script: audio command queue limit reached; extra commands dropped",
                 );
             }
+            host.drain_particle_commands(&mut self.particle_commands);
+            if host.take_particle_overflow() {
+                note(
+                    &mut self.status,
+                    "script: particle command queue limit reached; extra commands dropped",
+                );
+            }
         }
         if let Some(host) = self.host.as_ref() {
             apply(
@@ -555,6 +586,7 @@ impl Game {
             );
         }
         self.audio_from_start = false;
+        self.particle_from_start = false;
         self.tick += 1;
         Ok(())
     }
@@ -617,6 +649,19 @@ impl Game {
     /// physics step and translates them into [`audio::Audio`] calls.
     pub fn take_audio_commands(&mut self) -> Vec<script::AudioCommand> {
         std::mem::take(&mut self.audio_commands)
+    }
+
+    /// Particle presentation commands scripts queued this frame, in emission order. `app` drains
+    /// them and translates them into visual particle instances.
+    pub fn take_particle_commands(&mut self) -> Vec<script::ParticleCommand> {
+        std::mem::take(&mut self.particle_commands)
+    }
+
+    /// Marks a script `ParticleEffect` handle stale after its instance stopped or finished.
+    pub fn particle_finished(&self, effect: script::ParticleEffectId) {
+        if let Some(host) = self.host.as_ref() {
+            host.invalidate_particle_effect(effect);
+        }
     }
 
     /// Resolves a script target against this session's spawn tokens.

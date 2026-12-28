@@ -25,6 +25,7 @@ The **+** menu in the Assets header creates assets:
 |---|---|---|
 | New Folder | selected folder, or the project's `assets` folder at the root | `new_folder`, `new_folder_2`, ... |
 | New Material | selected folder, or `assets` | `new_material.mat.ron` with a fresh guid |
+| New Particle | selected folder, or `assets` | `new_particle.particle.ron` with a fresh guid and a valid smoke template |
 | New Script | selected folder when it is inside the scripts folder, otherwise the scripts folder | `new_script.luau` with a `--!strict` template |
 | New Scene | selected folder, otherwise `<project>/scenes` | `new_scene.ron` with a fresh guid and no nodes |
 
@@ -37,6 +38,7 @@ Colliding names get a numeric suffix; existing files are never overwritten. The 
 | `*.ron` except `*.mat.ron` and `*.import.ron` | Scene | Guid, node, material and mesh counts, first 32 node names |
 | `*.import.ron` | Texture or audio import sidecar | Not listed as an asset |
 | `*.mat.ron` | Material | A shaded sphere with the material's albedo |
+| `*.particle.ron` | Particle effect | Effect editor and CPU-visual live preview |
 | `*.mesh` | Mesh | The imported geometry, orbitable |
 | `png`, `jpg`, `jpeg`, `tga` | Texture | The image, its source dimensions and its import settings |
 | `hdr`, `exr` | HDRI | The image, its source dimensions and its import settings |
@@ -48,7 +50,7 @@ The preview header shows the file's relative path, GUID when it has one, and siz
 
 ## Filters and sorting
 
-The header has a substring filter, a kind filter, a sort key, a sort direction button and a **Problems** toggle. Kind choices are **All**, **Scenes**, **Materials**, **Meshes**, **Images** (textures and HDRIs), **Audio**, **Scripts** and **Models**. The sort key is **Name**, **Kind** or **Modified**, ascending or descending. Missing modification times sort last in either direction; ties break by relative path so the order is deterministic.
+The header has a substring filter, a kind filter, a sort key, a sort direction button and a **Problems** toggle. Kind choices are **All**, **Scenes**, **Materials**, **Meshes**, **Images** (textures and HDRIs), **Audio**, **Scripts**, **Models** and **Particles**. The sort key is **Name**, **Kind** or **Modified**, ascending or descending. Missing modification times sort last in either direction; ties break by relative path so the order is deterministic.
 
 The text filter matches the relative path case-insensitively. A folder lists its direct assets when the text filter is empty and searches all descendants when it is not. The footer shows the visible asset count and, when any visible asset has a problem, the visible problem count; the header shows the project-wide problem count. Arrow-key navigation and Shift ranges follow the visible, filtered and sorted order.
 
@@ -74,7 +76,7 @@ Double-click or press Enter to run the asset's action. The preview pane header h
 | Scene | **Open scene**: loaded in the Viewport |
 | Script | **Open in editor**: opened in the operating system's default `.luau` application |
 | Model | **Import model…**: imported into the file's folder; the generated scene is opened |
-| Material, texture, HDRI, audio, mesh | **Reveal**: selected in the operating system's file manager; the asset is shown in the preview pane and there is no separate Open action |
+| Material, texture, HDRI, audio, mesh, particle | **Reveal**: selected in the operating system's file manager; the asset is shown in the preview pane and there is no separate Open action |
 
 A material, texture, audio or mesh has no separate editor window: its fields are in the preview pane and in the Inspector.
 
@@ -146,6 +148,21 @@ An audio asset's import settings live in `<name>.import.ron` beside the source. 
 The preview pane shows the duration, channel count and sample rate, a waveform computed on the background worker, and **Play** / **Stop** and **Volume** controls. The waveform decodes only a bounded prefix of a long file and says so when it is truncated. Preview playback uses the `ui` mixer bus and its own voice group, so it keeps playing across Play, Pause and Stop of the game and stops when another asset is selected, the file changes, the scene or project changes, or the editor closes. When no audio output device is open the button is disabled and the pane shows the device error.
 
 The Inspector edits `AudioSource` and `AudioListener` fields through their component schema; the `clip` field lists project audio assets and also accepts a dragged audio tile. Dropping an audio tile on a hierarchy row adds an `AudioSource` with that clip when the entity has none, otherwise replaces its clip and keeps the other fields; the `clip` field accepts the same drop.
+
+## Particle effects
+
+`.particle.ron` assets are listed as **Particles** and can be created from the **+** menu as **New Particle**. Selecting one opens the effect editor in the preview pane:
+
+- shared fields: simulation (`gpu`, `auto`, `cpu`), deterministic (only with `cpu`), blend, render, lighting, texture path, soft distance, priority, atlas grid and count, collision layers;
+- emitters: name, `max_particles`, spawn rate/bursts/duration/loop/delay, shape, velocity, lifetime/rotation/frame mode, modules (gravity, drag, wind, turbulence, collision, kill planes), event toggles;
+- size and color curves as editable point tables with a mini-graph;
+- validation, particle working limit, backend estimate and LUT cook check;
+- a CPU-visual preview with its own instance, camera and clock, Play/Pause/Restart, camera-facing/stretch mode switch and atlas frame grid. If the GPU path is unavailable for preview the pane states that it is using CPU-visual software preview;
+- **Save and recook** writes the document atomically, recooks `.ptcl` and restarts the preview instance; active scene instances keep their old effect and report `restart_play_required` until Play restarts (the Inspector offers **Restart Play**).
+
+The Inspector edits `ParticleEmitter` with an effect chooser (from the project particle catalog), seed, tint, playing, rate/time/size scale, the effect's working limit and estimated backend, the instance status (`active`, `paused`, `budget_exhausted`, `unsupported`, `missing_effect`, `restart_play_required`, `fallback_cpu`) and CPU/GPU pool usage. Dropping a particle asset on a hierarchy row assigns its effect to a `ParticleEmitter` (adding the component when missing); dropping it on the viewport spawns a new emitter entity two metres in front of the camera.
+
+Renaming, moving, duplicating and deleting particle assets follow the same rules as materials: references in scenes and effect texture paths are rewritten atomically, duplicate gets a fresh GUID, and delete removes cooked `<guid>.ptcl` and `<guid>.rev` outputs.
 
 ## Material fields
 

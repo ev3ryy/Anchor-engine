@@ -51,6 +51,8 @@ pub(crate) struct Panels<'a> {
     /// How many mesh renderers in the current scene use each material.
     pub material_usage: &'a std::collections::HashMap<scene::AssetId, usize>,
     pub audio_preview: crate::AudioPreviewView<'a>,
+    pub particle_statuses: &'a [(scene::Entity, particles::InstanceStatus)],
+    pub particle_budget: crate::ParticleBudgetView,
 }
 
 #[derive(Clone)]
@@ -274,11 +276,19 @@ impl TabViewer for Panels<'_> {
                                 kind: asset.kind,
                             });
                         }
+                        crate::browser::AssetKind::Particle => spawn_particle_at(
+                            self.world,
+                            self.selection,
+                            self.history,
+                            self.materials,
+                            self.camera,
+                            &asset,
+                            self.actions,
+                        ),
                         crate::browser::AssetKind::Material
                         | crate::browser::AssetKind::Texture
                         | crate::browser::AssetKind::Hdri
                         | crate::browser::AssetKind::Audio
-                        | crate::browser::AssetKind::Particle
                         | crate::browser::AssetKind::Scene => {
                             self.actions.push(EditorAction::Status(
                                 "this asset cannot be dropped into the viewport".to_string(),
@@ -302,6 +312,8 @@ impl TabViewer for Panels<'_> {
                     self.roots.as_ref(),
                     catalog,
                     thumbs,
+                    self.particle_statuses,
+                    self.particle_budget,
                 );
             }
             Tab::Stats => {
@@ -593,6 +605,48 @@ fn spawn_mesh_at(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn spawn_particle_at(
+    world: &mut scene::Scene,
+    selection: &mut Selection,
+    history: &mut History,
+    materials: &[MaterialBinding],
+    camera: &render::Camera,
+    asset: &crate::browser::AssetDrag,
+    actions: &mut Vec<EditorAction>,
+) {
+    let document = match asset::particle::load_effect(&asset.path) {
+        Ok(document) => document,
+        Err(err) => {
+            actions.push(EditorAction::Status(err.to_string()));
+            return;
+        }
+    };
+    let Some(id) = scene::AssetId::parse(&document.guid) else {
+        actions.push(EditorAction::Status(format!(
+            "particle guid: {}",
+            document.guid
+        )));
+        return;
+    };
+    let position = camera.position() + camera.forward() * 2.0;
+    history.record(world, selection, materials, None);
+    let entity = world.spawn();
+    let _ = world.set_local_position(entity, position);
+    let _ = world.insert(
+        entity,
+        scene::ParticleEmitter {
+            effect: Some(id),
+            ..scene::ParticleEmitter::default()
+        },
+    );
+    selection.select_only(entity);
+    actions.push(EditorAction::AssignParticle {
+        id,
+        path: asset.path.clone(),
+    });
+}
+
 fn hierarchy_collapse_id(entity: scene::Entity) -> egui::Id {
     egui::Id::new(("hierarchy-open", entity))
 }
@@ -816,9 +870,35 @@ fn drop_asset(
             ));
         }
         crate::browser::AssetKind::Particle => {
-            actions.push(EditorAction::Status(
-                "particle: assign it to a ParticleEmitter in the Inspector".to_string(),
-            ));
+            let id = match asset::particle::load_effect(&asset.path) {
+                Ok(document) => match scene::AssetId::parse(&document.guid) {
+                    Some(id) => id,
+                    None => {
+                        actions.push(EditorAction::Status(format!(
+                            "particle guid: {}",
+                            document.guid
+                        )));
+                        return;
+                    }
+                },
+                Err(err) => {
+                    actions.push(EditorAction::Status(err.to_string()));
+                    return;
+                }
+            };
+            history.record(world, selection, materials, None);
+            let mut emitter = world
+                .get::<scene::ParticleEmitter>(entity)
+                .ok()
+                .flatten()
+                .copied()
+                .unwrap_or_default();
+            emitter.effect = Some(id);
+            let _ = world.insert(entity, emitter);
+            actions.push(EditorAction::AssignParticle {
+                id,
+                path: asset.path.clone(),
+            });
         }
     }
 }
@@ -1016,6 +1096,8 @@ pub(crate) fn inspector(
     roots: Option<&crate::browser::Roots>,
     catalog: &crate::browser::Catalog,
     thumbs: &mut crate::browser::thumbs::Cache,
+    particle_statuses: &[(scene::Entity, particles::InstanceStatus)],
+    particle_budget: crate::ParticleBudgetView,
 ) {
     let Some(entity) = selection.primary() else {
         ui.label("No selection");
@@ -1061,6 +1143,8 @@ pub(crate) fn inspector(
             roots,
             catalog,
             thumbs,
+            particle_statuses,
+            particle_budget,
         );
     }
     ui.separator();
@@ -1160,6 +1244,8 @@ fn edit_component(
     roots: Option<&crate::browser::Roots>,
     catalog: &crate::browser::Catalog,
     thumbs: &mut crate::browser::thumbs::Cache,
+    particle_statuses: &[(scene::Entity, particles::InstanceStatus)],
+    particle_budget: crate::ParticleBudgetView,
 ) {
     match id {
         scene::ComponentId::Name => {
@@ -1239,6 +1325,18 @@ fn edit_component(
         }
         scene::ComponentId::Script => edit_script(
             ui, history, world, selection, materials, roots, entity, actions,
+        ),
+        scene::ComponentId::ParticleEmitter => edit_particle_emitter(
+            ui,
+            history,
+            world,
+            selection,
+            materials,
+            entity,
+            catalog,
+            actions,
+            particle_statuses,
+            particle_budget,
         ),
         other => edit_schema_component(
             ui, history, world, selection, materials, entity, other, catalog, actions,
@@ -1514,6 +1612,987 @@ fn flag_row<T: egui::emath::Numeric>(ui: &mut egui::Ui, label: &str, value: &mut
         ui.label(label);
         ui.add(egui::DragValue::new(value).speed(0.1));
     });
+}
+
+fn edit_particle_emitter(
+    ui: &mut egui::Ui,
+    history: &mut History,
+    world: &mut scene::Scene,
+    selection: &Selection,
+    materials: &[MaterialBinding],
+    entity: scene::Entity,
+    catalog: &crate::browser::Catalog,
+    actions: &mut Vec<EditorAction>,
+    particle_statuses: &[(scene::Entity, particles::InstanceStatus)],
+    budget: crate::ParticleBudgetView,
+) {
+    let Some(emitter) = world
+        .get::<scene::ParticleEmitter>(entity)
+        .ok()
+        .flatten()
+        .copied()
+    else {
+        return;
+    };
+    let mut next = emitter;
+    let mut responses = Vec::new();
+    ui.horizontal(|ui| {
+        ui.label("Effect");
+        let label = emitter
+            .effect
+            .and_then(|id| catalog.particle(id))
+            .map(|entry| crate::browser::preview::file_label(&entry.path))
+            .unwrap_or_else(|| {
+                emitter
+                    .effect
+                    .map(|id| id.canonical())
+                    .unwrap_or_else(|| "none".to_string())
+            });
+        let mut chosen = None;
+        egui::ComboBox::from_id_salt(("particle-effect", entity))
+            .selected_text(label)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(emitter.effect.is_none(), "none")
+                    .clicked()
+                {
+                    chosen = Some(None);
+                }
+                for entry in &catalog.particles {
+                    let Some(id) = entry.id else { continue };
+                    let selected = emitter.effect == Some(id);
+                    if ui
+                        .selectable_label(
+                            selected,
+                            crate::browser::preview::file_label(&entry.path),
+                        )
+                        .clicked()
+                    {
+                        chosen = Some(Some((id, entry.path.clone())));
+                    }
+                }
+            });
+        if let Some(chosen) = chosen {
+            history.record(world, selection, materials, None);
+            next.effect = chosen.as_ref().map(|(id, _)| *id);
+            let _ = world.insert(entity, next);
+            if let Some((id, path)) = chosen {
+                actions.push(EditorAction::AssignParticle { id, path });
+            }
+            return;
+        }
+    });
+    if let Some(effect_id) = emitter.effect {
+        if let Some(entry) = catalog.particle(effect_id) {
+            match asset::particle::load_effect(&entry.path) {
+                Ok(document) => {
+                    let limit: u64 = document
+                        .emitters
+                        .iter()
+                        .map(|emitter| u64::from(emitter.max_particles))
+                        .sum();
+                    ui.label(format!(
+                        "Working limit {limit}; simulation {:?}{}",
+                        document.simulation,
+                        if document.deterministic {
+                            " (deterministic)"
+                        } else {
+                            ""
+                        }
+                    ));
+                    ui.label(format!(
+                        "Preview backend: {} (effective backend is chosen when Play starts)",
+                        particle_backend_label(&document)
+                    ));
+                }
+                Err(err) => {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err.to_string());
+                }
+            }
+        } else {
+            ui.colored_label(
+                egui::Color32::from_rgb(230, 170, 70),
+                "effect asset is not in the project catalog",
+            );
+        }
+    }
+    responses.push(ui.checkbox(&mut next.playing, "Playing"));
+    responses.push(scalar_row(ui, "Rate scale", &mut next.rate_scale, 0.01, 0.0..=64.0));
+    responses.push(scalar_row(ui, "Time scale", &mut next.time_scale, 0.01, 0.0..=4.0));
+    responses.push(scalar_row(ui, "Size scale", &mut next.size_scale, 0.01, 0.0..=1024.0));
+    ui.horizontal(|ui| {
+        ui.label("Seed");
+        responses.push(ui.add(egui::DragValue::new(&mut next.seed).speed(1.0)));
+    });
+    ui.horizontal(|ui| {
+        ui.label("Tint");
+        let mut tint = next.tint.to_array();
+        let response = ui.color_edit_button_rgba_unmultiplied(&mut tint);
+        if response.changed() {
+            next.tint = scene::Vec4::from_array(tint);
+        }
+        responses.push(response);
+    });
+    next.rate_scale = next.rate_scale.clamp(0.0, 64.0);
+    next.time_scale = next.time_scale.clamp(0.0, 4.0);
+    next.size_scale = next.size_scale.clamp(0.0, 1024.0);
+    if next != emitter {
+        commit_drag(history, world, selection, materials, &responses);
+        let _ = world.insert(entity, next);
+    }
+    settle_drags(history, &responses);
+
+    ui.separator();
+    let status = particle_statuses
+        .iter()
+        .find(|(candidate, _)| *candidate == entity)
+        .map(|(_, status)| status);
+    match status {
+        Some(particles::InstanceStatus::Active) => {
+            ui.label("Status: active");
+        }
+        Some(particles::InstanceStatus::Paused) => {
+            ui.label("Status: paused");
+        }
+        Some(particles::InstanceStatus::BudgetExhausted) => {
+            ui.colored_label(
+                egui::Color32::from_rgb(230, 150, 60),
+                "Status: budget_exhausted",
+            );
+        }
+        Some(particles::InstanceStatus::Unsupported(reason)) => {
+            ui.colored_label(
+                egui::Color32::from_rgb(220, 90, 90),
+                format!("Status: unsupported ({reason})"),
+            );
+        }
+        Some(particles::InstanceStatus::MissingEffect) => {
+            ui.label("Status: missing_effect");
+        }
+        Some(particles::InstanceStatus::RestartPlayRequired) => {
+            ui.colored_label(
+                egui::Color32::from_rgb(230, 170, 70),
+                "Status: restart_play_required",
+            );
+            if ui.button("Restart Play").clicked() {
+                actions.push(EditorAction::RestartPlay);
+            }
+        }
+        Some(particles::InstanceStatus::FallbackCpu(reason)) => {
+            ui.label(format!("Status: active on CPU fallback ({reason})"));
+        }
+        None => {
+            ui.label("Status: not active in Play");
+        }
+    }
+    ui.label(format!(
+        "CPU pool {}/{}  GPU pool {}/{} ({})",
+        budget.cpu_used,
+        budget.cpu_capacity,
+        budget.gpu_used,
+        budget.gpu_capacity,
+        if budget.gpu_available {
+            "available"
+        } else {
+            "unavailable"
+        }
+    ));
+}
+
+fn particle_backend_label(document: &particles::EffectDocument) -> &'static str {
+    if document.deterministic {
+        return "cpu_deterministic";
+    }
+    match document.simulation {
+        particles::SimulationMode::Cpu => "cpu_visual",
+        particles::SimulationMode::Gpu => "gpu (cpu fallback when unavailable)",
+        particles::SimulationMode::Auto => {
+            let limit: u64 = document
+                .emitters
+                .iter()
+                .map(|emitter| u64::from(emitter.max_particles))
+                .sum();
+            if limit >= u64::from(particles::AUTO_GPU_MIN_LIMIT) {
+                "gpu (auto, cpu below threshold)"
+            } else {
+                "cpu_visual (below auto GPU threshold)"
+            }
+        }
+    }
+}
+
+/// Effect document editor shared by the browser preview pane. Returns whether a field changed.
+pub(crate) fn particle_body(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    path: &Path,
+    document: &mut particles::EffectDocument,
+) -> bool {
+    let before = document.clone();
+    ui.push_id(id, |ui| {
+        ui.label("Effect");
+        ui.horizontal(|ui| {
+            ui.label("Simulation");
+            egui::ComboBox::from_id_salt(("particle-simulation", id))
+                .selected_text(match document.simulation {
+                    particles::SimulationMode::Gpu => "gpu",
+                    particles::SimulationMode::Auto => "auto",
+                    particles::SimulationMode::Cpu => "cpu",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut document.simulation,
+                        particles::SimulationMode::Gpu,
+                        "gpu",
+                    );
+                    ui.selectable_value(
+                        &mut document.simulation,
+                        particles::SimulationMode::Auto,
+                        "auto",
+                    );
+                    ui.selectable_value(
+                        &mut document.simulation,
+                        particles::SimulationMode::Cpu,
+                        "cpu",
+                    );
+                });
+            if document.simulation != particles::SimulationMode::Cpu {
+                document.deterministic = false;
+            }
+            ui.add_enabled(
+                document.simulation == particles::SimulationMode::Cpu,
+                egui::Checkbox::new(&mut document.deterministic, "deterministic"),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Blend");
+            egui::ComboBox::from_id_salt(("particle-blend", id))
+                .selected_text(match document.blend {
+                    particles::BlendMode::Alpha => "alpha",
+                    particles::BlendMode::Additive => "additive",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut document.blend,
+                        particles::BlendMode::Alpha,
+                        "alpha",
+                    );
+                    ui.selectable_value(
+                        &mut document.blend,
+                        particles::BlendMode::Additive,
+                        "additive",
+                    );
+                });
+            ui.label("Render");
+            egui::ComboBox::from_id_salt(("particle-render", id))
+                .selected_text(match document.render {
+                    particles::RenderMode::Billboard => "billboard",
+                    particles::RenderMode::Stretch => "stretch",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut document.render,
+                        particles::RenderMode::Billboard,
+                        "billboard",
+                    );
+                    ui.selectable_value(
+                        &mut document.render,
+                        particles::RenderMode::Stretch,
+                        "stretch",
+                    );
+                });
+            ui.label("Lighting");
+            egui::ComboBox::from_id_salt(("particle-lighting", id))
+                .selected_text(match document.lighting {
+                    particles::LightingMode::Unlit => "unlit",
+                    particles::LightingMode::Lit => "lit",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut document.lighting,
+                        particles::LightingMode::Unlit,
+                        "unlit",
+                    );
+                    ui.selectable_value(
+                        &mut document.lighting,
+                        particles::LightingMode::Lit,
+                        "lit",
+                    );
+                });
+        });
+        ui.horizontal(|ui| {
+            ui.label("Texture");
+            ui.text_edit_singleline(&mut document.texture);
+            ui.label("Soft");
+            ui.add(
+                egui::DragValue::new(&mut document.soft_distance)
+                    .speed(0.01)
+                    .range(0.0..=1000.0),
+            );
+            ui.label("Priority");
+            ui.add(egui::DragValue::new(&mut document.budget.priority).speed(1.0));
+        });
+        let directory = path.parent().unwrap_or_else(|| Path::new("."));
+        ui.label(format!(
+            "Texture source: {}",
+            asset::resolve_stored(&document.texture, directory).display()
+        ));
+        ui.horizontal(|ui| {
+            ui.label("Atlas");
+            ui.add(
+                egui::DragValue::new(&mut document.atlas.columns)
+                    .range(1..=16)
+                    .prefix("cols "),
+            );
+            ui.add(
+                egui::DragValue::new(&mut document.atlas.rows)
+                    .range(1..=16)
+                    .prefix("rows "),
+            );
+            ui.add(
+                egui::DragValue::new(&mut document.atlas.count)
+                    .range(1..=256)
+                    .prefix("frames "),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Collision layers");
+            for (label, layer) in [
+                ("world", particles::CollisionLayerSpec::World),
+                ("prop", particles::CollisionLayerSpec::Prop),
+                ("character", particles::CollisionLayerSpec::Character),
+            ] {
+                let mut enabled = document.collision_layers.contains(&layer);
+                if ui.checkbox(&mut enabled, label).changed() {
+                    if enabled {
+                        document.collision_layers.push(layer);
+                    } else {
+                        document.collision_layers.retain(|candidate| *candidate != layer);
+                    }
+                }
+            }
+        });
+        ui.label(format!(
+            "GUID {}  version {}",
+            document.guid, document.version
+        ));
+
+        ui.separator();
+        ui.label("Validation and cook");
+        match document.validate() {
+            Ok(()) => {
+                let limit: u64 = document
+                    .emitters
+                    .iter()
+                    .map(|emitter| u64::from(emitter.max_particles))
+                    .sum();
+                match particles::cook_document(document, 0) {
+                    Ok(cooked) => {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(120, 190, 130),
+                            format!(
+                                "valid: limit {limit}, backend {}, LUT baked for {} emitter(s)",
+                                particle_backend_label(document),
+                                cooked.luts.len()
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err.to_string());
+                    }
+                }
+            }
+            Err(err) => {
+                ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err.to_string());
+            }
+        }
+
+        ui.separator();
+        ui.label(format!("Emitters ({})", document.emitters.len()));
+        let emitter_count = document.emitters.len();
+        let mut remove_emitter = None;
+        for (index, emitter) in document.emitters.iter_mut().enumerate() {
+            let title = if emitter.name.is_empty() {
+                format!("Emitter {index}")
+            } else {
+                format!("{index}: {}", emitter.name)
+            };
+            egui::CollapsingHeader::new(title)
+                .default_open(index == 0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Name");
+                        ui.text_edit_singleline(&mut emitter.name);
+                        ui.label("Max particles");
+                        ui.add(
+                            egui::DragValue::new(&mut emitter.max_particles)
+                                .range(1..=65_536)
+                                .speed(1.0),
+                        );
+                        if emitter_count > 1 && ui.button("Remove").clicked() {
+                            remove_emitter = Some(index);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Spawn");
+                        ui.add(
+                            egui::DragValue::new(&mut emitter.spawn.rate)
+                                .speed(0.5)
+                                .range(0.0..=1_000_000.0)
+                                .prefix("rate "),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut emitter.spawn.duration)
+                                .speed(0.05)
+                                .range(0.001..=3600.0)
+                                .prefix("duration "),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut emitter.spawn.delay)
+                                .speed(0.05)
+                                .range(0.0..=3600.0)
+                                .prefix("delay "),
+                        );
+                        ui.checkbox(&mut emitter.spawn.looped, "loop");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Bursts");
+                        let mut remove_burst = None;
+                        for (burst_index, burst) in emitter.spawn.bursts.iter_mut().enumerate() {
+                            ui.push_id(("burst", index, burst_index), |ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut burst.time)
+                                        .range(0.0..=1.0e4)
+                                        .speed(0.05)
+                                        .prefix("t "),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut burst.count)
+                                        .range(1..=65_536)
+                                        .prefix("n "),
+                                );
+                                if ui.small_button("x").clicked() {
+                                    remove_burst = Some(burst_index);
+                                }
+                            });
+                        }
+                        if let Some(burst_index) = remove_burst {
+                            emitter.spawn.bursts.remove(burst_index);
+                        }
+                        if emitter.spawn.bursts.len() < particles::MAX_BURSTS
+                            && ui.button("+ burst").clicked()
+                        {
+                            emitter.spawn.bursts.push(particles::BurstSpec {
+                                time: 0.0,
+                                count: 1,
+                            });
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Shape");
+                        egui::ComboBox::from_id_salt(("shape-kind", index))
+                            .selected_text(shape_kind_label(emitter.shape.kind))
+                            .show_ui(ui, |ui| {
+                                for kind in [
+                                    particles::ShapeKind::Point,
+                                    particles::ShapeKind::Sphere,
+                                    particles::ShapeKind::Hemisphere,
+                                    particles::ShapeKind::Cone,
+                                    particles::ShapeKind::Box,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut emitter.shape.kind,
+                                        kind,
+                                        shape_kind_label(kind),
+                                    );
+                                }
+                            });
+                        ui.add(
+                            egui::DragValue::new(&mut emitter.shape.radius)
+                                .range(0.0..=1000.0)
+                                .speed(0.01)
+                                .prefix("r "),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut emitter.shape.angle_deg)
+                                .range(0.0..=180.0)
+                                .speed(0.5)
+                                .prefix("angle "),
+                        );
+                        ui.checkbox(&mut emitter.shape.surface, "surface");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Box half extents");
+                        for value in &mut emitter.shape.half_extents {
+                            ui.add(egui::DragValue::new(value).range(0.0..=1000.0).speed(0.01));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Velocity");
+                        egui::ComboBox::from_id_salt(("velocity-kind", index))
+                            .selected_text(match emitter.velocity.kind {
+                                particles::VelocityKind::Cone => "cone",
+                                particles::VelocityKind::Sphere => "sphere",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut emitter.velocity.kind,
+                                    particles::VelocityKind::Cone,
+                                    "cone",
+                                );
+                                ui.selectable_value(
+                                    &mut emitter.velocity.kind,
+                                    particles::VelocityKind::Sphere,
+                                    "sphere",
+                                );
+                            });
+                        ui.add(
+                            egui::DragValue::new(&mut emitter.velocity.angle_deg)
+                                .range(0.0..=180.0)
+                                .speed(0.5)
+                                .prefix("angle "),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut emitter.velocity.radial)
+                                .speed(0.01)
+                                .prefix("radial "),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Direction");
+                        for value in &mut emitter.velocity.direction {
+                            ui.add(egui::DragValue::new(value).speed(0.01));
+                        }
+                        ui.label("Speed");
+                        for value in &mut emitter.velocity.speed {
+                            ui.add(egui::DragValue::new(value).range(0.0..=1.0e6).speed(0.01));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Lifetime");
+                        ui.add(
+                            egui::DragValue::new(&mut emitter.lifetime.0)
+                                .range(0.0..=3600.0)
+                                .speed(0.05),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut emitter.lifetime.1)
+                                .range(0.0..=3600.0)
+                                .speed(0.05),
+                        );
+                        ui.label("Rotation");
+                        ui.add(egui::DragValue::new(&mut emitter.rotation.0).speed(0.05));
+                        ui.add(egui::DragValue::new(&mut emitter.rotation.1).speed(0.05));
+                        ui.label("Frame");
+                        egui::ComboBox::from_id_salt(("frame-mode", index))
+                            .selected_text(match emitter.frame {
+                                particles::FrameMode::Random => "random",
+                                particles::FrameMode::Sequence => "sequence",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut emitter.frame,
+                                    particles::FrameMode::Random,
+                                    "random",
+                                );
+                                ui.selectable_value(
+                                    &mut emitter.frame,
+                                    particles::FrameMode::Sequence,
+                                    "sequence",
+                                );
+                            });
+                    });
+                    ui.label("Size curve");
+                    scalar_curve_editor(ui, ("size", index), &mut emitter.size);
+                    ui.label("Color curve");
+                    color_curve_editor(ui, ("color", index), &mut emitter.color);
+                    ui.label("Modules");
+                    let mut remove_module = None;
+                    for (module_index, module) in emitter.modules.iter_mut().enumerate() {
+                        ui.push_id(("module", index, module_index), |ui| {
+                            ui.horizontal(|ui| {
+                                module_editor(ui, module);
+                                if ui.small_button("x").clicked() {
+                                    remove_module = Some(module_index);
+                                }
+                            });
+                        });
+                    }
+                    if let Some(module_index) = remove_module {
+                        emitter.modules.remove(module_index);
+                    }
+                    ui.menu_button("+ module", |ui| {
+                        let candidates: [(&str, particles::ModuleSpec); 6] = [
+                            (
+                                "gravity",
+                                particles::ModuleSpec::Gravity { scale: 1.0 },
+                            ),
+                            (
+                                "drag",
+                                particles::ModuleSpec::Drag { linear: 0.1 },
+                            ),
+                            (
+                                "wind",
+                                particles::ModuleSpec::Wind {
+                                    vector: vec![0.0, 0.0, 0.0],
+                                },
+                            ),
+                            (
+                                "turbulence",
+                                particles::ModuleSpec::Turbulence {
+                                    strength: 0.1,
+                                    frequency: 1.0,
+                                    octaves: 1,
+                                },
+                            ),
+                            (
+                                "collision",
+                                particles::ModuleSpec::Collision {
+                                    mode: particles::CollisionMode::Bounce,
+                                    restitution: 0.0,
+                                    friction: 0.0,
+                                    max_contacts: 1,
+                                },
+                            ),
+                            (
+                                "kill_planes",
+                                particles::ModuleSpec::KillPlanes(vec![
+                                    particles::KillPlaneSpec {
+                                        normal: vec![0.0, -1.0, 0.0],
+                                        offset: -10.0,
+                                    },
+                                ]),
+                            ),
+                        ];
+                        for (name, module) in candidates {
+                            if ui.button(name).clicked() {
+                                emitter.modules.push(module);
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Events (deterministic only)");
+                        for (label, event) in [
+                            ("collision", particles::EventKind::Collision),
+                            ("death", particles::EventKind::Death),
+                        ] {
+                            let mut enabled = emitter.events.contains(&event);
+                            if ui.checkbox(&mut enabled, label).changed() {
+                                if enabled {
+                                    emitter.events.push(event);
+                                } else {
+                                    emitter.events.retain(|candidate| *candidate != event);
+                                }
+                            }
+                        }
+                    });
+                });
+        }
+        if let Some(index) = remove_emitter {
+            document.emitters.remove(index);
+        }
+        if document.emitters.len() < particles::MAX_EMITTERS && ui.button("+ emitter").clicked() {
+            let mut clone = document.emitters.last().cloned().unwrap_or_else(|| {
+                particles::EmitterSpec {
+                    name: "emitter".to_string(),
+                    max_particles: 256,
+                    spawn: particles::SpawnDocumentSpec {
+                        rate: 16.0,
+                        bursts: Vec::new(),
+                        duration: 1.0,
+                        looped: true,
+                        delay: 0.0,
+                    },
+                    shape: particles::ShapeSpec {
+                        kind: particles::ShapeKind::Sphere,
+                        radius: 0.1,
+                        half_extents: vec![0.1, 0.1, 0.1],
+                        angle_deg: 30.0,
+                        surface: false,
+                    },
+                    velocity: particles::VelocitySpec {
+                        kind: particles::VelocityKind::Cone,
+                        direction: vec![0.0, 1.0, 0.0],
+                        angle_deg: 20.0,
+                        speed: vec![0.5, 1.0],
+                        radial: 0.0,
+                    },
+                    lifetime: (0.8, 1.2),
+                    size: vec![(0.0, 0.15), (1.0, 0.0)],
+                    color: vec![(0.0, vec![1.0, 1.0, 1.0, 1.0]), (1.0, vec![1.0, 1.0, 1.0, 0.0])],
+                    rotation: (0.0, 0.0),
+                    frame: particles::FrameMode::Random,
+                    modules: Vec::new(),
+                    events: Vec::new(),
+                }
+            });
+            clone.name = format!("emitter_{}", document.emitters.len() + 1);
+            document.emitters.push(clone);
+        }
+    });
+    *document != before
+}
+
+fn shape_kind_label(kind: particles::ShapeKind) -> &'static str {
+    match kind {
+        particles::ShapeKind::Point => "point",
+        particles::ShapeKind::Sphere => "sphere",
+        particles::ShapeKind::Hemisphere => "hemisphere",
+        particles::ShapeKind::Cone => "cone",
+        particles::ShapeKind::Box => "box",
+    }
+}
+
+fn scalar_curve_editor(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    points: &mut Vec<(f32, f32)>,
+) -> bool {
+    let before = points.clone();
+    ui.push_id(id, |ui| {
+        curve_graph(ui, points.iter().map(|&(t, value)| (t, value)));
+        let point_count = points.len();
+        let mut remove = None;
+        for (index, (time, value)) in points.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::DragValue::new(time)
+                        .range(0.0..=1.0)
+                        .speed(0.01)
+                        .prefix("t "),
+                );
+                ui.add(egui::DragValue::new(value).speed(0.01).prefix("v "));
+                if point_count > 1 && ui.small_button("x").clicked() {
+                    remove = Some(index);
+                }
+            });
+        }
+        if let Some(index) = remove {
+            points.remove(index);
+        }
+        if points.len() < particles::MAX_CURVE_POINTS
+            && points.last().is_none_or(|(time, _)| *time < 1.0)
+            && ui.button("+ point").clicked()
+        {
+            let last = points.last().copied().unwrap_or((0.0, 1.0));
+            let time = ((last.0 + 1.0) * 0.5).min(1.0);
+            if time > last.0 {
+                points.push((time, last.1));
+            }
+        }
+    });
+    *points != before
+}
+
+fn color_curve_editor(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    points: &mut Vec<(f32, Vec<f32>)>,
+) -> bool {
+    let before = points.clone();
+    ui.push_id(id, |ui| {
+        curve_graph(
+            ui,
+            points.iter().map(|(time, color)| {
+                let alpha = color.get(3).copied().unwrap_or(0.0);
+                (*time, alpha)
+            }),
+        );
+        let point_count = points.len();
+        let mut remove = None;
+        for (index, (time, color)) in points.iter_mut().enumerate() {
+            if color.len() != 4 {
+                color.resize(4, 0.0);
+            }
+            let mut rgba = [
+                color[0],
+                color[1],
+                color[2],
+                color[3],
+            ];
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::DragValue::new(time)
+                        .range(0.0..=1.0)
+                        .speed(0.01)
+                        .prefix("t "),
+                );
+                ui.color_edit_button_rgba_unmultiplied(&mut rgba);
+                for channel in 0..4 {
+                    ui.add(
+                        egui::DragValue::new(&mut rgba[channel])
+                            .speed(0.01)
+                            .fixed_decimals(2),
+                    );
+                }
+                if point_count > 1 && ui.small_button("x").clicked() {
+                    remove = Some(index);
+                }
+            });
+            color.copy_from_slice(&rgba);
+        }
+        if let Some(index) = remove {
+            points.remove(index);
+        }
+        if points.len() < particles::MAX_CURVE_POINTS
+            && points.last().is_none_or(|(time, _)| *time < 1.0)
+            && ui.button("+ point").clicked()
+        {
+            let last = points
+                .last()
+                .cloned()
+                .unwrap_or((0.0, vec![1.0, 1.0, 1.0, 1.0]));
+            let time = ((last.0 + 1.0) * 0.5).min(1.0);
+            if time > last.0 {
+                points.push((time, last.1));
+            }
+        }
+    });
+    *points != before
+}
+
+fn curve_graph(ui: &mut egui::Ui, points: impl Iterator<Item = (f32, f32)>) {
+    let points: Vec<(f32, f32)> = points.collect();
+    let width = ui.available_width().min(220.0).max(80.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 44.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 2.0, egui::Color32::from_gray(24));
+    painter.rect_stroke(
+        rect,
+        2.0,
+        egui::Stroke::new(1.0, egui::Color32::from_gray(60)),
+        egui::StrokeKind::Inside,
+    );
+    if points.len() < 2 {
+        if let Some(&(t, value)) = points.first() {
+            let x = rect.left() + t.clamp(0.0, 1.0) * rect.width();
+            let y = rect.bottom() - value.clamp(-1.0, 4.0) / 4.0 * rect.height();
+            painter.circle_filled(egui::pos2(x, y), 2.5, egui::Color32::from_rgb(120, 190, 255));
+        }
+        return;
+    }
+    let mut line = Vec::with_capacity(points.len());
+    for (t, value) in &points {
+        let x = rect.left() + t.clamp(0.0, 1.0) * rect.width();
+        let y = rect.bottom() - value.clamp(-1.0, 4.0) / 4.0 * rect.height();
+        line.push(egui::pos2(x, y));
+    }
+    painter.add(egui::Shape::line(
+        line,
+        egui::Stroke::new(1.5, egui::Color32::from_rgb(120, 190, 255)),
+    ));
+}
+
+fn module_editor(ui: &mut egui::Ui, module: &mut particles::ModuleSpec) {
+    match module {
+        particles::ModuleSpec::Gravity { scale } => {
+            ui.label("gravity");
+            ui.add(egui::DragValue::new(scale).speed(0.01).prefix("scale "));
+        }
+        particles::ModuleSpec::Drag { linear } => {
+            ui.label("drag");
+            ui.add(
+                egui::DragValue::new(linear)
+                    .range(0.0..=1000.0)
+                    .speed(0.01)
+                    .prefix("linear "),
+            );
+        }
+        particles::ModuleSpec::Wind { vector } => {
+            ui.label("wind");
+            for value in vector.iter_mut() {
+                ui.add(egui::DragValue::new(value).speed(0.01));
+            }
+        }
+        particles::ModuleSpec::Turbulence {
+            strength,
+            frequency,
+            octaves,
+        } => {
+            ui.label("turbulence");
+            ui.add(
+                egui::DragValue::new(strength)
+                    .range(0.0..=1000.0)
+                    .speed(0.01)
+                    .prefix("strength "),
+            );
+            ui.add(
+                egui::DragValue::new(frequency)
+                    .range(0.0..=1000.0)
+                    .speed(0.01)
+                    .prefix("freq "),
+            );
+            ui.add(
+                egui::DragValue::new(octaves)
+                    .range(1..=3)
+                    .prefix("oct "),
+            );
+        }
+        particles::ModuleSpec::Collision {
+            mode,
+            restitution,
+            friction,
+            max_contacts,
+        } => {
+            ui.label("collision");
+            egui::ComboBox::from_id_salt("module-collision-mode")
+                .selected_text(match mode {
+                    particles::CollisionMode::Bounce => "bounce",
+                    particles::CollisionMode::Kill => "kill",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(mode, particles::CollisionMode::Bounce, "bounce");
+                    ui.selectable_value(mode, particles::CollisionMode::Kill, "kill");
+                });
+            ui.add(
+                egui::DragValue::new(restitution)
+                    .range(0.0..=1.0)
+                    .speed(0.01)
+                    .prefix("restitution "),
+            );
+            ui.add(
+                egui::DragValue::new(friction)
+                    .range(0.0..=1.0)
+                    .speed(0.01)
+                    .prefix("friction "),
+            );
+            ui.add(
+                egui::DragValue::new(max_contacts)
+                    .range(1..=8)
+                    .prefix("contacts "),
+            );
+        }
+        particles::ModuleSpec::KillPlanes(planes) => {
+            ui.label("kill_planes");
+            let plane_count = planes.len();
+            let mut remove = None;
+            for (index, plane) in planes.iter_mut().enumerate() {
+                ui.push_id(("kill-plane", index), |ui| {
+                    for value in plane.normal.iter_mut() {
+                        ui.add(egui::DragValue::new(value).speed(0.01));
+                    }
+                    ui.add(
+                        egui::DragValue::new(&mut plane.offset)
+                            .speed(0.01)
+                            .prefix("offset "),
+                    );
+                    if plane_count > 1 && ui.small_button("x").clicked() {
+                        remove = Some(index);
+                    }
+                });
+            }
+            if let Some(index) = remove {
+                planes.remove(index);
+            }
+            if planes.len() < 16 && ui.button("+ plane").clicked() {
+                planes.push(particles::KillPlaneSpec {
+                    normal: vec![0.0, -1.0, 0.0],
+                    offset: 0.0,
+                });
+            }
+        }
+    }
 }
 
 fn edit_script(
@@ -2860,6 +3939,9 @@ fn add_component(
                 },
             );
         }
+        scene::ComponentId::ParticleEmitter => {
+            let _ = world.insert(entity, scene::ParticleEmitter::default());
+        }
         // A project component the registry can create gains its default; one it cannot is
         // silently skipped, the same rule the Lua `set_component` follows.
         _ => {
@@ -2897,6 +3979,9 @@ fn remove_component(world: &mut scene::Scene, entity: scene::Entity, id: scene::
         scene::ComponentId::Script => {
             let _ = world.remove::<scene::Script>(entity);
         }
+        scene::ComponentId::ParticleEmitter => {
+            let _ = world.remove::<scene::ParticleEmitter>(entity);
+        }
         _ => {
             let _ = world.remove_id(entity, id);
         }
@@ -2916,6 +4001,7 @@ fn component_label(id: scene::ComponentId) -> &'static str {
         scene::ComponentId::Script => "Script",
         scene::ComponentId::AudioSource => "Audio Source",
         scene::ComponentId::AudioListener => "Audio Listener",
+        scene::ComponentId::ParticleEmitter => "Particle Emitter",
         other => scene::with_registry(|registry| {
             registry
                 .key_of(other)

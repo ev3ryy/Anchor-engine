@@ -54,6 +54,19 @@ pub struct FrameView<'a> {
     /// Project roots the asset browser indexes; `None` without a project.
     pub roots: Option<browser::Roots>,
     pub audio_preview: AudioPreviewView<'a>,
+    /// Per-entity particle instance status reported by the runtime.
+    pub particle_statuses: &'a [(scene::Entity, particles::InstanceStatus)],
+    pub particle_budget: ParticleBudgetView,
+}
+
+/// Read-only copy of the shared particle budget for the inspector.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ParticleBudgetView {
+    pub cpu_capacity: u32,
+    pub cpu_used: u32,
+    pub gpu_capacity: u32,
+    pub gpu_used: u32,
+    pub gpu_available: bool,
 }
 
 /// Editor-facing state of the single browser audio preview voice, owned by `app`.
@@ -83,6 +96,7 @@ pub enum EditorAction {
     Play,
     Pause,
     Stop,
+    RestartPlay,
     SetGameCamera(Option<scene::Entity>),
     AssignMaterial {
         entity: scene::Entity,
@@ -119,6 +133,15 @@ pub enum EditorAction {
     AssignAudio {
         id: scene::AssetId,
         path: std::path::PathBuf,
+    },
+    AssignParticle {
+        id: scene::AssetId,
+        path: std::path::PathBuf,
+    },
+    ParticleEdited {
+        path: std::path::PathBuf,
+        document: particles::EffectDocument,
+        write_disk: bool,
     },
     AudioPreviewPlay {
         path: std::path::PathBuf,
@@ -531,6 +554,8 @@ impl Editor {
                 roots: self.roots.clone(),
                 material_usage: &material_usage,
                 audio_preview: view.audio_preview,
+                particle_statuses: view.particle_statuses,
+                particle_budget: view.particle_budget,
             };
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)

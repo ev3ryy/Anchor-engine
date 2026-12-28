@@ -224,5 +224,41 @@ export type Audio = {
     stop_all: (self: Audio) -> (),
 }
 
+export type ParticlePlayOptions = {
+    parent: Entity?,
+    position: vector?,
+    tint: vector?,
+    opacity: number?,
+    rate_scale: number?,
+    time_scale: number?,
+    size_scale: number?,
+    seed: number?,
+}
+
+export type ParticleEffect = {
+    stop: (self: ParticleEffect) -> (),
+    set_parent: (self: ParticleEffect, parent: Entity?) -> (),
+    set_position: (self: ParticleEffect, value: vector) -> (),
+    set_tint: (self: ParticleEffect, color: vector, opacity: number?) -> (),
+    set_rate_scale: (self: ParticleEffect, value: number) -> (),
+    set_time_scale: (self: ParticleEffect, value: number) -> (),
+}
+
+export type Particles = {
+    play: (self: Particles, effect: string, opts: ParticlePlayOptions?) -> ParticleEffect,
+    stop_all: (self: Particles) -> (),
+}
+
+export type ParticleEmitterFields = {
+    effect: string?,
+    playing: boolean,
+    seed: number,
+    tint: { x: number, y: number, z: number, w: number },
+    rate_scale: number,
+    time_scale: number,
+    size_scale: number,
+}
+
 declare game: Game?
 declare audio: Audio
+declare particles: Particles

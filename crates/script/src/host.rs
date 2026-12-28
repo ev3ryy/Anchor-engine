@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -99,6 +99,7 @@ pub struct ScriptHost {
     /// table, so a handle kept across frames reads the entity instead of raising forever.
     resolved: Rc<RefCell<HashMap<u64, Entity>>>,
     audio: Rc<crate::audio::AudioShared>,
+    particles: Rc<crate::particles::ParticleShared>,
     printed: Rc<RefCell<Vec<String>>>,
     status: Option<String>,
 }
@@ -152,6 +153,7 @@ impl ScriptHost {
         let queue_seed = Rc::new(RefCell::new(Vec::new()));
         let resolved_seed = Rc::new(RefCell::new(HashMap::new()));
         let audio = crate::audio::AudioShared::new();
+        let particles = crate::particles::ParticleShared::new();
         let bridge =
             api.map(|api| crate::bridge::Bridge::new(api, &queue_seed, &resolved_seed, &audio));
         if let Some(bridge) = bridge.as_ref() {
@@ -159,6 +161,7 @@ impl ScriptHost {
             lua.globals().set("game", table).map_err(Error::from)?;
         }
         crate::audio::install(&lua, &audio).map_err(Error::from)?;
+        crate::particles::install(&lua, &particles).map_err(Error::from)?;
         lua.sandbox(true).map_err(Error::from)?;
         // `sandbox` removes `require`; scripts still need sibling modules, so it is reinstalled
         // here and reads only under `root`.
@@ -196,6 +199,7 @@ impl ScriptHost {
             tokens: Rc::new(Cell::new(0)),
             resolved: resolved_seed,
             audio,
+            particles,
             printed,
             status: None,
         })
@@ -207,6 +211,7 @@ impl ScriptHost {
         self.tokens.set(0);
         self.resolved.borrow_mut().clear();
         self.audio.reset();
+        self.particles.reset();
     }
 
     /// Invalidates one `Sound` handle when its voice finishes or is stopped. A later Lua call on
@@ -223,6 +228,32 @@ impl ScriptHost {
     /// Whether the audio command queue dropped commands since the last call.
     pub fn take_audio_overflow(&self) -> bool {
         self.audio.take_overflow()
+    }
+
+    /// Shares the deterministic effect catalog with scripts so `particles.play` can reject a
+    /// deterministic effect before queueing anything.
+    pub fn set_particle_catalog(&self, catalog: Rc<RefCell<HashSet<scene::AssetId>>>) {
+        self.particles.set_catalog(catalog);
+    }
+
+    /// Marks one effect deterministic for `particles.play` rejection.
+    pub fn mark_deterministic_effect(&self, asset: scene::AssetId) {
+        self.particles.mark_deterministic(asset);
+    }
+
+    /// Invalidates one `ParticleEffect` handle when its instance stops or finishes naturally.
+    pub fn invalidate_particle_effect(&self, effect: crate::ParticleEffectId) {
+        self.particles.invalidate(effect);
+    }
+
+    /// Collects the particle presentation commands scripts queued since the last drain.
+    pub fn drain_particle_commands(&self, out: &mut Vec<crate::ParticleCommand>) {
+        self.particles.drain_commands(out);
+    }
+
+    /// Whether the particle command queue dropped commands since the last call.
+    pub fn take_particle_overflow(&self) -> bool {
+        self.particles.take_overflow()
     }
 
     /// Records that spawn `token` became `entity`. `game` calls this when a `Spawn` applies.
@@ -408,6 +439,7 @@ impl ScriptHost {
         self.global = None;
         self.queue.borrow_mut().clear();
         self.audio.reset();
+        self.particles.reset();
     }
 
     /// Collects commands scripts emitted this frame into `out`, then empties the queue.

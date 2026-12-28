@@ -983,6 +983,7 @@ dependencies = [
  "glam 0.30.10",
  "image",
  "notify",
+ "particles",
  "physics",
  "profile",
  "render",

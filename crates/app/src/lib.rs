@@ -270,6 +270,10 @@ impl<P: game::Project> App<P> {
                 editor::EditorAction::Play => self.set_playback(editor::PlaybackState::Playing),
                 editor::EditorAction::Pause => self.set_playback(editor::PlaybackState::Paused),
                 editor::EditorAction::Stop => self.set_playback(editor::PlaybackState::Stopped),
+                editor::EditorAction::RestartPlay => {
+                    self.set_playback(editor::PlaybackState::Stopped);
+                    self.set_playback(editor::PlaybackState::Playing);
+                }
                 editor::EditorAction::SetGameCamera(entity) => self.view.game = entity,
                 editor::EditorAction::AssignMaterial { path, .. } => {
                     if let Err(err) = self.materials.load(&path) {
@@ -312,6 +316,38 @@ impl<P: game::Project> App<P> {
                 } => self.assign_mesh(entity, asset, path),
                 editor::EditorAction::AssignAudio { id, path } => {
                     self.sounds.register_source(id, path);
+                }
+                editor::EditorAction::AssignParticle { id, path } => {
+                    self.particles.register_source(id, path);
+                }
+                editor::EditorAction::ParticleEdited {
+                    path,
+                    document,
+                    write_disk,
+                } => {
+                    if write_disk {
+                        let saved = {
+                            let _guard = asset::lock_file_ops();
+                            asset::particle::save_effect(&path, &document)
+                        };
+                        match saved {
+                            Ok(()) => {
+                                let runtime = self.game.particles_mut();
+                                match self.particles.hot_reload(
+                                    &path,
+                                    runtime,
+                                    self.render.as_mut(),
+                                ) {
+                                    Ok(_) => self.file_status.set(format!(
+                                        "Saved {} (restart Play to apply)",
+                                        path.display()
+                                    )),
+                                    Err(err) => self.file_status.set(err),
+                                }
+                            }
+                            Err(err) => self.file_status.set(err.to_string()),
+                        }
+                    }
                 }
                 editor::EditorAction::AudioPreviewPlay { path, volume } => {
                     let generation = self.session_generation;
@@ -396,11 +432,18 @@ impl<P: game::Project> App<P> {
         if entering {
             self.console.clear();
             self.game.reset_particles();
-            self.particles.clear_instances();
+            self.particles.clear_instances(self.render.as_mut());
+            let roots = self.particle_search_roots();
+            self.particles.set_search_roots(roots);
+            self.particles.preload_effects(
+                &self.scene,
+                self.game.particles_mut(),
+                self.render.as_mut(),
+            );
         }
         if next == editor::PlaybackState::Stopped && previous != next {
             self.game.stop(&mut self.scene);
-            self.particles.clear_instances();
+            self.particles.clear_instances(self.render.as_mut());
             let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
             let mut ctx = game::Context {
                 scene: &mut self.scene,
@@ -468,6 +511,24 @@ impl<P: game::Project> App<P> {
         self.game
             .set_playing(next == editor::PlaybackState::Playing);
         self.request_redraw();
+    }
+
+    fn particle_search_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        if let Some(path) = self.scene_path.as_ref()
+            && let Some(parent) = path.parent()
+        {
+            roots.push(parent.to_path_buf());
+        }
+        if let Some(session) = self.workspace.as_ref() {
+            roots.push(session.assets.clone());
+            if let Some(parent) = session.project_path.parent() {
+                roots.push(parent.to_path_buf());
+            }
+        }
+        roots.sort();
+        roots.dedup();
+        roots
     }
 
     /// The directories the asset browser indexes, or `None` without a project.
@@ -739,6 +800,17 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     .sounds
                     .preview_active_path()
                     .map(|path| path.to_path_buf());
+                let particle_statuses = self.particles.entity_statuses().to_vec();
+                let particle_budget = {
+                    let budget = self.game.particles().cpu.budget();
+                    editor::ParticleBudgetView {
+                        cpu_capacity: budget.cpu_capacity(),
+                        cpu_used: budget.cpu_used(),
+                        gpu_capacity: budget.gpu_capacity(),
+                        gpu_used: budget.gpu_used(),
+                        gpu_available: budget.gpu_available(),
+                    }
+                };
                 let actions = {
                     let _span = profile::span!("editor", profile::COLOR_FRAME);
                     let App {
@@ -776,6 +848,8 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                                     reason: &preview_reason,
                                     active_path: preview_path.as_deref(),
                                 },
+                                particle_statuses: &particle_statuses,
+                                particle_budget,
                             },
                         )
                     } else {
@@ -864,10 +938,19 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 }
                 self.scene.update();
                 if self.playback.playing() {
+                    let commands = self.game.take_particle_commands();
+                    if !commands.is_empty() {
+                        self.particles.apply_script_commands(
+                            commands,
+                            &mut self.game,
+                            &self.scene,
+                            self.render.as_mut(),
+                        );
+                    }
                     let game_seed = self.game.settings().seed;
                     self.particles.sync(
                         &self.scene,
-                        self.game.particles_mut(),
+                        &mut self.game,
                         self.render.as_mut(),
                         true,
                         game_seed,

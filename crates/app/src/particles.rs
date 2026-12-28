@@ -1,28 +1,76 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
+use scene::{Mat4, Vec3};
 use particles::{
     AdmissionRejection, BlendMode, CookedEffect, CpuInstanceDesc, EffectFrame, InstanceParams,
     InstanceReport, InstanceStatus, ParticleFrame, ParticleInstanceFrame, ParticleTextureId,
 };
 use scene::{AssetId, Entity, ParticleEmitter, Scene};
+use script::ParticleCommand;
 
 pub(crate) struct LoadedEffect {
     pub effect: Arc<CookedEffect>,
     pub texture_asset: Option<AssetId>,
     pub texture: ParticleTextureId,
+    pub stamp: SourceStamp,
+    pub texture_source: Option<PathBuf>,
+    pub texture_stamp: Option<SourceStamp>,
+    pub version: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SourceStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl SourceStamp {
+    fn read(path: &Path) -> Self {
+        match std::fs::metadata(path) {
+            Ok(meta) => Self {
+                modified: meta.modified().ok(),
+                len: meta.len(),
+            },
+            Err(_) => Self::default(),
+        }
+    }
 }
 
 enum EffectState {
     Loaded(LoadedEffect),
-    Failed(String),
+    Failed(String, SourceStamp),
 }
 
 struct Binding {
     effect: Option<AssetId>,
     instance: Option<u64>,
     status: InstanceStatus,
+    effect_version: u64,
+}
+
+struct ScriptInstance {
+    instance: Option<u64>,
+    parent: Option<Entity>,
+    position: Vec3,
+    tint: [f32; 4],
+    rate_scale: f32,
+    time_scale: f32,
+    size_scale: f32,
+}
+
+impl ScriptInstance {
+    fn params(&self) -> InstanceParams {
+        InstanceParams {
+            playing: true,
+            tint: self.tint,
+            rate_scale: self.rate_scale,
+            time_scale: self.time_scale,
+            size_scale: self.size_scale,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -30,12 +78,17 @@ pub(crate) struct ParticleTable {
     pub sources: HashMap<AssetId, PathBuf>,
     effects: HashMap<AssetId, EffectState>,
     bindings: HashMap<Entity, Binding>,
+    script_instances: HashMap<script::ParticleEffectId, ScriptInstance>,
     reports: Vec<InstanceReport>,
+    entity_statuses: Vec<(Entity, InstanceStatus)>,
     status: Option<String>,
     scratch_entities: Vec<(Entity, ParticleEmitter)>,
     scratch_effect_indices: Vec<u32>,
     scratch_stale: Vec<Entity>,
     gpu_colliders: particles::ColliderSnapshot,
+    retired_textures: Vec<AssetId>,
+    next_version: u64,
+    search_roots: Vec<PathBuf>,
 }
 
 impl ParticleTable {
@@ -56,9 +109,127 @@ impl ParticleTable {
             .collect()
     }
 
-    pub fn clear_instances(&mut self) {
+    pub fn register_source(&mut self, id: AssetId, path: PathBuf) {
+        self.sources.insert(id, path);
+    }
+
+    pub fn set_search_roots(&mut self, roots: Vec<PathBuf>) {
+        self.search_roots = roots;
+    }
+
+    pub fn apply_moves(&mut self, moved: &[(PathBuf, PathBuf)]) {
+        let map: HashMap<String, PathBuf> = moved
+            .iter()
+            .map(|(old, new)| (asset::path_key(old), new.clone()))
+            .collect();
+        for path in self.sources.values_mut() {
+            if let Some(new_path) = map.get(&asset::path_key(path)) {
+                *path = new_path.clone();
+            }
+        }
+        for root in &mut self.search_roots {
+            if let Some(new_path) = map.get(&asset::path_key(root)) {
+                *root = new_path.clone();
+            }
+        }
+    }
+
+    pub fn remove_paths(&mut self, removed: &[PathBuf]) {
+        let removed: std::collections::HashSet<String> =
+            removed.iter().map(|path| asset::path_key(path)).collect();
+        let dropped: Vec<AssetId> = self
+            .sources
+            .iter()
+            .filter(|(_, path)| removed.contains(&asset::path_key(path)))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in dropped {
+            self.sources.remove(&id);
+            if let Some(EffectState::Loaded(loaded)) = self.effects.remove(&id)
+                && let Some(asset) = loaded.texture_asset
+            {
+                self.retired_textures.push(asset);
+            }
+        }
+        self.search_roots
+            .retain(|path| !removed.contains(&asset::path_key(path)));
+    }
+
+    pub fn clear_instances(&mut self, mut render: Option<&mut render::Context>) {
         self.bindings.clear();
+        self.script_instances.clear();
         self.reports.clear();
+        self.entity_statuses.clear();
+        if let Some(render) = render.as_deref_mut() {
+            for asset in self.retired_textures.drain(..) {
+                let _ = render.release_texture(asset);
+            }
+        } else {
+            self.retired_textures.clear();
+        }
+    }
+
+    /// Loads every scene-referenced effect and records which effects in the search roots are
+    /// deterministic before Play starts, so script `particles.play` can reject them immediately.
+    pub fn preload_effects(
+        &mut self,
+        scene: &Scene,
+        runtime: &mut game::ParticleRuntime,
+        mut render: Option<&mut render::Context>,
+    ) {
+        for (_, component) in scene.iter::<ParticleEmitter>() {
+            if let Some(id) = component.effect {
+                self.ensure_effect(id, runtime, render.as_deref_mut());
+            }
+        }
+        let roots = self.search_roots.clone();
+        for root in roots {
+            self.scan_deterministic(&root, runtime, 0);
+        }
+    }
+
+    fn scan_deterministic(
+        &mut self,
+        directory: &Path,
+        runtime: &mut game::ParticleRuntime,
+        depth: usize,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        let Ok(listing) = std::fs::read_dir(directory) else {
+            return;
+        };
+        let mut children: Vec<PathBuf> = listing.flatten().map(|entry| entry.path()).collect();
+        children.sort();
+        for path in children {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if path.is_dir() {
+                if matches!(name, "cooked" | "target" | "src" | "node_modules" | ".git") {
+                    continue;
+                }
+                self.scan_deterministic(&path, runtime, depth + 1);
+                continue;
+            }
+            if !name.ends_with(".particle.ron") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(document) = particles::parse_effect(&text) else {
+                continue;
+            };
+            if document.deterministic
+                && let Some(id) = AssetId::parse(&document.guid)
+            {
+                runtime.mark_deterministic_effect(id);
+                self.sources.entry(id).or_insert(path);
+            }
+        }
     }
 
     pub fn scene_changed(
@@ -74,18 +245,47 @@ impl ParticleTable {
                     let _ = render.release_texture(asset);
                 }
             }
+            for asset in self.retired_textures.drain(..) {
+                let _ = render.release_texture(asset);
+            }
         }
+        self.retired_textures.clear();
         self.sources = sources;
         self.effects.clear();
         self.bindings.clear();
+        self.script_instances.clear();
         self.reports.clear();
+        self.entity_statuses.clear();
         self.status = None;
+        self.next_version = 0;
+    }
+
+    /// Reloads one `.particle.ron` after a save/re-cook. Active instances keep their old
+    /// `Arc<CookedEffect>`; the next activation picks up the new one.
+    pub fn hot_reload(
+        &mut self,
+        path: &Path,
+        runtime: &mut game::ParticleRuntime,
+        mut render: Option<&mut render::Context>,
+    ) -> Result<AssetId, String> {
+        let text = {
+            let _guard = asset::lock_file_ops();
+            std::fs::read_to_string(path)
+                .map_err(|err| format!("{}: {err}", path.display()))?
+        };
+        let document = particles::parse_effect(&text).map_err(|err| err.to_string())?;
+        document.validate().map_err(|err| err.to_string())?;
+        let id = AssetId::parse(&document.guid)
+            .ok_or_else(|| format!("particle guid: {}", document.guid))?;
+        self.sources.insert(id, path.to_path_buf());
+        self.load_effect_from_path(id, path, runtime, render.as_deref_mut(), true)?;
+        Ok(id)
     }
 
     pub fn sync(
         &mut self,
         scene: &Scene,
-        runtime: &mut game::ParticleRuntime,
+        game: &mut game::Game,
         mut render: Option<&mut render::Context>,
         playing: bool,
         game_seed: u64,
@@ -100,7 +300,10 @@ impl ParticleTable {
             ),
             None => (false, 0),
         };
-        runtime.configure_gpu_backend(gpu_available, gpu_capacity);
+        {
+            let runtime = game.particles_mut();
+            runtime.configure_gpu_backend(gpu_available, gpu_capacity);
+        }
         self.scratch_entities.clear();
         for (entity, component) in scene.iter::<ParticleEmitter>() {
             self.scratch_entities.push((entity, *component));
@@ -109,14 +312,12 @@ impl ParticleTable {
             (scene.spawn_seq(*entity).unwrap_or(u64::MAX), entity.index())
         });
 
-        // Load every referenced effect first, so deterministic classification and failures are
-        // stable regardless of which pass activates the entity.
         for index in 0..self.scratch_entities.len() {
             if let Some(id) = self.scratch_entities[index].1.effect {
-                self.ensure_effect(id, render.as_deref_mut());
+                let runtime = game.particles_mut();
+                self.ensure_effect(id, runtime, render.as_deref_mut());
             }
         }
-        // Admission order: deterministic first, then priority descending, then scene order.
         let effects = &self.effects;
         self.scratch_entities
             .sort_unstable_by_key(|(entity, component)| {
@@ -143,11 +344,12 @@ impl ParticleTable {
                     .and_then(|id| self.effects.get(&id))
                     .is_some_and(|state| match state {
                         EffectState::Loaded(loaded) => loaded.effect.params.is_deterministic(),
-                        EffectState::Failed(_) => false,
+                        EffectState::Failed(_, _) => false,
                     });
                 if deterministic != (pass == 0) {
                     continue;
                 }
+                let runtime = game.particles_mut();
                 self.sync_entity(scene, runtime, entity, component, game_seed);
             }
         }
@@ -162,55 +364,404 @@ impl ParticleTable {
                 self.scratch_stale.push(*entity);
             }
         }
-        for entity in self.scratch_stale.drain(..) {
+        let stale: Vec<Entity> = self.scratch_stale.drain(..).collect();
+        for entity in stale {
             if let Some(binding) = self.bindings.remove(&entity)
                 && let Some(id) = binding.instance
             {
-                runtime.remove(id);
+                game.particles_mut().remove(id);
             }
         }
+        self.sync_script_instances(scene, game);
         self.rebuild_reports();
     }
 
-    fn ensure_effect(&mut self, id: AssetId, render: Option<&mut render::Context>) {
-        match self.effects.get(&id) {
-            Some(EffectState::Loaded(_) | EffectState::Failed(_)) => return,
-            None => {}
+    /// Applies presentation commands queued by scripts this frame.
+    pub fn apply_script_commands(
+        &mut self,
+        commands: Vec<ParticleCommand>,
+        game: &mut game::Game,
+        scene: &Scene,
+        mut render: Option<&mut render::Context>,
+    ) {
+        for command in commands {
+            match command {
+                ParticleCommand::Play {
+                    effect: handle,
+                    asset,
+                    tint,
+                    opacity,
+                    rate_scale,
+                    time_scale,
+                    size_scale,
+                    seed,
+                    position,
+                    parent,
+                } => {
+                    if self.sources.get(&asset).is_none_or(|path| !path.is_file())
+                        && let Some(path) = self.find_source(asset)
+                    {
+                        self.sources.insert(asset, path);
+                    }
+                    {
+                        let runtime = game.particles_mut();
+                        self.ensure_effect(asset, runtime, render.as_deref_mut());
+                    }
+                    let playing_effect = match self.effects.get(&asset) {
+                        Some(EffectState::Loaded(loaded))
+                            if !loaded.effect.params.is_deterministic() =>
+                        {
+                            Some(loaded.effect.clone())
+                        }
+                        _ => None,
+                    };
+                    let Some(effect) = playing_effect else {
+                        self.note(format!(
+                            "particle: effect {} is missing or deterministic",
+                            asset.canonical()
+                        ));
+                        self.script_instances.insert(
+                            handle,
+                            ScriptInstance {
+                                instance: None,
+                                parent: None,
+                                position: position.unwrap_or(Vec3::ZERO),
+                                tint: [tint[0], tint[1], tint[2], opacity],
+                                rate_scale,
+                                time_scale,
+                                size_scale,
+                            },
+                        );
+                        continue;
+                    };
+                    let parent_entity = parent.and_then(|target| game.resolve_target(target));
+                    let world = parent_entity
+                        .and_then(|entity| scene.world(entity).ok())
+                        .filter(|world| world.is_finite())
+                        .unwrap_or_else(|| Mat4::from_translation(position.unwrap_or(Vec3::ZERO)));
+                    let mut desc = CpuInstanceDesc::new(effect);
+                    desc.seed = seed;
+                    desc.component_seed = seed;
+                    desc.stable_order = u64::from(handle.index());
+                    desc.world = world;
+                    desc.playing = true;
+                    desc.tint = [tint[0], tint[1], tint[2], opacity];
+                    desc.rate_scale = rate_scale;
+                    desc.time_scale = time_scale;
+                    desc.size_scale = size_scale;
+                    let instance = match game.particles_mut().activate(desc) {
+                        Ok(id) => Some(id),
+                        Err(AdmissionRejection::BudgetExhausted) => {
+                            self.note("particle: budget exhausted".to_string());
+                            None
+                        }
+                        Err(AdmissionRejection::Unsupported) => {
+                            self.note("particle: effect is not supported".to_string());
+                            None
+                        }
+                    };
+                    self.script_instances.insert(
+                        handle,
+                        ScriptInstance {
+                            instance,
+                            parent: parent_entity,
+                            position: position.unwrap_or(Vec3::ZERO),
+                            tint: [tint[0], tint[1], tint[2], opacity],
+                            rate_scale,
+                            time_scale,
+                            size_scale,
+                        },
+                    );
+                }
+                ParticleCommand::StopAll => {
+                    let ids: Vec<_> = self.script_instances.drain().collect();
+                    for (_, script) in ids {
+                        if let Some(id) = script.instance {
+                            game.particles_mut().remove(id);
+                        }
+                    }
+                }
+                ParticleCommand::Stop { effect: handle } => {
+                    if let Some(script) = self.script_instances.remove(&handle)
+                        && let Some(id) = script.instance
+                    {
+                        game.particles_mut().remove(id);
+                    }
+                }
+                ParticleCommand::SetParent { effect: handle, parent } => {
+                    let parent = parent.and_then(|target| game.resolve_target(target));
+                    let mut update = None;
+                    if let Some(script) = self.script_instances.get_mut(&handle) {
+                        if parent.is_none()
+                            && let Some(id) = script.instance
+                            && let Some(instance) = game.particles().cpu.instance(id)
+                        {
+                            let (_, _, translation) = instance.world.to_scale_rotation_translation();
+                            script.position = translation;
+                        }
+                        script.parent = parent;
+                        update = Some((script.instance, parent, script.position));
+                    }
+                    if let Some((Some(id), parent, position)) = update {
+                        let world = parent
+                            .and_then(|entity| scene.world(entity).ok())
+                            .filter(|world| world.is_finite())
+                            .unwrap_or_else(|| Mat4::from_translation(position));
+                        game.particles_mut().cpu.set_instance_world(id, world);
+                    }
+                }
+                ParticleCommand::SetPosition {
+                    effect: handle,
+                    position,
+                } => {
+                    if let Some(script) = self.script_instances.get_mut(&handle) {
+                        script.parent = None;
+                        script.position = position;
+                        if let Some(id) = script.instance {
+                            game.particles_mut()
+                                .cpu
+                                .set_instance_world(id, Mat4::from_translation(position));
+                        }
+                    }
+                }
+                ParticleCommand::SetTint {
+                    effect: handle,
+                    tint,
+                    opacity,
+                } => {
+                    let mut update = None;
+                    if let Some(script) = self.script_instances.get_mut(&handle) {
+                        script.tint = [tint[0], tint[1], tint[2], opacity];
+                        update = script.instance.map(|id| (id, script.params()));
+                    }
+                    if let Some((id, params)) = update {
+                        game.particles_mut().cpu.set_instance_params(id, params);
+                    }
+                }
+                ParticleCommand::SetRateScale {
+                    effect: handle,
+                    value,
+                } => {
+                    let mut update = None;
+                    if let Some(script) = self.script_instances.get_mut(&handle) {
+                        script.rate_scale = value;
+                        update = script.instance.map(|id| (id, script.params()));
+                    }
+                    if let Some((id, params)) = update {
+                        game.particles_mut().cpu.set_instance_params(id, params);
+                    }
+                }
+                ParticleCommand::SetTimeScale {
+                    effect: handle,
+                    value,
+                } => {
+                    let mut update = None;
+                    if let Some(script) = self.script_instances.get_mut(&handle) {
+                        script.time_scale = value;
+                        update = script.instance.map(|id| (id, script.params()));
+                    }
+                    if let Some((id, params)) = update {
+                        game.particles_mut().cpu.set_instance_params(id, params);
+                    }
+                }
+            }
         }
+    }
+
+    fn sync_script_instances(&mut self, scene: &Scene, game: &mut game::Game) {
+        let mut remove = Vec::new();
+        let handles: Vec<_> = self.script_instances.keys().copied().collect();
+        for handle in handles {
+            let Some(script) = self.script_instances.get_mut(&handle) else {
+                continue;
+            };
+            if let Some(id) = script.instance {
+                let finished = match game.particles().cpu.instance(id) {
+                    Some(instance) => instance.is_finished(),
+                    None => true,
+                };
+                if finished {
+                    remove.push((handle, Some(id)));
+                    continue;
+                }
+                let world = script
+                    .parent
+                    .and_then(|entity| scene.world(entity).ok())
+                    .filter(|world| world.is_finite())
+                    .unwrap_or_else(|| Mat4::from_translation(script.position));
+                game.particles_mut().cpu.set_instance_world(id, world);
+            }
+        }
+        for (handle, id) in remove {
+            self.script_instances.remove(&handle);
+            if let Some(id) = id {
+                game.particles_mut().remove(id);
+            }
+            game.particle_finished(handle);
+        }
+    }
+
+    fn find_source(&self, id: AssetId) -> Option<PathBuf> {
+        fn walk(directory: &Path, id: AssetId, depth: usize) -> Option<PathBuf> {
+            if depth > 8 {
+                return None;
+            }
+            let listing = std::fs::read_dir(directory).ok()?;
+            let mut children: Vec<PathBuf> = listing.flatten().map(|entry| entry.path()).collect();
+            children.sort();
+            for path in children {
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("");
+                if path.is_dir() {
+                    if matches!(name, "cooked" | "target" | "src" | "node_modules" | ".git") {
+                        continue;
+                    }
+                    if let Some(found) = walk(&path, id, depth + 1) {
+                        return Some(found);
+                    }
+                    continue;
+                }
+                if !name.ends_with(".particle.ron") {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(document) = particles::parse_effect(&text) else {
+                    continue;
+                };
+                if AssetId::parse(&document.guid) == Some(id) {
+                    return Some(path);
+                }
+            }
+            None
+        }
+        for root in &self.search_roots {
+            if let Some(found) = walk(root, id, 0) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn ensure_effect(
+        &mut self,
+        id: AssetId,
+        runtime: &mut game::ParticleRuntime,
+        render: Option<&mut render::Context>,
+    ) {
         let Some(source) = self.sources.get(&id).cloned() else {
             return;
         };
-        let result = {
-            let _guard = asset::lock_file_ops();
-            asset::particle::ensure_cooked(&source)
-                .and_then(|cooked| asset::particle::load_cooked(&cooked.ptcl))
-        };
-        let effect = match result {
-            Ok(effect) => Arc::new(effect),
-            Err(err) => {
-                let message = err.to_string();
-                self.note(message.clone());
-                self.effects.insert(id, EffectState::Failed(message));
+        let stamp = SourceStamp::read(&source);
+        let existing = match self.effects.get(&id) {
+            Some(EffectState::Loaded(loaded)) => Some((
+                loaded.stamp,
+                loaded.texture_source.clone(),
+                loaded.texture_stamp,
+            )),
+            Some(EffectState::Failed(_, failed_stamp)) if *failed_stamp == stamp => {
                 return;
             }
+            Some(EffectState::Failed(_, _)) | None => None,
         };
+        let has_loaded = existing.is_some();
+        if let Some((existing_stamp, texture_source, texture_stamp)) = existing.as_ref() {
+            let texture_unchanged = texture_source
+                .as_ref()
+                .map(|path| SourceStamp::read(path))
+                == *texture_stamp;
+            if *existing_stamp == stamp && texture_unchanged {
+                return;
+            }
+        }
+        if has_loaded {
+            if let Err(err) = self.load_effect_from_path(id, &source, runtime, render, true) {
+                self.note(err);
+                if let Some(EffectState::Loaded(loaded)) = self.effects.get_mut(&id) {
+                    loaded.stamp = stamp;
+                    loaded.texture_stamp = loaded
+                        .texture_source
+                        .as_ref()
+                        .map(|path| SourceStamp::read(path));
+                }
+            }
+        } else {
+            match self.load_effect_core(&source, render, stamp, false) {
+                Ok(loaded) => {
+                    runtime.register_effect(id, loaded.effect.clone());
+                    self.effects.insert(id, EffectState::Loaded(loaded));
+                }
+                Err(message) => {
+                    self.note(message.clone());
+                    self.effects
+                        .insert(id, EffectState::Failed(message, stamp));
+                }
+            }
+        }
+    }
+
+    fn load_effect_from_path(
+        &mut self,
+        id: AssetId,
+        source: &Path,
+        runtime: &mut game::ParticleRuntime,
+        render: Option<&mut render::Context>,
+        mark_reload: bool,
+    ) -> Result<(), String> {
+        let stamp = SourceStamp::read(source);
+        let old_texture = match self.effects.get(&id) {
+            Some(EffectState::Loaded(loaded)) => loaded.texture_asset,
+            _ => None,
+        };
+        let loaded = self.load_effect_core(source, render, stamp, mark_reload)?;
+        let new_texture = loaded.texture_asset;
+        if mark_reload && old_texture.is_some() && old_texture != new_texture {
+            if let Some(old) = old_texture {
+                self.retired_textures.push(old);
+            }
+        }
+        runtime.register_effect(id, loaded.effect.clone());
+        self.effects.insert(id, EffectState::Loaded(loaded));
+        Ok(())
+    }
+
+    fn load_effect_core(
+        &mut self,
+        source: &Path,
+        render: Option<&mut render::Context>,
+        stamp: SourceStamp,
+        mark_reload: bool,
+    ) -> Result<LoadedEffect, String> {
+        let result = {
+            let _guard = asset::lock_file_ops();
+            asset::particle::ensure_cooked(source)
+                .and_then(|cooked| asset::particle::load_cooked(&cooked.ptcl))
+        };
+        let effect = Arc::new(result.map_err(|err| err.to_string())?);
+        let version = self.next_version.saturating_add(1);
+        self.next_version = version;
+        let texture_source = asset::particle::texture_source(source, &effect).ok();
+        let texture_stamp = texture_source.as_ref().map(|path| SourceStamp::read(path));
         let mut loaded = LoadedEffect {
             effect: effect.clone(),
             texture_asset: None,
             texture: ParticleTextureId::INVALID,
+            stamp,
+            texture_source,
+            texture_stamp,
+            version,
         };
         if let Some(render) = render {
-            match load_particle_texture(render, &source, &effect) {
-                Ok((asset, index)) => {
-                    loaded.texture_asset = Some(asset);
-                    loaded.texture = ParticleTextureId(index);
-                }
-                Err(_) => {
-                    // A missing or unreadable texture renders through the error texture.
-                }
+            if let Ok((asset, index)) = load_particle_texture(render, source, &effect) {
+                loaded.texture_asset = Some(asset);
+                loaded.texture = ParticleTextureId(index);
             }
         }
-        self.effects.insert(id, EffectState::Loaded(loaded));
+        let _ = mark_reload;
+        Ok(loaded)
     }
 
     fn sync_entity(
@@ -223,18 +774,16 @@ impl ParticleTable {
     ) {
         let effect_id = component.effect;
         let loaded = effect_id.and_then(|id| match self.effects.get(&id) {
-            Some(EffectState::Loaded(loaded)) => Some((id, loaded.effect.clone())),
+            Some(EffectState::Loaded(loaded)) => Some((id, loaded.effect.clone(), loaded.version)),
             _ => None,
         });
         let failed = effect_id.and_then(|id| match self.effects.get(&id) {
-            Some(EffectState::Failed(message)) => Some(message.clone()),
+            Some(EffectState::Failed(message, _)) => Some(message.clone()),
             _ => None,
         });
-        let Some((id, effect)) = loaded else {
+        let Some((id, effect, version)) = loaded else {
             if let Some(binding) = self.bindings.get_mut(&entity) {
-                if binding.effect != effect_id
-                    && let Some(instance) = binding.instance.take()
-                {
+                if let Some(instance) = binding.instance.take() {
                     runtime.remove(instance);
                 }
                 binding.effect = effect_id;
@@ -259,6 +808,7 @@ impl ParticleTable {
                         effect: effect_id,
                         instance: None,
                         status,
+                        effect_version: 0,
                     },
                 );
             }
@@ -289,7 +839,11 @@ impl ParticleTable {
                 .cpu
                 .set_instance_component_seed(instance_id, component.seed);
             if let Some(binding) = self.bindings.get_mut(&entity) {
-                binding.status = status_for(runtime, instance_id, component.playing);
+                binding.status = if binding.effect_version != version {
+                    InstanceStatus::RestartPlayRequired
+                } else {
+                    status_for(runtime, instance_id, component.playing)
+                };
             }
             return;
         }
@@ -333,20 +887,30 @@ impl ParticleTable {
                 effect: Some(id),
                 instance,
                 status,
+                effect_version: version,
             },
         );
     }
 
     fn rebuild_reports(&mut self) {
         self.reports.clear();
+        self.entity_statuses.clear();
         for (entity, binding) in &self.bindings {
             let id = binding.instance.unwrap_or_else(|| entity.packed());
             self.reports.push(InstanceReport {
                 id,
                 status: binding.status.clone(),
             });
+            self.entity_statuses
+                .push((*entity, binding.status.clone()));
         }
         self.reports.sort_unstable_by_key(|report| report.id);
+        self.entity_statuses
+            .sort_unstable_by_key(|(entity, _)| entity.packed());
+    }
+
+    pub fn entity_statuses(&self) -> &[(Entity, InstanceStatus)] {
+        &self.entity_statuses
     }
 
     pub fn build_frame_into(
@@ -387,7 +951,7 @@ impl ParticleTable {
                         .get(&guid)
                         .and_then(|state| match state {
                             EffectState::Loaded(loaded) => Some(loaded.texture),
-                            EffectState::Failed(_) => None,
+                            EffectState::Failed(_, _) => None,
                         })
                         .unwrap_or(ParticleTextureId::INVALID);
                     let index = frame.effects.len() as u32;
@@ -473,7 +1037,6 @@ fn load_particle_texture(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use game::ParticleRuntime;
     use particles::{ParticleFrame, ParticleTextureId};
     use scene::{ParticleEmitter, Scene};
 
@@ -531,43 +1094,52 @@ mod tests {
         scene.update();
 
         let mut table = ParticleTable::default();
-        table.sources.insert(id, effect_path);
-        let mut runtime = ParticleRuntime::new();
-        table.sync(&scene, &mut runtime, None, true, 7);
-        assert_eq!(runtime.instances().len(), 1);
+        table.sources.insert(id, effect_path.clone());
+        let mut game = game::Game::new(&game::GameSettings::default()).unwrap();
+        table.sync(&scene, &mut game, None, true, 7);
+        assert_eq!(game.particles().instances().len(), 1);
         let report = &table.reports[0];
-        assert_eq!(
-            report.status,
-            InstanceStatus::FallbackCpu("gpu_unavailable")
-        );
+        assert_eq!(report.status, InstanceStatus::FallbackCpu("gpu_unavailable"));
 
         {
             let access = scene.tick_access();
-            runtime.step_tick(0, &access);
+            game.particles_mut().step_tick(0, &access);
         }
         let mut frame = ParticleFrame::default();
-        table.build_frame_into(&mut frame, &scene, &runtime, 1.0, false, 1.0 / 64.0);
+        table.build_frame_into(
+            &mut frame,
+            &scene,
+            game.particles(),
+            1.0,
+            false,
+            1.0 / 64.0,
+        );
         assert_eq!(frame.effects.len(), 1);
         assert_eq!(frame.effects[0].texture, ParticleTextureId::INVALID);
         assert_eq!(frame.instances.len(), 1);
         assert_eq!(frame.cpu_particles.len(), 4);
         assert!(frame.sort_enabled);
 
-        // Pausing the component stops emission and movement but keeps the last state visible.
         let mut component = *scene.get::<ParticleEmitter>(entity).unwrap().unwrap();
         component.playing = false;
         scene.insert(entity, component).unwrap();
         scene.update();
         let before = frame.cpu_particles.clone();
-        table.sync(&scene, &mut runtime, None, true, 7);
+        table.sync(&scene, &mut game, None, true, 7);
         {
             let access = scene.tick_access();
-            runtime.step_tick(1, &access);
+            game.particles_mut().step_tick(1, &access);
         }
-        table.build_frame_into(&mut frame, &scene, &runtime, 1.0, false, 1.0 / 64.0);
+        table.build_frame_into(
+            &mut frame,
+            &scene,
+            game.particles(),
+            1.0,
+            false,
+            1.0 / 64.0,
+        );
         assert_eq!(frame.cpu_particles, before);
 
-        // An effect that fails to parse leaves the emitter inert with a diagnostic status.
         std::fs::write(root.join("broken.particle.ron"), "not ron").unwrap();
         let broken_id = AssetId::parse("22222222-2222-4222-8222-222222222222").unwrap();
         table
@@ -584,11 +1156,82 @@ mod tests {
             )
             .unwrap();
         scene.update();
-        table.sync(&scene, &mut runtime, None, true, 7);
+        table.sync(&scene, &mut game, None, true, 7);
         assert!(table.reports.iter().any(|report| matches!(
             &report.status,
             InstanceStatus::Unsupported(message) if !message.is_empty()
         )));
+
+        // Saving/recooking the effect keeps the live instance on the old version and reports
+        // that a Play restart applies the new one.
+        table
+            .hot_reload(&effect_path, game.particles_mut(), None)
+            .unwrap();
+        table.sync(&scene, &mut game, None, true, 7);
+        assert!(
+            table
+                .entity_statuses()
+                .iter()
+                .any(|(_, status)| *status == InstanceStatus::RestartPlayRequired)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn script_particle_commands_activate_a_visual_instance() {
+        let root =
+            std::env::temp_dir().join(format!("anchor-app-script-particles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let scripts = root.join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(
+            scripts.join("fx.luau"),
+            r#"
+local M = {}
+function M.update(world, self, dt)
+    particles.play("11111111-1111-4111-8111-111111111111", {
+        position = vector.create(1, 2, 3),
+    })
+end
+return M
+"#,
+        )
+        .unwrap();
+        let effect_path = root.join("smoke.particle.ron");
+        std::fs::write(&effect_path, EFFECT).unwrap();
+        let id = AssetId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+
+        let mut scene = Scene::new();
+        let entity = scene.spawn();
+        scene
+            .insert(
+                entity,
+                scene::Script {
+                    module: "fx.luau".to_string(),
+                },
+            )
+            .unwrap();
+        scene.update();
+        let mut game = game::Game::new(&game::GameSettings::default()).unwrap();
+        game.set_script_root(&scripts);
+        game.set_playing(true);
+        game.update(
+            &mut scene,
+            None,
+            &input::Input::default(),
+            game::Capture::default(),
+            1.0 / 64.0,
+        )
+        .unwrap();
+        let commands = game.take_particle_commands();
+        assert_eq!(commands.len(), 1, "{commands:?}");
+        let mut table = ParticleTable::default();
+        table.register_source(id, effect_path);
+        table.apply_script_commands(commands, &mut game, &scene, None);
+        table.sync(&scene, &mut game, None, true, 7);
+        assert_eq!(game.particles().instances().len(), 1);
+        let instance = &game.particles().instances()[0];
+        assert_eq!(instance.world.w_axis.truncate(), Vec3::new(1.0, 2.0, 3.0));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -2202,3 +2202,470 @@ return M
     assert_eq!(set_bus, crate::audio::MAX_AUDIO_COMMANDS - 2);
     assert!(host.take_audio_overflow());
 }
+
+fn drain_particles(host: &ScriptHost) -> Vec<crate::ParticleCommand> {
+    let mut out = Vec::new();
+    host.drain_particle_commands(&mut out);
+    out
+}
+
+#[test]
+fn particle_commands_carry_clamped_options_and_handle_targets() {
+    let root = temp_root("particle-commands");
+    write(
+        &root,
+        "particles.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local first = particles.play("11111111-1111-4111-8111-111111111111", {
+        tint = vector.create(0.5, 0.25, 0.75),
+        opacity = 2,
+        rate_scale = 100,
+        time_scale = 10,
+        size_scale = 5000,
+        seed = 42,
+        position = vector.create(1, 2, 3),
+    })
+    first:set_parent(me)
+    first:set_position(vector.create(4, 5, 6))
+    first:set_tint(vector.create(0.1, 0.2, 0.3), 0.5)
+    first:set_rate_scale(2)
+    first:set_time_scale(2)
+    local child = world:spawn({ name = "Child" })
+    particles.play("22222222-2222-4222-8222-222222222222", { parent = child })
+    local third = particles.play("11111111-1111-4111-8111-111111111111")
+    third:stop()
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "particles.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    let commands = drain_particles(&host);
+    assert_eq!(commands.len(), 9, "{commands:?}");
+    let first_id = match &commands[0] {
+        crate::ParticleCommand::Play {
+            effect,
+            asset,
+            tint,
+            opacity,
+            rate_scale,
+            time_scale,
+            size_scale,
+            seed,
+            position,
+            parent,
+        } => {
+            assert_eq!(
+                *asset,
+                scene::AssetId::parse("11111111-1111-4111-8111-111111111111").unwrap()
+            );
+            assert_eq!(*tint, [0.5, 0.25, 0.75]);
+            assert_eq!(*opacity, 1.0);
+            assert_eq!(*rate_scale, crate::MAX_RATE_SCALE);
+            assert_eq!(*time_scale, crate::MAX_TIME_SCALE);
+            assert_eq!(*size_scale, crate::MAX_SIZE_SCALE);
+            assert_eq!(*seed, 42);
+            assert_eq!(*position, Some(Vec3::new(1.0, 2.0, 3.0)));
+            assert_eq!(*parent, None);
+            *effect
+        }
+        other => panic!("expected play, got {other:?}"),
+    };
+    assert!(matches!(
+        &commands[1],
+        crate::ParticleCommand::SetParent { effect, parent: Some(crate::Target::Entity(target)) }
+            if *effect == first_id && *target == entity
+    ));
+    assert!(matches!(
+        &commands[2],
+        crate::ParticleCommand::SetPosition { effect, position }
+            if *effect == first_id && *position == Vec3::new(4.0, 5.0, 6.0)
+    ));
+    assert!(matches!(
+        &commands[3],
+        crate::ParticleCommand::SetTint { effect, tint, opacity }
+            if *effect == first_id && *tint == [0.1, 0.2, 0.3] && *opacity == 0.5
+    ));
+    assert!(matches!(
+        &commands[4],
+        crate::ParticleCommand::SetRateScale { effect, value } if *effect == first_id && *value == 2.0
+    ));
+    assert!(matches!(
+        &commands[5],
+        crate::ParticleCommand::SetTimeScale { effect, value } if *effect == first_id && *value == 2.0
+    ));
+    let second_id = match &commands[6] {
+        crate::ParticleCommand::Play { effect, parent, .. } => {
+            assert!(matches!(parent, Some(crate::Target::Token(_))));
+            *effect
+        }
+        other => panic!("expected play, got {other:?}"),
+    };
+    assert_ne!(second_id, first_id);
+    let third_id = match &commands[7] {
+        crate::ParticleCommand::Play { effect, .. } => *effect,
+        other => panic!("expected play, got {other:?}"),
+    };
+    assert_eq!(
+        commands[8],
+        crate::ParticleCommand::Stop { effect: third_id }
+    );
+}
+
+#[test]
+fn particle_arguments_are_validated_before_queueing() {
+    let root = temp_root("particle-validation");
+    write(
+        &root,
+        "bad.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local effect = "11111111-1111-4111-8111-111111111111"
+    local function rejects(body)
+        if pcall(body) then error("a bad particle call was accepted") end
+    end
+    rejects(function() particles.play("not-a-guid") end)
+    rejects(function() particles.play(effect, { tint = vector.create(0 / 0, 0, 0) }) end)
+    rejects(function() particles.play(effect, { opacity = math.huge }) end)
+    rejects(function() particles.play(effect, { rate_scale = 0 / 0 }) end)
+    rejects(function() particles.play(effect, { time_scale = math.huge }) end)
+    rejects(function() particles.play(effect, { size_scale = 0 / 0 }) end)
+    rejects(function() particles.play(effect, { seed = -1 }) end)
+    rejects(function() particles.play(effect, { seed = 1.5 }) end)
+    rejects(function() particles.play(effect, { position = vector.create(0, 1 / 0, 0) }) end)
+    rejects(function() particles.play(effect, { position = vector.create(0, 0, 0), parent = me }) end)
+    local handle = particles.play(effect)
+    rejects(function() handle:set_position(vector.create(0 / 0, 0, 0)) end)
+    rejects(function() handle:set_tint(vector.create(0, 1 / 0, 0)) end)
+    rejects(function() handle:set_rate_scale(math.huge) end)
+    rejects(function() handle:set_time_scale(0 / 0) end)
+    if handle.is_alive ~= nil or handle.is_playing ~= nil then
+        error("particle playback state must not be readable")
+    end
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "bad.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    let commands = drain_particles(&host);
+    assert!(
+        matches!(commands.as_slice(), [crate::ParticleCommand::Play { .. }]),
+        "{commands:?}"
+    );
+}
+
+#[test]
+fn deterministic_particle_effect_is_rejected_by_play() {
+    let root = temp_root("particle-deterministic");
+    write(
+        &root,
+        "deterministic.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    particles.play("11111111-1111-4111-8111-111111111111")
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut host = host(&root);
+    host.mark_deterministic_effect(
+        scene::AssetId::parse("11111111-1111-4111-8111-111111111111").unwrap(),
+    );
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "deterministic.luau", frame(0.0))
+        .unwrap();
+    let err = host
+        .update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap_err();
+    assert!(err.to_string().contains("deterministic"), "{err}");
+    assert!(drain_particles(&host).is_empty());
+}
+
+#[test]
+fn stopped_finished_and_stop_all_particle_handles_are_stale() {
+    let root = temp_root("particle-stale");
+    write(
+        &root,
+        "stale.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    local effect = particles.play("11111111-1111-4111-8111-111111111111")
+    effect:stop()
+    effect:set_rate_scale(1)
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut first = host(&root);
+    let instance = first
+        .start_instance(&scene, &no_query(), entity, "stale.luau", frame(0.0))
+        .unwrap();
+    let err = first
+        .update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap_err();
+    assert!(err.to_string().contains("stale particle effect handle"), "{err}");
+
+    let root = temp_root("particle-stale-finished");
+    write(
+        &root,
+        "finished.luau",
+        r#"
+local M = { effect = nil }
+function M.start(world, self, dt)
+    self.effect = particles.play("11111111-1111-4111-8111-111111111111")
+end
+function M.update(world, self, dt)
+    self.effect:set_time_scale(2)
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut second = host(&root);
+    let instance = second
+        .start_instance(&scene, &no_query(), entity, "finished.luau", frame(0.0))
+        .unwrap();
+    let commands = drain_particles(&second);
+    let effect = match commands[0] {
+        crate::ParticleCommand::Play { effect, .. } => effect,
+        ref other => panic!("expected play, got {other:?}"),
+    };
+    second.invalidate_particle_effect(effect);
+    let err = second
+        .update_instance(&instance, &scene, &no_query(), frame(1.0 / 64.0))
+        .unwrap_err();
+    assert!(err.to_string().contains("stale particle effect handle"), "{err}");
+
+    let root = temp_root("particle-stop-all");
+    write(
+        &root,
+        "stopall.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    local effect = particles.play("11111111-1111-4111-8111-111111111111")
+    particles.stop_all()
+    effect:set_tint(vector.create(1, 1, 1))
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut third = host(&root);
+    let instance = third
+        .start_instance(&scene, &no_query(), entity, "stopall.luau", frame(0.0))
+        .unwrap();
+    let err = third
+        .update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap_err();
+    assert!(err.to_string().contains("stale particle effect handle"), "{err}");
+    let commands = drain_particles(&third);
+    assert!(
+        matches!(
+            commands.as_slice(),
+            [
+                crate::ParticleCommand::Play { .. },
+                crate::ParticleCommand::StopAll
+            ]
+        ),
+        "{commands:?}"
+    );
+}
+
+#[test]
+fn particle_command_queue_and_live_handle_list_are_bounded() {
+    let root = temp_root("particle-limits");
+    write(
+        &root,
+        "spam.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    local handle = particles.play("11111111-1111-4111-8111-111111111111")
+    for i = 1, 100 do
+        handle:set_rate_scale(0.5)
+    end
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut first = host(&root);
+    let instance = first
+        .start_instance(&scene, &no_query(), entity, "spam.luau", frame(0.0))
+        .unwrap();
+    first
+        .update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    assert_eq!(drain_particles(&first).len(), crate::MAX_PARTICLE_COMMANDS);
+    assert!(first.take_particle_overflow());
+    assert!(!first.take_particle_overflow());
+
+    let root = temp_root("particle-handle-limit");
+    write(
+        &root,
+        "many.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    local count = self.count or 0
+    if count < 2 then
+        for i = 1, 64 do
+            particles.play("11111111-1111-4111-8111-111111111111")
+        end
+        self.count = count + 1
+    else
+        particles.play("11111111-1111-4111-8111-111111111111")
+    end
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut second = host(&root);
+    let instance = second
+        .start_instance(&scene, &no_query(), entity, "many.luau", frame(0.0))
+        .unwrap();
+    second
+        .update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    assert_eq!(drain_particles(&second).len(), crate::MAX_PARTICLE_COMMANDS);
+    second
+        .update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    assert_eq!(drain_particles(&second).len(), crate::MAX_PARTICLE_COMMANDS);
+    let err = second
+        .update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap_err();
+    assert!(err.to_string().contains("too many live particle effects"), "{err}");
+}
+
+#[test]
+fn particle_play_queue_full_is_an_error_without_leaking_a_handle() {
+    let root = temp_root("particle-play-full");
+    write(
+        &root,
+        "full.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    local phase = self.phase or 0
+    if phase == 0 then
+        local filler = nil
+        for i = 1, 64 do
+            filler = particles.play("11111111-1111-4111-8111-111111111111")
+        end
+        local ok, err = pcall(particles.play, "11111111-1111-4111-8111-111111111111")
+        if ok or not tostring(err):find("command queue is full") then
+            error("expected a command queue error, got: " .. tostring(err))
+        end
+        self.phase = 1
+    elseif phase == 1 then
+        particles.play("11111111-1111-4111-8111-111111111111")
+        self.phase = 2
+    end
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "full.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    assert_eq!(drain_particles(&host).len(), crate::MAX_PARTICLE_COMMANDS);
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    let commands = drain_particles(&host);
+    assert!(
+        matches!(commands.as_slice(), [crate::ParticleCommand::Play { .. }]),
+        "{commands:?}"
+    );
+}
+
+#[test]
+fn particle_emitter_component_fields_are_scriptable() {
+    let root = temp_root("particle-component");
+    write(
+        &root,
+        "emitter.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local emitter = world:get_component(me, "particle_emitter")
+    if emitter == nil then error("missing particle_emitter") end
+    if emitter.effect ~= "11111111-1111-4111-8111-111111111111" then error("bad effect field") end
+    if emitter.playing ~= true or emitter.seed ~= 3 then error("bad defaults") end
+    if math.abs(emitter.tint.x - 0.5) > 1e-5 then error("bad tint") end
+    if math.abs(emitter.rate_scale - 1.0) > 1e-5 then error("bad rate") end
+    me:set_component("particle_emitter", {
+        playing = false,
+        seed = 9,
+        tint = { x = 1, y = 0.5, z = 0.25, w = 0.75 },
+        rate_scale = 2,
+        time_scale = 0.5,
+        size_scale = 3,
+    })
+end
+return M
+"#,
+    );
+    let (mut scene, entity) = named_scene("Root");
+    scene
+        .insert(
+            entity,
+            scene::ParticleEmitter {
+                effect: Some(scene::AssetId::parse("11111111-1111-4111-8111-111111111111").unwrap()),
+                seed: 3,
+                tint: scene::Vec4::new(0.5, 1.0, 1.0, 1.0),
+                ..scene::ParticleEmitter::default()
+            },
+        )
+        .unwrap();
+    scene.update();
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "emitter.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    let mut commands = Vec::new();
+    host.drain_commands(&mut commands);
+    match commands.as_slice() {
+        [Command::SetComponent { id, fields, .. }] => {
+            assert_eq!(*id, scene::ComponentId::ParticleEmitter);
+            let names: Vec<_> = fields.iter().map(|(field, _)| field.name).collect();
+            for expected in [
+                "playing",
+                "seed",
+                "tint",
+                "rate_scale",
+                "time_scale",
+                "size_scale",
+            ] {
+                assert!(names.contains(&expected), "{names:?}");
+            }
+        }
+        other => panic!("expected one set_component, got {other:?}"),
+    }
+}

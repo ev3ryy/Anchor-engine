@@ -112,7 +112,10 @@ The engine never invokes Cargo. `rust.package` and `rust.bin` in `project.ron` a
 5. `physics.advance` runs 0..n fixed ticks, calling `Project::tick` inside each one before the world moves;
 6. dynamic body and character poses are written back to the scene, blended between the last two ticks;
 7. the project's `post_physics` runs. It sees the poses this frame draws; `update` ran before the step and could not;
-8. script audio commands, `AudioSource` components and the active listener (an enabled `AudioListener`, else the game camera) are synchronised from those poses and the audio device is pumped. `ctx.audio` is the presentation mixer for frame methods (`init`, `update`, `post_physics`, `play`, `stop`); `TickContext` has no audio.
+8. script particle commands are applied to the visual particle runtime and scene emitters are synchronised; the renderer packs CPU particles and GPU instances after the tick step.
+9. script audio commands, `AudioSource` components and the active listener (an enabled `AudioListener`, else the game camera) are synchronised from those poses and the audio device is pumped. `ctx.audio` is the presentation mixer for frame methods (`init`, `update`, `post_physics`, `play`, `stop`); `TickContext` has no audio.
+
+Particle presentation commands from Lua are processed in the frame layer; deterministic particle simulation and physics share the fixed 64 Hz tick. `ParticleRuntime::step_tick` runs before `Project::tick`, applying commands due for that tick and producing that tick's events. Visual particle effects never change deterministic state.
 
 ### Interpolation
 
@@ -169,6 +172,8 @@ fn update(&mut self, ctx: &mut Context<'_>, dt: f32) {
 | `resources` | `&mut game::Resources` | Type-keyed deterministic state shared with `update` and the schedule. |
 | `commands` | `&mut scene::CommandBuffer` | Spawn, despawn, insert, remove, reparent and local poses, applied at the end of this tick. |
 | `out` | `&mut Vec<BodyCommand>` | Impulses, velocities and character velocities, applied in this tick before the solver. |
+| `particles` | `ParticleTick<'_>` | Read-only view of this tick's deterministic particle events (`events`, `events_dropped`), alive count, last tick and instances. |
+| `particle_commands` | `&mut ParticleCommandBuffer` | Bounded command queue for deterministic particle start/stop/params/burst/create/remove; commands apply on the next fixed tick. |
 
 `SimView::alpha` is the interpolation weight the frame that contains this tick will draw with,
 `0..1`. The scene a hook reads holds poses blended by it; `SimView::character_position` and
@@ -180,6 +185,10 @@ A tick must not allocate: the command buffer, the body-command vector and the re
 A `scene::Character` is a kinematic capsule. The engine adds no gravity, input or acceleration of its own: each tick it moves the capsule by exactly the `BodyCommand::CharacterVelocity` the project queued for it, and a character with none stands still. Movement, gravity, jumping and the camera are the project's; `ctx.physics` reads the capsule's feet and ground state (through `SimView`, or `Physics::character_pose` after the last tick) so the project can compute the next velocity.
 
 `update` runs once per frame with a variable `dt` and may allocate freely. Logic that affects the simulation belongs in `tick`; anything else belongs in `update`.
+
+### Particle simulation in the tick
+
+`Game` owns a `ParticleRuntime`. Scene `ParticleEmitter` components are mirrored both in the fixed-tick CPU runtime (deterministic effects and visual CPU effects) and in GPU instances uploaded from `ParticleFrame`; deterministic instances are admitted before visual ones. In each fixed tick the runtime applies commands due for that tick, integrates live particles, advances emitters, then appends `collision`/`death` events to the fixed-capacity event buffer (256 events per tick, overflow counted). Events and commands are Rust-only: `TickContext::particles` exposes events, `TickContext::particle_commands` queues commands that apply on the next tick. Replay hashes include only deterministic CPU particle state, never GPU or visual CPU instances.
 
 ### Events across ticks
 

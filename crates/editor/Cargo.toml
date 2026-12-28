@@ -20,6 +20,7 @@ transform-gizmo-egui = "0.11"
 asset = { path = "../asset" }
 audio = { path = "../audio" }
 game = { path = "../game" }
+particles = { path = "../particles" }
 render = { path = "../render" }
 physics = { path = "../physics" }
 rfd = "0.15"

@@ -1749,6 +1749,7 @@ impl<P: game::Project> App<P> {
         self.materials.apply_moves(&moved, &rewritten);
         self.meshes.apply_moves(&moved);
         self.sounds.apply_moves(&moved, &rewritten);
+        self.particles.apply_moves(&moved);
         let rewritten_keys: HashSet<String> =
             rewritten.iter().map(|path| asset::path_key(path)).collect();
         let mut skybox_changed = false;
@@ -1851,6 +1852,7 @@ impl<P: game::Project> App<P> {
             }
         }
         self.sounds.remove_paths(removed);
+        self.particles.remove_paths(removed);
         let mut skybox_removed = false;
         self.skyboxes.retain(|_, path| {
             let remove = removed_keys.contains(&asset::path_key(path));

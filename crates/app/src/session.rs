@@ -86,6 +86,7 @@ impl<P: game::Project> App<P> {
                 let wanted_meshes = self.wanted_meshes(&loaded, directory);
                 let wanted_sounds = self.wanted_sounds(&loaded, directory);
                 let wanted_particles = self.wanted_particles(&loaded, directory);
+                self.particles.set_search_roots(self.particle_search_roots());
                 self.drop_unused_assets(&wanted_materials, &wanted_meshes);
                 self.load_materials(&wanted_materials);
                 self.load_meshes(&wanted_meshes);

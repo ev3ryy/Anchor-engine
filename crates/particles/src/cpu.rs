@@ -182,6 +182,27 @@ impl CpuInstance {
             .sum()
     }
 
+    /// A non-looping CPU instance whose emitters finished and whose particles have all died.
+    pub fn is_finished(&self) -> bool {
+        if self.backend.is_gpu() || self.effect.emitters.is_empty() {
+            return false;
+        }
+        let mut finished = true;
+        for (index, emitter) in self.effect.emitters.iter().enumerate().take(MAX_EMITTERS) {
+            if emitter.spawn_loop != 0 {
+                return false;
+            }
+            let state = &self.emitters[index];
+            let end = emitter.spawn_delay.max(0.0)
+                + emitter.spawn_duration.max(1.0e-6)
+                + emitter.lifetime[1].max(0.0);
+            if state.live > 0 || state.time < end {
+                finished = false;
+            }
+        }
+        finished
+    }
+
     fn reset(&mut self, slots: &mut [CpuSlot]) {
         for slot in slots {
             slot.alive = false;

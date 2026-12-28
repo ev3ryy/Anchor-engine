@@ -1,4 +1,6 @@
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use particles::{
@@ -16,6 +18,7 @@ pub struct ParticleRuntime {
     pub cpu: CpuRuntime,
     pub commands: ParticleCommandBuffer,
     effects: HashMap<AssetId, Arc<CookedEffect>>,
+    deterministic: Rc<RefCell<HashSet<AssetId>>>,
     snapshot: ColliderSnapshot,
 }
 
@@ -31,6 +34,7 @@ impl ParticleRuntime {
             cpu: CpuRuntime::new(),
             commands: ParticleCommandBuffer::new(),
             effects: HashMap::new(),
+            deterministic: Rc::new(RefCell::new(HashSet::new())),
             snapshot: ColliderSnapshot::default(),
         }
     }
@@ -46,7 +50,26 @@ impl ParticleRuntime {
     }
 
     pub fn register_effect(&mut self, id: AssetId, effect: Arc<CookedEffect>) {
+        if effect.params.is_deterministic() {
+            self.deterministic.borrow_mut().insert(id);
+        } else {
+            self.deterministic.borrow_mut().remove(&id);
+        }
         self.effects.insert(id, effect);
+    }
+
+    /// Shared set of effect GUIDs that deterministic presentation commands must reject.
+    pub fn deterministic_catalog(&self) -> Rc<RefCell<HashSet<AssetId>>> {
+        Rc::clone(&self.deterministic)
+    }
+
+    pub fn mark_deterministic_effect(&mut self, id: AssetId) {
+        self.deterministic.borrow_mut().insert(id);
+    }
+
+    pub fn clear_effects(&mut self) {
+        self.effects.clear();
+        self.deterministic.borrow_mut().clear();
     }
 
     pub fn effect(&self, id: AssetId) -> Option<&Arc<CookedEffect>> {
@@ -128,6 +151,24 @@ impl ParticleRuntime {
 
     pub fn state_hash(&self) -> u64 {
         self.cpu.state_hash_with_commands(&self.commands)
+    }
+
+    pub fn sync_script_instances(&mut self, scene: &scene::Scene) {
+        let mut updates = Vec::new();
+        for instance in self.cpu.instances() {
+            if instance.from_component || instance.effect.params.is_deterministic() {
+                continue;
+            }
+            if let Some(entity) = instance.entity
+                && let Ok(world) = scene.world(entity)
+                && world.is_finite()
+            {
+                updates.push((instance.id, world));
+            }
+        }
+        for (id, world) in updates {
+            self.cpu.set_instance_world(id, world);
+        }
     }
 
     pub fn snapshot(&self) -> &ColliderSnapshot {

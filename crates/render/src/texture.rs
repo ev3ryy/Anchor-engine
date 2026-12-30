@@ -557,6 +557,17 @@ impl TextureStore {
         slot.pending_view = None;
     }
 
+    /// Whether the texture's uploaded image (or its error fallback) is current in the bindless
+    /// descriptor set. `false` while the asynchronous load is still pending.
+    pub fn is_loaded(&self, id: TextureId) -> bool {
+        let Some(slot) = self.textures.get(id.index as usize) else {
+            return false;
+        };
+        slot.live
+            && slot.generation == id.generation
+            && (slot.image.is_some() || slot.current_view == self.fallback_views[4])
+    }
+
     pub fn index(&self, id: TextureId) -> Result<u32, Error> {
         let slot = self
             .textures

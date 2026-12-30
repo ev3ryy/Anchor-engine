@@ -100,6 +100,7 @@ pub struct ScriptHost {
     resolved: Rc<RefCell<HashMap<u64, Entity>>>,
     audio: Rc<crate::audio::AudioShared>,
     particles: Rc<crate::particles::ParticleShared>,
+    ui: Rc<crate::ui::UiShared>,
     printed: Rc<RefCell<Vec<String>>>,
     status: Option<String>,
 }
@@ -154,6 +155,7 @@ impl ScriptHost {
         let resolved_seed = Rc::new(RefCell::new(HashMap::new()));
         let audio = crate::audio::AudioShared::new();
         let particles = crate::particles::ParticleShared::new();
+        let ui = crate::ui::UiShared::new();
         let bridge =
             api.map(|api| crate::bridge::Bridge::new(api, &queue_seed, &resolved_seed, &audio));
         if let Some(bridge) = bridge.as_ref() {
@@ -162,6 +164,7 @@ impl ScriptHost {
         }
         crate::audio::install(&lua, &audio).map_err(Error::from)?;
         crate::particles::install(&lua, &particles).map_err(Error::from)?;
+        crate::ui::install(&lua, &ui).map_err(Error::from)?;
         lua.sandbox(true).map_err(Error::from)?;
         // `sandbox` removes `require`; scripts still need sibling modules, so it is reinstalled
         // here and reads only under `root`.
@@ -200,6 +203,7 @@ impl ScriptHost {
             resolved: resolved_seed,
             audio,
             particles,
+            ui,
             printed,
             status: None,
         })
@@ -212,6 +216,7 @@ impl ScriptHost {
         self.resolved.borrow_mut().clear();
         self.audio.reset();
         self.particles.reset();
+        self.ui.reset();
     }
 
     /// Invalidates one `Sound` handle when its voice finishes or is stopped. A later Lua call on
@@ -254,6 +259,26 @@ impl ScriptHost {
     /// Whether the particle command queue dropped commands since the last call.
     pub fn take_particle_overflow(&self) -> bool {
         self.particles.take_overflow()
+    }
+
+    /// Installs this frame's UI interaction snapshot and clears the pending UI command queue.
+    pub fn set_ui_snapshot(&self, snapshot: crate::UiSnapshot) {
+        self.ui.begin_frame(snapshot);
+    }
+
+    /// Installs this frame's snapshot without allocating a new record vector.
+    pub fn set_ui_snapshot_ref(&self, snapshot: &crate::UiSnapshot) {
+        self.ui.begin_frame_from(snapshot);
+    }
+
+    /// Collects the UI commands scripts queued since the last drain into out.
+    pub fn drain_ui_commands(&self, out: &mut crate::UiCommandFrame) {
+        self.ui.drain_into(out);
+    }
+
+    /// Whether the UI command queue dropped commands since the last call.
+    pub fn take_ui_overflow(&self) -> bool {
+        self.ui.take_overflow()
     }
 
     /// Records that spawn `token` became `entity`. `game` calls this when a `Spawn` applies.
@@ -440,6 +465,7 @@ impl ScriptHost {
         self.queue.borrow_mut().clear();
         self.audio.reset();
         self.particles.reset();
+        self.ui.reset();
     }
 
     /// Collects commands scripts emitted this frame into `out`, then empties the queue.

@@ -268,6 +268,10 @@ impl Bindless {
         self.textures.index(id)
     }
 
+    pub fn texture_loaded(&self, id: TextureId) -> bool {
+        self.textures.is_loaded(id)
+    }
+
     pub fn fallback_texture(&self, class: crate::texture::TextureClass) -> TextureId {
         self.textures.fallback(class)
     }

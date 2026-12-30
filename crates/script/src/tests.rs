@@ -2671,3 +2671,274 @@ return M
         other => panic!("expected one set_component, got {other:?}"),
     }
 }
+
+fn drain_ui(host: &ScriptHost) -> crate::UiCommandFrame {
+    let mut frame = crate::UiCommandFrame::default();
+    host.drain_ui_commands(&mut frame);
+    frame
+}
+
+fn snapshot_with(widgets: Vec<crate::UiWidgetSnapshot>) -> crate::UiSnapshot {
+    let mut snapshot = crate::UiSnapshot {
+        logical_width: 1280.0,
+        logical_height: 720.0,
+        ..crate::UiSnapshot::default()
+    };
+    snapshot.set_widgets(widgets);
+    snapshot
+}
+
+#[test]
+fn ui_arguments_are_validated_before_queueing() {
+    let root = temp_root("ui-validation");
+    write(
+        &root,
+        "bad.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    local function rejects(body, needle)
+        local ok, err = pcall(body)
+        if ok then error("a bad ui call was accepted") end
+        if needle and not tostring(err):find(needle, 1, true) then
+            error("unexpected error: " .. tostring(err))
+        end
+    end
+    local rect = { x = 1, y = 2, w = 30, h = 20 }
+    rejects(function() ui.button("", rect, "x") end, "id")
+    rejects(function() ui.button("ok", { x = 0 / 0, y = 0, w = 1, h = 1 }, "x") end, "finite")
+    rejects(function() ui.rect({ x = 0, y = 0, w = 1, h = 1 }, { color = vector.create(1 / 0, 0, 0) }) end, "finite")
+    rejects(function() ui.rect({ x = 0, y = 0, w = -1, h = 1 }) end, "non-negative")
+    rejects(function() ui.line(0, 0, 1, 1, 0) end, "positive")
+    rejects(function() ui.polyline({ { x = 0, y = 0 } }, 2) end, "at least 2")
+    rejects(function() ui.image("not-a-guid", rect) end, "image id")
+    rejects(function() ui.text("hi", { x = 0, y = 0 }, { font = "not-a-guid" }) end, "font id")
+    rejects(function() ui.text("hi", { x = 0, y = 0 }, { size = 0 }) end, "positive")
+    rejects(function() ui.text("hi", { x = 0, y = 0 }, { weight = "heavy" }) end, "weight")
+    rejects(function() ui.slider("s", rect, 0.5, 1, 0) end, "min")
+    rejects(function() ui.text_input("t", rect, "a", { max_length = 0 }) end, "max_length")
+    rejects(function() ui.set_pointer_mode("maybe") end, "pointer mode")
+    rejects(function() ui.pop_clip() end, "pop_clip")
+    rejects(function() ui.layer("") end, "layer name")
+    rejects(function() ui.rect(rect, { shadow = { blur = -1 } }) end, "non-negative")
+    rejects(function() ui.text(string.rep("a", 70000), { x = 0, y = 0 }) end, "exceeds")
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut host = host(&root);
+    host.set_ui_snapshot(snapshot_with(Vec::new()));
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "bad.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    assert!(drain_ui(&host).is_empty());
+}
+
+#[test]
+fn ui_commands_cover_v1_primitives_widgets_and_layers() {
+    let root = temp_root("ui-commands");
+    write(
+        &root,
+        "draw.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    local size = ui.size()
+    if size ~= 1280 or select(2, ui.size()) ~= 720 then error("bad size") end
+    ui.layer("hud", 5)
+    ui.push_clip({ x = 0, y = 0, w = 200, h = 100 })
+    ui.rect({ x = 4, y = 6, w = 40, h = 20 }, {
+        color = vector.create(0.1, 0.2, 0.3),
+        opacity = 0.5,
+        radius = 4,
+        border_width = 1,
+        border_color = vector.create(1, 1, 1),
+        shadow = { blur = 3, x = 1, y = 2, opacity = 0.25 },
+    })
+    ui.line(0, 0, 10, 0, 2, { color = vector.create(1, 0, 0) })
+    ui.polyline({ { x = 0, y = 1 }, { x = 5, y = 6 }, { x = 9, y = 2 } }, 1.5)
+    local image = "11111111-1111-4111-8111-111111111111"
+    ui.image(image, { x = 0, y = 0, w = 16, h = 16 }, {
+        uv = { u0 = 0, v0 = 0.5, u1 = 1, v1 = 1 },
+        tint = vector.create(1, 0.5, 0.5),
+        nearest = true,
+        slice = 2,
+    })
+    local font = "22222222-2222-4222-8222-222222222222"
+    ui.text("Hello", { x = 10, y = 12 }, {
+        size = 18,
+        color = vector.create(1, 1, 1),
+        font = font,
+        weight = "bold",
+        align = "center",
+        wrap_width = 100,
+        outline = { width = 1, color = vector.create(0, 0, 0) },
+        shadow = { x = 1, y = 1, opacity = 0.5 },
+    })
+    local rect = { x = 0, y = 0, w = 100, h = 24 }
+    local clicked = ui.button("play", rect, "Play")
+    local checked = ui.checkbox("check", rect, "On", false)
+    local value = ui.slider("vol", rect, 0.25, 0, 1)
+    local text = ui.text_input("name", rect, "seed", { placeholder = "name", max_length = 16 })
+    if clicked or checked or math.abs(value - 0.25) > 1e-5 or text ~= "seed" then
+        error("bad widget return values")
+    end
+    ui.focus("name")
+    ui.release_focus()
+    ui.set_pointer_mode("free")
+    ui.pop_clip()
+    ui.layer("base")
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut host = host(&root);
+    host.set_ui_snapshot(snapshot_with(Vec::new()));
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "draw.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    let ui_frame = drain_ui(&host);
+    assert_eq!(ui_frame.commands.len(), 16, "{:?}", ui_frame.commands);
+    assert!(matches!(ui_frame.commands[0], crate::UiCommand::Layer { order: 5, .. }));
+    assert!(matches!(ui_frame.commands[1], crate::UiCommand::PushClip { .. }));
+    assert!(matches!(ui_frame.commands[2], crate::UiCommand::Rect { .. }));
+    assert!(matches!(ui_frame.commands[3], crate::UiCommand::Line { .. }));
+    assert!(matches!(ui_frame.commands[4], crate::UiCommand::Polyline { .. }));
+    match &ui_frame.commands[6] {
+        crate::UiCommand::Text { text, weight, align, font, .. } => {
+            assert_eq!(ui_frame.text(*text), "Hello");
+            assert_eq!(*weight, crate::UiWeight::Bold);
+            assert_eq!(*align, crate::UiAlign::Center);
+            assert!(font.is_some());
+        }
+        other => panic!("expected text, got {other:?}"),
+    }
+    match &ui_frame.commands[7] {
+        crate::UiCommand::Button { id, label, .. } => {
+            assert_eq!(*id, crate::hash_ui_id("play"));
+            assert_eq!(ui_frame.text(*label), "Play");
+        }
+        other => panic!("expected button, got {other:?}"),
+    }
+    match &ui_frame.commands[9] {
+        crate::UiCommand::Slider { value, .. } => assert!((*value - 0.25).abs() < 1e-5),
+        other => panic!("expected slider, got {other:?}"),
+    }
+    assert!(matches!(ui_frame.commands[11], crate::UiCommand::Focus { .. }));
+    assert!(matches!(ui_frame.commands[12], crate::UiCommand::ReleaseFocus));
+    assert!(matches!(
+        ui_frame.commands[13],
+        crate::UiCommand::SetPointerMode { mode: crate::UiPointerMode::Free }
+    ));
+    assert!(matches!(ui_frame.commands[14], crate::UiCommand::PopClip));
+}
+
+#[test]
+fn ui_widgets_read_the_interaction_snapshot_from_lua() {
+    let root = temp_root("ui-snapshot");
+    write(
+        &root,
+        "widgets.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    local rect = { x = 10, y = 10, w = 100, h = 24 }
+    if not ui.clicked("play") then error("clicked missing") end
+    if not ui.hovered("play") then error("hovered missing") end
+    if not ui.focused("name") then error("focused missing") end
+    if ui.checkbox("check", rect, "On", false) ~= true then error("checkbox value missing") end
+    local value = ui.slider("vol", rect, 0.0, 0, 1)
+    if math.abs(value - 0.75) > 1e-5 then error("slider value: " .. tostring(value)) end
+    local text = ui.text_input("name", rect, "old")
+    if text ~= "edited" then error("text value: " .. tostring(text)) end
+    if not ui.button("play", rect, "Play") then error("button click missing") end
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut host = host(&root);
+    let mut play = crate::UiWidgetSnapshot::default();
+    play.id = crate::hash_ui_id("play");
+    play.flags.clicked = true;
+    play.flags.hovered = true;
+    let mut check = crate::UiWidgetSnapshot::default();
+    check.id = crate::hash_ui_id("check");
+    check.checked = true;
+    let mut slider = crate::UiWidgetSnapshot::default();
+    slider.id = crate::hash_ui_id("vol");
+    slider.value_f32 = 0.75;
+    let mut name = crate::UiWidgetSnapshot::default();
+    name.id = crate::hash_ui_id("name");
+    name.flags.focused = true;
+    name.text = Some(std::rc::Rc::from("edited"));
+    host.set_ui_snapshot(snapshot_with(vec![play, check, slider, name]));
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "widgets.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    let ui_frame = drain_ui(&host);
+    assert_eq!(ui_frame.commands.len(), 4, "{:?}", ui_frame.commands);
+    match &ui_frame.commands[0] {
+        crate::UiCommand::Checkbox { checked, .. } => assert!(*checked),
+        other => panic!("expected checkbox, got {other:?}"),
+    }
+    match &ui_frame.commands[1] {
+        crate::UiCommand::Slider { value, .. } => assert!((*value - 0.75).abs() < 1e-5),
+        other => panic!("expected slider, got {other:?}"),
+    }
+    match &ui_frame.commands[2] {
+        crate::UiCommand::TextInput { text, .. } => assert_eq!(ui_frame.text(*text), "edited"),
+        other => panic!("expected text_input, got {other:?}"),
+    }
+}
+
+#[test]
+fn ui_command_queue_limit_resets_each_frame() {
+    let root = temp_root("ui-limit");
+    write(
+        &root,
+        "limits.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    local phase = self.phase or 0
+    if phase == 0 then
+        for i = 1, 4096 do
+            ui.rect({ x = 0, y = 0, w = 1, h = 1 })
+        end
+        local ok, err = pcall(function() ui.rect({ x = 0, y = 0, w = 1, h = 1 }) end)
+        if ok or not tostring(err):find("command queue limit", 1, true) then
+            error("expected queue limit, got: " .. tostring(err))
+        end
+        self.phase = 1
+    else
+        ui.rect({ x = 1, y = 1, w = 2, h = 2 })
+    end
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut host = host(&root);
+    host.set_ui_snapshot(snapshot_with(Vec::new()));
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "limits.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    let ui_frame = drain_ui(&host);
+    assert_eq!(ui_frame.commands.len(), crate::MAX_UI_COMMANDS);
+    host.set_ui_snapshot(snapshot_with(Vec::new()));
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    let ui_frame = drain_ui(&host);
+    assert_eq!(ui_frame.commands.len(), 1);
+}

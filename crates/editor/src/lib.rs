@@ -726,6 +726,20 @@ impl Editor {
         (size[0] > 0 && size[1] > 0).then_some(size)
     }
 
+    /// Viewport rectangle in physical window pixels as `[x, y, width, height]`. The HUD maps
+    /// window pointer coordinates into this rectangle when play mode renders into the viewport.
+    pub fn viewport_rect_pixels(&self) -> Option<[f32; 4]> {
+        let rect = self.viewport_rect?;
+        let scale = self.pixels_per_point.max(f32::MIN_POSITIVE);
+        let size = physical_pixels(rect, self.pixels_per_point);
+        (size[0] > 0 && size[1] > 0).then_some([
+            (rect.min.x * scale).round(),
+            (rect.min.y * scale).round(),
+            size[0] as f32,
+            size[1] as f32,
+        ])
+    }
+
     pub fn pointer_in_viewport(&self, cursor_px: [f32; 2]) -> bool {
         let Some(rect) = self.viewport_rect else {
             return false;

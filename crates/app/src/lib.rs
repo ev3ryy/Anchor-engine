@@ -1,4 +1,6 @@
 mod camera;
+mod hud;
+mod hud_images;
 mod jobs;
 mod map;
 mod materials;
@@ -57,122 +59,6 @@ impl Notice {
 }
 
 use scene::DEFAULT_MATERIAL as DEFAULT;
-
-/// Temporary stage-4 widget check: interaction model, text editing, scroll and popups drawn
-/// after post/FXAA in game mode. Replaced by the project HUD in stage 5.
-struct DebugHud {
-    ctx: ui::Context,
-    text: String,
-    checked: bool,
-    slider: f32,
-    count: i32,
-    selected: usize,
-    open: bool,
-    capture: ui::Capture,
-}
-
-impl DebugHud {
-    fn new() -> Self {
-        Self {
-            ctx: ui::Context::new().with_pointer_mode(ui::PointerMode::Free),
-            text: String::from("HUD текст"),
-            checked: true,
-            slider: 0.35,
-            count: 0,
-            selected: 1,
-            open: true,
-            capture: ui::Capture::default(),
-        }
-    }
-
-    fn begin(&mut self, input: &ui::InputState, size_px: [u32; 2], scale: f32) {
-        if size_px[0] == 0 || size_px[1] == 0 {
-            return;
-        }
-        self.ctx.begin_frame(input, size_px, scale);
-        self.capture = self.ctx.output().capture;
-    }
-
-    fn capture(&self) -> ui::Capture {
-        self.capture
-    }
-
-    fn pointer_mode(&self) -> ui::PointerMode {
-        self.ctx.pointer_mode()
-    }
-
-    fn output(&self) -> &ui::UiOutput {
-        self.ctx.output()
-    }
-
-    fn reset(&mut self) {
-        self.ctx.reset();
-        self.count = 0;
-    }
-
-    fn build(&mut self) -> &ui::UiOutput {
-        let Self {
-            ctx,
-            text,
-            checked,
-            slider,
-            count,
-            selected,
-            open,
-            ..
-        } = self;
-        let mut ui = ctx.ui();
-        let logical = ui.size();
-        let panel_width = (logical.width - 36.0).clamp(220.0, 360.0);
-        let panel = ui::Rect::new(18.0, 18.0, panel_width, (logical.height - 36.0).clamp(120.0, 400.0));
-        let theme = ui.theme().clone();
-        ui.painter().rect(ui::RectShape {
-            rect: panel,
-            corner_radius: ui::CornerRadius::uniform(10.0),
-            fill: Some(ui::Color::srgba(0.07, 0.08, 0.11, 0.9)),
-            border: Some(ui::Stroke::new(1.0, theme.border)),
-            shadow: Some(ui::Shadow::new(
-                ui::Color::srgba(0.0, 0.0, 0.0, 0.5),
-                12.0,
-                ui::Vec2::new(0.0, 5.0),
-            )),
-        });
-        let inner = panel.inset(12.0);
-        ui.with_rect(inner, ui::Axis::Vertical, theme.spacing, |ui| {
-            ui.label_with("HUD АБВ 0123", &theme.heading_style());
-            let play = ui.button("hud_play", "Play");
-            if play.clicked {
-                *count += 1;
-            }
-            ui.label(&format!("clicks: {}", *count));
-            ui.checkbox("hud_check", "Enabled", checked);
-            ui.slider("hud_slider", slider, 0.0, 1.0);
-            ui.drag_value_i32("hud_count", count, ui::DragValueOptions::default());
-            ui.text_edit_with(
-                "hud_text",
-                text,
-                &ui::TextEditOptions::new()
-                    .placeholder("type here")
-                    .max_chars(64),
-            );
-            ui.combo_box("hud_combo", selected, &["Alpha", "Beta", "Gamma"]);
-            ui.scroll_area("hud_scroll", ui::Size::new(inner.width(), 76.0), |ui| {
-                for index in 0..12 {
-                    ui.label(&format!("row {index}"));
-                }
-            });
-            ui.separator();
-            *open = ui.collapsing_header("hud_fold", "Details", true);
-            if *open {
-                ui.label("Collapsed content is shown here.");
-            }
-            ui.progress_bar(*slider, Some("progress"));
-            ui.tooltip_for("hud_play", "Increment the click counter");
-            ui.context_menu("hud_play", &["Reset", "Close"]);
-        });
-        ui.end()
-    }
-}
 
 /// How the binary was started.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -261,7 +147,7 @@ pub struct App<P: game::Project> {
     proxy: EventLoopProxy<()>,
     jobs: jobs::Jobs,
     session_generation: u64,
-    debug_ui: Option<DebugHud>,
+    hud: hud::GameHud,
     ui_events: ui_events::UiEvents,
     ui_repaint_deadline: Option<std::time::Instant>,
     cursor_grabbed: bool,
@@ -300,12 +186,20 @@ impl<P: game::Project> App<P> {
         }
         self.project_initialized = true;
         let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
+        let size = self
+            .window
+            .as_ref()
+            .map(|window| window.inner_size())
+            .unwrap_or_default();
+        let mut discard = ui::Context::new();
+        discard.set_surface([size.width.max(1), size.height.max(1)], 1.0);
         let mut ctx = game::Context {
             scene: &mut self.scene,
             physics: self.physics.as_mut(),
             input: &self.input,
             capture: game::Capture::default(),
             game_mode: self.mode == Mode::Game,
+            ui: discard.ui(),
             scripts: &mut self.game,
             audio: self.sounds.audio_mut(),
             resources: &mut self.resources,
@@ -556,10 +450,8 @@ impl<P: game::Project> App<P> {
         if entering && let Some(editor) = self.editor.as_mut() {
             editor.clear_history();
         }
-        if (entering || next == editor::PlaybackState::Stopped)
-            && let Some(hud) = self.debug_ui.as_mut()
-        {
-            hud.reset();
+        if entering || next == editor::PlaybackState::Stopped {
+            self.hud.reset();
         }
         if entering {
             self.console.clear();
@@ -578,12 +470,15 @@ impl<P: game::Project> App<P> {
             self.game.stop(&mut self.scene);
             self.particles.clear_instances(self.render.as_mut());
             let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
+            let mut discard = ui::Context::new();
+            discard.set_surface([1, 1], 1.0);
             let mut ctx = game::Context {
                 scene: &mut self.scene,
                 physics: self.physics.as_mut(),
                 input: &self.input,
                 capture: game::Capture::default(),
                 game_mode: self.mode == Mode::Game,
+                ui: discard.ui(),
                 scripts: &mut self.game,
                 audio: self.sounds.audio_mut(),
                 resources: &mut self.resources,
@@ -625,12 +520,15 @@ impl<P: game::Project> App<P> {
                 self.game_status.set(err.to_string());
             }
             let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
+            let mut discard = ui::Context::new();
+            discard.set_surface([1, 1], 1.0);
             let mut ctx = game::Context {
                 scene: &mut self.scene,
                 physics: self.physics.as_mut(),
                 input: &self.input,
                 capture: game::Capture::default(),
                 game_mode: self.mode == Mode::Game,
+                ui: discard.ui(),
                 scripts: &mut self.game,
                 audio: self.sounds.audio_mut(),
                 resources: &mut self.resources,
@@ -893,19 +791,73 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     .unwrap_or(0.0)
                     .min(0.1);
                 self.last_frame = Some(now);
+                let window_scale = self
+                    .window
+                    .as_ref()
+                    .map(|window| window.scale_factor() as f32)
+                    .unwrap_or(1.0);
+                if self.window.is_some() {
+                    self.ui_events.set_scale(window_scale);
+                    self.ui_events.tick_time();
+                }
+                self.hud.set_asset_roots(self.particle_search_roots());
+                let ui_scale = self.game.settings().effective_ui_scale();
+                let playback_state = self.playback.state;
                 let mut hud_capture = ui::Capture::default();
-                if self.mode == Mode::Game {
-                    let target = self
-                        .window
-                        .as_ref()
-                        .map(|window| (window.inner_size(), window.scale_factor() as f32));
-                    if let Some((size, scale)) = target {
-                        self.ui_events.set_scale(scale);
-                        self.ui_events.tick_time();
-                        if size.width > 0 && size.height > 0 {
-                            let hud = self.debug_ui.get_or_insert_with(DebugHud::new);
-                            hud.begin(self.ui_events.input(), [size.width, size.height], scale);
-                            hud_capture = hud.capture();
+                if playback_state != editor::PlaybackState::Stopped {
+                    let target = match self.mode {
+                        Mode::Game => {
+                            let size = self
+                                .window
+                                .as_ref()
+                                .map(|window| window.inner_size())
+                                .unwrap_or_default();
+                            Some((
+                                [size.width, size.height],
+                                [0.0, 0.0, size.width as f32, size.height as f32],
+                            ))
+                        }
+                        Mode::Editor => self.editor.as_ref().and_then(|editor| {
+                            let size = editor.viewport_pixels()?;
+                            let rect = editor.viewport_rect_pixels()?;
+                            Some((size, rect))
+                        }),
+                    };
+                    if let Some((size, rect)) = target
+                        && size[0] > 0
+                        && size[1] > 0
+                    {
+                        let ppp = (window_scale * ui_scale).max(f32::MIN_POSITIVE);
+                        let mut input = self.ui_events.input().clone();
+                        input.apply_view([rect[0], rect[1]], ppp);
+                        if self.mode == Mode::Editor {
+                            let cursor_px = self.ui_events.input().cursor_px();
+                            let blocks_pointer = self.editor.as_ref().is_some_and(|editor| {
+                                editor.egui_is_using_pointer()
+                                    || !editor.pointer_in_viewport(cursor_px)
+                            });
+                            if blocks_pointer {
+                                input.suppress_pointer();
+                            }
+                            if self
+                                .editor
+                                .as_ref()
+                                .is_some_and(|editor| editor.wants_keyboard())
+                            {
+                                input.suppress_keyboard();
+                            }
+                        }
+                        match playback_state {
+                            editor::PlaybackState::Playing => {
+                                if self.hud.begin_frame(&input, size, ppp) {
+                                    hud_capture = self.hud.capture();
+                                }
+                            }
+                            editor::PlaybackState::Paused => {
+                                self.hud.pause_frame(size, ppp);
+                                hud_capture = self.hud.capture();
+                            }
+                            editor::PlaybackState::Stopped => {}
                         }
                     }
                 }
@@ -1080,6 +1032,8 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                             || hud_capture.pointer,
                     };
                     if self.playback.playing() {
+                        self.game
+                            .set_ui_snapshot_ref(self.hud.script_snapshot());
                         let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
                         // The weight this frame's write-back will use, so a camera the project
                         // places now matches the bodies physics writes after its update.
@@ -1087,21 +1041,43 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                             .physics
                             .as_ref()
                             .map_or(1.0, |physics| physics.interpolation_alpha_after(dt));
-                        let mut ctx = game::Context {
-                            scene: &mut self.scene,
-                            physics: self.physics.as_mut(),
-                            input: &self.input,
-                            capture,
-                            game_mode: self.mode == Mode::Game,
-                            scripts: &mut self.game,
-                            audio: self.sounds.audio_mut(),
-                            resources: &mut self.resources,
-                            calls: &self.calls,
-                            tick,
-                            alpha,
-                            playing: true,
-                        };
-                        self.project.update(&mut ctx, dt);
+                        if self.hud.frame_active() {
+                            let mut ctx = game::Context {
+                                scene: &mut self.scene,
+                                physics: self.physics.as_mut(),
+                                input: &self.input,
+                                capture,
+                                game_mode: self.mode == Mode::Game,
+                                ui: self.hud.ui(),
+                                scripts: &mut self.game,
+                                audio: self.sounds.audio_mut(),
+                                resources: &mut self.resources,
+                                calls: &self.calls,
+                                tick,
+                                alpha,
+                                playing: true,
+                            };
+                            self.project.update(&mut ctx, dt);
+                        } else {
+                            let mut discard = ui::Context::new();
+                            discard.set_surface([1, 1], 1.0);
+                            let mut ctx = game::Context {
+                                scene: &mut self.scene,
+                                physics: self.physics.as_mut(),
+                                input: &self.input,
+                                capture,
+                                game_mode: self.mode == Mode::Game,
+                                ui: discard.ui(),
+                                scripts: &mut self.game,
+                                audio: self.sounds.audio_mut(),
+                                resources: &mut self.resources,
+                                calls: &self.calls,
+                                tick,
+                                alpha,
+                                playing: true,
+                            };
+                            self.project.update(&mut ctx, dt);
+                        }
                         self.project.debug_draw(&mut self.project_debug_lines);
                     }
                     let api = self.project.bridge();
@@ -1117,6 +1093,16 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     }
                     if let Some(status) = self.game.take_status() {
                         self.game_status.set(status);
+                    }
+                    if self.playback.playing() {
+                        let frame = self.game.take_ui_commands();
+                        if self.hud.frame_active() {
+                            self.hud.replay_frame(&frame, self.render.as_mut());
+                            if let Some(status) = self.hud.take_status() {
+                                self.game_status.set(status);
+                            }
+                        }
+                        self.game.recycle_ui_commands(frame);
                     }
                 }
                 self.scene.update();
@@ -1187,21 +1173,46 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                             .is_some_and(|editor| editor.egui_is_using_pointer())
                             || hud_capture.pointer,
                     };
-                    let mut ctx = game::Context {
-                        scene: &mut self.scene,
-                        physics: self.physics.as_mut(),
-                        input: &self.input,
-                        capture,
-                        game_mode: self.mode == Mode::Game,
-                        scripts: &mut self.game,
-                        audio: self.sounds.audio_mut(),
-                        resources: &mut self.resources,
-                        calls: &[],
-                        tick,
-                        alpha,
-                        playing: true,
-                    };
-                    self.project.post_physics(&mut ctx);
+                    let hud_building =
+                        self.playback.playing() && self.hud.frame_active();
+                    if hud_building {
+                        let mut ctx = game::Context {
+                            scene: &mut self.scene,
+                            physics: self.physics.as_mut(),
+                            input: &self.input,
+                            capture,
+                            game_mode: self.mode == Mode::Game,
+                            ui: self.hud.ui(),
+                            scripts: &mut self.game,
+                            audio: self.sounds.audio_mut(),
+                            resources: &mut self.resources,
+                            calls: &[],
+                            tick,
+                            alpha,
+                            playing: true,
+                        };
+                        self.project.post_physics(&mut ctx);
+                        let _ = self.hud.finish_frame();
+                    } else {
+                        let mut discard = ui::Context::new();
+                        discard.set_surface([1, 1], 1.0);
+                        let mut ctx = game::Context {
+                            scene: &mut self.scene,
+                            physics: self.physics.as_mut(),
+                            input: &self.input,
+                            capture,
+                            game_mode: self.mode == Mode::Game,
+                            ui: discard.ui(),
+                            scripts: &mut self.game,
+                            audio: self.sounds.audio_mut(),
+                            resources: &mut self.resources,
+                            calls: &[],
+                            tick,
+                            alpha,
+                            playing: true,
+                        };
+                        self.project.post_physics(&mut ctx);
+                    }
                 }
                 self.scene.update();
                 self.view.apply_game(&self.scene, playing);
@@ -1317,30 +1328,32 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         .map(render::RenderTarget::Viewport)
                         .unwrap_or(render::RenderTarget::Viewport([1, 1])),
                 };
-                let mut debug_hud = self.debug_ui.take();
+                let draw_hud = self.playback.state != editor::PlaybackState::Stopped
+                    && self.hud.frame_active();
                 let mut hud_cursor_icon = None;
                 let mut hud_clipboard = None;
                 let mut hud_pointer_mode = ui::PointerMode::Captured;
                 let mut hud_repaint = None;
                 let mut hud_ime = false;
                 let mut hud_reason = 0u32;
-                if self.mode == Mode::Game
-                    && let Some(hud) = debug_hud.as_mut()
-                {
-                    let out = hud.build();
+                if draw_hud {
+                    let out = self.hud.output();
                     hud_cursor_icon = out.cursor_icon;
                     hud_clipboard = out.clipboard.clone();
                     hud_pointer_mode = out.pointer_mode;
                     hud_repaint = out.wants_repaint_after;
                     hud_ime = out.ime_allowed;
                     hud_reason = out.repaint_reason;
+                    profile::plot_ui_vertices(
+                        (out.stats.rect_vertices + out.stats.image_vertices) as f64,
+                    );
+                    profile::plot_ui_batches(out.stats.batches as f64);
                 }
                 let editor = std::cell::RefCell::new(self.editor.take());
                 let draw = {
                     let _span = profile::span!("draw", profile::COLOR_FRAME);
                     let Some(render) = self.render.as_mut() else {
                         self.editor = editor.into_inner();
-                        self.debug_ui = debug_hud;
                         profile::frame_mark();
                         return;
                     };
@@ -1349,15 +1362,13 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         .as_ref()
                         .map(|editor| editor.selected_entities())
                         .unwrap_or_default();
-                    let scene_ui = if self.mode == Mode::Game {
-                        debug_hud.as_ref().map(|hud| {
-                            let out = hud.output();
-                            render::UiFrame {
-                                paint: &out.paint,
-                                textures: &out.textures,
-                                externals: &[],
-                                clear_color: None,
-                            }
+                    let scene_ui = if draw_hud {
+                        let out = self.hud.output();
+                        Some(render::UiFrame {
+                            paint: &out.paint,
+                            textures: &out.textures,
+                            externals: self.hud.externals(),
+                            clear_color: None,
                         })
                     } else {
                         None
@@ -1397,7 +1408,6 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     draw
                 };
                 self.editor = editor.into_inner();
-                self.debug_ui = debug_hud;
                 if self.mode == Mode::Game {
                     if let Some(icon) = hud_cursor_icon
                         && let Some(window) = self.window.as_ref()
@@ -1417,6 +1427,15 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         self.cursor_escape_released = false;
                         self.grab_cursor(true);
                     }
+                    self.ui_repaint_deadline = hud_repaint.map(|delay| {
+                        profile::plot_ui_repaint_reasons(hud_reason as f64);
+                        std::time::Instant::now() + delay
+                    });
+                    if hud_repaint.is_none() {
+                        profile::plot_ui_repaint_reasons(0.0);
+                    }
+                } else if draw_hud {
+                    self.ui_events.apply_clipboard(hud_clipboard);
                     self.ui_repaint_deadline = hud_repaint.map(|delay| {
                         profile::plot_ui_repaint_reasons(hud_reason as f64);
                         std::time::Instant::now() + delay
@@ -1517,10 +1536,11 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     return;
                 };
                 let pressed = state.is_pressed();
-                let hud_free = self
-                    .debug_ui
-                    .as_ref()
-                    .is_some_and(|hud| hud.pointer_mode() == ui::PointerMode::Free);
+                let hud_active = self.playback.state != editor::PlaybackState::Stopped
+                    && self.hud.frame_active();
+                let hud_free = hud_active
+                    && self.mode == Mode::Game
+                    && self.hud.pointer_mode() == ui::PointerMode::Free;
                 if button == input::MouseButton::Left
                     && self.mode == Mode::Game
                     && pressed
@@ -1533,15 +1553,17 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 if button == input::MouseButton::Right {
                     if pressed {
                         let cursor = self.input.cursor();
-                        let hud_blocks_pointer = self.debug_ui.as_ref().is_some_and(|hud| {
-                            hud.pointer_mode() == ui::PointerMode::Free || hud.capture().pointer
-                        });
+                        let hud_captures = hud_active
+                            && (self.hud.capture().pointer
+                                || (self.mode == Mode::Game
+                                    && self.hud.pointer_mode() == ui::PointerMode::Free));
                         // Game mode has no viewport rectangle: the whole window looks.
                         self.looking = match (self.mode, self.editor.as_ref()) {
-                            (Mode::Game, _) => !hud_blocks_pointer,
+                            (Mode::Game, _) => !hud_captures,
                             (Mode::Editor, Some(editor)) => {
                                 editor.pointer_in_viewport(cursor)
                                     && !editor.egui_is_using_pointer()
+                                    && !hud_captures
                             }
                             (Mode::Editor, None) => false,
                         };
@@ -1582,10 +1604,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 // the HUD owns a free cursor or Escape released the grab.
                 if self.mode == Mode::Game {
                     if focused {
-                        let hud_free = self
-                            .debug_ui
-                            .as_ref()
-                            .is_some_and(|hud| hud.pointer_mode() == ui::PointerMode::Free);
+                        let hud_free = self.hud.pointer_mode() == ui::PointerMode::Free;
                         if !hud_free && !self.cursor_escape_released {
                             self.grab_cursor(true);
                         }
@@ -1731,7 +1750,7 @@ pub fn run<P: game::Project>(
         proxy,
         jobs,
         session_generation: 0,
-        debug_ui: None,
+        hud: hud::GameHud::new(mode),
         ui_events: ui_events::UiEvents::new(1.0),
         ui_repaint_deadline: None,
         cursor_grabbed: false,

@@ -145,6 +145,8 @@ pub struct GameSettings {
     pub max_step_ms: f32,
     pub memory_limit_mb: u32,
     pub seed: u64,
+    /// Multiplier applied on top of the window scale factor for HUD layout, clamped to `0.5..4`.
+    pub ui_scale: f32,
 }
 
 impl Default for GameSettings {
@@ -154,11 +156,20 @@ impl Default for GameSettings {
             max_step_ms: 8.0,
             memory_limit_mb: 64,
             seed: 1,
+            ui_scale: 1.0,
         }
     }
 }
 
 impl GameSettings {
+    pub fn effective_ui_scale(&self) -> f32 {
+        if self.ui_scale.is_finite() {
+            self.ui_scale.clamp(0.5, 4.0)
+        } else {
+            1.0
+        }
+    }
+
     fn sandbox(&self) -> SandboxConfig {
         SandboxConfig {
             memory_limit_mb: self.memory_limit_mb,
@@ -212,6 +223,10 @@ pub struct Game {
     particle_commands: Vec<script::ParticleCommand>,
     /// Particle commands queued by `start` callbacks are kept for the first frame's queue.
     particle_from_start: bool,
+    /// Drained UI command frame reused across frames by `take_ui_commands`.
+    ui_frame_pool: script::UiCommandFrame,
+    /// Snapshot installed before the host exists (scripts disabled or start not run yet).
+    pending_ui_snapshot: Option<script::UiSnapshot>,
     playing: bool,
     script_root: PathBuf,
     host: Option<ScriptHost>,
@@ -240,6 +255,8 @@ impl Game {
             audio_from_start: false,
             particle_commands: Vec::new(),
             particle_from_start: false,
+            ui_frame_pool: script::UiCommandFrame::default(),
+            pending_ui_snapshot: None,
             playing: false,
             script_root: PathBuf::from(script::DEFAULT_ROOT),
             host: None,
@@ -333,6 +350,7 @@ impl Game {
         self.status = None;
         self.host = None;
         self.particles.reset();
+        self.pending_ui_snapshot = None;
         if !self.settings.scripts_enabled {
             return Ok(());
         }
@@ -414,6 +432,52 @@ impl Game {
         self.particle_commands.clear();
         self.particle_from_start = false;
         self.particles.reset();
+        self.pending_ui_snapshot = None;
+    }
+
+    /// Installs this frame's read-only UI interaction snapshot for scripts. Called by `app`
+    /// after the HUD interaction pass and before `Project::update`/scripts run.
+    pub fn set_ui_snapshot(&mut self, snapshot: script::UiSnapshot) {
+        if let Some(host) = self.host.as_ref() {
+            host.set_ui_snapshot(snapshot);
+        } else {
+            self.pending_ui_snapshot = Some(snapshot);
+        }
+    }
+
+    /// Borrowed variant of [`Self::set_ui_snapshot`] that reuses the host snapshot buffers.
+    pub fn set_ui_snapshot_ref(&mut self, snapshot: &script::UiSnapshot) {
+        if let Some(host) = self.host.as_ref() {
+            host.set_ui_snapshot_ref(snapshot);
+        } else {
+            self.pending_ui_snapshot = Some(snapshot.clone());
+        }
+    }
+
+    /// UI commands scripts queued this frame, in emission order. `app` replays them into the HUD
+    /// builder and hands the frame back with [`Self::recycle_ui_commands`].
+    pub fn take_ui_commands(&mut self) -> script::UiCommandFrame {
+        let mut frame = std::mem::take(&mut self.ui_frame_pool);
+        if let Some(host) = self.host.as_ref() {
+            host.drain_ui_commands(&mut frame);
+            if host.take_ui_overflow() {
+                note(
+                    &mut self.status,
+                    "script: ui command queue limit reached; extra commands dropped",
+                );
+            }
+        } else {
+            frame.clear();
+        }
+        frame
+    }
+
+    /// Returns a drained command frame to the pool so the next frame reuses its buffers.
+    pub fn recycle_ui_commands(&mut self, mut frame: script::UiCommandFrame) {
+        frame.clear();
+        if self.ui_frame_pool.commands.capacity() < frame.commands.capacity() {
+            self.ui_frame_pool = frame;
+        }
     }
 
     /// Runs one frame of scripts. `scene.update()` must have run, so world matrices are valid.
@@ -473,6 +537,7 @@ impl Game {
         } else {
             self.particle_commands.clear();
         }
+        let pending_ui_snapshot = self.pending_ui_snapshot.take();
         if self.host.is_none() {
             if !self.settings.scripts_enabled {
                 return Ok(());
@@ -482,6 +547,9 @@ impl Game {
             if self.host.is_none() {
                 return Ok(());
             }
+        }
+        if let (Some(host), Some(snapshot)) = (self.host.as_ref(), pending_ui_snapshot) {
+            host.set_ui_snapshot(snapshot);
         }
         if let (Some(host), Some(api)) = (self.host.as_ref(), api) {
             host.refresh_bridge(api, scene);

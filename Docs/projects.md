@@ -93,7 +93,7 @@ The engine never invokes Cargo. `rust.package` and `rust.bin` in `project.ron` a
 
 | Method | When | Use for |
 |---|---|---|
-| `settings` | once, at startup | Starting `GameSettings`; `project.ron` overrides it. |
+| `settings` | once, at startup | Starting `GameSettings` (including `ui_scale`); `project.ron` overrides it. |
 | `register_components` | once, before the first scene | The project's component types; ids stay stable for every scene this run. |
 | `init` | once, after the window exists | Loading data the project owns. |
 | `update` | once per frame, before scripts | Input-driven state, HUD data, draining bridge calls. Not deterministic gameplay. |
@@ -147,6 +147,46 @@ what the simulation itself reads; only the frame layer blends.
 ### Change epochs
 
 The scene's change epoch advances at three boundaries: before `Project::update`, before scripts, and before each fixed tick. A `Mut` write stamps the epoch current when it was taken, so a consumer that records `scene.change_tick()` at its start sees `changed_since` for everything written later, however many ticks pass. Writes made inside one epoch are indistinguishable; a consumer that needs per-write ordering must call `scene.begin_epoch()` between writes.
+
+### HUD and `ctx.ui`
+
+`Project::update` and `Project::post_physics` receive `ctx.ui: ui::Ui<'_>`, the per-frame HUD
+builder. `play`, `stop` and `init` also receive it, but `Project::tick` and `TickContext` do not:
+UI is presentation-only and its state never enters the replay hash. `ctx.ui` draws into the
+scene target (the swapchain in `--game`, the offscreen viewport in editor Play), after the scene's
+post process and FXAA.
+
+```rust
+fn update(&mut self, ctx: &mut Context<'_>, _dt: f32) {
+    let size = ctx.ui.size();
+    let bar = ui::Rect::new(24.0, 24.0, size.width.min(320.0), 18.0);
+    ctx.ui.painter().fill_rect(bar, ui::Color::from_rgb8(42, 47, 57));
+    ctx.ui.painter().fill_rect(
+        ui::Rect::new(bar.min.x, bar.min.y, bar.width() * self.health, bar.height()),
+        ui::Color::from_rgb8(226, 76, 76),
+    );
+}
+```
+
+Frame layout: interaction runs against the previous frame's hit regions before `Project::update`;
+the project draws during `update`, Lua `ui.*` commands replay after the scripts, and
+`post_physics` draws last. Layers sort by `order`; within a layer call order is preserved. A
+widget first drawn in frame N starts receiving clicks in frame N+1.
+
+Use `ui::Ui::button_in`, `checkbox_in`, `slider_in` and `text_edit_in` for interactive widgets;
+their `Response` comes from this frame's interaction snapshot. A standalone game captures the
+cursor by default and exposes `ui::PointerMode::Free` through `ui.set_pointer_mode`/Rust
+`set_pointer_mode` for menus. Editor Play defaults to a free cursor.
+
+The HUD is frozen while playback is paused: no interaction pass or build runs, the last paint list
+is drawn (re-tessellated if the target resizes), and drawing through `ctx.ui` in `post_physics` is
+discarded. Entering Play, Stop and loading a scene clear HUD widget memory, text layout caches and
+loaded HUD images; fonts and the glyph atlas stay resident.
+
+`GameSettings::ui_scale` (default `1.0`, clamped to `0.5..4.0`) multiplies the window scale for
+HUD layout and input; it is stored in `engine.ron`/`project.ron` like the other game settings.
+Lua HUD images and fonts are resolved by asset GUID from the project's asset folders; missing
+assets warn once in the status line and draw a fallback.
 
 ### Logging
 

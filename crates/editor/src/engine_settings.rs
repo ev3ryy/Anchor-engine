@@ -279,6 +279,12 @@ fn game_section(ui: &mut egui::Ui, settings: &mut game::GameSettings) {
                 .range(1..=1024)
                 .prefix("Memory limit (MiB): "),
         );
+        ui.add(
+            egui::DragValue::new(&mut settings.ui_scale)
+                .speed(0.05)
+                .range(0.5..=4.0)
+                .prefix("HUD scale: "),
+        );
     });
 }
 

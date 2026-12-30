@@ -286,6 +286,14 @@ mod enabled {
         plot(tracy_client::plot_name!("particles.gpu_dropped"), value);
     }
 
+    pub fn plot_ui_vertices(value: f64) {
+        plot(tracy_client::plot_name!("ui.vertices"), value);
+    }
+
+    pub fn plot_ui_batches(value: f64) {
+        plot(tracy_client::plot_name!("ui.batches"), value);
+    }
+
     pub fn plot_ui_glyphs(value: f64) {
         plot(tracy_client::plot_name!("ui.glyphs"), value);
     }
@@ -422,6 +430,10 @@ mod enabled {
     pub fn plot_particles_gpu_live(_value: f64) {}
 
     pub fn plot_particles_gpu_dropped(_value: f64) {}
+
+    pub fn plot_ui_vertices(_value: f64) {}
+
+    pub fn plot_ui_batches(_value: f64) {}
 
     pub fn plot_ui_glyphs(_value: f64) {}
 

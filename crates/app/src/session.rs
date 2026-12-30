@@ -104,6 +104,7 @@ impl<P: game::Project> App<P> {
                 self.scene_path = Some(path.clone());
                 self.loaded_document = Some(loaded.document);
                 self.playback.reset();
+                self.hud.reset();
                 self.game.set_script_root(&self.script_root(directory));
                 self.game.stop(&mut self.scene);
                 self.game.particles_mut().clear_effects();

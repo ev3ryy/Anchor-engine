@@ -2207,3 +2207,112 @@ return M
         let _ = std::fs::remove_dir_all(&folder);
     }
 }
+
+#[test]
+fn script_ui_commands_are_drained_with_snapshot_values() {
+    let (folder, mut scene, entity) = temp_scene(
+        "ui-commands",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    local clicked = ui.button("go", { x = 10, y = 10, w = 80, h = 24 }, "Go")
+    if clicked then
+        world:find("Door"):set_position(vector.create(3, 0, 0))
+    end
+    ui.rect({ x = 0, y = 0, w = 10, h = 10 }, { color = vector.create(1, 0, 0) })
+end
+return M
+"#,
+    );
+    let mut game = Game::new(&settings()).unwrap();
+    game.set_script_root(&folder.join(script::DEFAULT_ROOT));
+    game.set_playing(true);
+    let mut snapshot = script::UiSnapshot {
+        logical_width: 800.0,
+        logical_height: 600.0,
+        ..script::UiSnapshot::default()
+    };
+    let mut button = script::UiWidgetSnapshot::default();
+    button.id = script::hash_ui_id("go");
+    button.flags.clicked = true;
+    snapshot.set_widgets(vec![button]);
+    game.set_ui_snapshot(snapshot);
+    game.update(
+        &mut scene,
+        None,
+        &input::Input::default(),
+        Capture::default(),
+        1.0 / 64.0,
+    )
+    .unwrap();
+    assert!(scene.local(entity).unwrap().translation.x > 2.9);
+    let ui_frame = game.take_ui_commands();
+    assert_eq!(ui_frame.commands.len(), 2, "{:?}", ui_frame.commands);
+    assert!(matches!(ui_frame.commands[0], script::UiCommand::Button { .. }));
+    assert!(matches!(ui_frame.commands[1], script::UiCommand::Rect { .. }));
+    game.recycle_ui_commands(ui_frame);
+    game.stop(&mut scene);
+    assert!(game.take_ui_commands().is_empty());
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn ui_drawing_does_not_change_replay_hash() {
+    let source_without_ui = r#"
+local M = { t = 0 }
+function M.update(world, self, dt)
+    self.t += dt
+    world:find("Door"):set_position(vector.create(math.sin(self.t), self.t, 0))
+end
+return M
+"#;
+    let source_with_ui = r#"
+local M = { t = 0 }
+function M.update(world, self, dt)
+    self.t += dt
+    world:find("Door"):set_position(vector.create(math.sin(self.t), self.t, 0))
+    ui.layer("hud", 1)
+    ui.rect({ x = 0, y = 0, w = 100, h = 20 }, { color = vector.create(0.1, 0.2, 0.3) })
+    ui.text("health", { x = 8, y = 4 }, { size = 14 })
+    ui.button("go", { x = 8, y = 24, w = 80, h = 24 }, "Go")
+end
+return M
+"#;
+    let run = |name: &str, source: &str| {
+        let (folder, mut scene, _) = temp_scene(name, source);
+        let mut game = Game::new(&settings()).unwrap();
+        game.set_script_root(&folder.join(script::DEFAULT_ROOT));
+        game.set_playing(true);
+        for _ in 0..120 {
+            game.set_ui_snapshot(script::UiSnapshot::default());
+            game.update(
+                &mut scene,
+                None,
+                &input::Input::default(),
+                Capture::default(),
+                1.0 / 64.0,
+            )
+            .unwrap();
+            let frame = game.take_ui_commands();
+            game.recycle_ui_commands(frame);
+        }
+        let hash = state_hash(&scene);
+        let _ = std::fs::remove_dir_all(&folder);
+        hash
+    };
+    assert_eq!(run("ui-replay-a", source_without_ui), run("ui-replay-b", source_with_ui));
+}
+
+#[test]
+fn game_settings_ui_scale_is_clamped_and_serialized() {
+    let mut tune = settings();
+    assert_eq!(tune.effective_ui_scale(), 1.0);
+    tune.ui_scale = 10.0;
+    assert_eq!(tune.effective_ui_scale(), 4.0);
+    tune.ui_scale = 0.1;
+    assert_eq!(tune.effective_ui_scale(), 0.5);
+    tune.ui_scale = f32::NAN;
+    assert_eq!(tune.effective_ui_scale(), 1.0);
+    tune.ui_scale = 1.5;
+    assert_eq!(tune.effective_ui_scale(), 1.5);
+}

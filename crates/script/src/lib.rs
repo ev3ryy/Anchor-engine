@@ -26,7 +26,7 @@ pub use particles::{
 };
 pub use query::Query;
 pub use ui::{
-    hash_ui_id, hash_ui_id_with, UiId, UiSnapshot, UiWidgetFlags, UiWidgetSnapshot,
-    MAX_HUD_IMAGES, MAX_UI_COMMANDS, MAX_UI_STRING_BYTES, MAX_UI_TEXT_BYTES, UI_HASH_OFFSET,
-    UI_HASH_PRIME,
+    hash_ui_id, hash_ui_id_with, UiAlign, UiCommand, UiCommandFrame, UiId, UiOutline, UiPointerMode,
+    UiSnapshot, UiText, UiTextShadow, UiWeight, UiWidgetFlags, UiWidgetSnapshot, MAX_HUD_IMAGES,
+    MAX_UI_COMMANDS, MAX_UI_STRING_BYTES, MAX_UI_TEXT_BYTES, UI_HASH_OFFSET, UI_HASH_PRIME,
 };

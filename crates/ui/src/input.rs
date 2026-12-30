@@ -327,6 +327,41 @@ impl InputState {
         }
     }
 
+    /// Maps the raw physical cursor into a sub-target (viewport) and logical point scale.
+    /// `cursor_px` stays in window pixels; `cursor` becomes `(cursor_px - offset_px) / scale`.
+    pub fn apply_view(&mut self, offset_px: [f32; 2], scale: f32) {
+        if scale.is_finite() && scale > 0.0 {
+            self.scale = scale;
+        }
+        let x = self.cursor_px[0];
+        let y = self.cursor_px[1];
+        if x.is_finite() && y.is_finite() {
+            let scale = self.scale.max(f32::MIN_POSITIVE);
+            self.cursor = Point::new(
+                (x - offset_px[0]) / scale,
+                (y - offset_px[1]) / scale,
+            );
+        }
+    }
+
+    /// Drops pointer state for a UI context that must not receive pointer events this frame.
+    pub fn suppress_pointer(&mut self) {
+        self.cursor_inside = false;
+        self.buttons_down = 0;
+        self.buttons_pressed = 0;
+        self.buttons_released = 0;
+        self.scroll = Vec2::ZERO;
+    }
+
+    /// Drops keyboard, text and IME events for a UI context whose keyboard is owned elsewhere.
+    pub fn suppress_keyboard(&mut self) {
+        self.keys_down = 0;
+        self.keys_pressed = 0;
+        self.keys_released = 0;
+        self.events.clear();
+        self.pasted = None;
+    }
+
     pub fn scroll(&self) -> Vec2 {
         self.scroll
     }

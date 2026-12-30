@@ -953,12 +953,31 @@ impl Context {
 
     pub fn ui(&mut self) -> Ui<'_> {
         self.memory.begin_build();
+        self.ui_continue()
+    }
+
+    /// Opens another build phase in the same frame without clearing the hit regions registered by
+    /// earlier phases. `app` uses this to draw `update`, replay Lua commands and draw
+    /// `post_physics` into one paint list.
+    pub fn ui_continue(&mut self) -> Ui<'_> {
         let rect = Rect::new(0.0, 0.0, self.logical_size.width, self.logical_size.height);
         Ui {
             ctx: self,
             layout: UiLayout::new(rect),
             finished: false,
         }
+    }
+
+    /// Updates the target surface without discarding the current paint list, re-tessellating the
+    /// frozen frame at the new physical size. Used while playback is paused.
+    pub fn resize_preserving_paint(&mut self, size_px: [u32; 2], pixels_per_point: f32) {
+        self.set_surface(size_px, pixels_per_point);
+        self.output.stats = self.tessellator.tessellate(
+            &self.paint,
+            self.viewport_px,
+            self.ppp,
+            &mut self.output.paint,
+        );
     }
 
     pub(crate) fn finish_build(&mut self) {
@@ -1139,6 +1158,26 @@ impl<'a> Ui<'a> {
 
     pub fn painter(&mut self) -> Painter<'_> {
         self.ctx.painter()
+    }
+
+    pub fn textures(&self) -> &crate::TextureRegistry {
+        self.ctx.textures()
+    }
+
+    pub fn textures_mut(&mut self) -> &mut crate::TextureRegistry {
+        self.ctx.textures_mut()
+    }
+
+    pub fn deltas(&self) -> &crate::TextureDeltas {
+        self.ctx.deltas()
+    }
+
+    pub fn deltas_mut(&mut self) -> &mut crate::TextureDeltas {
+        self.ctx.deltas_mut()
+    }
+
+    pub fn add_font_bytes(&mut self, bytes: Vec<u8>) -> crate::Result<crate::FontId> {
+        self.ctx.text.add_font_bytes(bytes)
     }
 
     pub fn layer(&mut self, order: i32) {

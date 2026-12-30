@@ -14,6 +14,9 @@ pub struct Context<'a> {
     pub scene: &'a mut scene::Scene,
     pub physics: Option<&'a mut physics::Physics>,
     pub input: &'a input::Input,
+    /// Presentation-only HUD builder for this frame. Callable from frame methods (`update`,
+    /// `post_physics`, `play`, `stop`, `init`), never from `tick`: UI state never enters replay.
+    pub ui: ui::Ui<'a>,
     /// Which channels the editor is consuming this frame, so a project reading [`Self::input`]
     /// does not react to keys typed into a UI field or a click adjusting a gizmo.
     pub capture: crate::Capture,
@@ -38,6 +41,14 @@ pub struct Context<'a> {
     /// against the world and stutters.
     pub alpha: f32,
     pub playing: bool,
+}
+
+impl<'a> Context<'a> {
+    /// Recovers the UI builder after a frame callback, so the next callback in the same frame can
+    /// continue building the same paint list.
+    pub fn into_ui(self) -> ui::Ui<'a> {
+        self.ui
+    }
 }
 
 /// A game built on the engine. The binary the project ships implements this and hands itself to

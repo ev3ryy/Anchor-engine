@@ -517,6 +517,11 @@ impl Context {
         self.bindless.texture_index(id)
     }
 
+    /// Whether an asynchronously loaded texture is ready to sample from UI external slots.
+    pub fn texture_ready(&self, id: TextureId) -> bool {
+        self.bindless.texture_loaded(id)
+    }
+
     pub fn request_texture(
         &mut self,
         id: scene::AssetId,

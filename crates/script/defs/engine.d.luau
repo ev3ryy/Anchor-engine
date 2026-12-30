@@ -263,3 +263,111 @@ export type ParticleEmitterFields = {
 declare game: Game?
 declare audio: Audio
 declare particles: Particles
+
+export type UiRect = { x: number, y: number, w: number, h: number }
+export type UiPoint = { x: number, y: number }
+export type UiCornerRadius = {
+    tl: number?,
+    tr: number?,
+    br: number?,
+    bl: number?,
+    top_left: number?,
+    top_right: number?,
+    bottom_right: number?,
+    bottom_left: number?,
+}
+export type UiShadowOptions = {
+    blur: number?,
+    x: number?,
+    y: number?,
+    color: vector?,
+    opacity: number?,
+}
+export type UiRectOptions = {
+    color: vector?,
+    fill: vector?,
+    opacity: number?,
+    alpha: number?,
+    radius: (number | UiCornerRadius)?,
+    border_width: number?,
+    border_color: vector?,
+    border_opacity: number?,
+    shadow: UiShadowOptions?,
+}
+export type UiStrokeOptions = {
+    color: vector?,
+    fill: vector?,
+    opacity: number?,
+    alpha: number?,
+}
+export type UiUvRect = { u0: number, v0: number, u1: number, v1: number }
+export type UiUvBox = { x: number, y: number, w: number, h: number }
+export type UiSliceBox = {
+    left: number?,
+    top: number?,
+    right: number?,
+    bottom: number?,
+}
+export type UiImageOptions = {
+    uv: (UiUvRect | UiUvBox)?,
+    tint: vector?,
+    opacity: number?,
+    alpha: number?,
+    nearest: boolean?,
+    slice: (number | UiSliceBox)?,
+}
+export type UiOutlineOptions = {
+    width: number,
+    color: vector?,
+    opacity: number?,
+}
+export type UiTextShadowOptions = {
+    x: number?,
+    y: number?,
+    color: vector?,
+    opacity: number?,
+}
+export type UiTextOptions = {
+    size: number?,
+    color: vector?,
+    opacity: number?,
+    alpha: number?,
+    font: string?,
+    weight: ("regular" | "medium" | "bold")?,
+    bold: boolean?,
+    align: ("left" | "center" | "right")?,
+    wrap_width: number?,
+    outline: UiOutlineOptions?,
+    shadow: UiTextShadowOptions?,
+}
+export type UiWidgetOptions = { enabled: boolean? }
+export type UiTextInputOptions = {
+    placeholder: string?,
+    max_length: number?,
+    enabled: boolean?,
+}
+export type UiPointerMode = "captured" | "free"
+
+export type Ui = {
+    size: (self: Ui) -> (number, number),
+    rect: (self: Ui, rect: UiRect, opts: UiRectOptions?) -> (),
+    line: (self: Ui, x1: number, y1: number, x2: number, y2: number, width: number, opts: UiStrokeOptions?) -> (),
+    polyline: (self: Ui, points: { UiPoint }, width: number, opts: UiStrokeOptions?) -> (),
+    image: (self: Ui, asset: string, rect: UiRect, opts: UiImageOptions?) -> (),
+    text: (self: Ui, text: string, pos: (UiPoint | vector), opts: UiTextOptions?) -> (),
+    button: (self: Ui, id: string, rect: UiRect, label: string, opts: UiWidgetOptions?) -> boolean,
+    checkbox: (self: Ui, id: string, rect: UiRect, label: string, checked: boolean, opts: UiWidgetOptions?) -> boolean,
+    slider: (self: Ui, id: string, rect: UiRect, value: number, min: number, max: number, opts: UiWidgetOptions?) -> number,
+    text_input: (self: Ui, id: string, rect: UiRect, text: string, opts: UiTextInputOptions?) -> string,
+    hovered: (self: Ui, id: string) -> boolean,
+    clicked: (self: Ui, id: string) -> boolean,
+    focused: (self: Ui, id: string) -> boolean,
+    focus: (self: Ui, id: string) -> (),
+    release_focus: (self: Ui) -> (),
+    set_pointer_mode: (self: Ui, mode: UiPointerMode) -> (),
+    layer: (self: Ui, name: string, order: number?) -> (),
+    push_clip: (self: Ui, rect: UiRect) -> (),
+    pop_clip: (self: Ui) -> (),
+}
+
+declare ui: Ui

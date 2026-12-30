@@ -109,7 +109,10 @@ impl Tessellator {
                 let Some(clip) = clip_scissor(op.clip, ppp, size_px) else {
                     continue;
                 };
-                match op.primitive {
+                let Some(primitive) = op.primitive() else {
+                    continue;
+                };
+                match primitive {
                     Primitive::Rect {
                         rect,
                         radius,

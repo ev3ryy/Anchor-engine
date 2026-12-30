@@ -347,6 +347,41 @@ export type UiTextInputOptions = {
     enabled: boolean?,
 }
 export type UiPointerMode = "captured" | "free"
+export type UiSize = { w: number, h: number }
+export type UiWorldTextOptions = {
+    size: number?,
+    color: vector?,
+    opacity: number?,
+    alpha: number?,
+    font: string?,
+    weight: ("regular" | "medium" | "bold")?,
+    bold: boolean?,
+    align: ("left" | "center" | "right")?,
+    wrap_width: number?,
+    outline: UiOutlineOptions?,
+    shadow: UiTextShadowOptions?,
+    offset: (UiPoint | vector)?,
+    clamp: boolean?,
+    margin: number?,
+    sort_by_depth: boolean?,
+    fade_distance: number?,
+}
+export type UiWorldRectOptions = {
+    color: vector?,
+    fill: vector?,
+    opacity: number?,
+    alpha: number?,
+    radius: (number | UiCornerRadius)?,
+    border_width: number?,
+    border_color: vector?,
+    border_opacity: number?,
+    shadow: UiShadowOptions?,
+    offset: (UiPoint | vector)?,
+    clamp: boolean?,
+    margin: number?,
+    sort_by_depth: boolean?,
+    fade_distance: number?,
+}
 
 export type Ui = {
     size: (self: Ui) -> (number, number),
@@ -355,6 +390,8 @@ export type Ui = {
     polyline: (self: Ui, points: { UiPoint }, width: number, opts: UiStrokeOptions?) -> (),
     image: (self: Ui, asset: string, rect: UiRect, opts: UiImageOptions?) -> (),
     text: (self: Ui, text: string, pos: (UiPoint | vector), opts: UiTextOptions?) -> (),
+    world_text: (self: Ui, text: string, position: vector, opts: UiWorldTextOptions?) -> (),
+    world_rect: (self: Ui, position: vector, size: UiSize, opts: UiWorldRectOptions?) -> (),
     button: (self: Ui, id: string, rect: UiRect, label: string, opts: UiWidgetOptions?) -> boolean,
     checkbox: (self: Ui, id: string, rect: UiRect, label: string, checked: boolean, opts: UiWidgetOptions?) -> boolean,
     slider: (self: Ui, id: string, rect: UiRect, value: number, min: number, max: number, opts: UiWidgetOptions?) -> number,

@@ -178,6 +178,46 @@ their `Response` comes from this frame's interaction snapshot. A standalone game
 cursor by default and exposes `ui::PointerMode::Free` through `ui.set_pointer_mode`/Rust
 `set_pointer_mode` for menus. Editor Play defaults to a free cursor.
 
+### World markers
+
+`ctx.ui.world_text(position, text, style, options)` and
+`ctx.ui.world_rect(position, style, options)` place ordinary HUD elements at a world-space
+position `[f32; 3]`. The marker is deferred until frame finalization and projected with the active
+camera's `view_proj` for the target extent (the swapchain in `--game`, the viewport in editor
+Play), so it matches the pose and camera the scene is drawn with. `WorldMarkerOptions` carries
+`offset` in logical points, `clamp`/`margin`, `opacity`, `sort_by_depth` and `fade_distance`.
+The marker's top-left corner is anchored at the projected point plus `offset`; font size and rect
+size are logical points and do not scale with distance.
+
+```rust
+fn post_physics(&mut self, ctx: &mut Context<'_>) {
+    let Some(head) = self.player_head(ctx) else { return };
+    ctx.ui.world_rect(
+        head.to_array(),
+        ui::WorldRectStyle::filled(ui::Size::new(48.0, 6.0), ui::Color::from_rgb8(226, 76, 76)),
+        ui::WorldMarkerOptions::default()
+            .offset(ui::Vec2::new(-24.0, -8.0))
+            .clamp(true, 8.0)
+            .sort_by_depth(true),
+    );
+    ctx.ui.world_text(
+        head.to_array(),
+        "Player",
+        &ui::TextStyle::new(14.0),
+        ui::WorldMarkerOptions::default()
+            .offset(ui::Vec2::new(0.0, -24.0))
+            .sort_by_depth(true),
+    );
+}
+```
+
+Markers behind the camera (`w <= 0`) are hidden unless `clamp` is enabled, in which case they are
+held at the target edge with `margin`. There is no depth test or occlusion: markers draw over scene
+geometry. `sort_by_depth` sorts only marked markers within their layer, far to near and stable;
+other layers and ordinary call order are unchanged. `fade_distance` multiplies marker alpha by
+`clamp(1 - distance / fade_distance, 0, 1)`. Lua exposes the same functions as
+`ui.world_text`/`ui.world_rect`.
+
 The HUD is frozen while playback is paused: no interaction pass or build runs, the last paint list
 is drawn (re-tessellated if the target resizes), and drawing through `ctx.ui` in `post_physics` is
 discarded. Entering Play, Stop and loading a scene clear HUD widget memory, text layout caches and

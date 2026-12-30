@@ -16,11 +16,14 @@ mod test_ui;
 mod text;
 mod theme;
 mod widgets;
+mod world;
 
 #[cfg(test)]
 mod stage4_tests;
 #[cfg(test)]
 mod text_tests;
+#[cfg(test)]
+mod world_tests;
 
 pub use color::{Color, linear_to_srgb, srgb_to_linear};
 pub(crate) use context::UiLayout;
@@ -55,3 +58,6 @@ pub use text::{
 };
 pub use theme::Theme;
 pub use widgets::{ComboOptions, DragValueOptions, TextEditOptions, MIN_SCROLLBAR_THUMB};
+pub use world::{
+    ProjectedPoint, WorldMarkerOptions, WorldProjection, WorldRectStyle,
+};

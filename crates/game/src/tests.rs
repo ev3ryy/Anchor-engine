@@ -2275,6 +2275,15 @@ function M.update(world, self, dt)
     ui.rect({ x = 0, y = 0, w = 100, h = 20 }, { color = vector.create(0.1, 0.2, 0.3) })
     ui.text("health", { x = 8, y = 4 }, { size = 14 })
     ui.button("go", { x = 8, y = 24, w = 80, h = 24 }, "Go")
+    ui.world_text("Player", vector.create(0, 2, 0), { size = 12, sort_by_depth = true })
+    ui.world_rect(vector.create(0, 2, 0), { w = 40, h = 4 }, {
+        color = vector.create(0.2, 0.9, 0.3),
+        offset = { x = -20, y = -8 },
+        clamp = true,
+        margin = 8,
+        sort_by_depth = true,
+        fade_distance = 50,
+    })
 end
 return M
 "#;

@@ -3,6 +3,8 @@
 
 use std::path::PathBuf;
 
+use scene::AssetId;
+
 use crate::hud_images::{HudFonts, HudImages};
 use crate::Mode;
 
@@ -116,6 +118,14 @@ impl GameHud {
         self.ctx.output()
     }
 
+    pub(crate) fn surface_px(&self) -> [u32; 2] {
+        self.surface_px
+    }
+
+    pub(crate) fn pixels_per_point(&self) -> f32 {
+        self.pixels_per_point
+    }
+
     pub(crate) fn externals(&self) -> &[render::UiExternal] {
         self.images.externals()
     }
@@ -156,7 +166,11 @@ impl GameHud {
         replay_commands(&mut ui, images, fonts, scratch_text, frame, render);
     }
 
-    pub(crate) fn finish_frame(&mut self) -> &ui::UiOutput {
+    pub(crate) fn finish_frame(
+        &mut self,
+        projection: Option<ui::WorldProjection>,
+    ) -> &ui::UiOutput {
+        self.ctx.set_world_projection(projection);
         let ui = self.ctx.ui_continue();
         let _ = ui.end();
         self.ctx.output()
@@ -319,37 +333,95 @@ pub(crate) fn replay_commands(
                 outline,
                 shadow,
             } => {
-                let mut style = ui::TextStyle::new(*size)
-                    .color(to_color(*text_color))
-                    .weight(match weight {
-                        script::UiWeight::Regular => ui::FontWeight::Regular,
-                        script::UiWeight::Medium => ui::FontWeight::Medium,
-                        script::UiWeight::Bold => ui::FontWeight::Bold,
-                    })
-                    .align(match align {
-                        script::UiAlign::Left => ui::TextAlign::Left,
-                        script::UiAlign::Center => ui::TextAlign::Center,
-                        script::UiAlign::Right => ui::TextAlign::Right,
-                    });
-                if let Some(font_asset) = font {
-                    style = style.font(fonts.resolve(*font_asset, ui));
-                }
-                if let Some(width) = wrap_width {
-                    style = style.wrap_width(*width);
-                }
-                if let Some(outline) = outline {
-                    style = style.outline(ui::TextOutline::new(outline.width, to_color(outline.color)));
-                }
-                if let Some(shadow) = shadow {
-                    style = style.shadow(ui::TextShadow::new(
-                        to_color(shadow.color),
-                        ui::Vec2::new(shadow.offset[0], shadow.offset[1]),
-                    ));
-                }
+                let style = script_text_style(
+                    *size,
+                    *text_color,
+                    *font,
+                    *weight,
+                    *align,
+                    *wrap_width,
+                    *outline,
+                    *shadow,
+                    ui,
+                    fonts,
+                );
                 ui.draw_text_at(
                     frame.text(*text),
                     ui::Point::new(pos[0], pos[1]),
                     &style,
+                );
+            }
+            script::UiCommand::WorldText {
+                text,
+                position,
+                size,
+                color: text_color,
+                font,
+                weight,
+                align,
+                wrap_width,
+                outline,
+                shadow,
+                marker,
+            } => {
+                let style = script_text_style(
+                    *size,
+                    *text_color,
+                    *font,
+                    *weight,
+                    *align,
+                    *wrap_width,
+                    *outline,
+                    *shadow,
+                    ui,
+                    fonts,
+                );
+                ui.world_text(
+                    *position,
+                    frame.text(*text),
+                    &style,
+                    script_marker_options(*marker),
+                );
+            }
+            script::UiCommand::WorldRect {
+                position,
+                size,
+                color: rect_color,
+                radius,
+                border_width,
+                border_color,
+                shadow_blur,
+                shadow_offset,
+                shadow_color,
+                marker,
+            } => {
+                let fill = Some(to_color(*rect_color));
+                let border = (*border_width > 0.0).then(|| {
+                    ui::Stroke::new(*border_width, to_color(*border_color))
+                });
+                let shadow = (*shadow_blur > 0.0
+                    || shadow_offset[0] != 0.0
+                    || shadow_offset[1] != 0.0
+                    || shadow_color[3] > 0.0)
+                    .then(|| {
+                        ui::Shadow::new(
+                            to_color(*shadow_color),
+                            *shadow_blur,
+                            ui::Vec2::new(shadow_offset[0], shadow_offset[1]),
+                        )
+                    });
+                ui.world_rect(
+                    *position,
+                    ui::WorldRectStyle {
+                        size: ui::Size::new(size[0], size[1]),
+                        corner_radius: ui::CornerRadius::new(
+                            radius[0], radius[1], radius[2], radius[3],
+                        ),
+                        fill,
+                        border,
+                        shadow,
+                    },
+                    script_marker_options(*marker),
                 );
             }
             script::UiCommand::Button {
@@ -433,8 +505,61 @@ pub(crate) fn replay_commands(
                 ui.push_clip(to_rect(*clip_rect));
             }
             script::UiCommand::PopClip => ui.pop_clip(),
-            script::UiCommand::WorldText { .. } | script::UiCommand::WorldRect { .. } => {}
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn script_text_style(
+    size: f32,
+    text_color: [f32; 4],
+    font: Option<AssetId>,
+    weight: script::UiWeight,
+    align: script::UiAlign,
+    wrap_width: Option<f32>,
+    outline: Option<script::UiOutline>,
+    shadow: Option<script::UiTextShadow>,
+    ui: &mut ui::Ui<'_>,
+    fonts: &mut HudFonts,
+) -> ui::TextStyle {
+    let mut style = ui::TextStyle::new(size)
+        .color(to_color(text_color))
+        .weight(match weight {
+            script::UiWeight::Regular => ui::FontWeight::Regular,
+            script::UiWeight::Medium => ui::FontWeight::Medium,
+            script::UiWeight::Bold => ui::FontWeight::Bold,
+        })
+        .align(match align {
+            script::UiAlign::Left => ui::TextAlign::Left,
+            script::UiAlign::Center => ui::TextAlign::Center,
+            script::UiAlign::Right => ui::TextAlign::Right,
+        });
+    if let Some(font_asset) = font {
+        style = style.font(fonts.resolve(font_asset, ui));
+    }
+    if let Some(width) = wrap_width {
+        style = style.wrap_width(width);
+    }
+    if let Some(outline) = outline {
+        style = style.outline(ui::TextOutline::new(outline.width, to_color(outline.color)));
+    }
+    if let Some(shadow) = shadow {
+        style = style.shadow(ui::TextShadow::new(
+            to_color(shadow.color),
+            ui::Vec2::new(shadow.offset[0], shadow.offset[1]),
+        ));
+    }
+    style
+}
+
+fn script_marker_options(marker: script::UiWorldMarkerOptions) -> ui::WorldMarkerOptions {
+    ui::WorldMarkerOptions {
+        offset: ui::Vec2::new(marker.offset[0], marker.offset[1]),
+        clamp: marker.clamp,
+        margin: marker.margin,
+        opacity: 1.0,
+        sort_by_depth: marker.sort_by_depth,
+        fade_distance: marker.fade_distance,
     }
 }
 
@@ -616,6 +741,73 @@ mod tests {
         assert_eq!(hud.output().paint.size_px, [800, 600]);
         assert!(!hud.output().paint.is_empty());
         assert!(hud.output().textures.is_empty());
+    }
+
+    #[test]
+    fn replay_world_markers_use_the_final_camera_projection() {
+        let mut hud = GameHud::new(Mode::Game);
+        let input = InputState::new();
+        let camera = render::Camera::new();
+        let position = camera.position();
+        let projection = ui::WorldProjection::new(
+            camera.view_proj_cols(800, 600),
+            [position.x, position.y, position.z],
+            [800, 600],
+            1.0,
+        );
+        hud.begin_frame(&input, [800, 600], 1.0);
+        hud.ctx.set_world_projection(Some(projection));
+        let mut scratch = String::new();
+        let mut images = HudImages::new();
+        let mut fonts = HudFonts::new();
+        let mut frame = script::UiCommandFrame::default();
+        frame.commands.push(script::UiCommand::WorldRect {
+            position: [0.0, 0.0, 0.0],
+            size: [10.0, 10.0],
+            color: [1.0; 4],
+            radius: [0.0; 4],
+            border_width: 0.0,
+            border_color: [0.0; 4],
+            shadow_blur: 0.0,
+            shadow_offset: [0.0; 2],
+            shadow_color: [0.0; 4],
+            marker: script::UiWorldMarkerOptions {
+                offset: [0.0, 0.0],
+                clamp: false,
+                margin: 0.0,
+                sort_by_depth: false,
+                fade_distance: None,
+            },
+        });
+        let start = frame.strings.len() as u32;
+        frame.strings.push_str("Player");
+        frame.commands.push(script::UiCommand::WorldText {
+            text: script::UiText {
+                start,
+                end: start + 6,
+            },
+            position: [0.0, 1.0, 0.0],
+            size: 16.0,
+            color: [1.0; 4],
+            font: None,
+            weight: script::UiWeight::Regular,
+            align: script::UiAlign::Left,
+            wrap_width: None,
+            outline: None,
+            shadow: None,
+            marker: script::UiWorldMarkerOptions::default(),
+        });
+        {
+            let mut ui = hud.ui();
+            replay_commands(&mut ui, &mut images, &mut fonts, &mut scratch, &frame, None);
+            let _ = ui.end();
+        }
+        let draw = &hud.output().paint;
+        assert!(!draw.vertices_rect.is_empty());
+        assert!(!draw.vertices_image.is_empty());
+        let center = draw.vertices_rect[0].rect;
+        assert!((center[0] - 405.0).abs() < 1.0, "{center:?}");
+        assert!((center[1] - 305.0).abs() < 1.0, "{center:?}");
     }
 
     #[test]

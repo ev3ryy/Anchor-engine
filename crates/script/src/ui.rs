@@ -209,6 +209,15 @@ pub struct UiTextShadow {
     pub color: [f32; 4],
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct UiWorldMarkerOptions {
+    pub offset: [f32; 2],
+    pub clamp: bool,
+    pub margin: f32,
+    pub sort_by_depth: bool,
+    pub fade_distance: Option<f32>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiCommand {
     Rect {
@@ -296,19 +305,30 @@ pub enum UiCommand {
         rect: [f32; 4],
     },
     PopClip,
-    /// World marker placeholders; projection and rendering arrive with the world-marker stage.
     WorldText {
-        position: [f32; 3],
-        offset: [f32; 2],
         text: UiText,
+        position: [f32; 3],
         size: f32,
         color: [f32; 4],
+        font: Option<AssetId>,
+        weight: UiWeight,
+        align: UiAlign,
+        wrap_width: Option<f32>,
+        outline: Option<UiOutline>,
+        shadow: Option<UiTextShadow>,
+        marker: UiWorldMarkerOptions,
     },
     WorldRect {
         position: [f32; 3],
-        offset: [f32; 2],
         size: [f32; 2],
         color: [f32; 4],
+        radius: [f32; 4],
+        border_width: f32,
+        border_color: [f32; 4],
+        shadow_blur: f32,
+        shadow_offset: [f32; 2],
+        shadow_color: [f32; 4],
+        marker: UiWorldMarkerOptions,
     },
 }
 
@@ -619,6 +639,57 @@ pub(crate) fn install(lua: &Lua, ui: &Rc<UiShared>) -> mlua::Result<()> {
                 shadow: opts.shadow,
             })
         })?,
+    )?;
+
+    let shared = Rc::clone(ui);
+    table.set(
+        "world_text",
+        lua.create_function(
+            move |_, (text, position, opts): (String, Value, Option<Table>)| {
+                let position = read_vector(position, "position")?;
+                let marker = UiWorldMarkerOptions::read(opts.as_ref())?;
+                let opts = UiTextOptions::read(opts.as_ref())?;
+                let text = shared.intern(&text, MAX_UI_TEXT_BYTES)?;
+                shared.push(UiCommand::WorldText {
+                    text,
+                    position,
+                    size: opts.size,
+                    color: opts.color,
+                    font: opts.font,
+                    weight: opts.weight,
+                    align: opts.align,
+                    wrap_width: opts.wrap_width,
+                    outline: opts.outline,
+                    shadow: opts.shadow,
+                    marker,
+                })
+            },
+        )?,
+    )?;
+
+    let shared = Rc::clone(ui);
+    table.set(
+        "world_rect",
+        lua.create_function(
+            move |_, (position, size, opts): (Value, Value, Option<Table>)| {
+                let position = read_vector(position, "position")?;
+                let size = read_size(size, "size")?;
+                let marker = UiWorldMarkerOptions::read(opts.as_ref())?;
+                let opts = UiRectOptions::read(opts.as_ref())?;
+                shared.push(UiCommand::WorldRect {
+                    position,
+                    size,
+                    color: opts.color,
+                    radius: opts.radius,
+                    border_width: opts.border_width,
+                    border_color: opts.border_color,
+                    shadow_blur: opts.shadow_blur,
+                    shadow_offset: opts.shadow_offset,
+                    shadow_color: opts.shadow_color,
+                    marker,
+                })
+            },
+        )?,
     )?;
 
     let shared = Rc::clone(ui);
@@ -997,7 +1068,16 @@ fn read_table_number(table: &Table, key: &str, field: &str) -> mlua::Result<f32>
 
 fn read_point(value: Value, field: &str) -> mlua::Result<[f32; 2]> {
     match value {
-        Value::Vector(vector) => Ok([vector.x() as f32, vector.y() as f32]),
+        Value::Vector(vector) => {
+            let x = vector.x() as f32;
+            let y = vector.y() as f32;
+            if !x.is_finite() || !y.is_finite() {
+                return Err(mlua::Error::runtime(format!(
+                    "ui: {field} must be finite"
+                )));
+            }
+            Ok([x, y])
+        }
         Value::Table(table) => {
             let x = read_table_number(&table, "x", field)?;
             let y = read_table_number(&table, "y", field)?;
@@ -1006,6 +1086,65 @@ fn read_point(value: Value, field: &str) -> mlua::Result<[f32; 2]> {
         _ => Err(mlua::Error::runtime(format!(
             "ui: {field} must be a table or vector"
         ))),
+    }
+}
+
+fn read_size(value: Value, field: &str) -> mlua::Result<[f32; 2]> {
+    let (w, h) = match value {
+        Value::Vector(vector) => {
+            let w = vector.x() as f32;
+            let h = vector.y() as f32;
+            if !w.is_finite() || !h.is_finite() {
+                return Err(mlua::Error::runtime(format!(
+                    "ui: {field} must be finite"
+                )));
+            }
+            (w, h)
+        }
+        Value::Table(table) => (
+            read_table_number(&table, "w", field)?,
+            read_table_number(&table, "h", field)?,
+        ),
+        _ => {
+            return Err(mlua::Error::runtime(format!(
+                "ui: {field} must be a table or vector"
+            )));
+        }
+    };
+    if w < 0.0 || h < 0.0 {
+        return Err(mlua::Error::runtime(format!(
+            "ui: {field} width and height must be non-negative"
+        )));
+    }
+    Ok([w, h])
+}
+
+impl UiWorldMarkerOptions {
+    fn read(table: Option<&Table>) -> mlua::Result<Self> {
+        let Some(table) = table else {
+            return Ok(Self::default());
+        };
+        let offset = match table.get::<Value>("offset")? {
+            Value::Nil => [0.0, 0.0],
+            value => read_point(value, "offset")?,
+        };
+        let clamp = read_bool_field(table, "clamp", false)?;
+        let margin = match table.get::<Value>("margin")? {
+            Value::Nil => 0.0,
+            value => read_non_negative(value, "margin")?,
+        };
+        let sort_by_depth = read_bool_field(table, "sort_by_depth", false)?;
+        let fade_distance = match table.get::<Value>("fade_distance")? {
+            Value::Nil => None,
+            value => Some(read_positive(value, "fade_distance")?),
+        };
+        Ok(Self {
+            offset,
+            clamp,
+            margin,
+            sort_by_depth,
+            fade_distance,
+        })
     }
 }
 

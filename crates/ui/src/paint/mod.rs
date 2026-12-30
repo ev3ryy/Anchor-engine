@@ -9,7 +9,11 @@ pub use texture::{
     TextureRegistry, UI_SAMPLER_COUNT, UI_TEXTURE_CAPACITY,
 };
 
+use crate::context::UiDiagnostics;
 use crate::text::{TextEngine, TextStyle};
+use crate::world::{
+    WorldMarker, WorldMarkerKind, WorldMarkerOptions, WorldProjection, WorldRectStyle,
+};
 use crate::{Color, CornerRadius, Error, Point, Rect, Result, Size, Vec2};
 
 pub const RECT_VERTEX_BYTES: usize = 48;
@@ -103,10 +107,39 @@ pub enum Primitive {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PaintContent {
+    Primitive(Primitive),
+    WorldMarker(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PaintOp {
     pub(crate) layer: u32,
     pub(crate) clip: Option<Rect>,
-    pub(crate) primitive: Primitive,
+    pub(crate) content: PaintContent,
+}
+
+impl PaintOp {
+    pub(crate) fn primitive(&self) -> Option<Primitive> {
+        match self.content {
+            PaintContent::Primitive(primitive) => Some(primitive),
+            PaintContent::WorldMarker(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WorldMetric {
+    projected: crate::world::ProjectedPoint,
+    opacity: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WorldOrderEntry {
+    layer: u32,
+    distance: f32,
+    op_index: u32,
+    marker_index: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,6 +285,14 @@ impl UiDrawData {
 #[derive(Clone, Debug)]
 pub struct PaintList {
     ops: Vec<PaintOp>,
+    resolved_ops: Vec<PaintOp>,
+    world_markers: Vec<WorldMarker>,
+    world_strings: String,
+    world_metrics: Vec<Option<WorldMetric>>,
+    world_order: Vec<WorldOrderEntry>,
+    world_slots: Vec<u32>,
+    world_reassign: Vec<u32>,
+    world_resolved: bool,
     layers: Vec<LayerSlot>,
     current_layer: u32,
     clip_stack: Vec<Option<Rect>>,
@@ -269,6 +310,14 @@ impl PaintList {
     pub fn new() -> Self {
         Self {
             ops: Vec::new(),
+            resolved_ops: Vec::new(),
+            world_markers: Vec::new(),
+            world_strings: String::new(),
+            world_metrics: Vec::new(),
+            world_order: Vec::new(),
+            world_slots: Vec::new(),
+            world_reassign: Vec::new(),
+            world_resolved: false,
             layers: vec![LayerSlot { order: 0 }],
             current_layer: 0,
             clip_stack: Vec::new(),
@@ -279,6 +328,14 @@ impl PaintList {
 
     pub fn clear(&mut self) {
         self.ops.clear();
+        self.resolved_ops.clear();
+        self.world_markers.clear();
+        self.world_strings.clear();
+        self.world_metrics.clear();
+        self.world_order.clear();
+        self.world_slots.clear();
+        self.world_reassign.clear();
+        self.world_resolved = false;
         self.layers.clear();
         self.layers.push(LayerSlot { order: 0 });
         self.current_layer = 0;
@@ -294,7 +351,7 @@ impl PaintList {
     }
 
     pub fn ops_len(&self) -> usize {
-        self.ops.len()
+        self.ops().len()
     }
 
     pub fn discarded(&self) -> u32 {
@@ -310,7 +367,11 @@ impl PaintList {
     }
 
     pub(crate) fn ops(&self) -> &[PaintOp] {
-        &self.ops
+        if self.world_resolved {
+            &self.resolved_ops
+        } else {
+            &self.ops
+        }
     }
 
     pub(crate) fn layers(&self) -> &[LayerSlot] {
@@ -336,9 +397,443 @@ impl PaintList {
         self.ops.push(PaintOp {
             layer,
             clip,
-            primitive,
+            content: PaintContent::Primitive(primitive),
         });
     }
+
+    pub(crate) fn push_world_text(
+        &mut self,
+        position: [f32; 3],
+        text: &str,
+        style: &TextStyle,
+        options: WorldMarkerOptions,
+    ) {
+        if !position.iter().all(|value| value.is_finite())
+            || text.is_empty()
+            || text.len() > crate::MAX_TEXT_BYTES
+        {
+            self.discarded = self.discarded.saturating_add(1);
+            return;
+        }
+        let start = self.world_strings.len();
+        let Some(end) = start.checked_add(text.len()) else {
+            self.discarded = self.discarded.saturating_add(1);
+            return;
+        };
+        let Ok(text_start) = u32::try_from(start) else {
+            self.discarded = self.discarded.saturating_add(1);
+            return;
+        };
+        let Ok(text_end) = u32::try_from(end) else {
+            self.discarded = self.discarded.saturating_add(1);
+            return;
+        };
+        self.world_strings.push_str(text);
+        let marker = WorldMarker {
+            layer: self.current_layer,
+            clip: self.current_clip,
+            position,
+            options,
+            kind: WorldMarkerKind::Text {
+                text_start,
+                text_end,
+                style: style.clone(),
+            },
+        };
+        self.push_world_marker(marker);
+    }
+
+    pub(crate) fn push_world_rect(
+        &mut self,
+        position: [f32; 3],
+        style: WorldRectStyle,
+        options: WorldMarkerOptions,
+    ) {
+        if !position.iter().all(|value| value.is_finite())
+            || !style.size.is_finite()
+            || style.size.is_empty()
+        {
+            self.discarded = self.discarded.saturating_add(1);
+            return;
+        }
+        let marker = WorldMarker {
+            layer: self.current_layer,
+            clip: self.current_clip,
+            position,
+            options,
+            kind: WorldMarkerKind::Rect {
+                size: style.size,
+                corner_radius: style.corner_radius,
+                fill: style.fill,
+                border: style.border,
+                shadow: style.shadow,
+            },
+        };
+        self.push_world_marker(marker);
+    }
+
+    fn push_world_marker(&mut self, marker: WorldMarker) {
+        let Some(marker_index) = u32::try_from(self.world_markers.len()).ok() else {
+            self.discarded = self.discarded.saturating_add(1);
+            return;
+        };
+        let layer = marker.layer;
+        let clip = marker.clip;
+        self.world_markers.push(marker);
+        self.ops.push(PaintOp {
+            layer,
+            clip,
+            content: PaintContent::WorldMarker(marker_index),
+        });
+    }
+
+    /// Resolves deferred world markers into ordinary paint ops before tessellation. Sorting only
+    /// reorders `sort_by_depth` markers inside their own layer; other ops keep their slots.
+    pub(crate) fn resolve_world(
+        &mut self,
+        projection: Option<&WorldProjection>,
+        text: &mut TextEngine,
+        textures: &mut crate::TextureRegistry,
+        deltas: &mut TextureDeltas,
+        ppp: f32,
+        diagnostics: &mut UiDiagnostics,
+    ) {
+        self.world_resolved = false;
+        self.resolved_ops.clear();
+        let has_markers = self
+            .ops
+            .iter()
+            .any(|op| matches!(op.content, PaintContent::WorldMarker(_)));
+        if !has_markers {
+            return;
+        }
+        let Self {
+            ops,
+            resolved_ops,
+            world_markers,
+            world_strings,
+            world_metrics,
+            world_order,
+            world_slots,
+            world_reassign,
+            discarded,
+            ..
+        } = self;
+        world_metrics.clear();
+        for marker in world_markers.iter() {
+            let metric = projection.and_then(|projection| {
+                let projected = projection.project(marker.position)?;
+                if !projected.in_front && !marker.options.clamp {
+                    return None;
+                }
+                let mut opacity = marker.options.opacity;
+                if !opacity.is_finite() {
+                    opacity = 1.0;
+                }
+                opacity = opacity.clamp(0.0, 1.0);
+                if let Some(fade_distance) = marker.options.fade_distance
+                    && fade_distance.is_finite()
+                    && fade_distance > 0.0
+                {
+                    opacity *= (1.0 - projected.distance / fade_distance).clamp(0.0, 1.0);
+                }
+                if opacity <= 0.0 {
+                    return None;
+                }
+                Some(WorldMetric {
+                    projected,
+                    opacity,
+                })
+            });
+            world_metrics.push(metric);
+        }
+
+        world_order.clear();
+        for (op_index, op) in ops.iter().enumerate() {
+            let PaintContent::WorldMarker(marker_index) = op.content else {
+                continue;
+            };
+            let Some(marker) = world_markers.get(marker_index as usize) else {
+                continue;
+            };
+            if !marker.sort_by_depth() {
+                continue;
+            }
+            let distance = world_metrics
+                .get(marker_index as usize)
+                .and_then(|metric| metric.as_ref())
+                .map(|metric| metric.projected.distance)
+                .unwrap_or(0.0);
+            let Ok(op_index) = u32::try_from(op_index) else {
+                continue;
+            };
+            world_order.push(WorldOrderEntry {
+                layer: op.layer,
+                distance,
+                op_index,
+                marker_index,
+            });
+        }
+        world_reassign.clear();
+        world_reassign.resize(ops.len(), u32::MAX);
+        world_order.sort_by(|a, b| {
+            a.layer
+                .cmp(&b.layer)
+                .then_with(|| b.distance.total_cmp(&a.distance))
+                .then_with(|| a.op_index.cmp(&b.op_index))
+        });
+        let mut group_start = 0;
+        while group_start < world_order.len() {
+            let layer = world_order[group_start].layer;
+            let mut group_end = group_start;
+            while group_end < world_order.len() && world_order[group_end].layer == layer {
+                group_end += 1;
+            }
+            world_slots.clear();
+            world_slots.extend(
+                world_order[group_start..group_end]
+                    .iter()
+                    .map(|entry| entry.op_index),
+            );
+            world_slots.sort_unstable();
+            for (slot, entry) in world_slots
+                .iter()
+                .zip(world_order[group_start..group_end].iter())
+            {
+                if let Some(target) = world_reassign.get_mut(*slot as usize) {
+                    *target = entry.marker_index;
+                }
+            }
+            group_start = group_end;
+        }
+
+        for (op_index, op) in ops.iter().enumerate() {
+            match op.content {
+                PaintContent::Primitive(_) => resolved_ops.push(*op),
+                PaintContent::WorldMarker(marker_index) => {
+                    let marker_index = if world_markers
+                        .get(marker_index as usize)
+                        .is_some_and(WorldMarker::sort_by_depth)
+                    {
+                        world_reassign.get(op_index).copied().unwrap_or(u32::MAX)
+                    } else {
+                        marker_index
+                    };
+                    if marker_index == u32::MAX {
+                        continue;
+                    }
+                    let Some(marker) = world_markers.get(marker_index as usize) else {
+                        continue;
+                    };
+                    let Some(metric) = world_metrics
+                        .get(marker_index as usize)
+                        .and_then(|metric| *metric)
+                    else {
+                        continue;
+                    };
+                    let Some(projection) = projection else {
+                        continue;
+                    };
+                    emit_world_marker(
+                        marker,
+                        metric,
+                        projection,
+                        world_strings,
+                        text,
+                        textures,
+                        deltas,
+                        ppp,
+                        diagnostics,
+                        resolved_ops,
+                        discarded,
+                    );
+                }
+            }
+        }
+        self.world_resolved = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_world_marker(
+    marker: &WorldMarker,
+    metric: WorldMetric,
+    projection: &WorldProjection,
+    world_strings: &str,
+    text: &mut TextEngine,
+    textures: &mut crate::TextureRegistry,
+    deltas: &mut TextureDeltas,
+    ppp: f32,
+    diagnostics: &mut UiDiagnostics,
+    resolved_ops: &mut Vec<PaintOp>,
+    discarded: &mut u32,
+) {
+    let logical = projection.logical_size();
+    let mut anchor = metric.projected.point + marker.options.offset;
+    let clamp = |anchor: Point, size: Size| -> Point {
+        if !marker.options.clamp {
+            return anchor;
+        }
+        let margin = if marker.options.margin.is_finite() {
+            marker.options.margin.max(0.0)
+        } else {
+            0.0
+        };
+        let mut anchor = anchor;
+        if !metric.projected.in_front {
+            let center = Point::new(logical.width * 0.5, logical.height * 0.5);
+            let mut dx = metric.projected.point.x - center.x;
+            let mut dy = metric.projected.point.y - center.y;
+            let length = (dx * dx + dy * dy).sqrt();
+            if !length.is_finite() || length <= 1.0e-6 {
+                dx = 0.0;
+                dy = 1.0;
+            } else {
+                dx /= length;
+                dy /= length;
+            }
+            anchor = Point::new(center.x + dx * 1.0e6, center.y + dy * 1.0e6);
+            anchor = anchor + marker.options.offset;
+        }
+        let max_x = (logical.width - margin - size.width).max(margin);
+        let max_y = (logical.height - margin - size.height).max(margin);
+        if !max_x.is_finite() || !max_y.is_finite() {
+            return anchor;
+        }
+        Point::new(
+            anchor.x.clamp(margin, max_x),
+            anchor.y.clamp(margin, max_y),
+        )
+    };
+    match &marker.kind {
+        WorldMarkerKind::Text {
+            text_start,
+            text_end,
+            style,
+        } => {
+            let Some(raw) = world_strings
+                .get(*text_start as usize..*text_end as usize)
+            else {
+                *discarded = discarded.saturating_add(1);
+                return;
+            };
+            if raw.is_empty() {
+                *discarded = discarded.saturating_add(1);
+                return;
+            }
+            let mut styled = style.clone();
+            styled.color = apply_opacity(styled.color, metric.opacity);
+            if let Some(shadow) = styled.shadow {
+                styled.shadow = Some(crate::TextShadow {
+                    color: apply_opacity(shadow.color, metric.opacity),
+                    offset: shadow.offset,
+                });
+            }
+            if let Some(outline) = styled.outline {
+                styled.outline = Some(crate::TextOutline {
+                    width: outline.width,
+                    color: apply_opacity(outline.color, metric.opacity),
+                });
+            }
+            let layout = match text.layout(raw, &styled, ppp) {
+                Ok(layout) => layout,
+                Err(_) => {
+                    diagnostics.text_errors = diagnostics.text_errors.saturating_add(1);
+                    *discarded = discarded.saturating_add(1);
+                    return;
+                }
+            };
+            anchor = clamp(anchor, layout.size());
+            if !anchor.is_finite() {
+                *discarded = discarded.saturating_add(1);
+                return;
+            }
+            if text
+                .emit_layout(&layout, anchor, &styled, textures, deltas)
+                .is_err()
+            {
+                diagnostics.text_errors = diagnostics.text_errors.saturating_add(1);
+                *discarded = discarded.saturating_add(1);
+                return;
+            }
+            for quad in text.quads() {
+                resolved_ops.push(PaintOp {
+                    layer: marker.layer,
+                    clip: marker.clip,
+                    content: PaintContent::Primitive(Primitive::Image {
+                        rect: quad.rect,
+                        texture: quad.texture,
+                        uv: quad.uv,
+                        tint: quad.tint,
+                        sampler: Sampler::LinearClamp,
+                        coverage: true,
+                    }),
+                });
+            }
+        }
+        WorldMarkerKind::Rect {
+            size,
+            corner_radius,
+            fill,
+            border,
+            shadow,
+        } => {
+            anchor = clamp(anchor, *size);
+            if !anchor.is_finite() {
+                *discarded = discarded.saturating_add(1);
+                return;
+            }
+            let rect = Rect::new(anchor.x, anchor.y, size.width, size.height);
+            let fill = fill
+                .map(|color| apply_opacity(color, metric.opacity))
+                .filter(|color| color.is_finite() && color.a > 0.0);
+            let border = border
+                .map(|stroke| Stroke {
+                    width: stroke.width,
+                    color: apply_opacity(stroke.color, metric.opacity),
+                })
+                .filter(|stroke| {
+                    stroke.width.is_finite()
+                        && stroke.width > 0.0
+                        && stroke.color.is_finite()
+                        && stroke.color.a > 0.0
+                });
+            let shadow = shadow
+                .map(|shadow| Shadow {
+                    color: apply_opacity(shadow.color, metric.opacity),
+                    blur: shadow.blur,
+                    offset: shadow.offset,
+                })
+                .filter(|shadow| {
+                    shadow.color.is_finite()
+                        && shadow.color.a > 0.0
+                        && shadow.blur.is_finite()
+                        && shadow.blur >= 0.0
+                        && shadow.offset.is_finite()
+                });
+            if fill.is_none() && border.is_none() && shadow.is_none() {
+                *discarded = discarded.saturating_add(1);
+                return;
+            }
+            resolved_ops.push(PaintOp {
+                layer: marker.layer,
+                clip: marker.clip,
+                content: PaintContent::Primitive(Primitive::Rect {
+                    rect,
+                    radius: *corner_radius,
+                    fill,
+                    border,
+                    shadow,
+                }),
+            });
+        }
+    }
+}
+
+fn apply_opacity(color: Color, opacity: f32) -> Color {
+    let alpha = if color.a.is_finite() { color.a } else { 0.0 };
+    let opacity = if opacity.is_finite() { opacity } else { 0.0 };
+    color.with_alpha((alpha * opacity).clamp(0.0, 1.0))
 }
 
 pub(crate) struct TextPaint<'a> {

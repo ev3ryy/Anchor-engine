@@ -1192,7 +1192,6 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                             playing: true,
                         };
                         self.project.post_physics(&mut ctx);
-                        let _ = self.hud.finish_frame();
                     } else {
                         let mut discard = ui::Context::new();
                         discard.set_surface([1, 1], 1.0);
@@ -1216,6 +1215,19 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 }
                 self.scene.update();
                 self.view.apply_game(&self.scene, playing);
+                if self.playback.playing() && self.hud.frame_active() {
+                    let size_px = self.hud.surface_px();
+                    let ppp = self.hud.pixels_per_point();
+                    let view_proj = self.view.free.view_proj_cols(size_px[0], size_px[1]);
+                    let position = self.view.free.position();
+                    let projection = ui::WorldProjection::new(
+                        view_proj,
+                        [position.x, position.y, position.z],
+                        size_px,
+                        ppp,
+                    );
+                    let _ = self.hud.finish_frame(Some(projection));
+                }
                 {
                     let _span = profile::span!("audio", profile::COLOR_FRAME);
                     let camera = self.view.active_game(&self.scene);

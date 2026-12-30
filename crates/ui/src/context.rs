@@ -8,6 +8,7 @@ use crate::paint::TextPaint;
 use crate::{
     DrawStats, InputState, InteractionSnapshot, Memory, Painter, Point, Rect, Size, Tessellator,
     TextEngine, TextureDeltas, TextureRegistry, TextStyle, Theme, UiDrawData, Vec2,
+    WorldMarkerOptions, WorldProjection, WorldRectStyle,
 };
 
 pub const REPAINT_REASON_TOOLTIP: u32 = 1 << 0;
@@ -157,6 +158,7 @@ pub struct Context {
     frame_begun: bool,
     frame_finished: bool,
     pub(crate) drag_started: bool,
+    world_projection: Option<WorldProjection>,
 }
 
 impl Default for Context {
@@ -193,6 +195,7 @@ impl Context {
             frame_begun: false,
             frame_finished: false,
             drag_started: false,
+            world_projection: None,
         }
     }
 
@@ -260,6 +263,16 @@ impl Context {
 
     pub fn deltas_mut(&mut self) -> &mut TextureDeltas {
         &mut self.output.textures
+    }
+
+    /// Sets the world-to-screen projection used when the frame finalizes and resolves deferred
+    /// world markers. The host installs the active frame camera's matrix after `post_physics`.
+    pub fn set_world_projection(&mut self, projection: Option<WorldProjection>) {
+        self.world_projection = projection;
+    }
+
+    pub fn world_projection(&self) -> Option<WorldProjection> {
+        self.world_projection
     }
 
     pub fn set_surface(&mut self, size_px: [u32; 2], pixels_per_point: f32) {
@@ -347,6 +360,7 @@ impl Context {
         self.output.paint.clear();
         self.output.clear_frame_metadata();
         self.paint.clear();
+        self.world_projection = None;
         let ppp = self.ppp;
         self.text.begin_frame(ppp);
         self.duplicate_ids_frame = 0;
@@ -983,6 +997,15 @@ impl Context {
     pub(crate) fn finish_build(&mut self) {
         let _span = profile::span!("ui.paint", profile::COLOR_UI);
         self.output.diagnostics.duplicate_ids = self.duplicate_ids_frame;
+        let projection = self.world_projection;
+        self.paint.resolve_world(
+            projection.as_ref(),
+            &mut self.text,
+            &mut self.texture_registry,
+            &mut self.output.textures,
+            self.ppp,
+            &mut self.output.diagnostics,
+        );
         self.output.stats = self.tessellator.tessellate(
             &self.paint,
             self.viewport_px,
@@ -1341,6 +1364,31 @@ impl<'a> Ui<'a> {
                 Size::ZERO
             }
         }
+    }
+
+    /// Defers a world-space text marker; projection resolves it at frame finalization with the
+    /// active camera. `text` sits with its top-left corner at the projected point plus
+    /// `options.offset`; size and font stay in logical points and are not scaled by distance.
+    pub fn world_text(
+        &mut self,
+        position: [f32; 3],
+        text: &str,
+        style: &TextStyle,
+        options: WorldMarkerOptions,
+    ) {
+        self.ctx.paint.push_world_text(position, text, style, options);
+    }
+
+    /// Defers a world-space rect marker; projection resolves it at frame finalization with the
+    /// active camera. The rect's top-left corner sits at the projected point plus
+    /// `options.offset`; it is not scaled by distance.
+    pub fn world_rect(
+        &mut self,
+        position: [f32; 3],
+        style: WorldRectStyle,
+        options: WorldMarkerOptions,
+    ) {
+        self.ctx.paint.push_world_rect(position, style, options);
     }
 
     pub fn end(mut self) -> &'a UiOutput {

@@ -138,6 +138,11 @@ impl Camera {
         proj * self.view()
     }
 
+    /// Column-major `view_proj` for a pixel extent, matching the matrix the scene pass uses.
+    pub fn view_proj_cols(&self, width: u32, height: u32) -> [f32; 16] {
+        self.view_proj(vk::Extent2D { width, height }).to_cols_array()
+    }
+
     fn look_direction(&self) -> glam::Vec3 {
         let cos_pitch = self.pitch.cos();
         glam::Vec3::new(

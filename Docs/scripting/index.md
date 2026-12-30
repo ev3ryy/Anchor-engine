@@ -100,7 +100,7 @@ The global [`audio`](audio.md) table queues presentation commands the same way. 
 
 The global [`particles`](particles.md) table starts and adjusts visual particle effects. Deterministic particle effects and their collision/death events stay in Rust `Project::tick`; scripts cannot start them or read particle state.
 
-The global [`ui`](ui.md) table queues HUD primitives and interactive widgets. Commands are replayed into the engine UI paint list after the scripts run and drawn after the scene's post process; widgets read the interaction snapshot taken before the scripts. UI is presentation-only: it never enters the fixed tick or replay hash.
+The global [`ui`](ui.md) table queues HUD primitives, interactive widgets and world-space markers projected with the active game camera. Commands are replayed into the engine UI paint list after the scripts run and drawn after the scene's post process; widgets read the interaction snapshot taken before the scripts. UI is presentation-only: it never enters the fixed tick or replay hash.
 
 ## Sandbox
 
@@ -117,7 +117,7 @@ The global [`ui`](ui.md) table queues HUD primitives and interactive widgets. Co
 - [`components.md`](components.md) — component descriptor tables and which fields each accepts.
 - [`audio.md`](audio.md) — sounds, `Sound` handles and audio buses.
 - [`particles.md`](particles.md) — visual particle effects, `ParticleEffect` handles and the `particle_emitter` fields.
-- [`ui.md`](ui.md) - HUD primitives, widgets, interaction snapshot, layers and clipping.
+- [`ui.md`](ui.md) - HUD primitives, widgets, interaction snapshot, layers, clipping and world-space markers.
 - [`modules.md`](modules.md) — module contract details, `require`, lifecycle and errors.
 - `crates/script/defs/engine.d.luau` — the same types, checked by `luau-analyze --defs` in strict mode.
 

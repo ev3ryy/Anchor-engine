@@ -2722,6 +2722,12 @@ function M.update(world, self, dt)
     rejects(function() ui.layer("") end, "layer name")
     rejects(function() ui.rect(rect, { shadow = { blur = -1 } }) end, "non-negative")
     rejects(function() ui.text(string.rep("a", 70000), { x = 0, y = 0 }) end, "exceeds")
+    rejects(function() ui.world_text("hi", { x = 0, y = 0 }) end, "vector")
+    rejects(function() ui.world_text("hi", vector.create(0 / 0, 0, 0)) end, "finite")
+    rejects(function() ui.world_rect(vector.create(0, 0, 0), { w = -1, h = 2 }) end, "non-negative")
+    rejects(function() ui.world_rect(vector.create(0, 0, 0), { w = 1, h = 1 }, { margin = -1 }) end, "non-negative")
+    rejects(function() ui.world_rect(vector.create(0, 0, 0), { w = 1, h = 1 }, { fade_distance = 0 }) end, "positive")
+    rejects(function() ui.world_rect(vector.create(0, 0, 0), { w = 1, h = 1 }, { sort_by_depth = 1 }) end, "boolean")
 end
 return M
 "#,
@@ -2837,6 +2843,123 @@ return M
         crate::UiCommand::SetPointerMode { mode: crate::UiPointerMode::Free }
     ));
     assert!(matches!(ui_frame.commands[14], crate::UiCommand::PopClip));
+}
+
+#[test]
+fn ui_world_marker_commands_cover_options() {
+    let root = temp_root("ui-world");
+    write(
+        &root,
+        "world.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt)
+    local p = vector.create(1, 2, 3)
+    ui.layer("markers", 7)
+    ui.world_text("Health", p, {
+        size = 20,
+        color = vector.create(0.9, 0.8, 0.7),
+        opacity = 0.5,
+        weight = "bold",
+        align = "center",
+        wrap_width = 120,
+        outline = { width = 1, color = vector.create(0, 0, 0), opacity = 0.8 },
+        shadow = { x = 1, y = 2, opacity = 0.4 },
+        offset = { x = 4, y = -8 },
+        clamp = true,
+        margin = 6,
+        sort_by_depth = true,
+        fade_distance = 40,
+    })
+    ui.world_rect(p, { w = 48, h = 6 }, {
+        color = vector.create(0.2, 0.8, 0.3),
+        opacity = 0.75,
+        radius = 3,
+        border_width = 1,
+        border_color = vector.create(1, 1, 1),
+        shadow = { blur = 4, x = 1, y = 2, opacity = 0.3 },
+        offset = vector.create(0, -12),
+        clamp = true,
+        margin = 4,
+        sort_by_depth = true,
+        fade_distance = 30,
+    })
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut host = host(&root);
+    host.set_ui_snapshot(snapshot_with(Vec::new()));
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "world.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    let ui_frame = drain_ui(&host);
+    assert_eq!(ui_frame.commands.len(), 3, "{:?}", ui_frame.commands);
+    assert!(matches!(
+        ui_frame.commands[0],
+        crate::UiCommand::Layer { order: 7, .. }
+    ));
+    match &ui_frame.commands[1] {
+        crate::UiCommand::WorldText {
+            text,
+            position,
+            size,
+            weight,
+            align,
+            wrap_width,
+            outline,
+            shadow,
+            marker,
+            ..
+        } => {
+            assert_eq!(ui_frame.text(*text), "Health");
+            assert_eq!(*position, [1.0, 2.0, 3.0]);
+            assert_eq!(*size, 20.0);
+            assert_eq!(*weight, crate::UiWeight::Bold);
+            assert_eq!(*align, crate::UiAlign::Center);
+            assert_eq!(*wrap_width, Some(120.0));
+            assert!(outline.is_some());
+            assert!(shadow.is_some());
+            assert_eq!(marker.offset, [4.0, -8.0]);
+            assert!(marker.clamp);
+            assert_eq!(marker.margin, 6.0);
+            assert!(marker.sort_by_depth);
+            assert_eq!(marker.fade_distance, Some(40.0));
+        }
+        other => panic!("expected world_text, got {other:?}"),
+    }
+    assert!(matches!(
+        &ui_frame.commands[1],
+        crate::UiCommand::WorldText { color, .. } if (color[3] - 0.5).abs() < 1e-4
+    ));
+    match &ui_frame.commands[2] {
+        crate::UiCommand::WorldRect {
+            position,
+            size,
+            color,
+            radius,
+            border_width,
+            shadow_blur,
+            marker,
+            ..
+        } => {
+            assert_eq!(*position, [1.0, 2.0, 3.0]);
+            assert_eq!(*size, [48.0, 6.0]);
+            assert!((color[3] - 0.75).abs() < 1e-4);
+            assert_eq!(*radius, [3.0; 4]);
+            assert_eq!(*border_width, 1.0);
+            assert_eq!(*shadow_blur, 4.0);
+            assert_eq!(marker.offset, [0.0, -12.0]);
+            assert!(marker.clamp);
+            assert_eq!(marker.margin, 4.0);
+            assert!(marker.sort_by_depth);
+            assert_eq!(marker.fade_distance, Some(30.0));
+        }
+        other => panic!("expected world_rect, got {other:?}"),
+    }
 }
 
 #[test]

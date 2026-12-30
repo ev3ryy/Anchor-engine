@@ -1292,6 +1292,8 @@ struct ParticlePreview {
     error: Option<String>,
     pixels: Vec<u8>,
     image: Option<egui::ColorImage>,
+    view_center: glam::Vec2,
+    view_extent: f32,
 }
 
 impl ParticlePreview {
@@ -1303,6 +1305,8 @@ impl ParticlePreview {
         self.accumulator = 0.0;
         self.error = None;
         self.image = None;
+        self.view_center = glam::Vec2::ZERO;
+        self.view_extent = 0.0;
         let mut preview = document.clone();
         preview.simulation = particles::SimulationMode::Cpu;
         preview.deterministic = false;
@@ -1346,7 +1350,7 @@ impl ParticlePreview {
         for pixel in self.pixels.chunks_exact_mut(4) {
             pixel.copy_from_slice(&[16, 18, 22, 255]);
         }
-        self.raster(&[]);
+        self.raster(&[], 0.0);
         self.image = Some(egui::ColorImage::from_rgba_unmultiplied(
             [PREVIEW_WIDTH, PREVIEW_HEIGHT],
             &self.pixels,
@@ -1376,14 +1380,14 @@ impl ParticlePreview {
         }
         let mut frame = Vec::new();
         runtime.pack_into(1.0, &[0], &mut frame);
-        self.raster(&frame);
+        self.raster(&frame, if playing { dt } else { 0.0 });
         self.image = Some(egui::ColorImage::from_rgba_unmultiplied(
             [PREVIEW_WIDTH, PREVIEW_HEIGHT],
             &self.pixels,
         ));
     }
 
-    fn raster(&mut self, particles: &[particles::RenderParticle]) {
+    fn raster(&mut self, particles: &[particles::RenderParticle], dt: f32) {
         if self.pixels.len() != PREVIEW_WIDTH * PREVIEW_HEIGHT * 4 {
             self.pixels = vec![0; PREVIEW_WIDTH * PREVIEW_HEIGHT * 4];
         }
@@ -1395,15 +1399,37 @@ impl ParticlePreview {
         }
         let mut min = glam::Vec2::splat(f32::MAX);
         let mut max = glam::Vec2::splat(f32::MIN);
+        let mut any = false;
         for particle in particles {
             let p = glam::Vec2::new(particle.position[0], particle.position[1]);
             if p.is_finite() {
                 min = min.min(p);
                 max = max.max(p);
+                any = true;
             }
         }
-        let extent = (max - min).max_element().max(0.5) * 1.25;
-        let center = (min + max) * 0.5;
+        if !any {
+            return;
+        }
+        let target_extent = (max - min).max_element().max(0.5) * 1.25;
+        let target_center = (min + max) * 0.5;
+        if self.view_extent <= 0.0 {
+            self.view_center = target_center;
+            self.view_extent = target_extent;
+        } else if dt > 0.0 {
+            let dt = dt.clamp(0.0, 0.1);
+            let expand = 1.0 - (-dt / 0.16).exp();
+            let settle = 1.0 - (-dt / 0.55).exp();
+            let blend = if target_extent > self.view_extent {
+                expand
+            } else {
+                settle
+            };
+            self.view_center = self.view_center.lerp(target_center, settle);
+            self.view_extent += (target_extent - self.view_extent) * blend;
+        }
+        let extent = self.view_extent;
+        let center = self.view_center;
         let scale = (PREVIEW_WIDTH.min(PREVIEW_HEIGHT) as f32 * 0.8) / extent;
         let mut order: Vec<usize> = (0..particles.len()).collect();
         order.sort_by(|&a, &b| {

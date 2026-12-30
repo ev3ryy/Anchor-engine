@@ -76,7 +76,8 @@ Double-click or press Enter to run the asset's action. The preview pane header h
 | Scene | **Open scene**: loaded in the Viewport |
 | Script | **Open in editor**: opened in the operating system's default `.luau` application |
 | Model | **Import model…**: imported into the file's folder; the generated scene is opened |
-| Material, texture, HDRI, audio, mesh, particle | **Reveal**: selected in the operating system's file manager; the asset is shown in the preview pane and there is no separate Open action |
+| Material, texture, HDRI, audio, mesh | **Reveal**: selected in the operating system's file manager; the asset is shown in the preview pane and there is no separate Open action |
+| Particle | The effect editor in the preview pane; double-click and Enter keep the selection. The preview header **Reveal** button opens the asset's folder. |
 
 A material, texture, audio or mesh has no separate editor window: its fields are in the preview pane and in the Inspector.
 

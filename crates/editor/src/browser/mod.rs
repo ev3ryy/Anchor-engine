@@ -722,6 +722,37 @@ impl Browser {
             .resizable(true)
             .default_size(180.0)
             .show(ui, |ui| self.tree(ui));
+        egui::Panel::right("asset-preview")
+            .resizable(true)
+            .default_size(320.0)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if let Some(entry) = self.selected_entry() {
+                            if entry.kind != AssetKind::Audio && audio_preview.active_path.is_some()
+                            {
+                                self.actions.push(EditorAction::AudioPreviewStop);
+                            }
+                            self.preview.show(
+                                ui,
+                                &entry,
+                                bindings,
+                                material_usage,
+                                &self.catalog,
+                                &mut self.thumbs,
+                                &mut self.actions,
+                                window,
+                                audio_preview,
+                            );
+                        } else {
+                            if audio_preview.active_path.is_some() {
+                                self.actions.push(EditorAction::AudioPreviewStop);
+                            }
+                            ui.label("Select an asset");
+                        }
+                    });
+            });
         let tile_width = TILE + 18.0;
         let columns = ((ui.available_width() - 8.0) / tile_width).floor().max(1.0) as usize;
         let rows = self.visible_indices.len().div_ceil(columns);
@@ -758,37 +789,6 @@ impl Browser {
                 self.shortcuts(ui, &visible_paths, columns, assets_hovering);
             });
         self.visible_indices = indices;
-        egui::Panel::right("asset-preview")
-            .resizable(true)
-            .default_size(320.0)
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if let Some(entry) = self.selected_entry() {
-                            if entry.kind != AssetKind::Audio && audio_preview.active_path.is_some()
-                            {
-                                self.actions.push(EditorAction::AudioPreviewStop);
-                            }
-                            self.preview.show(
-                                ui,
-                                &entry,
-                                bindings,
-                                material_usage,
-                                &self.catalog,
-                                &mut self.thumbs,
-                                &mut self.actions,
-                                window,
-                                audio_preview,
-                            );
-                        } else {
-                            if audio_preview.active_path.is_some() {
-                                self.actions.push(EditorAction::AudioPreviewStop);
-                            }
-                            ui.label("Select an asset");
-                        }
-                    });
-            });
         self.os_drop(ui, &roots, hovering_of(ui));
         self.confirm(ui);
     }
@@ -1146,7 +1146,9 @@ impl Browser {
             if response.double_clicked() {
                 self.tile_clicked = true;
                 self.select_only(&entry.path);
-                push_asset_action(&mut self.actions, &entry.path, entry.kind);
+                if entry.kind != AssetKind::Particle {
+                    push_asset_action(&mut self.actions, &entry.path, entry.kind);
+                }
             }
             if response.secondary_clicked() && !self.is_selected(&entry.path) {
                 self.select_only(&entry.path);
@@ -1402,7 +1404,7 @@ impl Browser {
         } else if open {
             if self.renaming.is_some() {
                 self.commit_rename();
-            } else {
+            } else if entry.kind != AssetKind::Particle {
                 push_asset_action(&mut self.actions, &entry.path, entry.kind);
             }
         }

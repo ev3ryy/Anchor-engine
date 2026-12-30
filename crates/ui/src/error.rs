@@ -5,6 +5,7 @@ pub enum Error {
     InvalidArgument(String),
     TextureLimit,
     TextureData(String),
+    Font(String),
 }
 
 impl fmt::Display for Error {
@@ -13,6 +14,7 @@ impl fmt::Display for Error {
             Self::InvalidArgument(message) => write!(f, "ui: invalid argument: {message}"),
             Self::TextureLimit => write!(f, "ui: texture slot limit reached"),
             Self::TextureData(message) => write!(f, "ui: texture data: {message}"),
+            Self::Font(message) => write!(f, "ui: font: {message}"),
         }
     }
 }

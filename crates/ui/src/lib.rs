@@ -8,6 +8,9 @@ mod error;
 mod math;
 mod paint;
 mod test_ui;
+mod text;
+#[cfg(test)]
+mod text_tests;
 
 pub use color::{Color, linear_to_srgb, srgb_to_linear};
 pub use error::{Error, Result};
@@ -22,3 +25,7 @@ pub use paint::{
     decode_corner_radii_factors, pack_corner_radii,
 };
 pub use test_ui::TestUi;
+pub use text::{
+    ATLAS_PAGE_SIZE, AtlasStats, FontId, FontWeight, MAX_ATLAS_PAGES, MAX_TEXT_BYTES, TextAlign,
+    TextCursor, TextEngine, TextLayout, TextOutline, TextShadow, TextStats, TextStyle,
+};

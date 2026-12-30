@@ -1,15 +1,18 @@
+use crate::paint::TextPaint;
+use crate::text::TextEngine;
 use crate::{
     DrawStats, PaintList, Painter, Size, Tessellator, TextureDeltas, TextureRegistry, UiDrawData,
 };
 
 /// Headless UI frame driver for tests and later interaction work. It owns the paint list, the
-/// tessellator and the texture upload list for one UI context without a window or GPU.
-#[derive(Clone, Debug)]
+/// tessellator, the text engine and the texture upload list for one UI context without a window or
+/// GPU.
 pub struct TestUi {
     textures: TextureRegistry,
     deltas: TextureDeltas,
     paint: PaintList,
     tessellator: Tessellator,
+    text: TextEngine,
     draw: UiDrawData,
     stats: DrawStats,
     size_px: [u32; 2],
@@ -24,6 +27,7 @@ impl TestUi {
             deltas: TextureDeltas::new(),
             paint: PaintList::new(),
             tessellator: Tessellator::new(),
+            text: TextEngine::new(),
             draw: UiDrawData::default(),
             stats: DrawStats::default(),
             size_px,
@@ -75,12 +79,38 @@ impl TestUi {
         )
     }
 
+    pub fn text(&self) -> &TextEngine {
+        &self.text
+    }
+
+    pub fn text_mut(&mut self) -> &mut TextEngine {
+        &mut self.text
+    }
+
     /// Starts a frame: clears the paint list and texture deltas, then returns the painter.
     pub fn begin(&mut self) -> Painter<'_> {
-        self.paint.clear();
-        self.deltas.clear();
-        self.frame_count = self.frame_count.saturating_add(1);
-        Painter::new(&mut self.paint)
+        let Self {
+            textures,
+            deltas,
+            paint,
+            text,
+            pixels_per_point,
+            frame_count,
+            ..
+        } = self;
+        paint.clear();
+        deltas.clear();
+        *frame_count = frame_count.saturating_add(1);
+        text.begin_frame(*pixels_per_point);
+        Painter::with_text(
+            paint,
+            TextPaint {
+                engine: text,
+                textures,
+                deltas,
+                ppp: *pixels_per_point,
+            },
+        )
     }
 
     pub fn painter(&mut self) -> Painter<'_> {

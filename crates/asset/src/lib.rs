@@ -3,6 +3,7 @@ pub mod audio;
 mod convert;
 mod cook;
 mod document;
+pub mod font;
 mod gltf;
 mod material;
 mod mesh;
@@ -37,6 +38,16 @@ pub use document::{
     ColliderValue, CollisionLayerValue, Document, EnvironmentValue, LightKind, LightValue,
     MeshValue, Node, Override, ParticleEmitterValue, PrefabInstance, PrimitiveValue,
     RigidBodyValue, ScriptValue, TransformValue,
+};
+pub use font::{
+    CookedFont, CookedFontData, FontImportSettings, FontMetadata, MAX_FONT_BYTES,
+    decode_cooked as decode_font, encode_cooked as encode_font_cooked,
+    ensure_cooked as ensure_font_cooked, ensure_import_settings as ensure_font_import_settings,
+    format_import_settings as format_font_import_settings, import_path as font_import_path,
+    is_font_path, load_cooked as load_font_cooked,
+    parse_import_settings as parse_font_import_settings, prepare_font,
+    read_import_settings as read_font_import_settings, validate_font_bytes,
+    write_import_settings as write_font_import_settings,
 };
 pub use gltf::{ImportReport, import_model, model_has_external_resources};
 pub use material::{
@@ -75,6 +86,7 @@ pub enum Error {
     Material(String),
     Mesh(String),
     Particle(String),
+    Font(String),
     Import(String),
     Script(String),
     /// A cooked scene was written against another schema version; the document must be migrated.
@@ -102,6 +114,7 @@ impl std::fmt::Display for Error {
             Self::Material(message) => write!(f, "material: {message}"),
             Self::Mesh(message) => write!(f, "mesh: {message}"),
             Self::Particle(message) => write!(f, "particle: {message}"),
+            Self::Font(message) => write!(f, "font: {message}"),
             Self::Import(message) => write!(f, "import: {message}"),
             Self::Script(message) => write!(f, "script: {message}"),
             Self::SchemaVersion(message) => {

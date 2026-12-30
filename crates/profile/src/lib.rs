@@ -13,6 +13,7 @@ pub const COLOR_EDITOR: u32 = 0xAB47BC;
 pub const COLOR_ASSET: u32 = 0xFFEE58;
 pub const COLOR_PHYSICS: u32 = 0x26C6DA;
 pub const COLOR_GAME: u32 = 0xEC407A;
+pub const COLOR_UI: u32 = 0x26A69A;
 
 #[cfg(feature = "tracy")]
 mod enabled {
@@ -88,8 +89,25 @@ mod enabled {
         );
         client.plot_config(
             tracy_client::plot_name!("particles.gpu_dropped"),
-            number,
+            number.clone(),
         );
+        client.plot_config(tracy_client::plot_name!("ui.glyphs"), number.clone());
+        client.plot_config(tracy_client::plot_name!("ui.atlas_pages"), number.clone());
+        client.plot_config(
+            tracy_client::plot_name!("ui.atlas_evictions"),
+            number.clone(),
+        );
+        client.plot_config(
+            tracy_client::plot_name!("ui.text_cache_hits"),
+            number.clone(),
+        );
+        client.plot_config(
+            tracy_client::plot_name!("ui.text_cache_misses"),
+            number.clone(),
+        );
+        client.plot_config(tracy_client::plot_name!("ui.textures"), number.clone());
+        client.plot_config(tracy_client::plot_name!("ui.overflow"), number.clone());
+        client.plot_config(tracy_client::plot_name!("ui.repaint_reasons"), number);
         client.plot_config(tracy_client::plot_name!("gpu.device_bytes"), memory.clone());
         client.plot_config(tracy_client::plot_name!("gpu.host_bytes"), memory);
     }
@@ -268,6 +286,38 @@ mod enabled {
         plot(tracy_client::plot_name!("particles.gpu_dropped"), value);
     }
 
+    pub fn plot_ui_glyphs(value: f64) {
+        plot(tracy_client::plot_name!("ui.glyphs"), value);
+    }
+
+    pub fn plot_ui_atlas_pages(value: f64) {
+        plot(tracy_client::plot_name!("ui.atlas_pages"), value);
+    }
+
+    pub fn plot_ui_atlas_evictions(value: f64) {
+        plot(tracy_client::plot_name!("ui.atlas_evictions"), value);
+    }
+
+    pub fn plot_ui_text_cache_hits(value: f64) {
+        plot(tracy_client::plot_name!("ui.text_cache_hits"), value);
+    }
+
+    pub fn plot_ui_text_cache_misses(value: f64) {
+        plot(tracy_client::plot_name!("ui.text_cache_misses"), value);
+    }
+
+    pub fn plot_ui_textures(value: f64) {
+        plot(tracy_client::plot_name!("ui.textures"), value);
+    }
+
+    pub fn plot_ui_overflow(value: f64) {
+        plot(tracy_client::plot_name!("ui.overflow"), value);
+    }
+
+    pub fn plot_ui_repaint_reasons(value: f64) {
+        plot(tracy_client::plot_name!("ui.repaint_reasons"), value);
+    }
+
     pub fn track_gpu_memory(delta: i64, device_local: bool) {
         let cell = if device_local {
             &DEVICE_BYTES
@@ -372,6 +422,22 @@ mod enabled {
     pub fn plot_particles_gpu_live(_value: f64) {}
 
     pub fn plot_particles_gpu_dropped(_value: f64) {}
+
+    pub fn plot_ui_glyphs(_value: f64) {}
+
+    pub fn plot_ui_atlas_pages(_value: f64) {}
+
+    pub fn plot_ui_atlas_evictions(_value: f64) {}
+
+    pub fn plot_ui_text_cache_hits(_value: f64) {}
+
+    pub fn plot_ui_text_cache_misses(_value: f64) {}
+
+    pub fn plot_ui_textures(_value: f64) {}
+
+    pub fn plot_ui_overflow(_value: f64) {}
+
+    pub fn plot_ui_repaint_reasons(_value: f64) {}
 
     pub fn track_gpu_memory(_delta: i64, _device_local: bool) {}
 

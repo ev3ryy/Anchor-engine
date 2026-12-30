@@ -137,6 +137,14 @@ impl DebugHud {
                 ui::Rect::new(0.0, 0.0, 1.0, 1.0),
                 ui::Color::WHITE,
             );
+            let text_style =
+                ui::TextStyle::new(16.0)
+                    .color(ui::Color::WHITE)
+                    .shadow(ui::TextShadow::new(
+                        ui::Color::srgba(0.0, 0.0, 0.0, 0.75),
+                        ui::Vec2::new(1.0, 1.0),
+                    ));
+            let _ = painter.text("HUD АБВ 0123", ui::Point::new(x, y + 110.0), &text_style);
         }
         if !self.uploaded && texture != ui::TextureId::WHITE {
             let pixels: [u8; 16] = [

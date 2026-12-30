@@ -9,7 +9,8 @@ pub use texture::{
     TextureRegistry, UI_SAMPLER_COUNT, UI_TEXTURE_CAPACITY,
 };
 
-use crate::{Color, CornerRadius, Point, Rect, Size, Vec2};
+use crate::text::{TextEngine, TextStyle};
+use crate::{Color, CornerRadius, Error, Point, Rect, Result, Size, Vec2};
 
 pub const RECT_VERTEX_BYTES: usize = 48;
 pub const IMAGE_VERTEX_BYTES: usize = 32;
@@ -332,13 +333,97 @@ impl PaintList {
     }
 }
 
+pub(crate) struct TextPaint<'a> {
+    pub(crate) engine: &'a mut TextEngine,
+    pub(crate) textures: &'a mut TextureRegistry,
+    pub(crate) deltas: &'a mut TextureDeltas,
+    pub(crate) ppp: f32,
+}
+
 pub struct Painter<'a> {
     list: &'a mut PaintList,
+    text: Option<TextPaint<'a>>,
 }
 
 impl<'a> Painter<'a> {
     pub fn new(list: &'a mut PaintList) -> Self {
-        Self { list }
+        Self { list, text: None }
+    }
+
+    pub(crate) fn with_text(list: &'a mut PaintList, text: TextPaint<'a>) -> Self {
+        Self {
+            list,
+            text: Some(text),
+        }
+    }
+
+    pub fn text(&mut self, text: &str, pos: Point, style: &TextStyle) -> Result<Size> {
+        self.draw_text(text, pos, style, None)
+    }
+
+    pub fn text_retained(
+        &mut self,
+        id: u64,
+        text: &str,
+        pos: Point,
+        style: &TextStyle,
+    ) -> Result<Size> {
+        self.draw_text(text, pos, style, Some(id))
+    }
+
+    pub fn measure_text(&mut self, text: &str, style: &TextStyle) -> Result<Size> {
+        let Some(ctx) = self.text.as_mut() else {
+            return Err(Error::InvalidArgument(
+                "text layout requires a text context".into(),
+            ));
+        };
+        ctx.engine.measure(text, style, ctx.ppp)
+    }
+
+    fn draw_text(
+        &mut self,
+        text: &str,
+        pos: Point,
+        style: &TextStyle,
+        retained: Option<u64>,
+    ) -> Result<Size> {
+        let Self {
+            list,
+            text: text_ctx,
+        } = self;
+        let Some(ctx) = text_ctx.as_mut() else {
+            return Err(Error::InvalidArgument(
+                "text drawing requires a text context".into(),
+            ));
+        };
+        if !pos.is_finite() {
+            return Err(Error::InvalidArgument(
+                "text position must be finite".into(),
+            ));
+        }
+        let layout = match retained {
+            Some(id) => ctx.engine.layout_retained(id, text, style, ctx.ppp)?,
+            None => ctx.engine.layout(text, style, ctx.ppp)?,
+        };
+        let size = layout.size();
+        let layer = list.current_layer;
+        let clip = list.current_clip;
+        ctx.engine
+            .emit_layout(&layout, pos, style, ctx.textures, ctx.deltas)?;
+        for quad in ctx.engine.quads() {
+            push_image_op(
+                list,
+                layer,
+                clip,
+                quad.rect,
+                quad.texture,
+                quad.uv,
+                quad.tint,
+                Sampler::LinearClamp,
+                true,
+            );
+        }
+        Ok(size)
     }
 
     pub fn layer(&mut self, order: i32) {
@@ -373,13 +458,7 @@ impl<'a> Painter<'a> {
     }
 
     fn visible(&self, rect: Rect) -> bool {
-        if !rect.is_finite() || rect.is_empty() {
-            return false;
-        }
-        match self.list.current_clip {
-            Some(clip) => clip.is_finite() && clip.intersection(rect).is_some(),
-            None => true,
-        }
+        rect_visible(self.list.current_clip, rect)
     }
 
     fn discard(&mut self) {
@@ -548,6 +627,58 @@ impl<'a> Painter<'a> {
             coverage,
         });
     }
+}
+
+fn rect_visible(clip: Option<Rect>, rect: Rect) -> bool {
+    if !rect.is_finite() || rect.is_empty() {
+        return false;
+    }
+    match clip {
+        Some(clip) => clip.is_finite() && clip.intersection(rect).is_some(),
+        None => true,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_image_op(
+    list: &mut PaintList,
+    layer: u32,
+    clip: Option<Rect>,
+    rect: Rect,
+    texture: TextureId,
+    uv: Rect,
+    tint: Color,
+    sampler: Sampler,
+    coverage: bool,
+) {
+    if !rect.is_finite()
+        || rect.is_empty()
+        || !uv.is_finite()
+        || uv.is_empty()
+        || !tint.is_finite()
+        || tint.a <= 0.0
+        || !rect_visible(clip, rect)
+    {
+        list.discarded = list.discarded.saturating_add(1);
+        return;
+    }
+    let texture = if texture.is_valid_slot() {
+        texture
+    } else {
+        TextureId::MISSING
+    };
+    list.push_op(
+        layer,
+        clip,
+        Primitive::Image {
+            rect,
+            texture,
+            uv,
+            tint,
+            sampler,
+            coverage,
+        },
+    );
 }
 
 #[cfg(test)]

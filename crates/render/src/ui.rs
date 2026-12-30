@@ -966,7 +966,7 @@ impl UiRenderer {
             return;
         }
         let slot = &self.slots[index];
-        if slot.generation != id.generation || slot.owned.is_none() || slot.new_this_frame {
+        if slot.generation != id.generation || slot.owned.is_none() {
             self.note_stale();
             return;
         }
@@ -1035,7 +1035,7 @@ impl UiRenderer {
             self.note_stale();
             return;
         }
-        if !self.slots[index].patch_planned {
+        if !self.slots[index].patch_planned && !self.slots[index].new_this_frame {
             self.slots[index].patch_planned = true;
             self.patch_images.push(image_handle);
         }

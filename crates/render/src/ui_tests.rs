@@ -1,5 +1,5 @@
 use ash::vk;
-use ui_core::{Color, Rect, TestUi};
+use ui_core::{Color, Point, Rect, TestUi, TextStyle};
 use winit::window::Window;
 
 use crate::gpu::GpuBuffer;
@@ -231,6 +231,120 @@ pub(crate) fn checks(window: &Window) -> Result<(), String> {
     let background = pixel_linear(&empty, 32, 32, srgb);
     if near(background, [1.0, 0.5, 0.5], 0.1) {
         return Err("UI pass persisted into the next frame".to_string());
+    }
+
+    let mut text_ui = TestUi::new([WIDTH, HEIGHT], 1.0);
+    let style = TextStyle::new(32.0).color(Color::BLACK);
+    let text_result = {
+        let mut painter = text_ui.begin();
+        painter.fill_rect(
+            Rect::new(0.0, 0.0, WIDTH as f32, HEIGHT as f32),
+            Color::WHITE,
+        );
+        painter
+            .text("A", Point::new(12.0, 10.0), &style)
+            .map(|_| ())
+    };
+    text_result.map_err(|error| format!("text: {error}"))?;
+    text_ui.finish();
+    if text_ui.deltas().is_empty() {
+        return Err("text produced no R8 atlas upload".to_string());
+    }
+    let frame = UiFrame {
+        paint: text_ui.draw_data(),
+        textures: text_ui.deltas(),
+        externals: &[],
+        clear_color: None,
+    };
+    let status = context
+        .draw(
+            &camera,
+            &[],
+            &[],
+            &[],
+            None,
+            0,
+            &particles,
+            RenderTarget::Viewport([WIDTH, HEIGHT]),
+            Some(frame),
+            None,
+            |_| Ok(()),
+            |_| Ok(()),
+        )
+        .map_err(|error| format!("text draw: {error}"))?;
+    if status != DrawStatus::Ok {
+        return Err("text draw returned out-of-date".to_string());
+    }
+    let stats = context.ui_stats();
+    if stats.uploads < 2 || stats.image_vertices == 0 {
+        return Err(format!("missing text UI stats: {stats:?}"));
+    }
+    let (text_pixels, srgb) = read_viewport(&mut context)?;
+    let mut dark_pixels = 0;
+    for y in 8..56 {
+        for x in 8..56 {
+            let pixel = pixel_linear(&text_pixels, x, y, srgb);
+            if pixel[0] < 0.25 && pixel[1] < 0.25 && pixel[2] < 0.25 {
+                dark_pixels += 1;
+            }
+        }
+    }
+    if dark_pixels == 0 {
+        return Err("text glyph coverage did not reach the target".to_string());
+    }
+
+    let patch_result = {
+        let mut painter = text_ui.begin();
+        painter.fill_rect(
+            Rect::new(0.0, 0.0, WIDTH as f32, HEIGHT as f32),
+            Color::WHITE,
+        );
+        painter
+            .text("B", Point::new(12.0, 10.0), &style)
+            .map(|_| ())
+    };
+    patch_result.map_err(|error| format!("patch text: {error}"))?;
+    text_ui.finish();
+    if text_ui.deltas().is_empty() || text_ui.textures().dynamic_count() != 1 {
+        return Err("new glyph did not patch the existing atlas page".to_string());
+    }
+    let frame = UiFrame {
+        paint: text_ui.draw_data(),
+        textures: text_ui.deltas(),
+        externals: &[],
+        clear_color: None,
+    };
+    let status = context
+        .draw(
+            &camera,
+            &[],
+            &[],
+            &[],
+            None,
+            0,
+            &particles,
+            RenderTarget::Viewport([WIDTH, HEIGHT]),
+            Some(frame),
+            None,
+            |_| Ok(()),
+            |_| Ok(()),
+        )
+        .map_err(|error| format!("patch text draw: {error}"))?;
+    if status != DrawStatus::Ok {
+        return Err("patch text draw returned out-of-date".to_string());
+    }
+    let (patch_pixels, srgb) = read_viewport(&mut context)?;
+    let mut patch_dark = 0;
+    for y in 8..56 {
+        for x in 8..56 {
+            let pixel = pixel_linear(&patch_pixels, x, y, srgb);
+            if pixel[0] < 0.25 && pixel[1] < 0.25 && pixel[2] < 0.25 {
+                patch_dark += 1;
+            }
+        }
+    }
+    if patch_dark == 0 {
+        return Err("glyph patch did not reach the target".to_string());
     }
     Ok(())
 }

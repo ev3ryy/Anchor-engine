@@ -48,10 +48,79 @@ const POSITION_UV_VERTEX: VertexLayout = VertexLayout {
     ],
 };
 
-pub fn mesh_vertex_layout(name: &str) -> Option<VertexLayout> {
+const UI_RECT_VERTEX: VertexLayout = VertexLayout {
+    stride: 48,
+    attributes: &[
+        VertexAttribute {
+            location: 0,
+            format: vk::Format::R32G32_SFLOAT,
+            offset: 0,
+        },
+        VertexAttribute {
+            location: 1,
+            format: vk::Format::R32G32B32A32_SFLOAT,
+            offset: 8,
+        },
+        VertexAttribute {
+            location: 2,
+            format: vk::Format::R32G32B32A32_SFLOAT,
+            offset: 24,
+        },
+        VertexAttribute {
+            location: 3,
+            format: vk::Format::R32_UINT,
+            offset: 40,
+        },
+        VertexAttribute {
+            location: 4,
+            format: vk::Format::R32_UINT,
+            offset: 44,
+        },
+    ],
+};
+
+const UI_IMAGE_VERTEX: VertexLayout = VertexLayout {
+    stride: 32,
+    attributes: &[
+        VertexAttribute {
+            location: 0,
+            format: vk::Format::R32G32_SFLOAT,
+            offset: 0,
+        },
+        VertexAttribute {
+            location: 1,
+            format: vk::Format::R32G32_SFLOAT,
+            offset: 8,
+        },
+        VertexAttribute {
+            location: 2,
+            format: vk::Format::R32_UINT,
+            offset: 16,
+        },
+        VertexAttribute {
+            location: 3,
+            format: vk::Format::R32_UINT,
+            offset: 20,
+        },
+        VertexAttribute {
+            location: 4,
+            format: vk::Format::R32_UINT,
+            offset: 24,
+        },
+        VertexAttribute {
+            location: 5,
+            format: vk::Format::R32_UINT,
+            offset: 28,
+        },
+    ],
+};
+
+pub fn vertex_layout(name: &str) -> Option<VertexLayout> {
     match name {
         "shadow" => Some(POSITION_ONLY_VERTEX),
         "visibility" | "visibility_cutout" | "shadow_cutout" => Some(POSITION_UV_VERTEX),
+        "ui_rect" => Some(UI_RECT_VERTEX),
+        "ui_image" => Some(UI_IMAGE_VERTEX),
         _ => None,
     }
 }
@@ -231,6 +300,15 @@ pub fn create_graphics(
             .color_blend_op(vk::BlendOp::ADD)
             .src_alpha_blend_factor(vk::BlendFactor::ONE)
             .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+            .alpha_blend_op(vk::BlendOp::ADD);
+    } else if state.blend == BlendMode::PremultipliedAlpha {
+        color_attachment = color_attachment
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::ONE)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
             .alpha_blend_op(vk::BlendOp::ADD);
     }
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()

@@ -6,7 +6,7 @@ use spirq::var::Variable;
 
 use super::layout::{
     Binding, FRAME_PUSH_BYTES, Limits, PARTICLE_PUSH_BYTES, PushRange, SetPlan, StageBinding,
-    StageInterval, merge_push_ranges, plan_sets,
+    StageInterval, UI_PUSH_BYTES, merge_push_ranges, plan_sets,
 };
 
 const BINDLESS_TEXTURES: u32 = 0;
@@ -252,6 +252,67 @@ pub fn validate_particle(interface: &Interface) -> Result<(), String> {
     Ok(())
 }
 
+pub fn validate_ui(interface: &Interface) -> Result<(), String> {
+    if interface.sets.len() > 1 {
+        return Err(format!(
+            "UI shader declares descriptor set {}; only the UI set 0 is available",
+            interface.sets.len() - 1
+        ));
+    }
+    if let Some(set) = interface.sets.first() {
+        for binding in set {
+            ui_binding(binding)?;
+        }
+    }
+    for range in &interface.push {
+        let end = range
+            .offset
+            .checked_add(range.size)
+            .ok_or_else(|| "push constant range overflows".to_string())?;
+        if end > UI_PUSH_BYTES {
+            return Err(format!(
+                "UI push constant range {}..{end} is outside the UI block 0..{UI_PUSH_BYTES}",
+                range.offset
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ui_binding(binding: &Binding) -> Result<(), String> {
+    let (ty, count) = match binding.binding {
+        0 => (
+            vk::DescriptorType::SAMPLED_IMAGE,
+            crate::ui::TEXTURE_CAPACITY,
+        ),
+        1 => (vk::DescriptorType::SAMPLER, crate::ui::SAMPLER_COUNT),
+        other => {
+            return Err(format!(
+                "descriptor set 0 binding {other} is not part of the UI texture table"
+            ));
+        }
+    };
+    if binding.ty != ty {
+        return Err(format!(
+            "descriptor set 0 binding {} has type {:?}, UI layout declares {ty:?}",
+            binding.binding, binding.ty
+        ));
+    }
+    if binding.runtime_array {
+        return Err(format!(
+            "descriptor set 0 binding {} cannot be a runtime array",
+            binding.binding
+        ));
+    }
+    if binding.count != count {
+        return Err(format!(
+            "descriptor set 0 binding {} count is {}, UI layout declares {count}",
+            binding.binding, binding.count
+        ));
+    }
+    Ok(())
+}
+
 fn particle_binding(binding: &Binding) -> Result<(), String> {
     let expected = match binding.binding {
         0..=10 | 14..=27 => vk::DescriptorType::STORAGE_BUFFER,
@@ -351,9 +412,11 @@ mod tests {
 
     use ash::vk;
 
-    use super::{reflect_compute, reflect_graphics, validate_bindless, validate_particle};
+    use super::{
+        reflect_compute, reflect_graphics, validate_bindless, validate_particle, validate_ui,
+    };
     use crate::shader::compile::{self, Optimize};
-    use crate::shader::layout::{Binding, Limits};
+    use crate::shader::layout::{Binding, Limits, UI_PUSH_BYTES};
     use crate::shader::words;
 
     #[test]
@@ -453,6 +516,78 @@ mod tests {
         assert_eq!(find_binding(set, 4).count, 1);
         assert_eq!(find_binding(set, 5).ty, vk::DescriptorType::STORAGE_BUFFER);
         assert_eq!(find_binding(set, 5).count, 1);
+    }
+
+    #[test]
+    fn reflects_the_ui_contract() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders");
+        let temp = std::env::temp_dir().join("engine-shader-reflect-ui");
+        fs::create_dir_all(&temp).expect("temp dir");
+        let limits = Limits {
+            max_push_constants_size: 128,
+            max_bound_descriptor_sets: 4,
+        };
+        let compile = |name: &str, stage: &str, entry: &str| {
+            let output = temp.join(format!("{name}.{stage}.spv"));
+            compile::compile_stage(
+                &dir.join(format!("{name}.slang")),
+                entry,
+                stage,
+                &dir,
+                Optimize::Debug,
+                &output,
+            )
+            .expect("ui slangc");
+            words::spirv_words(&fs::read(&output).expect("read ui spv")).expect("ui words")
+        };
+
+        let rect_vertex = compile("ui_rect", "vertex", "vertexMain");
+        let rect_fragment = compile("ui_rect", "fragment", "fragmentMain");
+        let rect = reflect_graphics(
+            &rect_vertex,
+            "vertexMain",
+            Some(&rect_fragment),
+            Some("fragmentMain"),
+            &limits,
+        )
+        .expect("reflect ui_rect");
+        validate_ui(&rect).expect("ui_rect contract");
+        assert_eq!(rect.vertex_inputs, vec![0, 1, 2, 3, 4]);
+        assert!(
+            rect.push
+                .iter()
+                .all(|range| range.offset + range.size <= UI_PUSH_BYTES)
+        );
+        assert!(rect.sets.is_empty());
+
+        let image_vertex = compile("ui_image", "vertex", "vertexMain");
+        let image_fragment = compile("ui_image", "fragment", "fragmentMain");
+        let image = reflect_graphics(
+            &image_vertex,
+            "vertexMain",
+            Some(&image_fragment),
+            Some("fragmentMain"),
+            &limits,
+        )
+        .expect("reflect ui_image");
+        validate_ui(&image).expect("ui_image contract");
+        assert_eq!(image.vertex_inputs, vec![0, 1, 2, 3, 4, 5]);
+        assert!(validate_bindless(&image).is_err());
+        assert_eq!(image.sets.len(), 1);
+        let textures = find_binding(&image.sets[0], 0);
+        assert_eq!(textures.ty, vk::DescriptorType::SAMPLED_IMAGE);
+        assert_eq!(textures.count, crate::ui::TEXTURE_CAPACITY);
+        assert!(!textures.runtime_array);
+        let samplers = find_binding(&image.sets[0], 1);
+        assert_eq!(samplers.ty, vk::DescriptorType::SAMPLER);
+        assert_eq!(samplers.count, crate::ui::SAMPLER_COUNT);
+        assert!(!samplers.runtime_array);
+        assert!(
+            image
+                .push
+                .iter()
+                .all(|range| range.offset + range.size <= UI_PUSH_BYTES)
+        );
     }
 
     fn find_binding(set: &[Binding], binding: u32) -> &Binding {

@@ -26,6 +26,9 @@ mod sync;
 mod texture;
 mod texture_cache;
 mod tracy_gpu;
+mod ui;
+#[cfg(test)]
+mod ui_tests;
 mod viewport;
 
 pub use camera::Camera;
@@ -36,6 +39,7 @@ pub use texture::{
     ImageLevel, PlannedCopy, SamplerId, TextureClass, TextureFormat, TextureId, level_extent,
     mip_count, plan_copies,
 };
+pub use ui::{UiExternal, UiFrame, UiStats};
 
 pub use ash;
 
@@ -71,6 +75,8 @@ pub enum Error {
     UnknownShader(String),
     Overlay(String),
     TextureLoad(String),
+    UiTextureLimit,
+    UiUpload(String),
 }
 
 impl From<vk::Result> for Error {
@@ -117,6 +123,8 @@ impl std::fmt::Display for Error {
             Self::UnknownShader(name) => write!(f, "unknown shader {name}"),
             Self::Overlay(message) => write!(f, "{message}"),
             Self::TextureLoad(message) => write!(f, "failed to load texture: {message}"),
+            Self::UiTextureLimit => write!(f, "ui: texture slot limit reached"),
+            Self::UiUpload(message) => write!(f, "ui upload: {message}"),
         }
     }
 }
@@ -150,7 +158,9 @@ impl std::error::Error for Error {
             | Self::ShaderInterface(_)
             | Self::UnknownShader(_)
             | Self::Overlay(_)
-            | Self::TextureLoad(_) => None,
+            | Self::TextureLoad(_)
+            | Self::UiTextureLimit
+            | Self::UiUpload(_) => None,
         }
     }
 }
@@ -206,11 +216,12 @@ pub struct Overlay<'a> {
 }
 
 pub struct Context {
-    // Drop order: shaders, particles, bindless, frame, sync, commands, swapchain, viewport,
+    // Drop order: shaders, ui, particles, bindless, frame, sync, commands, swapchain, viewport,
     // retired viewports, depth, primitive cache, device, surface, instance.
     // The window must outlive this context. ShaderSet drops while the device is still alive,
-    // and before the particle/bindless pipeline layouts it borrows.
+    // and before the UI descriptor layout and particle/bindless pipeline layouts it borrows.
     shaders: shader::ShaderSet,
+    ui: ui::UiRenderer,
     particles: particle::Particles,
     bindless: bindless::Bindless,
     frame: frame::FrameTargets,
@@ -317,6 +328,13 @@ impl Context {
             return Err(err);
         }
         bindless.finish_upload()?;
+        let ui = ui::UiRenderer::create(
+            &instance.instance,
+            device.physical_device,
+            &device.device,
+            device.graphics.handle,
+            &commands,
+        )?;
         let particles = particle::Particles::create(
             &instance.instance,
             device.physical_device,
@@ -336,6 +354,7 @@ impl Context {
             bindless.pipeline_layout(),
             fullscreen_layout,
             particles.pipeline_layout(),
+            ui.set_layout(),
             particle_supported,
         ) {
             Ok(shaders) => shaders,
@@ -364,6 +383,7 @@ impl Context {
         );
         Ok(Self {
             shaders,
+            ui,
             particles,
             bindless,
             frame,
@@ -605,8 +625,6 @@ impl Context {
         Ok(Some(diagnostics))
     }
 
-
-
     /// `selection` marks draws [`Outline`] should surround; an empty slice draws no outline.
     pub fn draw(
         &mut self,
@@ -618,6 +636,8 @@ impl Context {
         skybox_texture: u32,
         particles: &particles::ParticleFrame,
         target: RenderTarget,
+        scene_ui: Option<UiFrame<'_>>,
+        screen_ui: Option<UiFrame<'_>>,
         prepare: impl FnOnce(vk::Queue) -> Result<(), Error>,
         overlay: impl FnOnce(Overlay<'_>) -> Result<(), Error>,
     ) -> Result<DrawStatus, Error> {
@@ -683,6 +703,14 @@ impl Context {
             (kind, depth)
         };
         let draws_scene = !matches!(kind, SceneKind::None);
+        let scene_ui = if draws_scene {
+            scene_ui
+        } else {
+            if scene_ui.is_some() {
+                self.ui.note_ignored_scene_ui();
+            }
+            None
+        };
 
         {
             let _span = profile::span!("shaders", profile::COLOR_RENDER);
@@ -968,6 +996,29 @@ impl Context {
             self.particles.deactivate();
         }
         let particle_msaa = self.current_msaa != vk::SampleCountFlags::TYPE_1;
+        let ui_pipelines = if scene_ui.is_some() || screen_ui.is_some() {
+            let encode_srgb = u32::from(!is_srgb_format(self.swapchain.format));
+            let spec = [(0u32, encode_srgb)];
+            Some(ui::UiPipelines {
+                rect: self.shaders.pipeline("ui_rect", &spec)?,
+                image: self.shaders.pipeline("ui_image", &spec)?,
+            })
+        } else {
+            None
+        };
+        let scene_ui_extent = scene
+            .as_ref()
+            .map(|pass| [pass.extent.width, pass.extent.height])
+            .unwrap_or([swapchain_extent.width, swapchain_extent.height]);
+        let viewport_view = self.viewport.as_ref().map(|viewport| viewport.view());
+        self.ui.prepare_frame(
+            &mut self.bindless,
+            scene_ui,
+            screen_ui,
+            scene_ui_extent,
+            [swapchain_extent.width, swapchain_extent.height],
+            viewport_view,
+        )?;
         let targets = &mut self.frame;
         let recorded = {
             let _span = profile::span!("record", profile::COLOR_RENDER);
@@ -979,6 +1030,12 @@ impl Context {
                     meshes::record(device, command_buffer, upload);
                 }
                 self.gpu.end(&mut uploads, device, command_buffer);
+                {
+                    let mut ui_uploads =
+                        profile::gpu_zone!(self.gpu, device, command_buffer, "ui.uploads");
+                    self.ui.record_uploads(device, command_buffer);
+                    self.gpu.end(&mut ui_uploads, device, command_buffer);
+                }
                 record_material_visibility(device, command_buffer, &material_buffers);
                 record_frame(
                     device,
@@ -1006,6 +1063,8 @@ impl Context {
                     &mut self.gpu,
                     capture,
                     source_format,
+                    &self.ui,
+                    ui_pipelines,
                     overlay,
                 )
             })
@@ -1087,6 +1146,10 @@ impl Context {
 
     pub fn color_format(&self) -> vk::Format {
         self.swapchain.format
+    }
+
+    pub fn ui_stats(&self) -> UiStats {
+        self.ui.stats()
     }
 
     pub fn physical_device(&self) -> vk::PhysicalDevice {
@@ -1452,9 +1515,13 @@ fn record_frame(
     gpu: &mut tracy_gpu::GpuProfiler,
     capture: tracy_gpu::CaptureSource,
     source_format: vk::Format,
+    ui: &ui::UiRenderer,
+    ui_pipelines: Option<ui::UiPipelines>,
     overlay: impl FnOnce(Overlay<'_>) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let color_range = color_range();
+    let scene_ui = ui.scene_pass();
+    let screen_ui = ui.screen_pass();
     if let Some(scene) = scene {
         let Some(depth) = depth else {
             return Err(Error::NoDepthFormat);
@@ -1495,6 +1562,41 @@ fn record_frame(
             )
         {
             scene_layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+        }
+        if let (Some(pass), Some(pipelines)) = (scene_ui, ui_pipelines) {
+            let (src_stage, src_access) = if scene_layout == vk::ImageLayout::TRANSFER_SRC_OPTIMAL {
+                (
+                    vk::PipelineStageFlags2::BLIT,
+                    vk::AccessFlags2::TRANSFER_READ,
+                )
+            } else {
+                (
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                )
+            };
+            let to_ui = image_barrier(
+                scene.image,
+                color_range,
+                src_stage,
+                src_access,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                scene_layout,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            );
+            cmd_barriers(device, command_buffer, &[to_ui]);
+            scene_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+            let mut ui_zone = profile::gpu_zone!(gpu, device, command_buffer, "ui.scene");
+            ui.record_pass(
+                device,
+                command_buffer,
+                pass,
+                scene.view,
+                scene.extent,
+                pipelines,
+            );
+            gpu.end(&mut ui_zone, device, command_buffer);
         }
         if scene.offscreen {
             let (src_stage, src_access) = if scene_layout == vk::ImageLayout::TRANSFER_SRC_OPTIMAL {
@@ -1546,6 +1648,33 @@ fn record_frame(
         );
     }
 
+    let screen_ui_ran = if let (Some(pass), Some(pipelines)) = (screen_ui, ui_pipelines) {
+        let mut ui_zone = profile::gpu_zone!(gpu, device, command_buffer, "ui.screen");
+        ui.record_pass(
+            device,
+            command_buffer,
+            pass,
+            swapchain_view,
+            swapchain_extent,
+            pipelines,
+        );
+        gpu.end(&mut ui_zone, device, command_buffer);
+        let between = image_barrier(
+            swapchain_image,
+            color_range,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        );
+        cmd_barriers(device, command_buffer, &[between]);
+        true
+    } else {
+        false
+    };
+
     let offscreen = scene.is_some_and(|scene| scene.offscreen);
     let mut overlay_zone = profile::gpu_zone!(gpu, device, command_buffer, "overlay");
     let painted = overlay(Overlay {
@@ -1553,7 +1682,9 @@ fn record_frame(
         command_buffer,
         color_view: swapchain_view,
         extent: swapchain_extent,
-        load_op: if offscreen || scene.is_none() {
+        load_op: if screen_ui_ran {
+            vk::AttachmentLoadOp::LOAD
+        } else if offscreen || scene.is_none() {
             vk::AttachmentLoadOp::CLEAR
         } else {
             vk::AttachmentLoadOp::LOAD
@@ -2143,8 +2274,7 @@ fn record_particles(
         frame_set,
         gpu,
     );
-    let mut render_zone =
-        profile::gpu_zone!(gpu, device, command_buffer, "particles.gpu.render");
+    let mut render_zone = profile::gpu_zone!(gpu, device, command_buffer, "particles.gpu.render");
     particles.record_depth_resolve(
         device,
         command_buffer,
@@ -2671,7 +2801,7 @@ fn swapchain_color_barrier(
         src_stage,
         src_access,
         vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
         layout,
         vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
     )

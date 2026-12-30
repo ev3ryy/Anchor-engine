@@ -57,6 +57,101 @@ impl Notice {
 
 use scene::DEFAULT_MATERIAL as DEFAULT;
 
+/// Temporary stage-2 visual check: a few primitives drawn after post/FXAA in game mode.
+struct DebugHud {
+    ui: ui::TestUi,
+    texture: Option<ui::TextureId>,
+    uploaded: bool,
+}
+
+impl DebugHud {
+    fn new() -> Self {
+        Self {
+            ui: ui::TestUi::new([1, 1], 1.0),
+            texture: None,
+            uploaded: false,
+        }
+    }
+
+    fn prepare(&mut self, size_px: [u32; 2], scale: f32) {
+        self.ui.set_size_px(size_px);
+        self.ui.set_pixels_per_point(scale);
+        if size_px[0] == 0 || size_px[1] == 0 {
+            return;
+        }
+        let texture = if let Some(texture) = self.texture {
+            texture
+        } else {
+            let texture = self
+                .ui
+                .textures_mut()
+                .create_rgba8(2, 2, true)
+                .unwrap_or(ui::TextureId::WHITE);
+            self.texture = Some(texture);
+            texture
+        };
+        let logical = self.ui.logical_size();
+        let panel = ui::Rect::new(
+            18.0,
+            18.0,
+            (logical.width - 36.0).min(320.0).max(220.0),
+            148.0,
+        );
+        {
+            let mut painter = self.ui.begin();
+            painter.rect(ui::RectShape {
+                rect: panel,
+                corner_radius: ui::CornerRadius::uniform(12.0),
+                fill: Some(ui::Color::srgba(0.07, 0.08, 0.11, 0.86)),
+                border: Some(ui::Stroke::new(1.0, ui::Color::srgba(1.0, 1.0, 1.0, 0.35))),
+                shadow: Some(ui::Shadow::new(
+                    ui::Color::srgba(0.0, 0.0, 0.0, 0.5),
+                    12.0,
+                    ui::Vec2::new(0.0, 5.0),
+                )),
+            });
+            let x = panel.x() + 14.0;
+            let y = panel.y() + 14.0;
+            painter.fill_rect(ui::Rect::new(x, y, 74.0, 28.0), ui::Color::RED);
+            painter.fill_rect(ui::Rect::new(x + 80.0, y, 74.0, 28.0), ui::Color::GREEN);
+            painter.fill_rect(ui::Rect::new(x + 160.0, y, 74.0, 28.0), ui::Color::BLUE);
+            painter.rounded_rect(
+                ui::Rect::new(x, y + 38.0, 110.0, 24.0),
+                ui::Color::srgba(1.0, 1.0, 1.0, 0.5),
+                ui::CornerRadius::uniform(12.0),
+            );
+            painter.circle(
+                ui::Point::new(x + 142.0, y + 50.0),
+                14.0,
+                ui::Color::srgba(1.0, 0.75, 0.15, 0.9),
+            );
+            painter.line(
+                ui::Point::new(x, y + 78.0),
+                ui::Point::new(x + 150.0, y + 104.0),
+                4.0,
+                ui::Color::srgba(0.3, 0.85, 1.0, 0.9),
+            );
+            painter.image(
+                ui::Rect::new(x + 180.0, y + 44.0, 64.0, 64.0),
+                texture,
+                ui::Rect::new(0.0, 0.0, 1.0, 1.0),
+                ui::Color::WHITE,
+            );
+        }
+        if !self.uploaded && texture != ui::TextureId::WHITE {
+            let pixels: [u8; 16] = [
+                255, 64, 32, 255, 32, 200, 255, 255, 255, 220, 40, 255, 40, 80, 240, 255,
+            ];
+            let _ = self
+                .ui
+                .deltas_mut()
+                .push_set_rgba(texture, 2, 2, true, &pixels);
+            self.uploaded = true;
+        }
+        self.ui.finish();
+    }
+}
+
 /// How the binary was started.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Launch {
@@ -144,6 +239,7 @@ pub struct App<P: game::Project> {
     proxy: EventLoopProxy<()>,
     jobs: jobs::Jobs,
     session_generation: u64,
+    debug_ui: Option<DebugHud>,
 }
 
 impl<P: game::Project> App<P> {
@@ -1160,11 +1256,30 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         .map(render::RenderTarget::Viewport)
                         .unwrap_or(render::RenderTarget::Viewport([1, 1])),
                 };
+                let mut debug_hud = self.debug_ui.take();
+                if self.mode == Mode::Game {
+                    let size = self
+                        .window
+                        .as_ref()
+                        .map(|window| window.inner_size())
+                        .unwrap_or_default();
+                    let scale = self
+                        .window
+                        .as_ref()
+                        .map(|window| window.scale_factor() as f32)
+                        .unwrap_or(1.0);
+                    if size.width > 0 && size.height > 0 {
+                        debug_hud
+                            .get_or_insert_with(DebugHud::new)
+                            .prepare([size.width, size.height], scale);
+                    }
+                }
                 let editor = std::cell::RefCell::new(self.editor.take());
                 let draw = {
                     let _span = profile::span!("draw", profile::COLOR_FRAME);
                     let Some(render) = self.render.as_mut() else {
                         self.editor = editor.into_inner();
+                        self.debug_ui = debug_hud;
                         profile::frame_mark();
                         return;
                     };
@@ -1173,6 +1288,16 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         .as_ref()
                         .map(|editor| editor.selected_entities())
                         .unwrap_or_default();
+                    let scene_ui = if self.mode == Mode::Game {
+                        debug_hud.as_ref().map(|hud| render::UiFrame {
+                            paint: hud.ui.draw_data(),
+                            textures: hud.ui.deltas(),
+                            externals: &[],
+                            clear_color: None,
+                        })
+                    } else {
+                        None
+                    };
                     let draw = render.draw(
                         &self.view.free,
                         &self.extract.draws,
@@ -1182,6 +1307,8 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         skybox_texture,
                         &self.particle_frame,
                         target,
+                        scene_ui,
+                        None,
                         |queue| {
                             editor
                                 .borrow_mut()
@@ -1206,6 +1333,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     draw
                 };
                 self.editor = editor.into_inner();
+                self.debug_ui = debug_hud;
                 let mut failed = false;
                 match draw {
                     Ok(render::DrawStatus::Ok) => {}
@@ -1479,6 +1607,7 @@ pub fn run<P: game::Project>(
         proxy,
         jobs,
         session_generation: 0,
+        debug_ui: None,
     })
 }
 

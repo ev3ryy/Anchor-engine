@@ -172,6 +172,8 @@ fn render_viewport(
             u32::MAX,
             frame,
             RenderTarget::Viewport([width, height]),
+            None,
+            None,
             |_| Ok(()),
             |_| Ok(()),
         )
@@ -881,9 +883,14 @@ fn run_checks(window: &Window) -> Result<(), String> {
     Ok(())
 }
 
+fn combined_hardware_checks(window: &Window) -> Result<(), String> {
+    run_checks(window)?;
+    crate::ui_tests::checks(window)
+}
+
 #[test]
 fn particle_pipeline_draws_through_offscreen_viewport() {
-    run_hardware(run_checks).unwrap();
+    run_hardware(combined_hardware_checks).unwrap();
 }
 
 fn setup_particle_context(context: &mut Context) -> Result<(Camera, u32), String> {

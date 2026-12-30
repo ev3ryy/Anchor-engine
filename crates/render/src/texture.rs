@@ -170,6 +170,10 @@ struct TextureSlot {
     image: Option<GpuImage>,
     pending: Option<GpuImage>,
     pending_view: Option<vk::ImageView>,
+    current_view: vk::ImageView,
+    leases: u32,
+    pending_free: bool,
+    leased_old: Vec<GpuImage>,
 }
 
 struct PendingTexture {
@@ -244,6 +248,10 @@ impl TextureStore {
                     image: None,
                     pending: None,
                     pending_view: None,
+                    current_view: vk::ImageView::null(),
+                    leases: 0,
+                    pending_free: false,
+                    leased_old: Vec::new(),
                 })
                 .collect(),
             free_textures: (FALLBACK_COUNT..capacity).rev().collect(),
@@ -343,7 +351,7 @@ impl TextureStore {
         Ok(())
     }
 
-    pub fn reserve(&mut self) -> Result<TextureId, Error> {
+    pub fn reserve(&mut self, class: TextureClass) -> Result<TextureId, Error> {
         let index = self.allocate()?;
         let slot = &mut self.textures[index as usize];
         let generation = next_generation(slot.generation);
@@ -352,7 +360,43 @@ impl TextureStore {
         slot.image = None;
         slot.pending = None;
         slot.pending_view = None;
+        slot.current_view = self.fallback_views[class.fallback_index() as usize];
+        slot.leases = 0;
+        slot.pending_free = false;
+        slot.leased_old.clear();
         Ok(TextureId { index, generation })
+    }
+
+    pub fn lease_view(&mut self, id: TextureId) -> Result<vk::ImageView, Error> {
+        let slot = self
+            .textures
+            .get_mut(id.index as usize)
+            .ok_or(Error::StaleTexture)?;
+        if !slot.live
+            || slot.generation != id.generation
+            || slot.current_view == vk::ImageView::null()
+        {
+            return Err(Error::StaleTexture);
+        }
+        slot.leases = slot.leases.saturating_add(1);
+        Ok(slot.current_view)
+    }
+
+    pub fn release_lease(&mut self, id: TextureId) -> Result<(), Error> {
+        let Some(slot) = self.textures.get_mut(id.index as usize) else {
+            return Err(Error::StaleTexture);
+        };
+        if !slot.live || slot.generation != id.generation {
+            return Err(Error::StaleTexture);
+        }
+        slot.leases = slot.leases.saturating_sub(1);
+        if slot.leases == 0 {
+            slot.leased_old.clear();
+            if slot.pending_free {
+                self.free_live(id.index);
+            }
+        }
+        Ok(())
     }
 
     pub fn fallback(&self, class: TextureClass) -> TextureId {
@@ -443,6 +487,10 @@ impl TextureStore {
             slot.generation = item.generation;
             slot.live = true;
             slot.image = Some(item.image);
+            slot.current_view = view;
+            slot.leases = 0;
+            slot.pending_free = false;
+            slot.leased_old.clear();
             if item.index < FALLBACK_COUNT {
                 self.fallback_views[item.index as usize] = view;
                 self.fallback_ids[item.index as usize] = id;
@@ -486,15 +534,27 @@ impl TextureStore {
         if !slot.live || slot.generation != id.generation {
             return Err(Error::StaleTexture);
         }
+        if slot.leases > 0 {
+            slot.pending_free = true;
+            return Ok(());
+        }
+        self.free_live(id.index);
+        Ok(())
+    }
+
+    fn free_live(&mut self, index: u32) {
+        let slot = &mut self.textures[index as usize];
         slot.live = false;
         slot.generation = next_generation(slot.generation);
+        slot.leased_old.clear();
+        slot.pending_free = false;
+        slot.current_view = vk::ImageView::null();
         self.freed.push(FreedTexture {
-            index: id.index,
+            index,
             image: slot.image.take(),
             pending: slot.pending.take(),
         });
         slot.pending_view = None;
-        Ok(())
     }
 
     pub fn index(&self, id: TextureId) -> Result<u32, Error> {
@@ -549,7 +609,14 @@ impl TextureStore {
                 slot.image = Some(image);
             }
             slot.pending_view = None;
-            drop(old);
+            slot.current_view = view;
+            if let Some(old) = old {
+                if slot.leases > 0 {
+                    slot.leased_old.push(old);
+                } else {
+                    drop(old);
+                }
+            }
         }
     }
 

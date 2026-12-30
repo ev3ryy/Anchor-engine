@@ -24,7 +24,8 @@ use notify as _;
 use crate::Error;
 use crate::pipeline::{self, Modules};
 use layout::{
-    FRAME_PUSH_BYTES, FULLSCREEN_PUSH_BYTES, Limits, PARTICLE_PUSH_BYTES, frame_push_stages,
+    FRAME_PUSH_BYTES, FULLSCREEN_PUSH_BYTES, Limits, PARTICLE_PUSH_BYTES, UI_PUSH_BYTES,
+    frame_push_stages,
 };
 use source::Compiled;
 use state::GraphicsState;
@@ -104,6 +105,7 @@ pub struct ShaderSet {
     pipeline_layout: vk::PipelineLayout,
     fullscreen_layout: vk::PipelineLayout,
     particle_layout: vk::PipelineLayout,
+    ui_layout: vk::PipelineLayout,
     particle_supported: bool,
     programs: HashMap<String, Program>,
     compute: HashMap<String, ComputeProgram>,
@@ -133,6 +135,7 @@ impl Drop for ShaderSet {
         }
         unsafe {
             self.device.destroy_pipeline_cache(self.cache, None);
+            self.device.destroy_pipeline_layout(self.ui_layout, None);
             self.device
                 .destroy_pipeline_layout(self.fullscreen_layout, None);
         }
@@ -149,6 +152,7 @@ impl ShaderSet {
         pipeline_layout: vk::PipelineLayout,
         fullscreen_layout: vk::PipelineLayout,
         particle_layout: vk::PipelineLayout,
+        ui_set_layout: vk::DescriptorSetLayout,
         particle_supported: bool,
     ) -> Result<Self, Error> {
         let properties = unsafe { instance.get_physical_device_properties(physical_device) };
@@ -157,6 +161,20 @@ impl ShaderSet {
             max_bound_descriptor_sets: properties.limits.max_bound_descriptor_sets,
         };
         let cache = cache::open(device, &properties.pipeline_cache_uuid)?;
+        let ui_push = vk::PushConstantRange::default()
+            .stage_flags(frame_push_stages())
+            .offset(0)
+            .size(UI_PUSH_BYTES);
+        let ui_layout_info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(std::slice::from_ref(&ui_set_layout))
+            .push_constant_ranges(std::slice::from_ref(&ui_push));
+        let ui_layout = match unsafe { device.create_pipeline_layout(&ui_layout_info, None) } {
+            Ok(layout) => layout,
+            Err(err) => {
+                unsafe { device.destroy_pipeline_cache(cache.cache, None) };
+                return Err(err.into());
+            }
+        };
         let mut shaders = Self {
             device: device.clone(),
             cache: cache.cache,
@@ -164,6 +182,7 @@ impl ShaderSet {
             pipeline_layout,
             fullscreen_layout,
             particle_layout,
+            ui_layout,
             particle_supported,
             programs: HashMap::new(),
             compute: HashMap::new(),
@@ -272,6 +291,8 @@ impl ShaderSet {
                 FULLSCREEN_PUSH_BYTES
             } else if state::is_particle_shader(name) {
                 PARTICLE_PUSH_BYTES
+            } else if state::is_ui_shader(name) {
+                UI_PUSH_BYTES
             } else {
                 FRAME_PUSH_BYTES
             },
@@ -422,10 +443,12 @@ impl ShaderSet {
         .map_err(Error::ShaderInterface)?;
         if state::is_particle_shader(&name) {
             reflect::validate_particle(&interface).map_err(Error::ShaderInterface)?;
+        } else if state::is_ui_shader(&name) {
+            reflect::validate_ui(&interface).map_err(Error::ShaderInterface)?;
         } else if !state::is_fullscreen(&name) {
             reflect::validate_bindless(&interface).map_err(Error::ShaderInterface)?;
         }
-        let vertex_layout = pipeline::mesh_vertex_layout(&name);
+        let vertex_layout = pipeline::vertex_layout(&name);
         check_vertex_inputs(&name, &interface.vertex_inputs, vertex_layout)?;
         let state = state::description(&name);
         let gpu = self.build_gpu(
@@ -506,6 +529,8 @@ impl ShaderSet {
             self.fullscreen_layout
         } else if state::is_particle_shader(name) {
             self.particle_layout
+        } else if state::is_ui_shader(name) {
+            self.ui_layout
         } else {
             self.pipeline_layout
         };
@@ -528,7 +553,10 @@ impl ShaderSet {
             }
         };
         let color_format = program_color(name, self.color_format);
-        let depth_format = if state::is_fullscreen(name) || state::is_particle_shader(name) {
+        let depth_format = if state::is_fullscreen(name)
+            || state::is_particle_shader(name)
+            || state::is_ui_shader(name)
+        {
             vk::Format::UNDEFINED
         } else {
             self.depth_format
@@ -601,7 +629,10 @@ impl ShaderSet {
             &state,
             vertex_layout.as_ref(),
             program_color(name, self.color_format),
-            if state::is_fullscreen(name) || state::is_particle_shader(name) {
+            if state::is_fullscreen(name)
+                || state::is_particle_shader(name)
+                || state::is_ui_shader(name)
+            {
                 vk::Format::UNDEFINED
             } else {
                 self.depth_format

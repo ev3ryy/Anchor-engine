@@ -39,6 +39,4 @@ perf.data.old
 flamegraph.svg
 
 # Local planning notes
-particles.md
-!Docs/particles.md
-!Docs/scripting/particles.md
+hud.md

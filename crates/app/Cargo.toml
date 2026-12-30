@@ -32,4 +32,5 @@ ron = "0.10"
 scene = { path = "../scene" }
 script = { path = "../script" }
 serde = { version = "1", features = ["derive"] }
+ui = { path = "../ui" }
 window = { path = "../window" }

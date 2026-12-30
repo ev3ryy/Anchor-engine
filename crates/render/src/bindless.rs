@@ -250,7 +250,7 @@ impl Bindless {
         &mut self,
         class: crate::texture::TextureClass,
     ) -> Result<TextureId, Error> {
-        let id = self.textures.reserve()?;
+        let id = self.textures.reserve(class)?;
         let view = self.textures.class_view(class);
         if let Err(err) = write_sampled(&self.device, self.set, id.index, view) {
             let _ = self.textures.free(id);
@@ -303,6 +303,14 @@ impl Bindless {
 
     pub fn free_texture(&mut self, id: TextureId) -> Result<(), Error> {
         self.textures.free(id)
+    }
+
+    pub fn lease_texture(&mut self, id: TextureId) -> Result<vk::ImageView, Error> {
+        self.textures.lease_view(id)
+    }
+
+    pub fn release_texture_lease(&mut self, id: TextureId) -> Result<(), Error> {
+        self.textures.release_lease(id)
     }
 
     pub fn create_material(&mut self, desc: MaterialDesc) -> Result<MaterialId, Error> {

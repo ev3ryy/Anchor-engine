@@ -139,6 +139,7 @@ dependencies = [
  "scene",
  "script",
  "serde",
+ "ui",
  "window",
 ]
 
@@ -3100,6 +3101,7 @@ dependencies = [
  "scene",
  "serde",
  "spirq",
+ "ui",
  "winit",
 ]
 
@@ -3818,6 +3820,14 @@ dependencies = [
  "memoffset",
  "tempfile",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ui"
+version = "0.1.0"
+dependencies = [
+ "input",
+ "serde",
 ]
 
 [[package]]

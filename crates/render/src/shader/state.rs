@@ -6,6 +6,7 @@ pub enum BlendMode {
     Alpha,
     Add,
     Premultiplied,
+    PremultipliedAlpha,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -73,12 +74,25 @@ pub fn description(name: &str) -> GraphicsState {
             depth_compare: vk::CompareOp::ALWAYS,
             blend: BlendMode::Premultiplied,
         },
+        "ui_rect" | "ui_image" => GraphicsState {
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            cull: vk::CullModeFlags::NONE,
+            front_face: vk::FrontFace::COUNTER_CLOCKWISE,
+            depth_test: false,
+            depth_write: false,
+            depth_compare: vk::CompareOp::ALWAYS,
+            blend: BlendMode::PremultipliedAlpha,
+        },
         _ => GraphicsState::opaque_mesh(),
     }
 }
 
 pub fn is_fullscreen(name: &str) -> bool {
     matches!(name, "bloom_down" | "bloom_up" | "post" | "fxaa")
+}
+
+pub fn is_ui_shader(name: &str) -> bool {
+    matches!(name, "ui_rect" | "ui_image")
 }
 
 pub fn is_particle_shader(name: &str) -> bool {

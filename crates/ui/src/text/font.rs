@@ -16,7 +16,7 @@ const JETBRAINS_REGULAR: &[u8] = include_bytes!("../../fonts/JetBrainsMono-Regul
 const JETBRAINS_BOLD: &[u8] = include_bytes!("../../fonts/JetBrainsMono-Bold.ttf");
 const ICON_SOLID: &[u8] = include_bytes!("../../fonts/fa-solid-900.ttf");
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct FontId(pub u32);
 
 impl FontId {
@@ -36,7 +36,7 @@ impl Default for FontId {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum FontWeight {
     #[default]
     Regular,

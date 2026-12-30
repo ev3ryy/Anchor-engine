@@ -143,6 +143,7 @@ export type Key =
     | "shift_left" | "shift_right" | "control_left" | "control_right"
     | "alt_left" | "alt_right" | "super_left" | "super_right"
     | "escape" | "space"
+    | "backspace" | "delete" | "home" | "end" | "enter" | "tab"
 
 export type MouseButton = "left" | "right" | "middle" | "back" | "forward"
 

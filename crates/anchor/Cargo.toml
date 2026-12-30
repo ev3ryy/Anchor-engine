@@ -18,4 +18,5 @@ render = { path = "../render" }
 scene = { path = "../scene" }
 scene_macros = { path = "../scene_macros" }
 script = { path = "../script" }
+ui = { path = "../ui" }
 window = { path = "../window" }

@@ -54,6 +54,12 @@ pub(crate) fn key(code: KeyCode) -> Option<Key> {
         KeyCode::SuperRight => Key::SuperRight,
         KeyCode::Escape => Key::Escape,
         KeyCode::Space => Key::Space,
+        KeyCode::Backspace => Key::Backspace,
+        KeyCode::Delete => Key::Delete,
+        KeyCode::Home => Key::Home,
+        KeyCode::End => Key::End,
+        KeyCode::Enter => Key::Enter,
+        KeyCode::Tab => Key::Tab,
         _ => return None,
     })
 }

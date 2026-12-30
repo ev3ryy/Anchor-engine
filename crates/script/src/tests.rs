@@ -516,6 +516,7 @@ local M = {}
 function M.update(world, self, dt, me)
     assert(world:key_down("w"), "w must be held")
     assert(world:key_pressed("shift_left"), "left shift must be fresh")
+    assert(world:key_pressed("backspace"), "editing keys must be scriptable")
     assert(world:key_released("s"), "s must have been released")
     assert(not world:key_down("q"), "q must be up")
     assert(world:mouse_pressed("left"), "left must be fresh")
@@ -532,7 +533,8 @@ return M
     );
     let input = crate::InputState {
         down: 1 << crate::key_index("w").unwrap(),
-        pressed: 1 << crate::key_index("shift_left").unwrap(),
+        pressed: (1 << crate::key_index("shift_left").unwrap())
+            | (1 << crate::key_index("backspace").unwrap()),
         released: 1 << crate::key_index("s").unwrap(),
         mouse_pressed: 1 << crate::mouse_index("left").unwrap(),
         mouse_released: 1 << crate::mouse_index("middle").unwrap(),

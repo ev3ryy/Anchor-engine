@@ -50,12 +50,18 @@ pub enum Key {
     SuperRight,
     Escape,
     Space,
+    Backspace,
+    Delete,
+    Home,
+    End,
+    Enter,
+    Tab,
 }
 
 impl Key {
     /// Declaration order is part of the API: `game` addresses a key by `key as usize` when it packs
     /// a frame's input for scripts, and `script::KEY_NAMES` mirrors this order.
-    pub const ALL: [Self; 50] = [
+    pub const ALL: [Self; 56] = [
         Self::A,
         Self::B,
         Self::C,
@@ -106,6 +112,12 @@ impl Key {
         Self::SuperRight,
         Self::Escape,
         Self::Space,
+        Self::Backspace,
+        Self::Delete,
+        Self::Home,
+        Self::End,
+        Self::Enter,
+        Self::Tab,
     ];
 
     /// The name a script and the editor share: lowercase, `_` between words.
@@ -161,6 +173,12 @@ impl Key {
             Self::SuperRight => "super_right",
             Self::Escape => "escape",
             Self::Space => "space",
+            Self::Backspace => "backspace",
+            Self::Delete => "delete",
+            Self::Home => "home",
+            Self::End => "end",
+            Self::Enter => "enter",
+            Self::Tab => "tab",
         }
     }
 }

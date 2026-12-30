@@ -15,6 +15,7 @@ pub use render;
 pub use scene;
 pub use scene_macros;
 pub use script;
+pub use ui;
 pub use window;
 
 /// The engine workspace root, recorded when the engine was built.

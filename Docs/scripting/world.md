@@ -513,6 +513,7 @@ The cursor position is not exposed.
 | Digits | `"0"` … `"9"` |
 | Arrows | `"arrow_left"`, `"arrow_right"`, `"arrow_up"`, `"arrow_down"` |
 | Modifiers | `"shift_left"`, `"shift_right"`, `"control_left"`, `"control_right"`, `"alt_left"`, `"alt_right"`, `"super_left"`, `"super_right"` |
+| Editing | `"backspace"`, `"delete"`, `"home"`, `"end"`, `"enter"`, `"tab"` |
 | Other | `"escape"`, `"space"` |
 
 Any other name raises a Lua error.

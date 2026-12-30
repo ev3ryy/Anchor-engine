@@ -19,7 +19,7 @@ pub struct InputState {
 }
 
 /// Key names in `input::Key::ALL` order.
-pub const KEY_NAMES: [&str; 50] = [
+pub const KEY_NAMES: [&str; 56] = [
     "a",
     "b",
     "c",
@@ -70,6 +70,12 @@ pub const KEY_NAMES: [&str; 50] = [
     "super_right",
     "escape",
     "space",
+    "backspace",
+    "delete",
+    "home",
+    "end",
+    "enter",
+    "tab",
 ];
 
 /// Mouse button names in `input::MouseButton::ALL` order.

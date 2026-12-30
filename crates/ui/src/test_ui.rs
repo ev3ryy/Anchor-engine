@@ -1,20 +1,12 @@
-use crate::paint::TextPaint;
-use crate::text::TextEngine;
 use crate::{
-    DrawStats, PaintList, Painter, Size, Tessellator, TextureDeltas, TextureRegistry, UiDrawData,
+    Context, DrawStats, InputState, InteractionSnapshot, Memory, Painter, Size, TextureDeltas,
+    TextureRegistry, TextEngine, Ui, UiDrawData, UiOutput,
 };
 
-/// Headless UI frame driver for tests and later interaction work. It owns the paint list, the
-/// tessellator, the text engine and the texture upload list for one UI context without a window or
-/// GPU.
+/// Headless UI frame driver: owns the full `Context` without a window or GPU, and also keeps the
+/// raw painter-first API used by paint/tessellation tests.
 pub struct TestUi {
-    textures: TextureRegistry,
-    deltas: TextureDeltas,
-    paint: PaintList,
-    tessellator: Tessellator,
-    text: TextEngine,
-    draw: UiDrawData,
-    stats: DrawStats,
+    ctx: Context,
     size_px: [u32; 2],
     pixels_per_point: f32,
     frame_count: u64,
@@ -22,34 +14,51 @@ pub struct TestUi {
 
 impl TestUi {
     pub fn new(size_px: [u32; 2], pixels_per_point: f32) -> Self {
+        let ppp = sanitize_scale(pixels_per_point);
+        let mut ctx = Context::new();
+        ctx.set_surface(size_px, ppp);
         Self {
-            textures: TextureRegistry::new(),
-            deltas: TextureDeltas::new(),
-            paint: PaintList::new(),
-            tessellator: Tessellator::new(),
-            text: TextEngine::new(),
-            draw: UiDrawData::default(),
-            stats: DrawStats::default(),
+            ctx,
             size_px,
-            pixels_per_point: sanitize_scale(pixels_per_point),
+            pixels_per_point: ppp,
             frame_count: 0,
         }
     }
 
+    pub fn context(&self) -> &Context {
+        &self.ctx
+    }
+
+    pub fn context_mut(&mut self) -> &mut Context {
+        &mut self.ctx
+    }
+
+    pub fn output(&self) -> &UiOutput {
+        self.ctx.output()
+    }
+
+    pub fn snapshot(&self) -> &InteractionSnapshot {
+        self.ctx.snapshot()
+    }
+
+    pub fn memory(&self) -> &Memory {
+        self.ctx.memory()
+    }
+
     pub fn textures(&self) -> &TextureRegistry {
-        &self.textures
+        self.ctx.textures()
     }
 
     pub fn textures_mut(&mut self) -> &mut TextureRegistry {
-        &mut self.textures
+        self.ctx.textures_mut()
     }
 
     pub fn deltas(&self) -> &TextureDeltas {
-        &self.deltas
+        self.ctx.deltas()
     }
 
     pub fn deltas_mut(&mut self) -> &mut TextureDeltas {
-        &mut self.deltas
+        self.ctx.deltas_mut()
     }
 
     pub fn size_px(&self) -> [u32; 2] {
@@ -58,6 +67,7 @@ impl TestUi {
 
     pub fn set_size_px(&mut self, size_px: [u32; 2]) {
         self.size_px = size_px;
+        self.ctx.set_surface(size_px, self.pixels_per_point);
     }
 
     pub fn pixels_per_point(&self) -> f32 {
@@ -66,6 +76,7 @@ impl TestUi {
 
     pub fn set_pixels_per_point(&mut self, pixels_per_point: f32) {
         self.pixels_per_point = sanitize_scale(pixels_per_point);
+        self.ctx.set_surface(self.size_px, self.pixels_per_point);
     }
 
     pub fn frame_count(&self) -> u64 {
@@ -80,44 +91,34 @@ impl TestUi {
     }
 
     pub fn text(&self) -> &TextEngine {
-        &self.text
+        self.ctx.text()
     }
 
     pub fn text_mut(&mut self) -> &mut TextEngine {
-        &mut self.text
+        self.ctx.text_mut()
     }
 
-    /// Starts a frame: clears the paint list and texture deltas, then returns the painter.
+    /// Starts a raw paint frame: clears the paint list and texture deltas, then returns a painter
+    /// without running the interaction pass.
     pub fn begin(&mut self) -> Painter<'_> {
         let Self {
-            textures,
-            deltas,
-            paint,
-            text,
+            ctx,
             pixels_per_point,
             frame_count,
             ..
         } = self;
-        paint.clear();
-        deltas.clear();
+        ctx.paint.clear();
+        ctx.output.textures.clear();
         *frame_count = frame_count.saturating_add(1);
-        text.begin_frame(*pixels_per_point);
-        Painter::with_text(
-            paint,
-            TextPaint {
-                engine: text,
-                textures,
-                deltas,
-                ppp: *pixels_per_point,
-            },
-        )
+        ctx.text.begin_frame(*pixels_per_point);
+        ctx.painter()
     }
 
     pub fn painter(&mut self) -> Painter<'_> {
         self.begin()
     }
 
-    /// Runs `build` for one frame and tessellates the result.
+    /// Runs a raw paint frame for one frame and tessellates the result.
     pub fn frame(&mut self, build: impl FnOnce(&mut Painter<'_>)) -> &UiDrawData {
         {
             let mut painter = self.begin();
@@ -128,25 +129,63 @@ impl TestUi {
 
     /// Tessellates the current paint list into `draw_data`.
     pub fn finish(&mut self) -> &UiDrawData {
-        self.stats = self.tessellator.tessellate(
-            &self.paint,
-            self.size_px,
-            self.pixels_per_point,
-            &mut self.draw,
+        let Self {
+            ctx,
+            size_px,
+            pixels_per_point,
+            ..
+        } = self;
+        ctx.output.stats = ctx.tessellator.tessellate(
+            &ctx.paint,
+            *size_px,
+            *pixels_per_point,
+            &mut ctx.output.paint,
         );
-        &self.draw
+        &ctx.output.paint
+    }
+
+    /// Runs the interaction pass + build closure + finalization for one frame.
+    pub fn begin_ui(&mut self, input: &InputState) -> Ui<'_> {
+        let size_px = self.size_px;
+        let ppp = self.pixels_per_point;
+        self.ctx.begin_frame(input, size_px, ppp);
+        self.frame_count = self.frame_count.saturating_add(1);
+        self.ctx.ui()
+    }
+
+    pub fn frame_ui(
+        &mut self,
+        input: &InputState,
+        build: impl FnOnce(&mut Ui<'_>),
+    ) -> &UiOutput {
+        let mut ui = self.begin_ui(input);
+        build(&mut ui);
+        ui.end()
+    }
+
+    /// Alias kept for stage-4 tests that read naturally as "with input".
+    pub fn frame_with_input(
+        &mut self,
+        input: &InputState,
+        build: impl FnOnce(&mut Ui<'_>),
+    ) -> &UiOutput {
+        self.frame_ui(input, build)
     }
 
     pub fn draw_data(&self) -> &UiDrawData {
-        &self.draw
+        self.ctx.draw_data()
     }
 
     pub fn stats(&self) -> DrawStats {
-        self.stats
+        self.ctx.output().stats
     }
 
     pub fn discarded(&self) -> u32 {
-        self.paint.discarded()
+        self.ctx.paint.discarded()
+    }
+
+    pub fn scroll_offset(&self, id: impl Into<crate::Id>) -> (f32, f32) {
+        self.ctx.scroll_offset(id.into())
     }
 }
 

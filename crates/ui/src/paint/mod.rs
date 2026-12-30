@@ -301,6 +301,14 @@ impl PaintList {
         self.discarded
     }
 
+    pub(crate) fn current_clip(&self) -> Option<Rect> {
+        self.current_clip
+    }
+
+    pub(crate) fn current_layer_order(&self) -> i32 {
+        self.layer_order(self.current_layer)
+    }
+
     pub(crate) fn ops(&self) -> &[PaintOp] {
         &self.ops
     }

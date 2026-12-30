@@ -10,6 +10,7 @@ pub mod scaffold;
 mod scene_io;
 mod session;
 mod sounds;
+mod ui_events;
 mod workspace;
 
 use std::collections::HashMap;
@@ -57,106 +58,119 @@ impl Notice {
 
 use scene::DEFAULT_MATERIAL as DEFAULT;
 
-/// Temporary stage-2 visual check: a few primitives drawn after post/FXAA in game mode.
+/// Temporary stage-4 widget check: interaction model, text editing, scroll and popups drawn
+/// after post/FXAA in game mode. Replaced by the project HUD in stage 5.
 struct DebugHud {
-    ui: ui::TestUi,
-    texture: Option<ui::TextureId>,
-    uploaded: bool,
+    ctx: ui::Context,
+    text: String,
+    checked: bool,
+    slider: f32,
+    count: i32,
+    selected: usize,
+    open: bool,
+    capture: ui::Capture,
 }
 
 impl DebugHud {
     fn new() -> Self {
         Self {
-            ui: ui::TestUi::new([1, 1], 1.0),
-            texture: None,
-            uploaded: false,
+            ctx: ui::Context::new().with_pointer_mode(ui::PointerMode::Free),
+            text: String::from("HUD текст"),
+            checked: true,
+            slider: 0.35,
+            count: 0,
+            selected: 1,
+            open: true,
+            capture: ui::Capture::default(),
         }
     }
 
-    fn prepare(&mut self, size_px: [u32; 2], scale: f32) {
-        self.ui.set_size_px(size_px);
-        self.ui.set_pixels_per_point(scale);
+    fn begin(&mut self, input: &ui::InputState, size_px: [u32; 2], scale: f32) {
         if size_px[0] == 0 || size_px[1] == 0 {
             return;
         }
-        let texture = if let Some(texture) = self.texture {
-            texture
-        } else {
-            let texture = self
-                .ui
-                .textures_mut()
-                .create_rgba8(2, 2, true)
-                .unwrap_or(ui::TextureId::WHITE);
-            self.texture = Some(texture);
-            texture
-        };
-        let logical = self.ui.logical_size();
-        let panel = ui::Rect::new(
-            18.0,
-            18.0,
-            (logical.width - 36.0).min(320.0).max(220.0),
-            148.0,
-        );
-        {
-            let mut painter = self.ui.begin();
-            painter.rect(ui::RectShape {
-                rect: panel,
-                corner_radius: ui::CornerRadius::uniform(12.0),
-                fill: Some(ui::Color::srgba(0.07, 0.08, 0.11, 0.86)),
-                border: Some(ui::Stroke::new(1.0, ui::Color::srgba(1.0, 1.0, 1.0, 0.35))),
-                shadow: Some(ui::Shadow::new(
-                    ui::Color::srgba(0.0, 0.0, 0.0, 0.5),
-                    12.0,
-                    ui::Vec2::new(0.0, 5.0),
-                )),
+        self.ctx.begin_frame(input, size_px, scale);
+        self.capture = self.ctx.output().capture;
+    }
+
+    fn capture(&self) -> ui::Capture {
+        self.capture
+    }
+
+    fn pointer_mode(&self) -> ui::PointerMode {
+        self.ctx.pointer_mode()
+    }
+
+    fn output(&self) -> &ui::UiOutput {
+        self.ctx.output()
+    }
+
+    fn reset(&mut self) {
+        self.ctx.reset();
+        self.count = 0;
+    }
+
+    fn build(&mut self) -> &ui::UiOutput {
+        let Self {
+            ctx,
+            text,
+            checked,
+            slider,
+            count,
+            selected,
+            open,
+            ..
+        } = self;
+        let mut ui = ctx.ui();
+        let logical = ui.size();
+        let panel_width = (logical.width - 36.0).clamp(220.0, 360.0);
+        let panel = ui::Rect::new(18.0, 18.0, panel_width, (logical.height - 36.0).clamp(120.0, 400.0));
+        let theme = ui.theme().clone();
+        ui.painter().rect(ui::RectShape {
+            rect: panel,
+            corner_radius: ui::CornerRadius::uniform(10.0),
+            fill: Some(ui::Color::srgba(0.07, 0.08, 0.11, 0.9)),
+            border: Some(ui::Stroke::new(1.0, theme.border)),
+            shadow: Some(ui::Shadow::new(
+                ui::Color::srgba(0.0, 0.0, 0.0, 0.5),
+                12.0,
+                ui::Vec2::new(0.0, 5.0),
+            )),
+        });
+        let inner = panel.inset(12.0);
+        ui.with_rect(inner, ui::Axis::Vertical, theme.spacing, |ui| {
+            ui.label_with("HUD АБВ 0123", &theme.heading_style());
+            let play = ui.button("hud_play", "Play");
+            if play.clicked {
+                *count += 1;
+            }
+            ui.label(&format!("clicks: {}", *count));
+            ui.checkbox("hud_check", "Enabled", checked);
+            ui.slider("hud_slider", slider, 0.0, 1.0);
+            ui.drag_value_i32("hud_count", count, ui::DragValueOptions::default());
+            ui.text_edit_with(
+                "hud_text",
+                text,
+                &ui::TextEditOptions::new()
+                    .placeholder("type here")
+                    .max_chars(64),
+            );
+            ui.combo_box("hud_combo", selected, &["Alpha", "Beta", "Gamma"]);
+            ui.scroll_area("hud_scroll", ui::Size::new(inner.width(), 76.0), |ui| {
+                for index in 0..12 {
+                    ui.label(&format!("row {index}"));
+                }
             });
-            let x = panel.x() + 14.0;
-            let y = panel.y() + 14.0;
-            painter.fill_rect(ui::Rect::new(x, y, 74.0, 28.0), ui::Color::RED);
-            painter.fill_rect(ui::Rect::new(x + 80.0, y, 74.0, 28.0), ui::Color::GREEN);
-            painter.fill_rect(ui::Rect::new(x + 160.0, y, 74.0, 28.0), ui::Color::BLUE);
-            painter.rounded_rect(
-                ui::Rect::new(x, y + 38.0, 110.0, 24.0),
-                ui::Color::srgba(1.0, 1.0, 1.0, 0.5),
-                ui::CornerRadius::uniform(12.0),
-            );
-            painter.circle(
-                ui::Point::new(x + 142.0, y + 50.0),
-                14.0,
-                ui::Color::srgba(1.0, 0.75, 0.15, 0.9),
-            );
-            painter.line(
-                ui::Point::new(x, y + 78.0),
-                ui::Point::new(x + 150.0, y + 104.0),
-                4.0,
-                ui::Color::srgba(0.3, 0.85, 1.0, 0.9),
-            );
-            painter.image(
-                ui::Rect::new(x + 180.0, y + 44.0, 64.0, 64.0),
-                texture,
-                ui::Rect::new(0.0, 0.0, 1.0, 1.0),
-                ui::Color::WHITE,
-            );
-            let text_style =
-                ui::TextStyle::new(16.0)
-                    .color(ui::Color::WHITE)
-                    .shadow(ui::TextShadow::new(
-                        ui::Color::srgba(0.0, 0.0, 0.0, 0.75),
-                        ui::Vec2::new(1.0, 1.0),
-                    ));
-            let _ = painter.text("HUD АБВ 0123", ui::Point::new(x, y + 110.0), &text_style);
-        }
-        if !self.uploaded && texture != ui::TextureId::WHITE {
-            let pixels: [u8; 16] = [
-                255, 64, 32, 255, 32, 200, 255, 255, 255, 220, 40, 255, 40, 80, 240, 255,
-            ];
-            let _ = self
-                .ui
-                .deltas_mut()
-                .push_set_rgba(texture, 2, 2, true, &pixels);
-            self.uploaded = true;
-        }
-        self.ui.finish();
+            ui.separator();
+            *open = ui.collapsing_header("hud_fold", "Details", true);
+            if *open {
+                ui.label("Collapsed content is shown here.");
+            }
+            ui.progress_bar(*slider, Some("progress"));
+            ui.tooltip_for("hud_play", "Increment the click counter");
+            ui.context_menu("hud_play", &["Reset", "Close"]);
+        });
+        ui.end()
     }
 }
 
@@ -248,6 +262,11 @@ pub struct App<P: game::Project> {
     jobs: jobs::Jobs,
     session_generation: u64,
     debug_ui: Option<DebugHud>,
+    ui_events: ui_events::UiEvents,
+    ui_repaint_deadline: Option<std::time::Instant>,
+    cursor_grabbed: bool,
+    cursor_escape_released: bool,
+    ime_allowed: bool,
 }
 
 impl<P: game::Project> App<P> {
@@ -258,13 +277,17 @@ impl<P: game::Project> App<P> {
     }
 
     /// Captures or releases the cursor, for first-person mouse look in game mode.
-    fn grab_cursor(&self, grabbed: bool) {
+    fn grab_cursor(&mut self, grabbed: bool) {
+        if self.cursor_grabbed == grabbed {
+            return;
+        }
         let Some(window) = self.window.as_ref() else {
             return;
         };
         if grabbed {
-            window::grab_cursor(window);
+            self.cursor_grabbed = window::grab_cursor(window);
         } else {
+            self.cursor_grabbed = false;
             window::release_cursor(window);
         }
     }
@@ -532,6 +555,11 @@ impl<P: game::Project> App<P> {
             previous == editor::PlaybackState::Stopped && next == editor::PlaybackState::Playing;
         if entering && let Some(editor) = self.editor.as_mut() {
             editor.clear_history();
+        }
+        if (entering || next == editor::PlaybackState::Stopped)
+            && let Some(hud) = self.debug_ui.as_mut()
+        {
+            hud.reset();
         }
         if entering {
             self.console.clear();
@@ -826,6 +854,10 @@ impl<P: game::Project> ApplicationHandler for App<P> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if let Some(window) = self.window.as_ref() {
+            self.ui_events.set_scale(window.scale_factor() as f32);
+        }
+        self.ui_events.on_window_event(&event);
         let egui_repaint = {
             let App { editor, window, .. } = self;
             match (editor.as_mut(), window.as_ref()) {
@@ -861,10 +893,28 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     .unwrap_or(0.0)
                     .min(0.1);
                 self.last_frame = Some(now);
-                let keyboard_captured = self
+                let mut hud_capture = ui::Capture::default();
+                if self.mode == Mode::Game {
+                    let target = self
+                        .window
+                        .as_ref()
+                        .map(|window| (window.inner_size(), window.scale_factor() as f32));
+                    if let Some((size, scale)) = target {
+                        self.ui_events.set_scale(scale);
+                        self.ui_events.tick_time();
+                        if size.width > 0 && size.height > 0 {
+                            let hud = self.debug_ui.get_or_insert_with(DebugHud::new);
+                            hud.begin(self.ui_events.input(), [size.width, size.height], scale);
+                            hud_capture = hud.capture();
+                        }
+                    }
+                }
+                self.ui_events.end_frame();
+                let editor_keyboard_captured = self
                     .editor
                     .as_ref()
                     .is_some_and(|editor| editor.wants_keyboard());
+                let keyboard_captured = editor_keyboard_captured || hud_capture.keyboard;
                 if self.mode == Mode::Editor && !keyboard_captured {
                     if self.input.key_pressed(input::Key::P) {
                         let next = if self.playback.playing() {
@@ -879,7 +929,8 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 }
                 if self.mode == Mode::Game && self.input.key_pressed(input::Key::Escape) {
                     // Give the cursor back so the player can reach the desktop; clicking the
-                    // window again recaptures it.
+                    // window again recaptures it when the HUD is not asking for a free cursor.
+                    self.cursor_escape_released = true;
                     self.grab_cursor(false);
                 }
                 if self.playback.state == editor::PlaybackState::Stopped {
@@ -1025,7 +1076,8 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         pointer: self
                             .editor
                             .as_ref()
-                            .is_some_and(|editor| editor.egui_is_using_pointer()),
+                            .is_some_and(|editor| editor.egui_is_using_pointer())
+                            || hud_capture.pointer,
                     };
                     if self.playback.playing() {
                         let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
@@ -1132,7 +1184,8 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         pointer: self
                             .editor
                             .as_ref()
-                            .is_some_and(|editor| editor.egui_is_using_pointer()),
+                            .is_some_and(|editor| editor.egui_is_using_pointer())
+                            || hud_capture.pointer,
                     };
                     let mut ctx = game::Context {
                         scene: &mut self.scene,
@@ -1265,22 +1318,22 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         .unwrap_or(render::RenderTarget::Viewport([1, 1])),
                 };
                 let mut debug_hud = self.debug_ui.take();
-                if self.mode == Mode::Game {
-                    let size = self
-                        .window
-                        .as_ref()
-                        .map(|window| window.inner_size())
-                        .unwrap_or_default();
-                    let scale = self
-                        .window
-                        .as_ref()
-                        .map(|window| window.scale_factor() as f32)
-                        .unwrap_or(1.0);
-                    if size.width > 0 && size.height > 0 {
-                        debug_hud
-                            .get_or_insert_with(DebugHud::new)
-                            .prepare([size.width, size.height], scale);
-                    }
+                let mut hud_cursor_icon = None;
+                let mut hud_clipboard = None;
+                let mut hud_pointer_mode = ui::PointerMode::Captured;
+                let mut hud_repaint = None;
+                let mut hud_ime = false;
+                let mut hud_reason = 0u32;
+                if self.mode == Mode::Game
+                    && let Some(hud) = debug_hud.as_mut()
+                {
+                    let out = hud.build();
+                    hud_cursor_icon = out.cursor_icon;
+                    hud_clipboard = out.clipboard.clone();
+                    hud_pointer_mode = out.pointer_mode;
+                    hud_repaint = out.wants_repaint_after;
+                    hud_ime = out.ime_allowed;
+                    hud_reason = out.repaint_reason;
                 }
                 let editor = std::cell::RefCell::new(self.editor.take());
                 let draw = {
@@ -1297,11 +1350,14 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         .map(|editor| editor.selected_entities())
                         .unwrap_or_default();
                     let scene_ui = if self.mode == Mode::Game {
-                        debug_hud.as_ref().map(|hud| render::UiFrame {
-                            paint: hud.ui.draw_data(),
-                            textures: hud.ui.deltas(),
-                            externals: &[],
-                            clear_color: None,
+                        debug_hud.as_ref().map(|hud| {
+                            let out = hud.output();
+                            render::UiFrame {
+                                paint: &out.paint,
+                                textures: &out.textures,
+                                externals: &[],
+                                clear_color: None,
+                            }
                         })
                     } else {
                         None
@@ -1342,6 +1398,33 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 };
                 self.editor = editor.into_inner();
                 self.debug_ui = debug_hud;
+                if self.mode == Mode::Game {
+                    if let Some(icon) = hud_cursor_icon
+                        && let Some(window) = self.window.as_ref()
+                    {
+                        window::set_cursor_icon(window, map_ui_cursor_icon(icon));
+                    }
+                    self.ui_events.apply_clipboard(hud_clipboard);
+                    if hud_ime != self.ime_allowed
+                        && let Some(window) = self.window.as_ref()
+                    {
+                        window::set_ime_allowed(window, hud_ime);
+                        self.ime_allowed = hud_ime;
+                    }
+                    if hud_pointer_mode == ui::PointerMode::Free {
+                        self.grab_cursor(false);
+                    } else if !self.cursor_escape_released && self.input.focused() {
+                        self.cursor_escape_released = false;
+                        self.grab_cursor(true);
+                    }
+                    self.ui_repaint_deadline = hud_repaint.map(|delay| {
+                        profile::plot_ui_repaint_reasons(hud_reason as f64);
+                        std::time::Instant::now() + delay
+                    });
+                    if hud_repaint.is_none() {
+                        profile::plot_ui_repaint_reasons(0.0);
+                    }
+                }
                 let mut failed = false;
                 match draw {
                     Ok(render::DrawStatus::Ok) => {}
@@ -1434,16 +1517,28 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     return;
                 };
                 let pressed = state.is_pressed();
-                if button == input::MouseButton::Left && self.mode == Mode::Game && pressed {
+                let hud_free = self
+                    .debug_ui
+                    .as_ref()
+                    .is_some_and(|hud| hud.pointer_mode() == ui::PointerMode::Free);
+                if button == input::MouseButton::Left
+                    && self.mode == Mode::Game
+                    && pressed
+                    && !hud_free
+                {
                     // A click anywhere in the window recaptures a cursor Escape released.
+                    self.cursor_escape_released = false;
                     self.grab_cursor(true);
                 }
                 if button == input::MouseButton::Right {
                     if pressed {
                         let cursor = self.input.cursor();
+                        let hud_blocks_pointer = self.debug_ui.as_ref().is_some_and(|hud| {
+                            hud.pointer_mode() == ui::PointerMode::Free || hud.capture().pointer
+                        });
                         // Game mode has no viewport rectangle: the whole window looks.
                         self.looking = match (self.mode, self.editor.as_ref()) {
-                            (Mode::Game, _) => true,
+                            (Mode::Game, _) => !hud_blocks_pointer,
                             (Mode::Editor, Some(editor)) => {
                                 editor.pointer_in_viewport(cursor)
                                     && !editor.egui_is_using_pointer()
@@ -1483,9 +1578,20 @@ impl<P: game::Project> ApplicationHandler for App<P> {
             }
             WindowEvent::Focused(focused) => {
                 self.input.set_focused(focused);
-                // Losing focus drops the grab; regaining it in game mode takes it back.
+                // Losing focus drops the grab; regaining it in game mode takes it back unless
+                // the HUD owns a free cursor or Escape released the grab.
                 if self.mode == Mode::Game {
-                    self.grab_cursor(focused);
+                    if focused {
+                        let hud_free = self
+                            .debug_ui
+                            .as_ref()
+                            .is_some_and(|hud| hud.pointer_mode() == ui::PointerMode::Free);
+                        if !hud_free && !self.cursor_escape_released {
+                            self.grab_cursor(true);
+                        }
+                    } else {
+                        self.grab_cursor(false);
+                    }
                 }
                 self.request_redraw();
             }
@@ -1509,12 +1615,22 @@ impl<P: game::Project> ApplicationHandler for App<P> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // The loop sleeps in `Wait`; a notice that expires while idle still needs the frame that
-        // clears it, so wake on its deadline rather than keeping a redraw queued every frame.
+        // The loop sleeps in `Wait`; a notice or UI repaint deadline that expires while idle
+        // still needs one wake-up frame, so wait until the earliest deadline instead of keeping
+        // a redraw queued every frame.
         if self.status_expired() {
             self.request_redraw();
         }
-        let flow = match self.status_deadline() {
+        let now = std::time::Instant::now();
+        if self.ui_repaint_deadline.is_some_and(|deadline| deadline <= now) {
+            self.ui_repaint_deadline = None;
+            self.request_redraw();
+        }
+        let deadline = match (self.status_deadline(), self.ui_repaint_deadline) {
+            (Some(status), Some(ui)) => Some(status.min(ui)),
+            (status, ui) => status.or(ui),
+        };
+        let flow = match deadline {
             Some(deadline) => ControlFlow::WaitUntil(deadline),
             None => ControlFlow::Wait,
         };
@@ -1616,7 +1732,25 @@ pub fn run<P: game::Project>(
         jobs,
         session_generation: 0,
         debug_ui: None,
+        ui_events: ui_events::UiEvents::new(1.0),
+        ui_repaint_deadline: None,
+        cursor_grabbed: false,
+        cursor_escape_released: false,
+        ime_allowed: false,
     })
+}
+
+fn map_ui_cursor_icon(icon: ui::CursorIcon) -> window::winit::window::CursorIcon {
+    use window::winit::window::CursorIcon;
+    match icon {
+        ui::CursorIcon::Default => CursorIcon::Default,
+        ui::CursorIcon::Pointer => CursorIcon::Pointer,
+        ui::CursorIcon::Text => CursorIcon::Text,
+        ui::CursorIcon::Grabbing => CursorIcon::Grabbing,
+        ui::CursorIcon::ResizeHorizontal => CursorIcon::EwResize,
+        ui::CursorIcon::ResizeVertical => CursorIcon::NsResize,
+        ui::CursorIcon::NotAllowed => CursorIcon::NotAllowed,
+    }
 }
 
 fn material_bindings(table: &materials::MaterialTable) -> Vec<editor::MaterialBinding> {

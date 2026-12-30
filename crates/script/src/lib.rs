@@ -6,6 +6,7 @@ mod host;
 mod input;
 mod particles;
 mod query;
+mod ui;
 
 #[cfg(test)]
 mod tests;
@@ -24,3 +25,8 @@ pub use particles::{
     MAX_TIME_SCALE, ParticleCommand, ParticleEffectId,
 };
 pub use query::Query;
+pub use ui::{
+    hash_ui_id, hash_ui_id_with, UiId, UiSnapshot, UiWidgetFlags, UiWidgetSnapshot,
+    MAX_HUD_IMAGES, MAX_UI_COMMANDS, MAX_UI_STRING_BYTES, MAX_UI_TEXT_BYTES, UI_HASH_OFFSET,
+    UI_HASH_PRIME,
+};

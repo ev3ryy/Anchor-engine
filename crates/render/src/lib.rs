@@ -1037,7 +1037,7 @@ impl Context {
                 self.gpu.end(&mut uploads, device, command_buffer);
                 {
                     let mut ui_uploads =
-                        profile::gpu_zone!(self.gpu, device, command_buffer, "ui.uploads");
+                        profile::gpu_zone!(self.gpu, device, command_buffer, "ui.upload");
                     self.ui.record_uploads(device, command_buffer);
                     self.gpu.end(&mut ui_uploads, device, command_buffer);
                 }

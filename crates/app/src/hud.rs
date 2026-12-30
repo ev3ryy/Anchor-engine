@@ -445,13 +445,13 @@ pub(crate) fn replay_commands(
                 enabled,
             } => {
                 let mut value = *checked;
-                let _ = ui.checkbox_in(
+                let _ = ui.checkbox_with(
                     ui::Id::from_u64(*id),
                     to_rect(*check_rect),
                     frame.text(*label),
                     &mut value,
+                    *enabled,
                 );
-                let _ = enabled;
             }
             script::UiCommand::Slider {
                 id,
@@ -462,14 +462,14 @@ pub(crate) fn replay_commands(
                 enabled,
             } => {
                 let mut current = *value;
-                let _ = ui.slider_in(
+                let _ = ui.slider_with(
                     ui::Id::from_u64(*id),
                     to_rect(*slider_rect),
                     &mut current,
                     *min,
                     *max,
+                    *enabled,
                 );
-                let _ = enabled;
             }
             script::UiCommand::TextInput {
                 id,
@@ -808,6 +808,52 @@ mod tests {
         let center = draw.vertices_rect[0].rect;
         assert!((center[0] - 405.0).abs() < 1.0, "{center:?}");
         assert!((center[1] - 305.0).abs() < 1.0, "{center:?}");
+    }
+
+    #[test]
+    fn replay_disabled_checkbox_and_slider_ignore_clicks() {
+        let mut hud = GameHud::new(Mode::Game);
+        let mut input = InputState::new();
+        let check_id = script::hash_ui_id("disabled_check");
+        let slider_id = script::hash_ui_id("disabled_slider");
+        let mut frame = script::UiCommandFrame::default();
+        frame.commands.push(script::UiCommand::Checkbox {
+            id: check_id,
+            rect: [10.0, 10.0, 120.0, 28.0],
+            label: script::UiText::EMPTY,
+            checked: false,
+            enabled: false,
+        });
+        frame.commands.push(script::UiCommand::Slider {
+            id: slider_id,
+            rect: [10.0, 50.0, 120.0, 28.0],
+            value: 0.25,
+            min: 0.0,
+            max: 1.0,
+            enabled: false,
+        });
+        let mut scratch = String::new();
+        let mut images = HudImages::new();
+        let mut fonts = HudFonts::new();
+        hud.begin_frame(&input, [400, 300], 1.0);
+        {
+            let mut ui = hud.ui();
+            replay_commands(&mut ui, &mut images, &mut fonts, &mut scratch, &frame, None);
+            let _ = ui.end();
+        }
+        input.end_frame();
+
+        input.set_cursor_points(20.0, 20.0);
+        input.feed(Event::PointerButton {
+            button: MouseButton::Left,
+            pressed: true,
+            repeat: false,
+        });
+        hud.begin_frame(&input, [400, 300], 1.0);
+        assert!(!hud.capture().pointer);
+        assert!(!hud.script_snapshot().clicked(check_id));
+        assert!(!hud.script_snapshot().clicked(slider_id));
+        input.end_frame();
     }
 
     #[test]

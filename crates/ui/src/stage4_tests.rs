@@ -185,6 +185,70 @@ fn checkbox_and_slider_keep_state_in_memory() {
 }
 
 #[test]
+fn disabled_checkbox_and_slider_ignore_pointer() {
+    let mut ui = TestUi::new([400, 300], 1.0);
+    let mut input = InputState::new();
+    let check = Id::from_str("disabled_check");
+    let slider = Id::from_str("disabled_slider");
+    let mut checked = false;
+    let mut value = 0.25f32;
+
+    ui.frame_ui(&input, |ui| {
+        ui.checkbox_with(
+            check,
+            Rect::new(10.0, 10.0, 100.0, 24.0),
+            "toggle",
+            &mut checked,
+            false,
+        );
+        ui.slider_with(
+            slider,
+            Rect::new(10.0, 50.0, 100.0, 24.0),
+            &mut value,
+            0.0,
+            1.0,
+            false,
+        );
+    });
+    input.end_frame();
+
+    press(&mut input, 20.0, 20.0, MouseButton::Left);
+    let mut check_response = Response::default();
+    ui.frame_ui(&input, |ui| {
+        check_response = ui.checkbox_with(
+            check,
+            Rect::new(10.0, 10.0, 100.0, 24.0),
+            "toggle",
+            &mut checked,
+            false,
+        );
+    });
+    assert!(!check_response.hovered);
+    assert!(!check_response.clicked);
+    assert!(!ui.snapshot().pointer_over_ui);
+    input.end_frame();
+
+    release(&mut input, 20.0, 20.0, MouseButton::Left);
+    press(&mut input, 85.0, 60.0, MouseButton::Left);
+    let mut slider_response = Response::default();
+    ui.frame_ui(&input, |ui| {
+        slider_response = ui.slider_with(
+            slider,
+            Rect::new(10.0, 50.0, 100.0, 24.0),
+            &mut value,
+            0.0,
+            1.0,
+            false,
+        );
+    });
+    assert!(!slider_response.hovered);
+    assert!(!slider_response.dragged);
+    assert!(!slider_response.changed);
+    assert!(!checked);
+    assert!((value - 0.25).abs() < f32::EPSILON);
+}
+
+#[test]
 fn drag_value_changes_by_pointer_delta_and_clamps() {
     let mut ui = TestUi::new([400, 300], 1.0);
     let mut input = InputState::new();

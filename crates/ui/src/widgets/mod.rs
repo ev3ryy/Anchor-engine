@@ -390,10 +390,22 @@ impl Ui<'_> {
         label: &str,
         checked: &mut bool,
     ) -> Response {
+        self.checkbox_with(id, rect, label, checked, true)
+    }
+
+    pub fn checkbox_with(
+        &mut self,
+        id: impl Into<Id>,
+        rect: Rect,
+        label: &str,
+        checked: &mut bool,
+        enabled: bool,
+    ) -> Response {
         let id = id.into();
         let theme = self.theme().clone();
         let mut response = self.ctx.snapshot.response(id);
-        self.ctx.register_hit(id, rect, true, WidgetKind::Checkbox);
+        self.ctx
+            .register_hit(id, rect, enabled, WidgetKind::Checkbox);
         if let Some(widget) = self.ctx.memory.widgets.get_mut(&id) {
             if response.changed {
                 *checked = widget.checked;
@@ -411,7 +423,9 @@ impl Ui<'_> {
             theme.checkbox_size,
             theme.checkbox_size,
         );
-        let fill = if *checked {
+        let fill = if !enabled {
+            theme.widget_disabled
+        } else if *checked {
             if response.hovered {
                 theme.accent_hovered
             } else {
@@ -432,7 +446,11 @@ impl Ui<'_> {
                 shadow: None,
             });
             if *checked {
-                let check = theme.text;
+                let check = if enabled {
+                    theme.text
+                } else {
+                    theme.text_disabled
+                };
                 let p0 = Point::new(
                     box_rect.min.x + box_rect.width() * 0.22,
                     box_rect.min.y + box_rect.height() * 0.52,
@@ -449,12 +467,14 @@ impl Ui<'_> {
                 painter.line(p1, p2, 2.0, check);
             }
         }
-        let style = theme.text_style(theme.font_size);
+        let style = theme
+            .text_style(theme.font_size)
+            .color(if enabled { theme.text } else { theme.text_disabled });
         let text_size = self.measure_text(label, &style);
         let text_x = box_rect.max.x + theme.spacing;
         let text_y = rect.min.y + (rect.height() - text_size.height).max(0.0) * 0.5;
         self.draw_text_at(label, Point::new(text_x, text_y), &style);
-        if response.hovered {
+        if enabled && response.hovered {
             self.ctx.set_cursor_icon(CursorIcon::Pointer);
         }
         response.id = id;
@@ -493,6 +513,18 @@ impl Ui<'_> {
         min: f32,
         max: f32,
     ) -> Response {
+        self.slider_with(id, rect, value, min, max, true)
+    }
+
+    pub fn slider_with(
+        &mut self,
+        id: impl Into<Id>,
+        rect: Rect,
+        value: &mut f32,
+        min: f32,
+        max: f32,
+        enabled: bool,
+    ) -> Response {
         let id = id.into();
         let theme = self.theme().clone();
         let (min, max) = if min.is_finite() && max.is_finite() {
@@ -501,9 +533,8 @@ impl Ui<'_> {
             (0.0, 1.0)
         };
         let mut response = self.ctx.snapshot.response(id);
-        let active = self.ctx.memory.active == Some(id)
-            || response.dragged
-            || response.changed;
+        let active = enabled
+            && (self.ctx.memory.active == Some(id) || response.dragged || response.changed);
         if let Some(widget) = self.ctx.memory.widgets.get_mut(&id) {
             if active {
                 *value = widget.value_f32.clamp(min, max);
@@ -519,7 +550,7 @@ impl Ui<'_> {
         self.ctx.register_hit(
             id,
             rect,
-            true,
+            enabled,
             WidgetKind::Slider {
                 axis: Axis::Horizontal,
                 min,
@@ -539,13 +570,19 @@ impl Ui<'_> {
             let mut painter = self.ctx.painter();
             painter.rounded_rect(
                 track,
-                theme.progress_track,
+                if enabled {
+                    theme.progress_track
+                } else {
+                    theme.widget_disabled
+                },
                 CornerRadius::uniform(2.0),
             );
             if fill_width > 0.0 {
                 painter.rounded_rect(
                     Rect::new(track.min.x, track.min.y, fill_width.max(2.0), track.height()),
-                    if response.hovered || response.dragged {
+                    if !enabled {
+                        theme.text_disabled
+                    } else if response.hovered || response.dragged {
                         theme.accent_hovered
                     } else {
                         theme.accent
@@ -556,14 +593,16 @@ impl Ui<'_> {
             painter.circle(
                 Point::new(thumb_x, center_y),
                 6.0,
-                if response.hovered || response.dragged {
+                if !enabled {
+                    theme.text_disabled
+                } else if response.hovered || response.dragged {
                     theme.text
                 } else {
                     Color::WHITE
                 },
             );
         }
-        if response.hovered || response.dragged {
+        if enabled && (response.hovered || response.dragged) {
             self.ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
         }
         response.id = id;

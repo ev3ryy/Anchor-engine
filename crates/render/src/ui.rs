@@ -638,6 +638,10 @@ impl UiRenderer {
         self.stats.batches = 0;
         self.stats.uploads = 0;
         self.stats.upload_bytes = 0;
+        self.stats.descriptor_updates = 0;
+        self.stats.stale_ids = 0;
+        self.stats.external_failures = 0;
+        self.stats.overflow_batches = 0;
         self.stats.size_mismatches = 0;
         for slot in &mut self.slots {
             slot.patch_planned = false;
@@ -1073,12 +1077,18 @@ impl UiRenderer {
         if index >= self.slots.len() || index < 3 {
             return;
         }
-        match self.slots[index].source {
-            SlotSource::ExternalTexture(_) | SlotSource::ExternalViewport => {
-                self.clear_slot_binding(bindless, index, self.missing_view);
-            }
-            _ => {}
+        let slot = &self.slots[index];
+        if !matches!(
+            slot.source,
+            SlotSource::ExternalTexture(_) | SlotSource::ExternalViewport
+        ) {
+            return;
         }
+        if slot.generation != id.generation {
+            self.note_stale();
+            return;
+        }
+        self.clear_slot_binding(bindless, index, self.missing_view);
     }
 
     fn clear_slot_binding(&mut self, bindless: &mut Bindless, index: usize, view: vk::ImageView) {
@@ -1210,6 +1220,9 @@ impl UiRenderer {
         let first_batch = self.packed_batches.len() as u32;
         let batch_total = paint.batches.len();
         for (batch_index, batch) in paint.batches.iter().enumerate() {
+            if batch.index_count == 0 {
+                continue;
+            }
             let Some((source_vertex_base, vertex_count, index_start, index_count)) =
                 batch_span(batch, paint)
             else {
@@ -1217,7 +1230,7 @@ impl UiRenderer {
                 self.note_overflow(dropped);
                 break;
             };
-            if index_count == 0 || vertex_count == 0 {
+            if vertex_count == 0 {
                 continue;
             }
             let rect_vertex_limit = self.buffers.rect.limit;
@@ -1385,6 +1398,7 @@ impl UiRenderer {
     }
 
     pub(crate) fn record_uploads(&mut self, device: &Device, command_buffer: vk::CommandBuffer) {
+        let _span = profile::span!("ui.upload", profile::COLOR_UI);
         if self.rect_used > 0 || self.image_used > 0 || self.index_used > 0 {
             self.buffer_barriers.clear();
             let mut push = |buffer: vk::Buffer| {

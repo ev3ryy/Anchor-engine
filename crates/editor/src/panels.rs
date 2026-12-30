@@ -30,6 +30,7 @@ pub(crate) struct Panels<'a> {
     pub scene: Option<egui::TextureId>,
     pub world: &'a mut scene::Scene,
     pub selection: &'a mut Selection,
+    pub hierarchy: &'a mut HierarchyState,
     pub history: &'a mut History,
     pub gizmo: &'a mut crate::gizmo::ObjectGizmo,
     pub default_material: scene::AssetId,
@@ -62,11 +63,74 @@ enum HierarchyAction {
     CreateChild(scene::Entity),
     Delete,
     Duplicate,
+    Rename {
+        entity: scene::Entity,
+        name: String,
+    },
+    Move {
+        entity: scene::Entity,
+        target: HierarchyDrop,
+    },
     /// A mesh or material dragged from the browser onto a row.
     DropAsset {
         entity: scene::Entity,
         asset: crate::browser::AssetDrag,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HierarchyDrop {
+    Root,
+    Before(scene::Entity),
+    After(scene::Entity),
+    Into(scene::Entity),
+}
+
+#[derive(Clone, Copy)]
+struct HierarchyDrag {
+    entity: scene::Entity,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DropPlace {
+    Before,
+    After,
+    Into,
+}
+
+struct RenameEdit {
+    entity: scene::Entity,
+    text: String,
+    focus: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct HierarchyState {
+    rename: Option<RenameEdit>,
+}
+
+impl HierarchyState {
+    fn begin_rename(&mut self, ctx: &egui::Context, world: &scene::Scene, entity: scene::Entity) {
+        if world.local(entity).is_err() {
+            return;
+        }
+        let mut parent = world.parent(entity).ok().flatten();
+        while let Some(current) = parent {
+            expand_hierarchy(ctx, current);
+            parent = world.parent(current).ok().flatten();
+        }
+        let text = world
+            .get::<scene::Name>(entity)
+            .ok()
+            .flatten()
+            .map(|name| name.as_str().to_string())
+            .unwrap_or_else(|| "Entity".to_string());
+        self.rename = Some(RenameEdit {
+            entity,
+            text,
+            focus: true,
+        });
+    }
 }
 
 pub(crate) fn dock_state() -> DockState<Tab> {
@@ -166,7 +230,7 @@ impl TabViewer for Panels<'_> {
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
         match tab {
             Tab::Hierarchy => {
-                let action = hierarchy_panel(ui, self.world, self.selection);
+                let action = hierarchy_panel(ui, self.world, self.selection, self.hierarchy);
                 apply_hierarchy(
                     self.world,
                     self.selection,
@@ -388,9 +452,15 @@ struct HierarchyRow {
 
 fn hierarchy_panel(
     ui: &mut egui::Ui,
-    world: &scene::Scene,
+    world: &mut scene::Scene,
     selection: &mut Selection,
+    state: &mut HierarchyState,
 ) -> Option<HierarchyAction> {
+    if let Some(rename) = &state.rename
+        && world.local(rename.entity).is_err()
+    {
+        state.rename = None;
+    }
     let mut action = None;
     ui.horizontal(|ui| {
         if ui.button("Create").clicked() {
@@ -412,26 +482,53 @@ fn hierarchy_panel(
         ui.label("No scene");
         return action;
     }
+    if action.is_none() {
+        action = hierarchy_shortcut(ui, world, selection, state);
+    }
     let rows = hierarchy_rows(ui.ctx(), world);
     let order: Vec<_> = rows.iter().map(|row| row.entity).collect();
     let row_height = ui.spacing().interact_size.y;
+    let dragging = egui::DragAndDrop::has_payload_of_type::<HierarchyDrag>(ui.ctx());
+    let reserve = if dragging {
+        24.0 + ui.spacing().item_spacing.y
+    } else {
+        0.0
+    };
+    let max_height = (ui.available_height() - reserve).max(0.0);
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
+        .max_height(max_height)
         .show_rows(ui, row_height, rows.len(), |ui, range| {
             for row in &rows[range] {
-                if let Some(row_action) = hierarchy_row(ui, world, selection, &order, row) {
+                let row_action = hierarchy_row(ui, world, selection, state, &order, row);
+                if action.is_none()
+                    && let Some(row_action) = row_action
+                {
                     action = Some(row_action);
                 }
             }
         });
     if action.is_none() {
-        action = hierarchy_shortcut(ui, selection);
+        action = hierarchy_root_drop(ui);
     }
     action
 }
 
-fn hierarchy_shortcut(ui: &mut egui::Ui, selection: &Selection) -> Option<HierarchyAction> {
+fn hierarchy_shortcut(
+    ui: &mut egui::Ui,
+    world: &scene::Scene,
+    selection: &Selection,
+    state: &mut HierarchyState,
+) -> Option<HierarchyAction> {
     if selection.is_empty() || ui.ctx().text_edit_focused() || !ui.ui_contains_pointer() {
+        return None;
+    }
+    let rename = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F2));
+    if rename {
+        if let Some(entity) = selection.primary() {
+            state.begin_rename(ui.ctx(), world, entity);
+            ui.ctx().request_repaint();
+        }
         return None;
     }
     ui.input_mut(|input| {
@@ -486,8 +583,9 @@ fn push_hierarchy_row(
 
 fn hierarchy_row(
     ui: &mut egui::Ui,
-    world: &scene::Scene,
+    world: &mut scene::Scene,
     selection: &mut Selection,
+    state: &mut HierarchyState,
     order: &[scene::Entity],
     row: &HierarchyRow,
 ) -> Option<HierarchyAction> {
@@ -495,42 +593,166 @@ fn hierarchy_row(
     let entity = row.entity;
     ui.push_id(entity, |ui| {
         ui.horizontal(|ui| {
-            ui.add_space(row.depth as f32 * 12.0);
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.add_space(row.depth as f32 * 10.0);
             if row.has_children {
-                let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                let mut collapse = egui::collapsing_header::CollapsingState::load_with_default_open(
                     ui.ctx(),
                     hierarchy_collapse_id(entity),
                     false,
                 );
-                state.show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
-                state.store(ui.ctx());
+                collapse.show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
+                collapse.store(ui.ctx());
             } else {
-                let size = egui::vec2(ui.spacing().indent, ui.spacing().icon_width);
+                let size = egui::vec2(ui.spacing().icon_width, ui.spacing().icon_width);
                 ui.allocate_exact_size(size, egui::Sense::hover());
             }
-            let label = world
+            let current_name = world
                 .get::<scene::Name>(entity)
                 .ok()
                 .flatten()
-                .map(scene::Name::as_str)
-                .unwrap_or("Entity");
-            let response = ui.selectable_label(selection.contains(entity), label);
+                .map(|name| name.as_str().to_string())
+                .unwrap_or_else(|| "Entity".to_string());
+            let editing = state
+                .rename
+                .as_ref()
+                .is_some_and(|rename| rename.entity == entity);
+            if editing {
+                let mut cancel = false;
+                let mut finish = false;
+                let mut committed = None;
+                if let Some(rename) = state.rename.as_mut() {
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut rename.text)
+                            .desired_width(ui.available_width().max(64.0)),
+                    );
+                    if rename.focus {
+                        response.request_focus();
+                        if let Some(mut edit) =
+                            egui::text_edit::TextEditState::load(ui.ctx(), response.id)
+                        {
+                            edit.cursor
+                                .set_char_range(Some(egui::text::CCursorRange::two(
+                                    egui::text::CCursor::new(0),
+                                    egui::text::CCursor::new(rename.text.chars().count()),
+                                )));
+                            edit.store(ui.ctx(), response.id);
+                        }
+                        rename.focus = false;
+                    }
+                    let escape = ui.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                    });
+                    let enter = ui.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                    });
+                    if escape {
+                        cancel = true;
+                    } else if enter || response.lost_focus() {
+                        finish = true;
+                        let name = rename.text.trim().to_string();
+                        if !name.is_empty() && name != current_name {
+                            committed = Some(name);
+                        }
+                    }
+                }
+                if cancel || finish {
+                    state.rename = None;
+                }
+                if let Some(name) = committed {
+                    action = Some(HierarchyAction::Rename { entity, name });
+                }
+                return;
+            }
+            let response = ui
+                .with_layout(
+                    egui::Layout {
+                        main_align: egui::Align::LEFT,
+                        ..egui::Layout::left_to_right(egui::Align::Center)
+                    },
+                    |ui| {
+                        ui.add(
+                            egui::Button::selectable(
+                                selection.contains(entity),
+                                current_name.as_str(),
+                            )
+                            .min_size(egui::vec2(
+                                ui.available_width().max(1.0),
+                                ui.spacing().interact_size.y,
+                            ))
+                            .sense(egui::Sense::click_and_drag()),
+                        )
+                    },
+                )
+                .inner;
+            response.dnd_set_drag_payload(HierarchyDrag { entity });
+            if response.drag_started() && !selection.contains(entity) {
+                selection.select_only(entity);
+            }
             if response.clicked() {
                 hierarchy_click(ui, selection, order, entity);
             }
             if response.secondary_clicked() && !selection.contains(entity) {
                 selection.select_only(entity);
             }
-            if let Some(asset) = response.dnd_release_payload::<crate::browser::AssetDrag>() {
+            if response.dragged()
+                && let Some(pointer) = ui.ctx().pointer_interact_pos()
+            {
+                paint_hierarchy_drag_preview(
+                    ui.ctx(),
+                    egui::Id::new(("hierarchy-drag", entity)),
+                    pointer,
+                    &current_name,
+                );
+            }
+            if let Some(drag) = response.dnd_hover_payload::<HierarchyDrag>()
+                && let Some(pointer) = ui.ctx().pointer_interact_pos()
+            {
+                let place = drop_place(response.rect, pointer);
+                if hierarchy_drop_valid(world, drag.entity, entity, place) {
+                    paint_hierarchy_drop(ui, response.rect, place);
+                    if ui.input(|input| input.pointer.any_released())
+                        && let Some(payload) = response.dnd_release_payload::<HierarchyDrag>()
+                    {
+                        if matches!(place, DropPlace::Into) {
+                            expand_hierarchy(ui.ctx(), entity);
+                        }
+                        action = Some(HierarchyAction::Move {
+                            entity: payload.entity,
+                            target: match place {
+                                DropPlace::Before => HierarchyDrop::Before(entity),
+                                DropPlace::After => HierarchyDrop::After(entity),
+                                DropPlace::Into => HierarchyDrop::Into(entity),
+                            },
+                        });
+                    }
+                }
+            }
+            if egui::DragAndDrop::has_payload_of_type::<crate::browser::AssetDrag>(ui.ctx())
+                && let Some(asset) = response.dnd_release_payload::<crate::browser::AssetDrag>()
+            {
                 action = Some(HierarchyAction::DropAsset {
                     entity,
                     asset: (*asset).clone(),
                 });
             }
             response.context_menu(|ui| {
+                if ui.button("Rename").clicked() {
+                    state.begin_rename(ui.ctx(), world, entity);
+                    ui.ctx().request_repaint();
+                    ui.close();
+                }
                 if ui.button("Child").clicked() {
                     expand_hierarchy(ui.ctx(), entity);
                     action = Some(HierarchyAction::CreateChild(entity));
+                    ui.close();
+                }
+                if world.parent(entity).ok().flatten().is_some() && ui.button("Unparent").clicked()
+                {
+                    action = Some(HierarchyAction::Move {
+                        entity,
+                        target: HierarchyDrop::Root,
+                    });
                     ui.close();
                 }
                 if ui.button("Delete").clicked() {
@@ -541,6 +763,156 @@ fn hierarchy_row(
         });
     });
     action
+}
+
+fn hierarchy_root_drop(ui: &mut egui::Ui) -> Option<HierarchyAction> {
+    egui::DragAndDrop::payload::<HierarchyDrag>(ui.ctx())?;
+    let size = egui::vec2(ui.available_width().max(1.0), 24.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let hovered = response.contains_pointer();
+    let color = ui.visuals().selection.stroke.color;
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(
+            rect,
+            2.0,
+            egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 48),
+        );
+        painter.rect_stroke(
+            rect,
+            2.0,
+            egui::Stroke::new(1.0, color),
+            egui::StrokeKind::Inside,
+        );
+    }
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "Drop here to unparent",
+        egui::FontId::proportional(11.0),
+        if hovered {
+            color
+        } else {
+            ui.visuals().weak_text_color()
+        },
+    );
+    if hovered && ui.input(|input| input.pointer.any_released()) {
+        let payload = response.dnd_release_payload::<HierarchyDrag>()?;
+        return Some(HierarchyAction::Move {
+            entity: payload.entity,
+            target: HierarchyDrop::Root,
+        });
+    }
+    None
+}
+
+fn drop_place(rect: egui::Rect, pointer: egui::Pos2) -> DropPlace {
+    let height = rect.height().max(1.0);
+    let t = (pointer.y - rect.top()) / height;
+    if t < 0.25 {
+        DropPlace::Before
+    } else if t > 0.75 {
+        DropPlace::After
+    } else {
+        DropPlace::Into
+    }
+}
+
+fn hierarchy_drop_valid(
+    world: &scene::Scene,
+    dragged: scene::Entity,
+    target: scene::Entity,
+    place: DropPlace,
+) -> bool {
+    if dragged == target {
+        return false;
+    }
+    match place {
+        DropPlace::Into => !is_hierarchy_ancestor(world, dragged, target),
+        DropPlace::Before | DropPlace::After => match world.parent(target) {
+            Ok(None) => true,
+            Ok(Some(parent)) => parent != dragged && !is_hierarchy_ancestor(world, dragged, parent),
+            Err(_) => false,
+        },
+    }
+}
+
+fn is_hierarchy_ancestor(
+    world: &scene::Scene,
+    ancestor: scene::Entity,
+    mut descendant: scene::Entity,
+) -> bool {
+    loop {
+        if descendant == ancestor {
+            return true;
+        }
+        match world.parent(descendant) {
+            Ok(Some(parent)) => descendant = parent,
+            _ => return false,
+        }
+    }
+}
+
+fn paint_hierarchy_drop(ui: &egui::Ui, rect: egui::Rect, place: DropPlace) {
+    let color = ui.visuals().selection.stroke.color;
+    let painter = ui.painter();
+    match place {
+        DropPlace::Before => {
+            painter.line_segment(
+                [rect.left_top(), rect.right_top()],
+                egui::Stroke::new(2.0, color),
+            );
+        }
+        DropPlace::After => {
+            painter.line_segment(
+                [rect.left_bottom(), rect.right_bottom()],
+                egui::Stroke::new(2.0, color),
+            );
+        }
+        DropPlace::Into => {
+            painter.rect_filled(
+                rect,
+                2.0,
+                egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 48),
+            );
+            painter.rect_stroke(
+                rect,
+                2.0,
+                egui::Stroke::new(1.0, color),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+}
+
+fn paint_hierarchy_drag_preview(
+    ctx: &egui::Context,
+    id: egui::Id,
+    pointer: egui::Pos2,
+    name: &str,
+) {
+    let layer = egui::LayerId::new(egui::Order::Tooltip, id.with("drag-preview"));
+    let painter = ctx.layer_painter(layer);
+    let width = (name.chars().count() as f32 * 7.0 + 18.0).max(64.0);
+    let rect = egui::Rect::from_center_size(pointer, egui::vec2(width, 22.0));
+    painter.rect_filled(
+        rect,
+        4.0,
+        egui::Color32::from_rgba_unmultiplied(24, 24, 24, 210),
+    );
+    painter.rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(1.0, egui::Color32::from_gray(110)),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        name,
+        egui::FontId::proportional(11.0),
+        egui::Color32::from_gray(230),
+    );
 }
 
 /// Spawns an entity carrying `asset` two metres in front of the eye, selecting it.
@@ -735,10 +1107,64 @@ fn apply_hierarchy(
                 selection.set(copies);
             }
         }
+        HierarchyAction::Rename { entity, name } => {
+            let _ = world.insert(entity, scene::Name::new(name));
+        }
+        HierarchyAction::Move { entity, target } => {
+            move_hierarchy_entity(world, entity, target);
+        }
         HierarchyAction::DropAsset { entity, asset } => {
             drop_asset(
                 world, history, selection, materials, roots, entity, &asset, actions,
             );
+        }
+    }
+}
+
+fn move_hierarchy_entity(world: &mut scene::Scene, entity: scene::Entity, target: HierarchyDrop) {
+    let Ok(old_parent) = world.parent(entity) else {
+        return;
+    };
+    let new_parent = match target {
+        HierarchyDrop::Root => None,
+        HierarchyDrop::Into(parent) => Some(parent),
+        HierarchyDrop::Before(anchor) | HierarchyDrop::After(anchor) => {
+            match world.parent(anchor) {
+                Ok(parent) => parent,
+                Err(_) => return,
+            }
+        }
+    };
+    let preserve_world = old_parent != new_parent;
+    let transforms = if preserve_world {
+        world.update();
+        let old_world = world.world(entity).ok();
+        let parent_world = match new_parent {
+            Some(parent) => world.world(parent).ok(),
+            None => Some(scene::Mat4::IDENTITY),
+        };
+        old_world.zip(parent_world)
+    } else {
+        None
+    };
+    let applied = match target {
+        HierarchyDrop::Root => world.set_parent(entity, None),
+        HierarchyDrop::Into(parent) => world.set_parent(entity, Some(parent)),
+        HierarchyDrop::Before(anchor) => world.set_parent_before(entity, anchor),
+        HierarchyDrop::After(anchor) => world.set_parent_after(entity, anchor),
+    };
+    if applied.is_err() {
+        return;
+    }
+    if let Some((old_world, parent_world)) = transforms
+        && parent_world.determinant().abs() >= 1.0e-8
+    {
+        let local = parent_world.inverse() * old_world;
+        let (scale, rotation, translation) = local.to_scale_rotation_translation();
+        if scale.is_finite() && rotation.is_finite() && translation.is_finite() {
+            let _ = world.set_local_scale(entity, scale);
+            let _ = world.set_local_rotation(entity, rotation);
+            let _ = world.set_local_position(entity, translation);
         }
     }
 }
@@ -1820,9 +2246,27 @@ fn edit_particle_emitter(
         }
     }
     responses.push(ui.checkbox(&mut next.playing, "Playing"));
-    responses.push(scalar_row(ui, "Rate scale", &mut next.rate_scale, 0.01, 0.0..=64.0));
-    responses.push(scalar_row(ui, "Time scale", &mut next.time_scale, 0.01, 0.0..=4.0));
-    responses.push(scalar_row(ui, "Size scale", &mut next.size_scale, 0.01, 0.0..=1024.0));
+    responses.push(scalar_row(
+        ui,
+        "Rate scale",
+        &mut next.rate_scale,
+        0.01,
+        0.0..=64.0,
+    ));
+    responses.push(scalar_row(
+        ui,
+        "Time scale",
+        &mut next.time_scale,
+        0.01,
+        0.0..=4.0,
+    ));
+    responses.push(scalar_row(
+        ui,
+        "Size scale",
+        &mut next.size_scale,
+        0.01,
+        0.0..=1024.0,
+    ));
     ui.horizontal(|ui| {
         ui.label("Seed");
         responses.push(ui.add(egui::DragValue::new(&mut next.seed).speed(1.0)));
@@ -1990,11 +2434,7 @@ pub(crate) fn particle_body(
                     particles::BlendMode::Additive => "additive",
                 })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut document.blend,
-                        particles::BlendMode::Alpha,
-                        "alpha",
-                    );
+                    ui.selectable_value(&mut document.blend, particles::BlendMode::Alpha, "alpha");
                     ui.selectable_value(
                         &mut document.blend,
                         particles::BlendMode::Additive,
@@ -2085,7 +2525,9 @@ pub(crate) fn particle_body(
                     if enabled {
                         document.collision_layers.push(layer);
                     } else {
-                        document.collision_layers.retain(|candidate| *candidate != layer);
+                        document
+                            .collision_layers
+                            .retain(|candidate| *candidate != layer);
                     }
                 }
             }
@@ -2341,14 +2783,8 @@ pub(crate) fn particle_body(
                     }
                     ui.menu_button("+ module", |ui| {
                         let candidates: [(&str, particles::ModuleSpec); 6] = [
-                            (
-                                "gravity",
-                                particles::ModuleSpec::Gravity { scale: 1.0 },
-                            ),
-                            (
-                                "drag",
-                                particles::ModuleSpec::Drag { linear: 0.1 },
-                            ),
+                            ("gravity", particles::ModuleSpec::Gravity { scale: 1.0 }),
+                            ("drag", particles::ModuleSpec::Drag { linear: 0.1 }),
                             (
                                 "wind",
                                 particles::ModuleSpec::Wind {
@@ -2374,12 +2810,10 @@ pub(crate) fn particle_body(
                             ),
                             (
                                 "kill_planes",
-                                particles::ModuleSpec::KillPlanes(vec![
-                                    particles::KillPlaneSpec {
-                                        normal: vec![0.0, -1.0, 0.0],
-                                        offset: -10.0,
-                                    },
-                                ]),
+                                particles::ModuleSpec::KillPlanes(vec![particles::KillPlaneSpec {
+                                    normal: vec![0.0, -1.0, 0.0],
+                                    offset: -10.0,
+                                }]),
                             ),
                         ];
                         for (name, module) in candidates {
@@ -2411,40 +2845,46 @@ pub(crate) fn particle_body(
             document.emitters.remove(index);
         }
         if document.emitters.len() < particles::MAX_EMITTERS && ui.button("+ emitter").clicked() {
-            let mut clone = document.emitters.last().cloned().unwrap_or_else(|| {
-                particles::EmitterSpec {
-                    name: "emitter".to_string(),
-                    max_particles: 256,
-                    spawn: particles::SpawnDocumentSpec {
-                        rate: 16.0,
-                        bursts: Vec::new(),
-                        duration: 1.0,
-                        looped: true,
-                        delay: 0.0,
-                    },
-                    shape: particles::ShapeSpec {
-                        kind: particles::ShapeKind::Sphere,
-                        radius: 0.1,
-                        half_extents: vec![0.1, 0.1, 0.1],
-                        angle_deg: 30.0,
-                        surface: false,
-                    },
-                    velocity: particles::VelocitySpec {
-                        kind: particles::VelocityKind::Cone,
-                        direction: vec![0.0, 1.0, 0.0],
-                        angle_deg: 20.0,
-                        speed: vec![0.5, 1.0],
-                        radial: 0.0,
-                    },
-                    lifetime: (0.8, 1.2),
-                    size: vec![(0.0, 0.15), (1.0, 0.0)],
-                    color: vec![(0.0, vec![1.0, 1.0, 1.0, 1.0]), (1.0, vec![1.0, 1.0, 1.0, 0.0])],
-                    rotation: (0.0, 0.0),
-                    frame: particles::FrameMode::Random,
-                    modules: Vec::new(),
-                    events: Vec::new(),
-                }
-            });
+            let mut clone =
+                document
+                    .emitters
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| particles::EmitterSpec {
+                        name: "emitter".to_string(),
+                        max_particles: 256,
+                        spawn: particles::SpawnDocumentSpec {
+                            rate: 16.0,
+                            bursts: Vec::new(),
+                            duration: 1.0,
+                            looped: true,
+                            delay: 0.0,
+                        },
+                        shape: particles::ShapeSpec {
+                            kind: particles::ShapeKind::Sphere,
+                            radius: 0.1,
+                            half_extents: vec![0.1, 0.1, 0.1],
+                            angle_deg: 30.0,
+                            surface: false,
+                        },
+                        velocity: particles::VelocitySpec {
+                            kind: particles::VelocityKind::Cone,
+                            direction: vec![0.0, 1.0, 0.0],
+                            angle_deg: 20.0,
+                            speed: vec![0.5, 1.0],
+                            radial: 0.0,
+                        },
+                        lifetime: (0.8, 1.2),
+                        size: vec![(0.0, 0.15), (1.0, 0.0)],
+                        color: vec![
+                            (0.0, vec![1.0, 1.0, 1.0, 1.0]),
+                            (1.0, vec![1.0, 1.0, 1.0, 0.0]),
+                        ],
+                        rotation: (0.0, 0.0),
+                        frame: particles::FrameMode::Random,
+                        modules: Vec::new(),
+                        events: Vec::new(),
+                    });
             clone.name = format!("emitter_{}", document.emitters.len() + 1);
             document.emitters.push(clone);
         }
@@ -2523,12 +2963,7 @@ fn color_curve_editor(
             if color.len() != 4 {
                 color.resize(4, 0.0);
             }
-            let mut rgba = [
-                color[0],
-                color[1],
-                color[2],
-                color[3],
-            ];
+            let mut rgba = [color[0], color[1], color[2], color[3]];
             ui.horizontal(|ui| {
                 ui.add(
                     egui::DragValue::new(time)
@@ -2586,7 +3021,11 @@ fn curve_graph(ui: &mut egui::Ui, points: impl Iterator<Item = (f32, f32)>) {
         if let Some(&(t, value)) = points.first() {
             let x = rect.left() + t.clamp(0.0, 1.0) * rect.width();
             let y = rect.bottom() - value.clamp(-1.0, 4.0) / 4.0 * rect.height();
-            painter.circle_filled(egui::pos2(x, y), 2.5, egui::Color32::from_rgb(120, 190, 255));
+            painter.circle_filled(
+                egui::pos2(x, y),
+                2.5,
+                egui::Color32::from_rgb(120, 190, 255),
+            );
         }
         return;
     }
@@ -2641,11 +3080,7 @@ fn module_editor(ui: &mut egui::Ui, module: &mut particles::ModuleSpec) {
                     .speed(0.01)
                     .prefix("freq "),
             );
-            ui.add(
-                egui::DragValue::new(octaves)
-                    .range(1..=3)
-                    .prefix("oct "),
-            );
+            ui.add(egui::DragValue::new(octaves).range(1..=3).prefix("oct "));
         }
         particles::ModuleSpec::Collision {
             mode,
@@ -4361,9 +4796,9 @@ mod tests {
         assert!(lines.contains(&"rejected: budget_exhausted x1".to_string()));
         assert!(lines.contains(&"rejected: missing_effect x1".to_string()));
         assert!(lines.contains(&"fallback_cpu(gpu_unavailable) x1".to_string()));
-        assert!(lines.contains(
-            &"rejected: unsupported (gpu pool allocation failed) x1".to_string()
-        ));
+        assert!(
+            lines.contains(&"rejected: unsupported (gpu pool allocation failed) x1".to_string())
+        );
         assert!(lines.contains(&"restart_play_required x1".to_string()));
         assert!(particle_rejection_lines(&[]).is_empty());
     }
@@ -4596,5 +5031,78 @@ mod tests {
             EditorAction::Status(message) if message.contains("outside the scripts folder")
         )));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn drop_zones_split_a_hierarchy_row() {
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 10.0), egui::vec2(100.0, 20.0));
+        assert_eq!(drop_place(rect, egui::pos2(10.0, 12.0)), DropPlace::Before);
+        assert_eq!(drop_place(rect, egui::pos2(10.0, 20.0)), DropPlace::Into);
+        assert_eq!(drop_place(rect, egui::pos2(10.0, 28.0)), DropPlace::After);
+    }
+
+    #[test]
+    fn hierarchy_drop_rejects_self_and_descendants() {
+        let mut world = scene::Scene::new();
+        let root = world.spawn();
+        let child = world.spawn_child(root).unwrap();
+        let grand = world.spawn_child(child).unwrap();
+        let sibling = world.spawn();
+        assert!(!hierarchy_drop_valid(&world, root, root, DropPlace::Into));
+        assert!(!hierarchy_drop_valid(&world, root, child, DropPlace::Into));
+        assert!(!hierarchy_drop_valid(
+            &world,
+            root,
+            grand,
+            DropPlace::Before
+        ));
+        assert!(hierarchy_drop_valid(&world, root, sibling, DropPlace::Into));
+        assert!(hierarchy_drop_valid(&world, child, root, DropPlace::Before));
+        assert!(hierarchy_drop_valid(
+            &world,
+            grand,
+            sibling,
+            DropPlace::After
+        ));
+    }
+
+    #[test]
+    fn moving_a_hierarchy_row_keeps_its_world_position() {
+        let mut world = scene::Scene::new();
+        let left = world.spawn();
+        let right = world.spawn();
+        let child = world.spawn_child(left).unwrap();
+        world
+            .set_local_position(left, scene::Vec3::new(1.0, 0.0, 0.0))
+            .unwrap();
+        world
+            .set_local_position(right, scene::Vec3::new(10.0, 0.0, 0.0))
+            .unwrap();
+        world
+            .set_local_position(child, scene::Vec3::new(0.0, 2.0, 0.0))
+            .unwrap();
+        world.update();
+        let before = world.world(child).unwrap().w_axis.truncate();
+        move_hierarchy_entity(&mut world, child, HierarchyDrop::Into(right));
+        world.update();
+        assert_eq!(world.parent(child).unwrap(), Some(right));
+        let after = world.world(child).unwrap().w_axis.truncate();
+        assert!((after - before).length() < 1.0e-4, "{before} -> {after}");
+    }
+
+    #[test]
+    fn moving_a_hierarchy_row_reorders_and_unparents() {
+        let mut world = scene::Scene::new();
+        let parent = world.spawn();
+        let a = world.spawn_child(parent).unwrap();
+        let b = world.spawn_child(parent).unwrap();
+        move_hierarchy_entity(&mut world, b, HierarchyDrop::Before(a));
+        assert_eq!(
+            world.children(parent).unwrap().collect::<Vec<_>>(),
+            vec![b, a]
+        );
+        move_hierarchy_entity(&mut world, b, HierarchyDrop::Root);
+        assert_eq!(world.parent(b).unwrap(), None);
+        assert_eq!(world.parent(a).unwrap(), Some(parent));
     }
 }

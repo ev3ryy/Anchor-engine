@@ -92,6 +92,48 @@ impl Hierarchy {
         self.last_child[parent as usize] = child;
     }
 
+    pub(crate) fn link_root_before(&mut self, slot: u32, before: u32) {
+        if before == NONE {
+            self.link_root(slot);
+            return;
+        }
+        let index = slot as usize;
+        let next = before as usize;
+        let prev = self.prev_sibling[next];
+        self.parent[index] = NONE;
+        self.prev_sibling[index] = prev;
+        self.next_sibling[index] = before;
+        self.prev_sibling[next] = slot;
+        if prev == NONE {
+            self.first_root = slot;
+        } else {
+            self.next_sibling[prev as usize] = slot;
+        }
+    }
+
+    pub(crate) fn link_child_before(&mut self, parent: u32, child: u32, before: u32) {
+        if before == NONE {
+            self.link_child(parent, child);
+            return;
+        }
+        let index = child as usize;
+        let next = before as usize;
+        let prev = self.prev_sibling[next];
+        self.parent[index] = parent;
+        self.prev_sibling[index] = prev;
+        self.next_sibling[index] = before;
+        self.prev_sibling[next] = child;
+        if prev == NONE {
+            self.first_child[parent as usize] = child;
+        } else {
+            self.next_sibling[prev as usize] = child;
+        }
+    }
+
+    pub(crate) fn next_sibling_of(&self, slot: u32) -> u32 {
+        self.next_sibling[slot as usize]
+    }
+
     pub(crate) fn unlink(&mut self, slot: u32) {
         let index = slot as usize;
         let prev = self.prev_sibling[index];

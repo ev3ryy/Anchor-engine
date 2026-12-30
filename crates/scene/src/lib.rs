@@ -184,6 +184,51 @@ impl Scene {
         Ok(())
     }
 
+    /// Places `entity` just before `before` under `before`'s parent.
+    // Not scriptable: sibling order is editor presentation; scripts append through `set_parent`.
+    pub fn set_parent_before(&mut self, entity: Entity, before: Entity) -> Result<(), Error> {
+        self.set_sibling_position(entity, before, false)
+    }
+
+    /// Places `entity` just after `after` under `after`'s parent.
+    // Not scriptable: sibling order is editor presentation; scripts append through `set_parent`.
+    pub fn set_parent_after(&mut self, entity: Entity, after: Entity) -> Result<(), Error> {
+        self.set_sibling_position(entity, after, true)
+    }
+
+    fn set_sibling_position(
+        &mut self,
+        entity: Entity,
+        anchor: Entity,
+        after: bool,
+    ) -> Result<(), Error> {
+        let slot = self.slot(entity)? as u32;
+        let anchor_slot = self.slot(anchor)? as u32;
+        if slot == anchor_slot {
+            return Ok(());
+        }
+        let parent_slot = self.hierarchy.parent_of(anchor_slot);
+        if parent_slot == slot || (parent_slot != NONE && self.hierarchy.reaches(parent_slot, slot))
+        {
+            return Err(Error::Cycle);
+        }
+        self.hierarchy.unlink(slot);
+        let before_slot = if after {
+            self.hierarchy.next_sibling_of(anchor_slot)
+        } else {
+            anchor_slot
+        };
+        if parent_slot == NONE {
+            self.hierarchy.link_root_before(slot, before_slot);
+        } else {
+            self.hierarchy
+                .link_child_before(parent_slot, slot, before_slot);
+        }
+        self.structure_dirty = true;
+        self.transforms_dirty = true;
+        Ok(())
+    }
+
     pub fn parent(&self, entity: Entity) -> Result<Option<Entity>, Error> {
         let slot = self.slot(entity)? as u32;
         let parent = self.hierarchy.parent_of(slot);

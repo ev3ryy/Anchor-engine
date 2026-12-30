@@ -98,6 +98,85 @@ fn reparent_updates_world() {
 }
 
 #[test]
+fn set_parent_before_and_after_reorders_siblings() {
+    let mut scene = Scene::new();
+    let parent = scene.spawn();
+    let a = scene.spawn_child(parent).unwrap();
+    let b = scene.spawn_child(parent).unwrap();
+    let c = scene.spawn_child(parent).unwrap();
+
+    scene.set_parent_before(c, a).unwrap();
+    assert_eq!(
+        scene.children(parent).unwrap().collect::<Vec<_>>(),
+        vec![c, a, b]
+    );
+    scene.set_parent_after(a, b).unwrap();
+    assert_eq!(
+        scene.children(parent).unwrap().collect::<Vec<_>>(),
+        vec![c, b, a]
+    );
+    scene.set_parent_before(a, a).unwrap();
+    assert_eq!(
+        scene.children(parent).unwrap().collect::<Vec<_>>(),
+        vec![c, b, a]
+    );
+}
+
+#[test]
+fn set_parent_before_moves_between_parents() {
+    let mut scene = Scene::new();
+    let left = scene.spawn();
+    let right = scene.spawn();
+    let first = scene.spawn_child(right).unwrap();
+    let second = scene.spawn_child(right).unwrap();
+    let child = scene.spawn_child(left).unwrap();
+    scene
+        .set_local_position(right, Vec3::new(10.0, 0.0, 0.0))
+        .unwrap();
+    scene.set_local_position(child, Vec3::X).unwrap();
+    scene.update();
+    close(translation(&scene, child), Vec3::X);
+
+    scene.set_parent_before(child, second).unwrap();
+    scene.update();
+    assert_eq!(scene.parent(child).unwrap(), Some(right));
+    assert_eq!(
+        scene.children(right).unwrap().collect::<Vec<_>>(),
+        vec![first, child, second]
+    );
+    close(translation(&scene, child), Vec3::new(11.0, 0.0, 0.0));
+}
+
+#[test]
+fn set_parent_before_rejects_a_descendant_anchor() {
+    let mut scene = Scene::new();
+    let root = scene.spawn();
+    let child = scene.spawn_child(root).unwrap();
+    let grand = scene.spawn_child(child).unwrap();
+    assert!(matches!(
+        scene.set_parent_before(root, grand),
+        Err(Error::Cycle)
+    ));
+    assert!(matches!(
+        scene.set_parent_after(root, child),
+        Err(Error::Cycle)
+    ));
+    assert_eq!(scene.parent(root).unwrap(), None);
+    assert_eq!(scene.parent(grand).unwrap(), Some(child));
+}
+
+#[test]
+fn set_parent_after_moves_to_the_root_order() {
+    let mut scene = Scene::new();
+    let a = scene.spawn();
+    let b = scene.spawn();
+    let child = scene.spawn_child(a).unwrap();
+    scene.set_parent_after(child, a).unwrap();
+    assert_eq!(scene.roots().collect::<Vec<_>>(), vec![a, child, b]);
+    assert_eq!(scene.parent(child).unwrap(), None);
+}
+
+#[test]
 fn parent_cycle_is_rejected() {
     let mut scene = Scene::new();
     let root = scene.spawn();

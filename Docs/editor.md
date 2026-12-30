@@ -11,6 +11,12 @@ The editor is a dock of panels over one scene. `editor.ron` beside `project.ron`
 | Stats | Frame time, camera pose, script failures, particle pools/backends/rejections and cooked format version |
 | Console | `print` output from scripts |
 
+## Hierarchy
+
+Click selects an entity; Ctrl/Cmd-click toggles it, Shift-click selects the visible range, Delete removes the selection and Ctrl+D duplicates it. F2 renames the primary selection inline; Enter commits and Escape cancels. The right-click menu has **Rename**, **Child**, **Unparent** and **Delete**.
+
+Drag a row onto another row's middle to reparent it as a child, or onto the top or bottom quarter to place it before or after that sibling. Drag a row onto **Drop here to unparent** (shown while dragging) to move it to the scene root. Reparenting preserves the entity's world transform; dropping onto the entity itself or one of its descendants is rejected.
+
 ## Assets
 
 The Assets tab indexes the project folder (`project.ron`), its `assets` folder and its `scripts` folder. It never descends into `target`, `src`, `.git` or a `cooked` folder, and it does not list `project.ron`, `Cargo.toml`, `Cargo.lock`, `editor.ron` or `engine.ron`.

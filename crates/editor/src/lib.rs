@@ -223,6 +223,7 @@ pub struct Editor {
     free_ready: Vec<egui::TextureId>,
     viewport_rect: Option<egui::Rect>,
     selection: Selection,
+    hierarchy: panels::HierarchyState,
     history: history::History,
     gizmo: gizmo::ObjectGizmo,
     scene: Option<scene_texture::SceneTexture>,
@@ -303,6 +304,7 @@ impl Editor {
             free_ready: Vec::new(),
             viewport_rect: None,
             selection: Selection::default(),
+            hierarchy: panels::HierarchyState::default(),
             history: history::History::default(),
             gizmo: gizmo::ObjectGizmo::default(),
             scene: None,
@@ -391,6 +393,7 @@ impl Editor {
         self.browser.poll(&context);
         let mut dock = self.dock.take().unwrap_or_else(panels::dock_state);
         let mut selection = std::mem::take(&mut self.selection);
+        let mut hierarchy = std::mem::take(&mut self.hierarchy);
         let mut history = std::mem::take(&mut self.history);
         let mut gizmo = std::mem::take(&mut self.gizmo);
         let mut engine = std::mem::replace(&mut self.engine, EngineSettings::fallback());
@@ -547,6 +550,7 @@ impl Editor {
                 scene,
                 world: view.scene,
                 selection: &mut selection,
+                hierarchy: &mut hierarchy,
                 history: &mut history,
                 gizmo: &mut gizmo,
                 default_material: view.default_material,
@@ -579,6 +583,7 @@ impl Editor {
         history.finish_frame();
         selection.retain_valid(view.scene);
         self.selection = selection;
+        self.hierarchy = hierarchy;
         self.history = history;
         self.gizmo = gizmo;
         self.browser = browser;

@@ -7,6 +7,7 @@ pub enum BlendMode {
     Add,
     Premultiplied,
     PremultipliedAlpha,
+    AlphaOnly,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -82,6 +83,15 @@ pub fn description(name: &str) -> GraphicsState {
             depth_write: false,
             depth_compare: vk::CompareOp::ALWAYS,
             blend: BlendMode::PremultipliedAlpha,
+        },
+        "silhouette" => GraphicsState {
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            cull: vk::CullModeFlags::NONE,
+            front_face: vk::FrontFace::COUNTER_CLOCKWISE,
+            depth_test: false,
+            depth_write: false,
+            depth_compare: vk::CompareOp::ALWAYS,
+            blend: BlendMode::AlphaOnly,
         },
         _ => GraphicsState::opaque_mesh(),
     }

@@ -51,9 +51,6 @@ float3 apply_outline(float3 color, float2 uv) {
         }
     }
     float3 tint = float3(post_push.outline_r, post_push.outline_g, post_push.outline_b);
-    if (here > 0.0) {
-        color = lerp(color, tint, 0.25 * post_push.outline_a);
-    }
     return lerp(color, tint, saturate(ring - here) * post_push.outline_a);
 }
 

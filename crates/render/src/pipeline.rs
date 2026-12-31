@@ -119,6 +119,7 @@ pub fn vertex_layout(name: &str) -> Option<VertexLayout> {
     match name {
         "shadow" => Some(POSITION_ONLY_VERTEX),
         "visibility" | "visibility_cutout" | "shadow_cutout" => Some(POSITION_UV_VERTEX),
+        "silhouette" => Some(POSITION_ONLY_VERTEX),
         "ui_rect" => Some(UI_RECT_VERTEX),
         "ui_image" => Some(UI_IMAGE_VERTEX),
         _ => None,
@@ -264,13 +265,17 @@ pub fn create_graphics(
         .line_width(1.0);
     let multisample =
         vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples);
-    let write_mask = if state.blend == BlendMode::Premultiplied {
-        vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B
-    } else {
-        vk::ColorComponentFlags::R
-            | vk::ColorComponentFlags::G
-            | vk::ColorComponentFlags::B
-            | vk::ColorComponentFlags::A
+    let write_mask = match state.blend {
+        BlendMode::Premultiplied => {
+            vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B
+        }
+        BlendMode::AlphaOnly => vk::ColorComponentFlags::A,
+        _ => {
+            vk::ColorComponentFlags::R
+                | vk::ColorComponentFlags::G
+                | vk::ColorComponentFlags::B
+                | vk::ColorComponentFlags::A
+        }
     };
     let mut color_attachment =
         vk::PipelineColorBlendAttachmentState::default().color_write_mask(write_mask);

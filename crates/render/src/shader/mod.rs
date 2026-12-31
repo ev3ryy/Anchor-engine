@@ -556,6 +556,7 @@ impl ShaderSet {
         let depth_format = if state::is_fullscreen(name)
             || state::is_particle_shader(name)
             || state::is_ui_shader(name)
+            || name == "silhouette"
         {
             vk::Format::UNDEFINED
         } else {
@@ -632,6 +633,7 @@ impl ShaderSet {
             if state::is_fullscreen(name)
                 || state::is_particle_shader(name)
                 || state::is_ui_shader(name)
+                || name == "silhouette"
             {
                 vk::Format::UNDEFINED
             } else {
@@ -872,7 +874,9 @@ fn program_color(name: &str, swapchain: vk::Format) -> Option<vk::Format> {
     match name {
         "shadow" | "shadow_cutout" => None,
         "visibility" | "visibility_cutout" => Some(vk::Format::R32G32_UINT),
-        "bloom_down" | "bloom_up" | "particle" => Some(vk::Format::R16G16B16A16_SFLOAT),
+        "bloom_down" | "bloom_up" | "particle" | "silhouette" => {
+            Some(vk::Format::R16G16B16A16_SFLOAT)
+        }
         _ => Some(swapchain),
     }
 }

@@ -183,8 +183,8 @@ pub struct Outline {
 impl Default for Outline {
     fn default() -> Self {
         Self {
-            color: [1.0, 0.62, 0.1, 1.0],
-            width: 2,
+            color: [1.0, 0.78, 0.16, 1.0],
+            width: 3,
         }
     }
 }
@@ -929,6 +929,7 @@ impl Context {
             }
             (meshes, descriptor_set, material_buffers, cutout)
         };
+        let selection_active = !selection.is_empty();
         let drawn = if scene.is_some() {
             Some(FrameShaders {
                 cull: self.shaders.compute("cull")?,
@@ -940,6 +941,7 @@ impl Context {
                 visibility: self.shaders.pipeline("visibility", &[])?,
                 visibility_cutout: self.shaders.pipeline("visibility_cutout", &[])?,
                 shadow: self.shaders.pipeline("shadow", &[])?,
+                silhouette: self.shaders.pipeline("silhouette", &[])?,
                 shadow_cutout: self.shaders.pipeline("shadow_cutout", &[])?,
                 bloom_down: self.shaders.pipeline("bloom_down", &[])?,
                 bloom_up: self.shaders.pipeline("bloom_up", &[])?,
@@ -1063,6 +1065,7 @@ impl Context {
                     frame_extent,
                     &mut self.particles,
                     particle_msaa,
+                    selection_active,
                     &mut self.outline,
                     grain_time,
                     &mut self.gpu,
@@ -1248,6 +1251,7 @@ struct FrameShaders {
     visibility: shader::DrawBinding,
     visibility_cutout: shader::DrawBinding,
     shadow: shader::DrawBinding,
+    silhouette: shader::DrawBinding,
     shadow_cutout: shader::DrawBinding,
     bloom_down: shader::DrawBinding,
     bloom_up: shader::DrawBinding,
@@ -1515,6 +1519,7 @@ fn record_frame(
     extent: vk::Extent2D,
     particles: &mut particle::Particles,
     particle_msaa: bool,
+    selection_active: bool,
     outline: &Outline,
     grain_time: f32,
     gpu: &mut tracy_gpu::GpuProfiler,
@@ -1551,6 +1556,7 @@ fn record_frame(
             extent,
             particles,
             particle_msaa,
+            selection_active,
             outline,
             grain_time,
             gpu,
@@ -1749,6 +1755,7 @@ fn record_passes(
     extent: vk::Extent2D,
     particles: &mut particle::Particles,
     particle_msaa: bool,
+    selection_active: bool,
     outline: &Outline,
     grain_time: f32,
     gpu: &mut tracy_gpu::GpuProfiler,
@@ -1797,6 +1804,22 @@ fn record_passes(
         descriptor_set,
     );
     gpu.end(&mut shade, device, command_buffer);
+    if selection_active {
+        let mut silhouette = profile::gpu_zone!(gpu, device, command_buffer, "silhouette");
+        record_silhouette(
+            device,
+            command_buffer,
+            scene.extent,
+            targets,
+            drawn,
+            descriptor_set,
+            list,
+            cutout,
+            meshes,
+            frame,
+        );
+        gpu.end(&mut silhouette, device, command_buffer);
+    }
     record_particles(
         device,
         command_buffer,
@@ -2245,6 +2268,77 @@ fn record_shade(
         vk::PipelineStageFlags2::FRAGMENT_SHADER,
         vk::AccessFlags2::SHADER_SAMPLED_READ,
         vk::ImageLayout::GENERAL,
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+    );
+    cmd_barriers(device, command_buffer, &[to_sample]);
+    targets.set_hdr_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+}
+
+fn record_silhouette(
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
+    extent: vk::Extent2D,
+    targets: &mut frame::FrameTargets,
+    drawn: FrameShaders,
+    descriptor_set: vk::DescriptorSet,
+    list: &instances::DrawList,
+    cutout: &[bool],
+    meshes: &[primitive::DrawMesh],
+    frame: &mut material::FramePush,
+) {
+    let (image, view, layout) = targets.hdr();
+    let (src_stage, src_access) = color_source(layout);
+    let to_attachment = image_barrier(
+        image,
+        color_range(),
+        src_stage,
+        src_access,
+        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        layout,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+    );
+    cmd_barriers(device, command_buffer, &[to_attachment]);
+    targets.set_hdr_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+    let color = vk::RenderingAttachmentInfo::default()
+        .image_view(view)
+        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .load_op(vk::AttachmentLoadOp::LOAD)
+        .store_op(vk::AttachmentStoreOp::STORE);
+    let rendering = vk::RenderingInfo::default()
+        .render_area(vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent,
+        })
+        .layer_count(1)
+        .color_attachments(std::slice::from_ref(&color));
+    unsafe { device.cmd_begin_rendering(command_buffer, &rendering) };
+    let (visible, visible_cutout, visible_meshes) = list_range(list, cutout, meshes, 0);
+    if !visible.is_empty() {
+        draw_geometry(
+            device,
+            command_buffer,
+            drawn.silhouette,
+            drawn.silhouette,
+            descriptor_set,
+            targets.descriptor_set(),
+            visible,
+            visible_cutout,
+            visible_meshes,
+            frame,
+            extent,
+            false,
+        );
+    }
+    unsafe { device.cmd_end_rendering(command_buffer) };
+    let to_sample = image_barrier(
+        image,
+        color_range(),
+        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        vk::PipelineStageFlags2::FRAGMENT_SHADER,
+        vk::AccessFlags2::SHADER_SAMPLED_READ,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
     );
     cmd_barriers(device, command_buffer, &[to_sample]);

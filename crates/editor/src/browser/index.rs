@@ -19,8 +19,8 @@ enum Meta {
     Material(Result<asset::Material, String>),
     Scene(Result<asset::Document, String>),
     Particle(Result<AssetId, String>),
-    Rig(Result<AssetId, String>),
-    Animation(Result<AssetId, String>),
+    Rig(Result<String, String>),
+    Animation(Result<String, String>),
 }
 
 struct CachedFile {
@@ -333,6 +333,10 @@ fn walk(
             Some(cached) if !force && cached.stamp == stamp => (cached.id, cached.meta.clone()),
             _ => parse_file(&path, kind),
         };
+        let detail = match &meta {
+            Meta::Rig(Ok(detail)) | Meta::Animation(Ok(detail)) => Some(detail.clone()),
+            _ => None,
+        };
         next_cache.insert(path.clone(), CachedFile { stamp, id, meta });
         entries.push(Entry {
             rel: relative(&path, project),
@@ -340,6 +344,7 @@ fn walk(
             kind,
             id,
             stamp,
+            detail,
             problem: None,
         });
     }
@@ -419,11 +424,13 @@ fn parse_file(path: &Path, kind: AssetKind) -> (Option<AssetId>, Meta) {
                     let document =
                         asset::rig::parse_rig(&text).map_err(|err| err.to_string())?;
                     document.validate().map_err(|err| err.to_string())?;
-                    AssetId::parse(&document.guid)
-                        .ok_or_else(|| format!("invalid rig guid: {}", document.guid))
+                    let id = AssetId::parse(&document.guid)
+                        .ok_or_else(|| format!("invalid rig guid: {}", document.guid))?;
+                    let detail = format!("{} · {} joints", document.name, document.joints.len());
+                    Ok((id, detail))
                 });
             match parsed {
-                Ok(id) => (Some(id), Meta::Rig(Ok(id))),
+                Ok((id, detail)) => (Some(id), Meta::Rig(Ok(detail))),
                 Err(err) => (None, Meta::Rig(Err(err))),
             }
         }
@@ -433,16 +440,32 @@ fn parse_file(path: &Path, kind: AssetKind) -> (Option<AssetId>, Meta) {
                 .and_then(|text| {
                     let document =
                         asset::animation::parse_clip(&text).map_err(|err| err.to_string())?;
-                    let directory = path.parent().unwrap_or_else(|| Path::new("."));
-                    let rig = asset::resolve_stored_in(&document.rig, &[directory]);
-                    if !document.rig.trim().is_empty() && !rig.is_file() {
+                    let id = AssetId::parse(&document.guid)
+                        .ok_or_else(|| format!("invalid animation guid: {}", document.guid))?;
+                    let rig_path = asset::animation::resolve_relative(path, &document.rig, "rig")
+                        .map_err(|err| err.to_string())?;
+                    if !rig_path.is_file() {
                         return Err(format!("rig missing: {}", document.rig));
                     }
-                    AssetId::parse(&document.guid)
-                        .ok_or_else(|| format!("invalid animation guid: {}", document.guid))
+                    let rig_text = std::fs::read_to_string(&rig_path)
+                        .map_err(|err| format!("rig {}: {err}", document.rig))?;
+                    let rig_document =
+                        asset::rig::parse_rig(&rig_text).map_err(|err| err.to_string())?;
+                    let rig = rig_document.to_rig().map_err(|err| err.to_string())?;
+                    if document.additive_reference.is_none() {
+                        document.cook(&rig).map_err(|err| err.to_string())?;
+                    }
+                    let detail = format!(
+                        "{} · {} joints · {:.2} s · {} event(s)",
+                        document.name,
+                        rig.joint_count(),
+                        document.duration,
+                        document.events.len()
+                    );
+                    Ok((id, detail))
                 });
             match parsed {
-                Ok(id) => (Some(id), Meta::Animation(Ok(id))),
+                Ok((id, detail)) => (Some(id), Meta::Animation(Ok(detail))),
                 Err(err) => (None, Meta::Animation(Err(err))),
             }
         }
@@ -851,6 +874,85 @@ mod tests {
         assert_eq!(problem(&snapshot, "assets/raw.ogg"), None);
         assert!(asset::audio_import_path(&roots.assets.join("raw.ogg")).is_file());
         assert!(problem(&snapshot, "assets/broken.ogg").is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rig_and_animation_metadata_are_indexed_and_broken_clips_are_flagged() {
+        let (root, roots) = diagnostic_root("animation-meta");
+        let animation_dir = roots.assets.join("animation");
+        std::fs::create_dir_all(&animation_dir).unwrap();
+        std::fs::write(
+            animation_dir.join("hero.rig.ron"),
+            r#"(
+                version: 1,
+                guid: "11111111-1111-4111-8111-111111111111",
+                name: "hero",
+                joints: [
+                    (name: "root", parent: None),
+                    (name: "hips", parent: Some("root"), translation: [0.0, 1.0, 0.0]),
+                ],
+            )"#,
+        )
+        .unwrap();
+        std::fs::write(
+            animation_dir.join("run.anim.ron"),
+            r#"(
+                version: 1,
+                guid: "22222222-2222-4222-8222-222222222222",
+                name: "run",
+                rig: "hero.rig.ron",
+                duration: 1.5,
+                events: [(time: 0.5, name: "step")],
+                tracks: [],
+            )"#,
+        )
+        .unwrap();
+        std::fs::write(
+            animation_dir.join("bad.anim.ron"),
+            r#"(
+                version: 1,
+                guid: "33333333-3333-4333-8333-333333333333",
+                name: "bad",
+                rig: "missing.rig.ron",
+                duration: 1.0,
+                tracks: [],
+            )"#,
+        )
+        .unwrap();
+
+        let snapshot = scan_cached_for_test(&roots, &mut HashMap::new());
+        let rig = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.rel == "assets/animation/hero.rig.ron")
+            .expect("rig is indexed");
+        assert_eq!(rig.kind, AssetKind::Rig);
+        assert_eq!(
+            rig.id,
+            Some(scene::AssetId::parse("11111111-1111-4111-8111-111111111111").unwrap())
+        );
+        assert!(rig.detail.as_deref().unwrap().contains("2 joints"));
+        assert_eq!(rig.problem, None);
+        let clip = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.rel == "assets/animation/run.anim.ron")
+            .expect("animation is indexed");
+        assert_eq!(clip.kind, AssetKind::Animation);
+        let detail = clip.detail.as_deref().unwrap();
+        assert!(detail.contains("2 joints"), "{detail}");
+        assert!(detail.contains("1.50 s"), "{detail}");
+        assert!(detail.contains("1 event"), "{detail}");
+        assert_eq!(clip.problem, None);
+        assert!(
+            snapshot
+                .entries
+                .iter()
+                .find(|entry| entry.rel == "assets/animation/bad.anim.ron")
+                .and_then(|entry| entry.problem.as_deref())
+                .is_some_and(|problem| problem.contains("rig missing"))
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -100,6 +100,7 @@ impl<P: game::Project> App<P> {
                 self.animation_runtime.reset();
                 self.animation_sync.clear();
                 self.animation_driver.reset();
+                self.animation_restart_required = false;
                 self.animations.scene_changed(
                     wanted_rigs,
                     wanted_animations,

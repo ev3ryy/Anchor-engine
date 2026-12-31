@@ -21,6 +21,7 @@ pub(crate) enum Tab {
     Inspector,
     Stats,
     Console,
+    Timeline,
 }
 
 pub(crate) struct Panels<'a> {
@@ -55,6 +56,9 @@ pub(crate) struct Panels<'a> {
     pub particle_statuses: &'a [(scene::Entity, particles::InstanceStatus)],
     pub particle_instances: &'a [(scene::Entity, Option<particles::Backend>, u32)],
     pub particle_budget: crate::ParticleBudgetView,
+    pub animator_statuses: &'a [crate::AnimatorStatusView],
+    pub animation_restart_required: bool,
+    pub animation_preview: &'a mut crate::animation_preview::AnimationPreview,
 }
 
 #[derive(Clone)]
@@ -138,7 +142,11 @@ pub(crate) fn dock_state() -> DockState<Tab> {
     let surface = dock.main_surface_mut();
     surface.split_left(NodeIndex::root(), 0.21796943, vec![Tab::Hierarchy]);
     surface.split_right(NodeIndex::root(), 0.8270833, vec![Tab::Inspector]);
-    surface.split_below(NodeIndex::root(), 0.7944734, vec![Tab::Stats, Tab::Console]);
+    surface.split_below(
+        NodeIndex::root(),
+        0.7944734,
+        vec![Tab::Stats, Tab::Console, Tab::Timeline],
+    );
     if let Some((node, _)) = surface.find_tab(&Tab::Hierarchy) {
         surface.split_below(node, 0.5, vec![Tab::Assets]);
     }
@@ -187,6 +195,34 @@ pub(crate) fn ensure_console(dock: &mut DockState<Tab>) {
     }
 }
 
+/// Adds the Timeline tab to a saved layout that predates it, after Console/Stats.
+pub(crate) fn ensure_timeline(dock: &mut DockState<Tab>) {
+    if dock.find_tab(&Tab::Timeline).is_some() {
+        return;
+    }
+    let surface = dock.main_surface_mut();
+    let anchor = surface
+        .find_tab(&Tab::Console)
+        .or_else(|| surface.find_tab(&Tab::Stats));
+    match anchor {
+        Some((node, tab)) => {
+            let Ok(leaf) = surface.leaf_mut(node) else {
+                return;
+            };
+            let active = leaf.active;
+            let insert = tab.0 + 1;
+            leaf.insert_tab(insert, Tab::Timeline);
+            let restored = if active.0 >= insert {
+                egui_dock::TabIndex(active.0 + 1)
+            } else {
+                active
+            };
+            let _ = leaf.set_active_tab(restored);
+        }
+        None => surface.push_to_first_leaf(Tab::Timeline),
+    }
+}
+
 /// Scrolling history of `print` lines. Rows are laid out by index so a long session costs the
 /// visible lines only.
 fn console_panel(ui: &mut egui::Ui, lines: &mut Vec<String>) {
@@ -223,6 +259,7 @@ impl TabViewer for Panels<'_> {
             Tab::Inspector => "Inspector",
             Tab::Stats => "Stats",
             Tab::Console => "Console",
+            Tab::Timeline => "Timeline",
         }
         .into()
     }
@@ -382,6 +419,8 @@ impl TabViewer for Panels<'_> {
                     self.particle_statuses,
                     self.particle_instances,
                     self.particle_budget,
+                    self.animator_statuses,
+                    self.animation_restart_required,
                 );
             }
             Tab::Stats => {
@@ -425,6 +464,14 @@ impl TabViewer for Panels<'_> {
             Tab::Console => {
                 console_panel(ui, self.console);
             }
+            Tab::Timeline => {
+                self.animation_preview.show(
+                    ui,
+                    self.world,
+                    self.playback,
+                    self.browser.catalog(),
+                );
+            }
         }
     }
 
@@ -440,6 +487,8 @@ impl TabViewer for Panels<'_> {
         // Hierarchy and the browser scroll themselves so only the visible rows become widgets.
         if matches!(tab, Tab::Viewport | Tab::Hierarchy | Tab::Assets) {
             [false, false]
+        } else if matches!(tab, Tab::Timeline) {
+            [true, true]
         } else {
             [true, true]
         }
@@ -1300,10 +1349,77 @@ fn drop_asset(
                 "model: import it from the Assets preview or double-click it".to_string(),
             ));
         }
-        crate::browser::AssetKind::Rig | crate::browser::AssetKind::Animation => {
-            actions.push(EditorAction::Status(
-                "animation assets are assigned through an entity's Animator inspector".to_string(),
-            ));
+        crate::browser::AssetKind::Rig => {
+            let Ok(document) = asset::rig::load_rig(&asset.path) else {
+                actions.push(EditorAction::Status(format!(
+                    "rig: {}",
+                    asset.path.display()
+                )));
+                return;
+            };
+            let Some(id) = scene::AssetId::parse(&document.guid) else {
+                actions.push(EditorAction::Status(format!(
+                    "rig guid: {}",
+                    document.guid
+                )));
+                return;
+            };
+            history.record(world, selection, materials, None);
+            let mut animator = world
+                .get::<scene::Animator>(entity)
+                .ok()
+                .flatten()
+                .copied()
+                .unwrap_or_default();
+            animator.rig = id;
+            let _ = world.insert(entity, animator);
+        }
+        crate::browser::AssetKind::Animation => {
+            let Ok(document) = asset::animation::load_clip(&asset.path) else {
+                actions.push(EditorAction::Status(format!(
+                    "animation: {}",
+                    asset.path.display()
+                )));
+                return;
+            };
+            let Some(id) = scene::AssetId::parse(&document.guid) else {
+                actions.push(EditorAction::Status(format!(
+                    "animation guid: {}",
+                    document.guid
+                )));
+                return;
+            };
+            let directory = asset
+                .path
+                .parent()
+                .unwrap_or_else(|| Path::new("."));
+            let rig_id = asset::rig::load_rig(&asset::resolve_stored_in(&document.rig, &[directory]))
+                .ok()
+                .and_then(|rig| scene::AssetId::parse(&rig.guid));
+            let existing = world
+                .get::<scene::Animator>(entity)
+                .ok()
+                .flatten()
+                .copied();
+            let mut animator = match existing {
+                Some(animator) => animator,
+                None => match rig_id {
+                    Some(rig) => scene::Animator {
+                        rig,
+                        ..scene::Animator::default()
+                    },
+                    None => {
+                        actions.push(EditorAction::Status(format!(
+                            "animation rig missing: {}",
+                            document.rig
+                        )));
+                        return;
+                    }
+                },
+            };
+            animator.clip = Some(id);
+            history.record(world, selection, materials, None);
+            let _ = world.insert(entity, animator);
         }
         crate::browser::AssetKind::Particle => {
             let id = match asset::particle::load_effect(&asset.path) {
@@ -1535,6 +1651,8 @@ pub(crate) fn inspector(
     particle_statuses: &[(scene::Entity, particles::InstanceStatus)],
     particle_instances: &[(scene::Entity, Option<particles::Backend>, u32)],
     particle_budget: crate::ParticleBudgetView,
+    animator_statuses: &[crate::AnimatorStatusView],
+    animation_restart_required: bool,
 ) {
     let Some(entity) = selection.primary() else {
         ui.label("No selection");
@@ -1583,6 +1701,8 @@ pub(crate) fn inspector(
             particle_statuses,
             particle_instances,
             particle_budget,
+            animator_statuses,
+            animation_restart_required,
         );
     }
     ui.separator();
@@ -1685,6 +1805,8 @@ fn edit_component(
     particle_statuses: &[(scene::Entity, particles::InstanceStatus)],
     particle_instances: &[(scene::Entity, Option<particles::Backend>, u32)],
     particle_budget: crate::ParticleBudgetView,
+    animator_statuses: &[crate::AnimatorStatusView],
+    animation_restart_required: bool,
 ) {
     match id {
         scene::ComponentId::Name => {
@@ -1778,10 +1900,205 @@ fn edit_component(
             particle_instances,
             particle_budget,
         ),
+        scene::ComponentId::Animator => edit_animator(
+            ui,
+            history,
+            world,
+            selection,
+            materials,
+            entity,
+            catalog,
+            actions,
+            animator_statuses,
+            animation_restart_required,
+        ),
         other => edit_schema_component(
             ui, history, world, selection, materials, entity, other, catalog, actions,
         ),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn edit_animator(
+    ui: &mut egui::Ui,
+    history: &mut History,
+    world: &mut scene::Scene,
+    selection: &Selection,
+    materials: &[MaterialBinding],
+    entity: scene::Entity,
+    catalog: &crate::browser::Catalog,
+    actions: &mut Vec<EditorAction>,
+    animator_statuses: &[crate::AnimatorStatusView],
+    animation_restart_required: bool,
+) {
+    let Some(animator) = world
+        .get::<scene::Animator>(entity)
+        .ok()
+        .flatten()
+        .copied()
+    else {
+        return;
+    };
+    let mut next = animator;
+    ui.horizontal(|ui| {
+        ui.label("Rig");
+        let label = if animator.rig.0 == [0u8; 16] {
+            "none".to_string()
+        } else {
+            catalog
+                .rig(animator.rig)
+                .map(|entry| crate::browser::preview::file_label(&entry.path))
+                .unwrap_or_else(|| animator.rig.canonical())
+        };
+        egui::ComboBox::from_id_salt(("animator-rig", entity))
+            .selected_text(label)
+            .show_ui(ui, |ui| {
+                for entry in &catalog.rigs {
+                    let Some(id) = entry.id else { continue };
+                    if ui
+                        .selectable_label(
+                            animator.rig == id,
+                            crate::browser::preview::file_label(&entry.path),
+                        )
+                        .clicked()
+                    {
+                        next.rig = id;
+                    }
+                }
+            });
+    });
+    ui.horizontal(|ui| {
+        ui.label("Clip");
+        let label = animator
+            .clip
+            .and_then(|id| catalog.animation(id))
+            .map(|entry| crate::browser::preview::file_label(&entry.path))
+            .or_else(|| animator.clip.map(|id| id.canonical()))
+            .unwrap_or_else(|| "none".to_string());
+        egui::ComboBox::from_id_salt(("animator-clip", entity))
+            .selected_text(label)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(animator.clip.is_none(), "none").clicked() {
+                    next.clip = None;
+                }
+                for entry in &catalog.animations {
+                    let Some(id) = entry.id else { continue };
+                    if ui
+                        .selectable_label(
+                            animator.clip == Some(id),
+                            crate::browser::preview::file_label(&entry.path),
+                        )
+                        .clicked()
+                    {
+                        next.clip = Some(id);
+                    }
+                }
+            });
+    });
+    ui.checkbox(&mut next.playing, "Playing");
+    ui.horizontal(|ui| {
+        ui.label("Looping");
+        let label = match animator.looping {
+            None => "clip default",
+            Some(scene::AnimatorLoop::Once) => "once",
+            Some(scene::AnimatorLoop::Loop) => "loop",
+            Some(scene::AnimatorLoop::PingPong) => "ping_pong",
+        };
+        egui::ComboBox::from_id_salt(("animator-looping", entity))
+            .selected_text(label)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(animator.looping.is_none(), "clip default")
+                    .clicked()
+                {
+                    next.looping = None;
+                }
+                for (value, text) in [
+                    (scene::AnimatorLoop::Once, "once"),
+                    (scene::AnimatorLoop::Loop, "loop"),
+                    (scene::AnimatorLoop::PingPong, "ping_pong"),
+                ] {
+                    if ui
+                        .selectable_label(animator.looping == Some(value), text)
+                        .clicked()
+                    {
+                        next.looping = Some(value);
+                        break;
+                    }
+                }
+            });
+    });
+    let drag_id = egui::Id::new(("animator-speed", entity));
+    let speed_response = ui.horizontal(|ui| {
+        ui.label("Speed");
+        ui.add(
+            egui::DragValue::new(&mut next.speed)
+                .speed(0.05)
+                .range(-16.0..=16.0)
+                .fixed_decimals(2),
+        )
+    });
+    if !next.speed.is_finite() {
+        next.speed = animator.speed;
+    } else {
+        next.speed = next.speed.clamp(-16.0, 16.0);
+    }
+    let speed_only =
+        next.speed != animator.speed && next.rig == animator.rig && next.clip == animator.clip
+            && next.playing == animator.playing
+            && next.looping == animator.looping
+            && next.root_motion == animator.root_motion;
+    ui.horizontal(|ui| {
+        ui.label("Root motion");
+        let label = match animator.root_motion {
+            scene::AnimatorRootMotion::None => "none",
+            scene::AnimatorRootMotion::Extract => "extract",
+        };
+        egui::ComboBox::from_id_salt(("animator-root-motion", entity))
+            .selected_text(label)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut next.root_motion,
+                    scene::AnimatorRootMotion::None,
+                    "none",
+                );
+                ui.selectable_value(
+                    &mut next.root_motion,
+                    scene::AnimatorRootMotion::Extract,
+                    "extract",
+                );
+            });
+    });
+    if let Some(view) = animator_statuses.iter().find(|view| view.entity == entity) {
+        let status = match view.status {
+            scene::AnimatorStatus::Inert => "inert",
+            scene::AnimatorStatus::RestPose => "rest_pose",
+            scene::AnimatorStatus::Ok => "ok",
+        };
+        ui.label(format!("Status: {status}"));
+        if let Some(message) = &view.message {
+            ui.colored_label(egui::Color32::from_rgb(230, 150, 80), message);
+        }
+    }
+    if animation_restart_required {
+        ui.colored_label(
+            egui::Color32::from_rgb(230, 170, 70),
+            "restart_play_required: recooked animation applies on next Play",
+        );
+        if ui.button("Restart Play").clicked() {
+            actions.push(EditorAction::RestartPlay);
+        }
+    }
+    if next != animator {
+        let gesture = if speed_only {
+            Some(Gesture::Drag(drag_id))
+        } else {
+            None
+        };
+        history.record(world, selection, materials, gesture);
+        let _ = world.insert(entity, next);
+    }
+    settle_drags(history, std::slice::from_ref(&speed_response.inner));
 }
 
 /// A component without a hand-written editor: every field from its schema, written through the
@@ -4502,6 +4819,12 @@ fn add_component(
         scene::ComponentId::ParticleEmitter => {
             let _ = world.insert(entity, scene::ParticleEmitter::default());
         }
+        scene::ComponentId::Animator => {
+            let _ = world.insert(entity, scene::Animator::default());
+        }
+        scene::ComponentId::JointAttachment => {
+            let _ = world.insert(entity, scene::JointAttachment::default());
+        }
         // A project component the registry can create gains its default; one it cannot is
         // silently skipped, the same rule the Lua `set_component` follows.
         _ => {
@@ -4542,6 +4865,12 @@ fn remove_component(world: &mut scene::Scene, entity: scene::Entity, id: scene::
         scene::ComponentId::ParticleEmitter => {
             let _ = world.remove::<scene::ParticleEmitter>(entity);
         }
+        scene::ComponentId::Animator => {
+            let _ = world.remove::<scene::Animator>(entity);
+        }
+        scene::ComponentId::JointAttachment => {
+            let _ = world.remove::<scene::JointAttachment>(entity);
+        }
         _ => {
             let _ = world.remove_id(entity, id);
         }
@@ -4562,6 +4891,8 @@ fn component_label(id: scene::ComponentId) -> &'static str {
         scene::ComponentId::AudioSource => "Audio Source",
         scene::ComponentId::AudioListener => "Audio Listener",
         scene::ComponentId::ParticleEmitter => "Particle Emitter",
+        scene::ComponentId::Animator => "Animator",
+        scene::ComponentId::JointAttachment => "Joint Attachment",
         other => scene::with_registry(|registry| {
             registry
                 .key_of(other)
@@ -5095,6 +5426,165 @@ mod tests {
         assert_eq!(world.parent(child).unwrap(), Some(right));
         let after = world.world(child).unwrap().w_axis.truncate();
         assert!((after - before).length() < 1.0e-4, "{before} -> {after}");
+    }
+
+    #[test]
+    fn ensure_timeline_adds_the_tab_once_next_to_the_bottom_tabs() {
+        let mut dock = studio_layout_without_console();
+        ensure_console(&mut dock);
+        ensure_timeline(&mut dock);
+        ensure_timeline(&mut dock);
+        let surface = dock.main_surface();
+        let (stats, _) = surface.find_tab(&Tab::Stats).expect("stats survives");
+        let (timeline, _) = surface
+            .find_tab(&Tab::Timeline)
+            .expect("timeline is added");
+        assert_eq!(stats, timeline);
+        let leaf = surface.leaf(stats).unwrap();
+        assert_eq!(leaf.tabs(), [Tab::Stats, Tab::Console, Tab::Timeline]);
+        let before = dock.iter_all_nodes().count();
+        ensure_timeline(&mut dock);
+        assert_eq!(dock.iter_all_nodes().count(), before);
+    }
+
+    #[test]
+    fn animator_component_adds_removes_duplicates_and_undoes() {
+        let mut world = scene::Scene::new();
+        let entity = world.spawn();
+        add_component(&mut world, entity, scene::ComponentId::Animator, scene::DEFAULT_MATERIAL);
+        assert_eq!(
+            world.get::<scene::Animator>(entity).unwrap(),
+            Some(&scene::Animator::default())
+        );
+        let rig = scene::AssetId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+        let clip = scene::AssetId::parse("22222222-2222-4222-8222-222222222222").unwrap();
+        world
+            .insert(
+                entity,
+                scene::Animator {
+                    rig,
+                    clip: Some(clip),
+                    playing: false,
+                    looping: Some(scene::AnimatorLoop::PingPong),
+                    speed: 2.0,
+                    root_motion: scene::AnimatorRootMotion::Extract,
+                },
+            )
+            .unwrap();
+        let copy = duplicate(&mut world, entity).expect("duplicate");
+        let copied = world.get::<scene::Animator>(copy).unwrap().unwrap();
+        assert_eq!(copied.rig, rig);
+        assert_eq!(copied.clip, Some(clip));
+        assert_eq!(copied.looping, Some(scene::AnimatorLoop::PingPong));
+        assert_eq!(copied.speed, 2.0);
+        assert_eq!(copied.root_motion, scene::AnimatorRootMotion::Extract);
+
+        // An inspector-style edit is one undo step and restores the Animator fields.
+        let mut history = History::default();
+        let selection = Selection::default();
+        history.record(&world, &selection, &[], None);
+        world
+            .insert(
+                entity,
+                scene::Animator {
+                    rig,
+                    clip: None,
+                    playing: true,
+                    looping: None,
+                    speed: 0.5,
+                    root_motion: scene::AnimatorRootMotion::None,
+                },
+            )
+            .unwrap();
+        let mut selection = Selection::default();
+        assert!(history.undo(&mut world, &mut selection, &[]));
+        let restored = world.get::<scene::Animator>(entity).unwrap().unwrap();
+        assert_eq!(restored.clip, Some(clip));
+        assert_eq!(restored.speed, 2.0);
+
+        remove_component(&mut world, entity, scene::ComponentId::Animator);
+        assert!(world.get::<scene::Animator>(entity).unwrap().is_none());
+    }
+
+    #[test]
+    fn dropping_a_rig_and_clip_assigns_the_animator() {
+        let root = std::env::temp_dir().join(format!("engine-anim-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let rig_path = root.join("hero.rig.ron");
+        let clip_path = root.join("run.anim.ron");
+        std::fs::write(
+            &rig_path,
+            r#"(
+                version: 1,
+                guid: "11111111-1111-4111-8111-111111111111",
+                name: "hero",
+                joints: [(name: "root", parent: None)],
+            )"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &clip_path,
+            r#"(
+                version: 1,
+                guid: "22222222-2222-4222-8222-222222222222",
+                name: "run",
+                rig: "hero.rig.ron",
+                duration: 1.0,
+                tracks: [],
+            )"#,
+        )
+        .unwrap();
+        let rig_id = scene::AssetId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+        let clip_id = scene::AssetId::parse("22222222-2222-4222-8222-222222222222").unwrap();
+        let mut world = scene::Scene::new();
+        let entity = world.spawn();
+        let mut history = History::default();
+        let selection = Selection::default();
+        let materials = Vec::new();
+        let mut actions = Vec::new();
+        let clip_asset = crate::browser::AssetDrag {
+            path: clip_path.clone(),
+            kind: crate::browser::AssetKind::Animation,
+            paths: vec![clip_path.clone()],
+        };
+        drop_asset(
+            &mut world,
+            &mut history,
+            &selection,
+            &materials,
+            Some(&crate::browser::Roots {
+                project: root.clone(),
+                assets: root.clone(),
+                scripts: root.join("scripts"),
+            }),
+            entity,
+            &clip_asset,
+            &mut actions,
+        );
+        let animator = world.get::<scene::Animator>(entity).unwrap().unwrap();
+        assert_eq!(animator.rig, rig_id);
+        assert_eq!(animator.clip, Some(clip_id));
+
+        let rig_asset = crate::browser::AssetDrag {
+            path: rig_path.clone(),
+            kind: crate::browser::AssetKind::Rig,
+            paths: vec![rig_path],
+        };
+        drop_asset(
+            &mut world,
+            &mut history,
+            &selection,
+            &materials,
+            None,
+            entity,
+            &rig_asset,
+            &mut actions,
+        );
+        let animator = world.get::<scene::Animator>(entity).unwrap().unwrap();
+        assert_eq!(animator.rig, rig_id);
+        assert_eq!(animator.clip, Some(clip_id));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

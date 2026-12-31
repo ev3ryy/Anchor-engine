@@ -601,6 +601,23 @@ impl Runtime {
         Ok(())
     }
 
+    /// Jumps an entity's active layers to `position_units` and resamples their poses.
+    /// Used by the editor timeline preview; not part of the fixed simulation tick.
+    pub fn seek_entity(&mut self, entity_key: u64, position_units: i64) -> Result<(), Error> {
+        let index = self
+            .lookup_find(entity_key)
+            .ok_or(RuntimeError::UnknownInstance)?;
+        let Self { slots, masks, .. } = self;
+        let Some(instance) = slots
+            .get_mut(index)
+            .filter(|slot| slot.active)
+            .and_then(|slot| slot.instance.as_mut())
+        else {
+            return Err(RuntimeError::UnknownInstance.into());
+        };
+        instance.seek_position(position_units, masks)
+    }
+
     pub fn prepare_render(&mut self, alpha: f32) {
         let count = self.active_count.min(self.active_order.len());
         for position in 0..count {

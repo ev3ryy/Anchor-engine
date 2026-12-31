@@ -25,6 +25,8 @@ struct SyncEntry {
 pub struct AnimationSync {
     rigs: HashMap<AssetId, RigHandle>,
     clips: HashMap<AssetId, ClipHandle>,
+    latest_rigs: HashMap<AssetId, RigHandle>,
+    latest_clips: HashMap<AssetId, ClipHandle>,
     entries: Vec<SyncEntry>,
     descriptors: Vec<SceneDescriptor>,
     last_error: Option<String>,
@@ -44,6 +46,8 @@ impl AnimationSync {
         Self {
             rigs: HashMap::new(),
             clips: HashMap::new(),
+            latest_rigs: HashMap::new(),
+            latest_clips: HashMap::new(),
             entries: Vec::with_capacity(animation::DEFAULT_MAX_INSTANCES),
             descriptors: Vec::with_capacity(animation::DEFAULT_MAX_INSTANCES),
             last_error: None,
@@ -56,6 +60,8 @@ impl AnimationSync {
     pub fn clear(&mut self) {
         self.rigs.clear();
         self.clips.clear();
+        self.latest_rigs.clear();
+        self.latest_clips.clear();
         self.entries.clear();
         self.descriptors.clear();
         self.last_error = None;
@@ -66,26 +72,46 @@ impl AnimationSync {
 
     pub fn register_rig(&mut self, id: AssetId, handle: RigHandle) {
         self.rigs.insert(id, handle);
+        self.latest_rigs.insert(id, handle);
     }
 
     pub fn register_clip(&mut self, id: AssetId, handle: ClipHandle) {
         self.clips.insert(id, handle);
+        self.latest_clips.insert(id, handle);
+    }
+
+    /// Hot-reloaded handle for new commands; active Play descriptors keep the previous handle
+    /// until `commit_pending`.
+    pub fn stage_rig(&mut self, id: AssetId, handle: RigHandle) {
+        self.latest_rigs.insert(id, handle);
+    }
+
+    pub fn stage_clip(&mut self, id: AssetId, handle: ClipHandle) {
+        self.latest_clips.insert(id, handle);
+    }
+
+    /// Promotes staged hot-reload handles for the next Play/Stop cycle.
+    pub fn commit_pending(&mut self) {
+        self.rigs = self.latest_rigs.clone();
+        self.clips = self.latest_clips.clone();
     }
 
     pub fn remove_rig(&mut self, id: AssetId) {
         self.rigs.remove(&id);
+        self.latest_rigs.remove(&id);
     }
 
     pub fn remove_clip(&mut self, id: AssetId) {
         self.clips.remove(&id);
+        self.latest_clips.remove(&id);
     }
 
     pub fn rig_handle(&self, id: AssetId) -> Option<RigHandle> {
-        self.rigs.get(&id).copied()
+        self.latest_rigs.get(&id).copied()
     }
 
     pub fn clip_handle(&self, id: AssetId) -> Option<ClipHandle> {
-        self.clips.get(&id).copied()
+        self.latest_clips.get(&id).copied()
     }
 
     pub fn take_error(&mut self) -> Option<String> {
@@ -421,6 +447,54 @@ mod tests {
             speed: 1.0,
             root_motion: AnimatorRootMotion::None,
         }
+    }
+
+    #[test]
+    fn staged_hot_reload_handle_applies_after_commit_pending() {
+        let (rig, clip, rig_id, clip_id) = fixture();
+        let mut runtime = Runtime::new();
+        let rig_handle = runtime.register_rig(rig);
+        let old_clip_handle = runtime.register_clip(Arc::clone(&clip));
+        let new_clip_handle = runtime.register_clip(clip);
+        let mut sync = AnimationSync::new();
+        sync.register_rig(rig_id, rig_handle);
+        sync.register_clip(clip_id, old_clip_handle);
+        let mut scene = Scene::new();
+        let entity = scene.spawn();
+        scene.insert(entity, animator(rig_id, clip_id)).unwrap();
+        scene.update();
+        sync.sync_scene_and_step(0, &scene.tick_access(), None, &mut runtime);
+        assert_eq!(
+            runtime
+                .instance_for_entity(entity.packed())
+                .and_then(|instance| instance.normal_layer(0))
+                .map(|layer| layer.clip),
+            Some(old_clip_handle)
+        );
+
+        sync.register_clip(clip_id, old_clip_handle);
+        sync.stage_clip(clip_id, new_clip_handle);
+        assert_eq!(sync.clip_handle(clip_id), Some(new_clip_handle));
+        let report = sync.sync_scene_and_step(1, &scene.tick_access(), None, &mut runtime);
+        assert_eq!(report.updated, 0);
+        assert_eq!(
+            runtime
+                .instance_for_entity(entity.packed())
+                .and_then(|instance| instance.normal_layer(0))
+                .map(|layer| layer.clip),
+            Some(old_clip_handle),
+            "active play keeps the old clip until commit"
+        );
+        sync.commit_pending();
+        let report = sync.sync_scene_and_step(2, &scene.tick_access(), None, &mut runtime);
+        assert_eq!(report.updated, 1);
+        assert_eq!(
+            runtime
+                .instance_for_entity(entity.packed())
+                .and_then(|instance| instance.normal_layer(0))
+                .map(|layer| layer.clip),
+            Some(new_clip_handle)
+        );
     }
 
     #[test]

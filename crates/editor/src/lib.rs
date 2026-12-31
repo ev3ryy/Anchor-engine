@@ -1,3 +1,4 @@
+mod animation_preview;
 pub mod browser;
 mod collider_wire;
 mod engine_settings;
@@ -15,6 +16,7 @@ pub type Wake = std::sync::Arc<dyn Fn() + Send + Sync + 'static>;
 pub use engine_settings::{
     EngineSettings, EngineSettingsError, load_engine_settings, save_engine_settings,
 };
+pub use animation_preview::AnimationPreviewData;
 pub use pick::MeshLookup;
 pub use settings::{EditorSettings, SettingsError, load_settings, save_settings};
 
@@ -59,6 +61,18 @@ pub struct FrameView<'a> {
     /// Per-entity resolved backend and reserved slice slots for the inspector.
     pub particle_instances: &'a [(scene::Entity, Option<particles::Backend>, u32)],
     pub particle_budget: ParticleBudgetView,
+    /// Runtime status and diagnostics per entity with an `Animator`.
+    pub animator_statuses: &'a [AnimatorStatusView],
+    /// A recooked rig/animation is waiting for the next Play/Stop cycle.
+    pub animation_restart_required: bool,
+}
+
+/// Inspector-facing runtime state for one `Animator` entity.
+#[derive(Clone, Debug)]
+pub struct AnimatorStatusView {
+    pub entity: scene::Entity,
+    pub status: scene::AnimatorStatus,
+    pub message: Option<String>,
 }
 
 /// Read-only copy of the shared particle budget and diagnostics for the inspector and Stats.
@@ -154,6 +168,11 @@ pub enum EditorAction {
         document: particles::EffectDocument,
         write_disk: bool,
     },
+    AnimationEdited {
+        path: std::path::PathBuf,
+        document: animation::ClipDocument,
+        write_disk: bool,
+    },
     AudioPreviewPlay {
         path: std::path::PathBuf,
         volume: f32,
@@ -239,6 +258,7 @@ pub struct Editor {
     roots: Option<browser::Roots>,
     /// Filesystem work the browser asked for last frame; the app drains it.
     browser_requests: Vec<browser::Request>,
+    animation_preview: animation_preview::AnimationPreview,
 }
 
 impl Editor {
@@ -319,6 +339,7 @@ impl Editor {
             browser: browser::Browser::default(),
             roots: None,
             browser_requests: Vec::new(),
+            animation_preview: animation_preview::AnimationPreview::default(),
         };
         if let Err(err) = editor.bind_scene(scene_view) {
             return Err(from_render(err));
@@ -330,6 +351,7 @@ impl Editor {
         let mut layout = settings.layout();
         panels::ensure_console(&mut layout);
         panels::ensure_assets(&mut layout);
+        panels::ensure_timeline(&mut layout);
         self.dock = Some(layout);
     }
 
@@ -391,11 +413,18 @@ impl Editor {
         self.browser.apply_roots(view.roots.as_ref());
         let context = self.context.clone();
         self.browser.poll(&context);
+        // Prime the preview from the selection before the UI draws the timeline.
+        self.animation_preview.sync_from_scene(
+            view.scene,
+            &self.selection,
+            self.browser.catalog(),
+        );
         let mut dock = self.dock.take().unwrap_or_else(panels::dock_state);
         let mut selection = std::mem::take(&mut self.selection);
         let mut hierarchy = std::mem::take(&mut self.hierarchy);
         let mut history = std::mem::take(&mut self.history);
         let mut gizmo = std::mem::take(&mut self.gizmo);
+        let mut animation_preview = std::mem::take(&mut self.animation_preview);
         let mut engine = std::mem::replace(&mut self.engine, EngineSettings::fallback());
         let mut engine_open = self.engine_open;
         let msaa_supported = self.msaa_supported;
@@ -572,6 +601,9 @@ impl Editor {
                 particle_statuses: view.particle_statuses,
                 particle_instances: view.particle_instances,
                 particle_budget: view.particle_budget,
+                animator_statuses: view.animator_statuses,
+                animation_restart_required: view.animation_restart_required,
+                animation_preview: &mut animation_preview,
             };
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
@@ -587,6 +619,14 @@ impl Editor {
         self.history = history;
         self.gizmo = gizmo;
         self.browser = browser;
+        self.animation_preview = animation_preview;
+        // Apply timeline clip/scrub changes made during this frame, then advance the preview.
+        self.animation_preview.sync_from_scene(
+            view.scene,
+            &self.selection,
+            self.browser.catalog(),
+        );
+        self.animation_preview.advance(view.dt, view.playback);
         actions.extend(self.browser.take_actions());
         self.browser_requests.extend(self.browser.take_requests());
         self.engine = engine;
@@ -622,6 +662,11 @@ impl Editor {
         self.browser.forget(path);
     }
 
+    /// Invalidates caches for a recooked asset while keeping it selected.
+    pub fn reload_asset(&mut self, path: &std::path::Path) {
+        self.browser.reload(path);
+    }
+
     /// Updates the browser's selection and caches after the app moved assets.
     pub fn apply_asset_moves(&mut self, moved: &[(std::path::PathBuf, std::path::PathBuf)]) {
         self.browser.apply_moves(moved);
@@ -639,6 +684,11 @@ impl Editor {
     /// Entities the last frame's viewport showed as selected, for the render outline.
     pub fn selected_entities(&self) -> Vec<scene::Entity> {
         self.selection.entities().to_vec()
+    }
+
+    /// Owned preview palette for the selected entity while playback is stopped.
+    pub fn preview_animation_data(&self) -> Option<AnimationPreviewData> {
+        self.animation_preview.preview_data()
     }
 
     pub fn clear_history(&mut self) {

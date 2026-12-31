@@ -500,6 +500,57 @@ mod tests {
     }
 
     #[test]
+    fn rig_and_animation_move_rename_and_delete_follow_cooked_output() {
+        let root = root("animation-ops");
+        let rig = root.join("hero.rig.ron");
+        let clip = root.join("run.anim.ron");
+        std::fs::write(
+            &rig,
+            format!(
+                "(version: 1, guid: \"{GUID}\", name: \"hero\", joints: [(name: \"root\", parent: None)])"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &clip,
+            format!(
+                "(version: 1, guid: \"11111111-2222-4333-8444-555555555555\", name: \"run\", rig: \"hero.rig.ron\", duration: 1.0, tracks: [])"
+            ),
+        )
+        .unwrap();
+        let cooked = root.join("cooked");
+        std::fs::create_dir_all(&cooked).unwrap();
+        for extension in ["rig", "rev"] {
+            std::fs::write(cooked.join(format!("{GUID}.{extension}")), b"x").unwrap();
+        }
+        let clip_guid = "11111111-2222-4333-8444-555555555555";
+        for extension in ["anim", "rev"] {
+            std::fs::write(cooked.join(format!("{clip_guid}.{extension}")), b"x").unwrap();
+        }
+        let target = root.join("moved");
+        let moved_rig = move_plan(&rig, &target, AssetKind::Rig);
+        assert_eq!(moved_rig.to, target.join("hero.rig.ron"));
+        assert!(moved_rig.follow.contains(&(
+            cooked.join(format!("{GUID}.rig")),
+            target.join("cooked").join(format!("{GUID}.rig"))
+        )));
+        assert!(moved_rig.follow.contains(&(
+            cooked.join(format!("{GUID}.rev")),
+            target.join("cooked").join(format!("{GUID}.rev"))
+        )));
+        let renamed_clip = rename_plan(&clip, "walk", AssetKind::Animation);
+        assert_eq!(renamed_clip.to, root.join("walk.anim.ron"));
+        assert!(renamed_clip.follow.is_empty());
+        let deleted_rig = delete_plan(&rig, AssetKind::Rig);
+        let deleted_clip = delete_plan(&clip, AssetKind::Animation);
+        assert!(deleted_rig.contains(&cooked.join(format!("{GUID}.rig"))));
+        assert!(deleted_rig.contains(&cooked.join(format!("{GUID}.rev"))));
+        assert!(deleted_clip.contains(&cooked.join(format!("{clip_guid}.anim"))));
+        assert!(deleted_clip.contains(&cooked.join(format!("{clip_guid}.rev"))));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn moving_a_scene_follows_its_cooked_blob() {
         let root = root("move-scene");
         let source = root.join("room.ron");

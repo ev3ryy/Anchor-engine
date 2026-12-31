@@ -835,7 +835,11 @@ pub(crate) fn create_asset(
     let _guard = asset::lock_file_ops();
     let folder = ensure_allowed(roots, folder)?;
     match kind {
-        AssetKind::Material | AssetKind::Scene | AssetKind::Particle => {}
+        AssetKind::Material
+        | AssetKind::Scene
+        | AssetKind::Particle
+        | AssetKind::Rig
+        | AssetKind::Animation => {}
         AssetKind::Script => {
             let scripts = asset::lexical_absolute(&roots.scripts);
             if !asset::is_within(&folder, &scripts) {
@@ -852,7 +856,10 @@ pub(crate) fn create_asset(
         let scripts = asset::lexical_absolute(&roots.scripts);
         let scenes = asset::lexical_absolute(&roots.project.join("scenes"));
         let default_root = match kind {
-            AssetKind::Material | AssetKind::Particle => folder == assets,
+            AssetKind::Material
+            | AssetKind::Particle
+            | AssetKind::Rig
+            | AssetKind::Animation => folder == assets,
             AssetKind::Script => folder == scripts,
             AssetKind::Scene => folder == scenes,
             _ => false,
@@ -869,6 +876,8 @@ pub(crate) fn create_asset(
     let (stem, suffix) = match kind {
         AssetKind::Material => ("new_material", ".mat.ron"),
         AssetKind::Particle => ("new_particle", ".particle.ron"),
+        AssetKind::Rig => ("new_rig", ".rig.ron"),
+        AssetKind::Animation => ("new_animation", ".anim.ron"),
         AssetKind::Script => ("new_script", ".luau"),
         AssetKind::Scene => ("new_scene", ".ron"),
         _ => return Err("this asset kind cannot be created from the browser".to_string()),
@@ -915,6 +924,40 @@ pub(crate) fn create_asset(
             asset::write_atomic(&path, template.as_bytes())
                 .map_err(|err| format!("{}: {err}", path.display()))?;
         }
+        AssetKind::Rig => {
+            let document = new_rig_document("new_rig");
+            asset::save_rig(&path, &document).map_err(|err| err.to_string())?;
+        }
+        AssetKind::Animation => {
+            let rig_path = match find_existing_rig(&roots.project) {
+                Some(rig) => rig,
+                None => {
+                    let rig_path = asset::unique_name(&folder, "new_rig", ".rig.ron", &mut reserved);
+                    let document = new_rig_document("new_rig");
+                    asset::save_rig(&rig_path, &document).map_err(|err| err.to_string())?;
+                    rig_path
+                }
+            };
+            let rig_relative = asset::relative_to(&rig_path, &folder);
+            let document = animation::ClipDocument {
+                version: animation::CLIP_DOCUMENT_VERSION,
+                guid: asset::new_guid(),
+                name: "new_animation".to_string(),
+                rig: rig_relative,
+                duration: 1.0,
+                looping: animation::Looping::Loop,
+                root_motion: animation::RootMotionMode::None,
+                additive: false,
+                additive_reference: None,
+                bake: animation::BakeDocument::default(),
+                events: Vec::new(),
+                tracks: Vec::new(),
+            };
+            let text =
+                asset::animation::format_clip(&document).map_err(|err| err.to_string())?;
+            asset::write_atomic(&path, text.as_bytes())
+                .map_err(|err| format!("{}: {err}", path.display()))?;
+        }
         AssetKind::Script => {
             let template = "--!strict\nlocal Script = {}\nreturn Script\n";
             asset::write_atomic(&path, template.as_bytes())
@@ -939,6 +982,62 @@ pub(crate) fn create_asset(
         _ => return Err("this asset kind cannot be created from the browser".to_string()),
     }
     Ok(path)
+}
+
+fn new_rig_document(name: &str) -> animation::RigDocument {
+    animation::RigDocument {
+        version: animation::RIG_DOCUMENT_VERSION,
+        guid: asset::new_guid(),
+        name: name.to_string(),
+        joints: vec![animation::JointDocument {
+            name: "root".to_string(),
+            parent: None,
+            translation: [0.0, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0, 1.0, 1.0],
+        }],
+    }
+}
+
+fn find_existing_rig(root: &Path) -> Option<PathBuf> {
+    fn walk(directory: &Path) -> Option<PathBuf> {
+        let mut children: Vec<PathBuf> = std::fs::read_dir(directory)
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        children.sort();
+        for path in children {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if allowed_rig_scan_dir(&name)
+                    && let Some(found) = walk(&path)
+                {
+                    return Some(found);
+                }
+            } else if meta.is_file() && name.ends_with(".rig.ron") {
+                return Some(path);
+            }
+        }
+        None
+    }
+    fn allowed_rig_scan_dir(name: &str) -> bool {
+        !name.starts_with('.')
+            && !matches!(
+                name,
+                "target" | "src" | "cooked" | "node_modules" | ".git" | ".idea" | ".vscode"
+            )
+    }
+    walk(root)
 }
 
 enum DuplicateOp {
@@ -1624,7 +1723,7 @@ impl<P: game::Project> App<P> {
                     match result {
                         Ok(id) => {
                             if let Some(editor) = self.editor.as_mut() {
-                                editor.forget_asset(&path);
+                                editor.reload_asset(&path);
                                 editor.refresh_assets();
                             }
                             let name = path
@@ -1632,16 +1731,37 @@ impl<P: game::Project> App<P> {
                                 .and_then(|name| name.to_str())
                                 .unwrap_or("");
                             if name.ends_with(".rig.ron") || name.ends_with(".anim.ron") {
-                                match self.animations.hot_reload(
+                                let defer =
+                                    self.playback.state != editor::PlaybackState::Stopped;
+                                match self.animations.hot_reload_with_defer(
                                     &path,
                                     &mut self.animation_runtime,
                                     &mut self.animation_sync,
+                                    defer,
                                 ) {
-                                    Ok(asset) => self.file_status.set(format!(
-                                        "Reloaded {} ({}) (restart Play to apply)",
-                                        path.display(),
-                                        asset.canonical()
-                                    )),
+                                    Ok(asset) => {
+                                        let in_use = self.scene.iter::<scene::Animator>().any(
+                                            |(_, animator)| {
+                                                animator.rig == asset
+                                                    || animator.clip == Some(asset)
+                                            },
+                                        );
+                                        let restart = defer && in_use;
+                                        self.animation_restart_required |= restart;
+                                        if restart {
+                                            self.file_status.set(format!(
+                                                "Reloaded {} ({}) (restart_play_required)",
+                                                path.display(),
+                                                asset.canonical()
+                                            ));
+                                        } else {
+                                            self.file_status.set(format!(
+                                                "Reloaded {} ({})",
+                                                path.display(),
+                                                asset.canonical()
+                                            ));
+                                        }
+                                    }
                                     Err(err) => self
                                         .file_status
                                         .set(format!("Animation reload failed: {err}")),
@@ -2115,6 +2235,51 @@ mod tests {
         assert!(scene::AssetId::parse(&document.guid).is_some());
         assert!(document.nodes.is_empty());
         assert!(create_asset(&roots, &roots.assets.join("missing"), AssetKind::Material).is_err());
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn create_rig_and_animation_templates_are_valid_and_cookable() {
+        let project = root("create-anim");
+        let roots = roots(&project);
+        let rig = create_asset(&roots, &roots.assets, AssetKind::Rig).unwrap();
+        assert_eq!(rig, roots.assets.join("new_rig.rig.ron"));
+        let rig_doc = asset::load_rig(&rig).unwrap();
+        assert!(scene::AssetId::parse(&rig_doc.guid).is_some());
+        assert_eq!(rig_doc.joints.len(), 1);
+
+        let animation = create_asset(&roots, &roots.assets, AssetKind::Animation).unwrap();
+        assert_eq!(animation, roots.assets.join("new_animation.anim.ron"));
+        let clip_doc = asset::animation::load_clip(&animation).unwrap();
+        assert!(scene::AssetId::parse(&clip_doc.guid).is_some());
+        assert_eq!(clip_doc.rig, "new_rig.rig.ron");
+        asset::animation::ensure_cooked(&animation).expect("template cooks");
+
+        let animation2 = create_asset(&roots, &roots.assets, AssetKind::Animation).unwrap();
+        assert_eq!(animation2, roots.assets.join("new_animation_2.anim.ron"));
+        assert_eq!(asset::animation::load_clip(&animation2).unwrap().rig, "new_rig.rig.ron");
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn duplicating_rig_and_animation_gets_fresh_guids_and_keeps_the_rig_link() {
+        let project = root("duplicate-anim");
+        let roots = roots(&project);
+        let rig_path = create_asset(&roots, &roots.assets, AssetKind::Rig).unwrap();
+        let clip_path = create_asset(&roots, &roots.assets, AssetKind::Animation).unwrap();
+        let rig_guid = asset::load_rig(&rig_path).unwrap().guid;
+        let clip_guid = asset::animation::load_clip(&clip_path).unwrap().guid;
+        let copied = duplicate_assets(&roots, &[rig_path.clone(), clip_path.clone()]).unwrap();
+        let rig_copy = &copied[0];
+        let clip_copy = &copied[1];
+        assert_eq!(rig_copy, &roots.assets.join("new_rig-copy.rig.ron"));
+        assert_eq!(clip_copy, &roots.assets.join("new_animation-copy.anim.ron"));
+        let copied_rig = asset::load_rig(rig_copy).unwrap();
+        let copied_clip = asset::animation::load_clip(clip_copy).unwrap();
+        assert_ne!(copied_rig.guid, rig_guid);
+        assert_ne!(copied_clip.guid, clip_guid);
+        assert_eq!(copied_clip.rig, "new_rig.rig.ron");
+        asset::animation::ensure_cooked(clip_copy).expect("duplicate clip resolves its rig");
         let _ = std::fs::remove_dir_all(&project);
     }
 

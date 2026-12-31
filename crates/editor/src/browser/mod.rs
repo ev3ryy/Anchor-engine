@@ -226,6 +226,8 @@ pub struct Entry {
     pub rel: String,
     pub kind: AssetKind,
     pub id: Option<AssetId>,
+    /// One-line metadata for the tile tooltip and preview header (rigs, animations).
+    pub detail: Option<String>,
     pub(crate) stamp: FileStamp,
     pub(crate) problem: Option<String>,
 }
@@ -403,6 +405,10 @@ impl Browser {
         (&self.catalog, &mut self.thumbs)
     }
 
+    pub(crate) fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
     pub(crate) fn take_requests(&mut self) -> Vec<Request> {
         std::mem::take(&mut self.requests)
     }
@@ -435,6 +441,15 @@ impl Browser {
         {
             self.renaming = None;
             self.rename_focus = false;
+        }
+    }
+
+    /// Drops cached thumbnails and preview for a recooked path while keeping the selection.
+    pub(crate) fn reload(&mut self, path: &Path) {
+        self.thumbs.forget(path);
+        self.preview.forget(path);
+        if self.preview.take_stop() {
+            self.actions.push(EditorAction::AudioPreviewStop);
         }
     }
 
@@ -668,6 +683,14 @@ impl Browser {
                 }
                 if ui.button("New Particle").clicked() {
                     self.new_asset(&roots, AssetKind::Particle);
+                    ui.close();
+                }
+                if ui.button("New Rig").clicked() {
+                    self.new_asset(&roots, AssetKind::Rig);
+                    ui.close();
+                }
+                if ui.button("New Animation").clicked() {
+                    self.new_asset(&roots, AssetKind::Animation);
                     ui.close();
                 }
                 if ui.button("New Script").clicked() {
@@ -1162,9 +1185,13 @@ impl Browser {
             {
                 paint_drag_preview(ui.ctx(), id, pointer, &entry.path);
             }
-            let response = match entry.problem.as_deref() {
-                Some(problem) => response.on_hover_text(problem),
-                None => response,
+            let response = match (entry.problem.as_deref(), entry.detail.as_deref()) {
+                (Some(problem), Some(detail)) => {
+                    response.on_hover_text(format!("{detail}\n{problem}"))
+                }
+                (Some(problem), None) => response.on_hover_text(problem),
+                (None, Some(detail)) => response.on_hover_text(detail),
+                (None, None) => response,
             };
             let modifiers = ui.input(|input| input.modifiers);
             if response.clicked() {
@@ -1353,7 +1380,7 @@ impl Browser {
     fn new_asset(&mut self, roots: &Roots, kind: AssetKind) {
         let current = self.current_folder_path(roots);
         let folder = match kind {
-            AssetKind::Material | AssetKind::Particle => {
+            AssetKind::Material | AssetKind::Particle | AssetKind::Rig | AssetKind::Animation => {
                 current.unwrap_or_else(|| roots.assets.clone())
             }
             AssetKind::Script => current
@@ -1726,6 +1753,11 @@ pub(crate) fn push_asset_action(actions: &mut Vec<EditorAction>, path: &Path, ki
     }
 }
 
+#[cfg(test)]
+pub(crate) fn catalog_for_test(entries: &[Entry]) -> Catalog {
+    catalog_of(entries)
+}
+
 fn catalog_of(entries: &[Entry]) -> Catalog {
     let mut catalog = Catalog::default();
     for entry in entries {
@@ -1814,6 +1846,7 @@ mod tests {
             rel: rel.to_string(),
             kind: AssetKind::Texture,
             id: None,
+            detail: None,
             stamp: FileStamp::default(),
             problem: None,
         }
@@ -2044,12 +2077,30 @@ mod tests {
         let mut audio = entry("a/hit.wav");
         audio.kind = AssetKind::Audio;
         audio.id = Some(scene::AssetId::parse("33333333-3333-4333-8333-333333333333").unwrap());
-        let catalog = catalog_of(&[material, broken, mesh, audio, entry("t/a.png")]);
+        let mut rig = entry("a/hero.rig.ron");
+        rig.kind = AssetKind::Rig;
+        rig.id = Some(scene::AssetId::parse("44444444-4444-4444-8444-444444444444").unwrap());
+        let mut clip = entry("a/run.anim.ron");
+        clip.kind = AssetKind::Animation;
+        clip.id = Some(scene::AssetId::parse("55555555-5555-4555-8555-555555555555").unwrap());
+        let catalog = catalog_of(&[
+            material,
+            broken,
+            mesh,
+            audio,
+            rig,
+            clip,
+            entry("t/a.png"),
+        ]);
         assert_eq!(catalog.materials.len(), 1);
         assert_eq!(catalog.meshes.len(), 1);
         assert_eq!(catalog.audios.len(), 1);
+        assert_eq!(catalog.rigs.len(), 1);
+        assert_eq!(catalog.animations.len(), 1);
         assert!(catalog.material(catalog.materials[0].id.unwrap()).is_some());
         assert!(catalog.audio(catalog.audios[0].id.unwrap()).is_some());
+        assert!(catalog.rig(catalog.rigs[0].id.unwrap()).is_some());
+        assert!(catalog.animation(catalog.animations[0].id.unwrap()).is_some());
     }
 
     #[test]

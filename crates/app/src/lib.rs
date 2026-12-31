@@ -116,6 +116,7 @@ pub struct App<P: game::Project> {
     animation_driver: animations::AnimationDriver,
     animation_commands: scene::CommandBuffer,
     animation_out: Vec<physics::BodyCommand>,
+    animation_restart_required: bool,
     gpu: HashMap<scene::AssetId, materials::GpuSlot>,
     skyboxes: HashMap<scene::AssetId, PathBuf>,
     skybox_gpu: Option<(scene::AssetId, render::TextureId)>,
@@ -378,6 +379,28 @@ impl<P: game::Project> App<P> {
                         }
                     }
                 }
+                editor::EditorAction::AnimationEdited {
+                    path,
+                    document,
+                    write_disk,
+                } => {
+                    if write_disk {
+                        match animations::save_animation_document(&path, &document) {
+                            Ok(()) => {
+                                let generation = self.session_generation;
+                                self.file_status
+                                    .set(format!("Saved {}; cooking…", path.display()));
+                                self.submit_asset_job(crate::jobs::Job::Recook {
+                                    generation,
+                                    path,
+                                });
+                            }
+                            Err(err) => self
+                                .file_status
+                                .set(format!("Animation save failed: {err}")),
+                        }
+                    }
+                }
                 editor::EditorAction::AudioPreviewPlay { path, volume } => {
                     let generation = self.session_generation;
                     self.sounds
@@ -463,8 +486,10 @@ impl<P: game::Project> App<P> {
         }
         if entering {
             self.console.clear();
+            self.animation_restart_required = false;
             self.game.reset_particles();
             self.game.particles_mut().clear_effects();
+            self.animation_sync.commit_pending();
             self.animation_runtime.reset();
             self.animation_driver.reset();
             self.animation_commands.clear();
@@ -480,8 +505,10 @@ impl<P: game::Project> App<P> {
         }
         if next == editor::PlaybackState::Stopped && previous != next {
             self.game.stop(&mut self.scene);
+            self.animation_sync.commit_pending();
             self.animation_runtime.reset();
             self.animation_driver.reset();
+            self.animation_restart_required = false;
             self.particles.clear_instances(self.render.as_mut());
             let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
             let mut discard = ui::Context::new();
@@ -558,6 +585,32 @@ impl<P: game::Project> App<P> {
         self.game
             .set_playing(next == editor::PlaybackState::Playing);
         self.request_redraw();
+    }
+
+    fn animator_status_views(&self) -> Vec<editor::AnimatorStatusView> {
+        let mut views = Vec::new();
+        for (entity, animator) in self.scene.iter::<scene::Animator>() {
+            let instance = self.animation_runtime.instance_for_entity(entity.packed());
+            let status = match instance {
+                None => scene::AnimatorStatus::Inert,
+                Some(instance)
+                    if instance.stopped() || instance.active_normal_layers() == 0 =>
+                {
+                    scene::AnimatorStatus::RestPose
+                }
+                Some(_) => scene::AnimatorStatus::Ok,
+            };
+            let message = self
+                .animations
+                .compatibility(animator.rig, animator.clip)
+                .err();
+            views.push(editor::AnimatorStatusView {
+                entity,
+                status,
+                message,
+            });
+        }
+        views
     }
 
     fn particle_search_roots(&self) -> Vec<PathBuf> {
@@ -930,6 +983,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     .map(|path| path.to_path_buf());
                 let particle_statuses = self.particles.entity_statuses().to_vec();
                 let particle_instances = self.particles.entity_instances(self.game.particles());
+                let animator_statuses = self.animator_status_views();
                 let particle_budget = {
                     let budget = self.game.particles().cpu.budget();
                     let metrics = self.game.particles().metrics();
@@ -1000,6 +1054,8 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                                 particle_statuses: &particle_statuses,
                                 particle_instances: &particle_instances,
                                 particle_budget,
+                                animator_statuses: &animator_statuses,
+                                animation_restart_required: self.animation_restart_required,
                             },
                         )
                     } else {
@@ -1406,13 +1462,22 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     profile::plot_ui_batches(out.stats.batches as f64);
                 }
                 let editor = std::cell::RefCell::new(self.editor.take());
+                let preview = if self.playback.state == editor::PlaybackState::Stopped {
+                    editor
+                        .borrow()
+                        .as_ref()
+                        .and_then(|editor| editor.preview_animation_data())
+                } else {
+                    None
+                };
                 let draw = {
                     let _span = profile::span!("draw", profile::COLOR_FRAME);
-                    let skin_entries = animations::build_skin_frame(
+                    let skin_entries = animations::build_skin_frame_with_preview(
                         &self.scene,
                         &self.meshes,
                         &self.animation_runtime,
                         &self.extract.draws,
+                        preview.as_ref(),
                     );
                     let skin_frame = render::SkinFrame::new(&skin_entries);
                     let Some(render) = self.render.as_mut() else {
@@ -1793,6 +1858,7 @@ pub fn run<P: game::Project>(
         animation_driver: animations::AnimationDriver::default(),
         animation_commands: scene::CommandBuffer::new(),
         animation_out: Vec::new(),
+        animation_restart_required: false,
         gpu: HashMap::new(),
         skyboxes: HashMap::new(),
         skybox_gpu: None,

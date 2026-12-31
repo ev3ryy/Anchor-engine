@@ -100,6 +100,14 @@ enum Job {
         id: u64,
         path: PathBuf,
     },
+    Rig {
+        id: u64,
+        path: PathBuf,
+    },
+    Animation {
+        id: u64,
+        path: PathBuf,
+    },
 }
 
 impl Job {
@@ -111,7 +119,9 @@ impl Job {
             | Self::MeshRender { id, .. }
             | Self::Scene { id, .. }
             | Self::Script { id, .. }
-            | Self::Audio { id, .. } => *id,
+            | Self::Audio { id, .. }
+            | Self::Rig { id, .. }
+            | Self::Animation { id, .. } => *id,
         }
     }
 }
@@ -144,6 +154,14 @@ enum Response {
     Audio {
         id: u64,
         result: Result<AudioPreviewData, String>,
+    },
+    Rig {
+        id: u64,
+        result: Result<animation::RigDocument, String>,
+    },
+    Animation {
+        id: u64,
+        result: Result<animation::ClipDocument, String>,
     },
     Failed {
         id: u64,
@@ -362,6 +380,19 @@ fn execute(job: Job, state: &mut WorkerState) -> Response {
             id,
             result: audio_preview(&path),
         },
+        Job::Rig { id, path } => Response::Rig {
+            id,
+            result: asset::load_rig(&path)
+                .map_err(|err| err.to_string())
+                .and_then(|document| {
+                    document.validate().map_err(|err| err.to_string())?;
+                    Ok(document)
+                }),
+        },
+        Job::Animation { id, path } => Response::Animation {
+            id,
+            result: asset::animation::load_clip(&path).map_err(|err| err.to_string()),
+        },
     }
 }
 
@@ -376,6 +407,11 @@ fn audio_preview(path: &Path) -> Result<AudioPreviewData, String> {
         truncated: waveform.truncated,
         peaks: waveform.peaks,
     })
+}
+
+struct AnimationDraft {
+    document: animation::ClipDocument,
+    dirty: bool,
 }
 
 /// The right-hand pane: the selected asset, enlarged and editable.
@@ -411,6 +447,10 @@ pub(crate) struct Pane {
     particle_playing: bool,
     particle_stretch: bool,
     particle_dirty: bool,
+    rig_preview: Option<Result<animation::RigDocument, String>>,
+    rig_pending: Option<u64>,
+    animation_draft: Option<Result<AnimationDraft, String>>,
+    animation_pending: Option<u64>,
     preview_stop: bool,
     worker: Option<Worker>,
     wake: WakeSlot,
@@ -449,6 +489,10 @@ impl Default for Pane {
             particle_playing: true,
             particle_stretch: false,
             particle_dirty: false,
+            rig_preview: None,
+            rig_pending: None,
+            animation_draft: None,
+            animation_pending: None,
             preview_stop: false,
             worker: None,
             wake: Arc::new(OnceLock::new()),
@@ -516,6 +560,10 @@ impl Pane {
         self.particle_playing = true;
         self.particle_stretch = false;
         self.particle_dirty = false;
+        self.rig_preview = None;
+        self.rig_pending = None;
+        self.animation_draft = None;
+        self.animation_pending = None;
         self.error = None;
         self.stale = true;
     }
@@ -598,6 +646,23 @@ impl Pane {
                 self.audio_pending = None;
                 self.audio = Some(result);
             }
+            Response::Rig { id, result } => {
+                if self.rig_pending != Some(id) {
+                    return;
+                }
+                self.rig_pending = None;
+                self.rig_preview = Some(result);
+            }
+            Response::Animation { id, result } => {
+                if self.animation_pending != Some(id) {
+                    return;
+                }
+                self.animation_pending = None;
+                self.animation_draft = Some(result.map(|document| AnimationDraft {
+                    document,
+                    dirty: false,
+                }));
+            }
             Response::Failed { id, message } => {
                 if self.image_pending == Some(id) {
                     self.image_pending = None;
@@ -617,7 +682,15 @@ impl Pane {
                 }
                 if self.audio_pending == Some(id) {
                     self.audio_pending = None;
-                    self.audio = Some(Err(message));
+                    self.audio = Some(Err(message.clone()));
+                }
+                if self.rig_pending == Some(id) {
+                    self.rig_pending = None;
+                    self.rig_preview = Some(Err(message.clone()));
+                }
+                if self.animation_pending == Some(id) {
+                    self.animation_pending = None;
+                    self.animation_draft = Some(Err(message));
                 }
             }
         }
@@ -693,6 +766,9 @@ impl Pane {
             );
         }
         ui.label(format!("Size {}", format_size(entry.stamp.len)));
+        if let Some(detail) = &entry.detail {
+            ui.label(detail);
+        }
         if kind == AssetKind::Material {
             ui.label(format!(
                 "Used by {} entity(ies) in the current scene",
@@ -732,10 +808,75 @@ impl Pane {
             AssetKind::Script => self.script_pane(ui, path),
             AssetKind::Audio => self.audio_pane(ui, path, actions, audio_preview),
             AssetKind::Particle => self.particle_pane(ui, path, actions),
-            AssetKind::Rig | AssetKind::Animation => {
-                ui.label(
-                    egui::RichText::new(entry.rel.as_str()).monospace(),
-                );
+            AssetKind::Rig => self.rig_pane(ui, path),
+            AssetKind::Animation => self.animation_pane(ui, path, actions),
+        }
+    }
+
+    fn rig_pane(&mut self, ui: &mut egui::Ui, path: &Path) {
+        if self.rig_preview.is_none() && self.rig_pending.is_none() {
+            let id = self.next_id();
+            self.rig_pending = Some(id);
+            self.submit(Job::Rig {
+                id,
+                path: path.to_path_buf(),
+            });
+        }
+        match &self.rig_preview {
+            Some(Ok(document)) => {
+                ui.label(format!("Rig {}", document.name));
+                ui.label(format!("{} joints", document.joints.len()));
+                if document.joints.len() > animation::SOFT_JOINT_LIMIT {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(230, 170, 70),
+                        format!(
+                            "{} joints is above the soft limit of {}",
+                            document.joints.len(),
+                            animation::SOFT_JOINT_LIMIT
+                        ),
+                    );
+                }
+                egui::CollapsingHeader::new("Joints")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        for joint in &document.joints {
+                            let parent = joint.parent.as_deref().unwrap_or("-");
+                            ui.label(format!("{} ← {}", joint.name, parent));
+                        }
+                    });
+            }
+            Some(Err(err)) => {
+                let err = err.clone();
+                ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
+            }
+            None => {
+                ui.label("Loading…");
+            }
+        }
+    }
+
+    fn animation_pane(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: &Path,
+        actions: &mut Vec<EditorAction>,
+    ) {
+        if self.animation_draft.is_none() && self.animation_pending.is_none() {
+            let id = self.next_id();
+            self.animation_pending = Some(id);
+            self.submit(Job::Animation {
+                id,
+                path: path.to_path_buf(),
+            });
+        }
+        match self.animation_draft.as_mut() {
+            Some(Ok(draft)) => animation_editor(ui, path, draft, actions),
+            Some(Err(err)) => {
+                let err = err.clone();
+                ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
+            }
+            None => {
+                ui.label("Loading…");
             }
         }
     }
@@ -1516,6 +1657,187 @@ impl ParticlePreview {
             pixel[3] = 255;
         }
     }
+}
+
+fn animation_editor(
+    ui: &mut egui::Ui,
+    path: &Path,
+    draft: &mut AnimationDraft,
+    actions: &mut Vec<EditorAction>,
+) {
+    let doc = &mut draft.document;
+    let mut changed = false;
+    ui.label("Clip source");
+    ui.horizontal(|ui| {
+        ui.label("Name");
+        changed |= ui.text_edit_singleline(&mut doc.name).changed();
+    });
+    ui.horizontal(|ui| {
+        ui.label("Looping");
+        let previous = doc.looping;
+        egui::ComboBox::from_id_salt(("animation-looping", path))
+            .selected_text(match doc.looping {
+                animation::Looping::Once => "once",
+                animation::Looping::Loop => "loop",
+                animation::Looping::PingPong => "ping_pong",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut doc.looping, animation::Looping::Once, "once");
+                ui.selectable_value(&mut doc.looping, animation::Looping::Loop, "loop");
+                ui.selectable_value(
+                    &mut doc.looping,
+                    animation::Looping::PingPong,
+                    "ping_pong",
+                );
+            });
+        changed |= doc.looping != previous;
+    });
+    ui.horizontal(|ui| {
+        ui.label("Root motion");
+        let previous = doc.root_motion;
+        egui::ComboBox::from_id_salt(("animation-root-motion", path))
+            .selected_text(match doc.root_motion {
+                animation::RootMotionMode::None => "none",
+                animation::RootMotionMode::Extract => "extract",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut doc.root_motion,
+                    animation::RootMotionMode::None,
+                    "none",
+                );
+                ui.selectable_value(
+                    &mut doc.root_motion,
+                    animation::RootMotionMode::Extract,
+                    "extract",
+                );
+            });
+        changed |= doc.root_motion != previous;
+    });
+    ui.horizontal(|ui| {
+        ui.label("Duration");
+        changed |= ui
+            .add(
+                egui::DragValue::new(&mut doc.duration)
+                    .speed(0.01)
+                    .range(0.001..=3600.0),
+            )
+            .changed();
+        ui.label("seconds");
+    });
+    ui.horizontal(|ui| {
+        ui.label("Rig");
+        changed |= ui.text_edit_singleline(&mut doc.rig).changed();
+    });
+    if ui.checkbox(&mut doc.additive, "Additive").changed() {
+        changed = true;
+    }
+    if doc.additive {
+        let mut reference = doc.additive_reference.clone().unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.label("Additive reference");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut reference).hint_text("base.anim.ron"),
+                )
+                .changed()
+            {
+                doc.additive_reference = if reference.trim().is_empty() {
+                    None
+                } else {
+                    Some(reference)
+                };
+                changed = true;
+            }
+        });
+    }
+    egui::CollapsingHeader::new("Bake")
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Rotation epsilon (deg)");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut doc.bake.rotation_epsilon_deg)
+                            .speed(0.01)
+                            .range(0.0..=180.0),
+                    )
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Translation epsilon");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut doc.bake.translation_epsilon)
+                            .speed(0.0001)
+                            .range(0.0..=1000.0)
+                            .max_decimals(6),
+                    )
+                    .changed();
+            });
+        });
+    ui.label(format!(
+        "Events ({}), tracks ({})",
+        doc.events.len(),
+        doc.tracks.len()
+    ));
+    let mut remove_event: Option<usize> = None;
+    for (index, event) in doc.events.iter_mut().enumerate() {
+        ui.push_id(("animation-event", index), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(format!("#{index}"));
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut event.time)
+                            .speed(0.01)
+                            .range(0.0..=3600.0)
+                            .prefix("t="),
+                    )
+                    .changed();
+                changed |= ui.text_edit_singleline(&mut event.name).changed();
+                if ui.button("Remove").clicked() {
+                    remove_event = Some(index);
+                }
+            });
+        });
+    }
+    if let Some(index) = remove_event {
+        doc.events.remove(index);
+        changed = true;
+    }
+    if doc.events.len() < animation::MAX_EVENTS && ui.button("Add event").clicked() {
+        doc.events.push(animation::EventDocument {
+            time: 0.0,
+            name: "event".to_string(),
+        });
+        changed = true;
+    }
+    if changed {
+        draft.dirty = true;
+    }
+    ui.separator();
+    ui.horizontal(|ui| {
+        if ui.button("Save and recook").clicked() {
+            actions.push(EditorAction::AnimationEdited {
+                path: path.to_path_buf(),
+                document: draft.document.clone(),
+                write_disk: true,
+            });
+        }
+        if ui.button("Revert").clicked() {
+            match asset::animation::load_clip(path) {
+                Ok(document) => {
+                    draft.document = document;
+                    draft.dirty = false;
+                }
+                Err(err) => actions.push(EditorAction::Status(err.to_string())),
+            }
+        }
+        if draft.dirty {
+            ui.label("unsaved");
+        }
+    });
+    ui.label("Key curves are read-only in v1.");
 }
 
 fn atlas_grid(ui: &mut egui::Ui, atlas: &particles::AtlasSpec) {

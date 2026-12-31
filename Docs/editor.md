@@ -10,6 +10,7 @@ The editor is a dock of panels over one scene. `editor.ron` beside `project.ron`
 | Inspector | The selected entity's components |
 | Stats | Frame time, camera pose, script failures, particle pools/backends/rejections and cooked format version |
 | Console | `print` output from scripts |
+| Timeline | Clip preview, scrub bar and event markers for the selected entity's `Animator` |
 
 ## Hierarchy
 
@@ -32,6 +33,8 @@ The **+** menu in the Assets header creates assets:
 | New Folder | selected folder, or the project's `assets` folder at the root | `new_folder`, `new_folder_2`, ... |
 | New Material | selected folder, or `assets` | `new_material.mat.ron` with a fresh guid |
 | New Particle | selected folder, or `assets` | `new_particle.particle.ron` with a fresh guid and a valid smoke template |
+| New Rig | selected folder, or `assets` | `new_rig.rig.ron` with a fresh guid and a single `root` joint |
+| New Animation | selected folder, or `assets` | `new_animation.anim.ron` with a fresh guid, pointing at the project's first rig (a rig is created beside it when the project has none) |
 | New Script | selected folder when it is inside the scripts folder, otherwise the scripts folder | `new_script.luau` with a `--!strict` template |
 | New Scene | selected folder, otherwise `<project>/scenes` | `new_scene.ron` with a fresh guid and no nodes |
 
@@ -45,6 +48,8 @@ Colliding names get a numeric suffix; existing files are never overwritten. The 
 | `*.import.ron` | Texture or audio import sidecar | Not listed as an asset |
 | `*.mat.ron` | Material | A shaded sphere with the material's albedo |
 | `*.particle.ron` | Particle effect | Effect editor and CPU-visual live preview |
+| `*.rig.ron` | Rig | Name, joint count and joint hierarchy |
+| `*.anim.ron` | Animation | Clip source editor (name, looping, root motion, duration, events, bake tolerances) and metadata (name, joints, duration, events) |
 | `*.mesh` | Mesh | The imported geometry, orbitable |
 | `png`, `jpg`, `jpeg`, `tga` | Texture | The image, its source dimensions and its import settings |
 | `hdr`, `exr` | HDRI | The image, its source dimensions and its import settings |
@@ -56,7 +61,7 @@ The preview header shows the file's relative path, GUID when it has one, and siz
 
 ## Filters and sorting
 
-The header has a substring filter, a kind filter, a sort key, a sort direction button and a **Problems** toggle. Kind choices are **All**, **Scenes**, **Materials**, **Meshes**, **Images** (textures and HDRIs), **Audio**, **Scripts**, **Models** and **Particles**. The sort key is **Name**, **Kind** or **Modified**, ascending or descending. Missing modification times sort last in either direction; ties break by relative path so the order is deterministic.
+The header has a substring filter, a kind filter, a sort key, a sort direction button and a **Problems** toggle. Kind choices are **All**, **Scenes**, **Materials**, **Meshes**, **Images** (textures and HDRIs), **Audio**, **Scripts**, **Models**, **Particles**, **Rigs** and **Animations**. Rig and animation tiles show their metadata in the tooltip and preview header: name, joint count, duration and event count. The sort key is **Name**, **Kind** or **Modified**, ascending or descending. Missing modification times sort last in either direction; ties break by relative path so the order is deterministic.
 
 The text filter matches the relative path case-insensitively. A folder lists its direct assets when the text filter is empty and searches all descendants when it is not. The footer shows the visible asset count and, when any visible asset has a problem, the visible problem count; the header shows the project-wide problem count. Arrow-key navigation and Shift ranges follow the visible, filtered and sorted order.
 
@@ -71,6 +76,8 @@ Each indexed asset is checked against the current files, without waiting for the
 | Material | The file parses, has a valid GUID, and every `albedo`, `normal`, `orm` path resolves to an existing file relative to the material file. |
 | Scene | The file parses, has a valid GUID, material and mesh table keys are valid GUIDs, their paths and node material/mesh/skybox paths exist, and every non-empty script module resolves inside the scripts folder. Canonical GUID references are not treated as paths. |
 | Mesh | The file name is a valid GUID. |
+| Rig | The file parses, validates, and has a valid GUID. |
+| Animation | The file parses, has a valid GUID, its rig path resolves to a valid rig, and the clip cooks against that rig. |
 | Model, script | Not checked. |
 
 ## Open
@@ -82,7 +89,7 @@ Double-click or press Enter to run the asset's action. The preview pane header h
 | Scene | **Open scene**: loaded in the Viewport |
 | Script | **Open in editor**: opened in the operating system's default `.luau` application |
 | Model | **Import model…**: imported into the file's folder; the generated scene is opened |
-| Material, texture, HDRI, audio, mesh | **Reveal**: selected in the operating system's file manager; the asset is shown in the preview pane and there is no separate Open action |
+| Material, texture, HDRI, audio, mesh, rig, animation | **Reveal**: selected in the operating system's file manager; the asset is shown in the preview pane and there is no separate Open action |
 | Particle | The effect editor in the preview pane; double-click and Enter keep the selection. The preview header **Reveal** button opens the asset's folder. |
 
 A material, texture, audio or mesh has no separate editor window: its fields are in the preview pane and in the Inspector.
@@ -112,7 +119,7 @@ A tile is a drag source. The payload carries the primary file path and kind, plu
 | Inspector Script module field | — | — | — | — | Sets the module |
 | Viewport | — | Spawns an entity two metres in front of the eye | — | — | Spawns an entity with the script |
 
-A script module dropped from the browser is stored relative to the project's scripts folder. A `.luau` file outside that folder is rejected with a status message.
+Dropping a rig or animation on a hierarchy row assigns `Animator.rig` or `Animator.clip` to that entity, adding the `Animator` component when missing. A script module dropped from the browser is stored relative to the project's scripts folder. A `.luau` file outside that folder is rejected with a status message.
 
 A texture dropped on Albedo, Normal or ORM is cooked with that row's `TextureUsage` and stored relative to the material's file.
 
@@ -170,6 +177,20 @@ The Inspector edits `AudioSource` and `AudioListener` fields through their compo
 The Inspector edits `ParticleEmitter` with an effect chooser (from the project particle catalog), seed, tint, playing, rate/time/size scale, the effect's working limit and estimated backend, the cooked format version, the instance status (`active`, `paused`, `budget_exhausted`, `unsupported`, `missing_effect`, `restart_play_required`, `fallback_cpu`), the resolved backend with reserved slots and CPU/GPU pool usage. The Stats tab shows the GPU backend status, CPU/GPU pool limits and occupancy, GPU pool memory, active-instance breakdown by backend, budget rejections, spawn drops, rejection/fallback reasons and `PTCL v1`. Dropping a particle asset on a hierarchy row assigns its effect to a `ParticleEmitter` (adding the component when missing); dropping it on the viewport spawns a new emitter entity two metres in front of the camera.
 
 Renaming, moving, duplicating and deleting particle assets follow the same rules as materials: references in scenes and effect texture paths are rewritten atomically, duplicate gets a fresh GUID, and delete removes cooked `<guid>.ptcl` and `<guid>.rev` outputs.
+
+## Animation assets
+
+`.rig.ron` and `.anim.ron` assets are listed as **Rigs** and **Animations**. A rig's preview shows its name, joint count and joint hierarchy. An animation's preview shows its metadata and lets you edit the clip source: name, looping mode, root motion extraction, duration, rig path, additive flag and reference, rotation/translation bake tolerances, and the event list (time and name). Key curves are read-only in v1.
+
+**Save and recook** validates the clip against its rig before writing anything; a failed cook leaves the previous file untouched and reports the error in the status line. On success it writes the `.anim.ron` atomically, recooks in the background and reloads the cooked clip. While Play is running, active instances keep their old clip and the Inspector marks `restart_play_required` until the next Play/Stop; new handle lookups use the recooked asset. A failed recook keeps the old clip available.
+
+Renaming, moving, duplicating and deleting animation assets follow the same rules as materials: references in scenes and `rig:` paths in `.anim.ron` files are rewritten atomically, duplicate rigs and clips get fresh GUIDs (a duplicated clip keeps pointing at its rig), and delete removes cooked `<guid>.rig`/`<guid>.anim` and `.rev` outputs. Deleting an asset still referenced by an `Animator` leaves the component in the scene and shows a missing-asset diagnostic in the Inspector.
+
+## Animator and timeline
+
+The Inspector edits the `Animator` component: rig and clip choices from the project catalog, `playing`, `looping` (clip default, once, loop, ping-pong), `speed` (clamped to `[-16, 16]`) and `root_motion`. It shows the runtime status (`inert`, `rest_pose`, `ok`) and any compatibility or missing-asset diagnostic without blocking the editor. Changes made in the Inspector go through the normal undo history. Dragging a rig or animation from Assets onto a hierarchy row assigns it to that entity's `Animator`, adding the component when missing.
+
+The Timeline tab previews the selected entity's `Animator` while playback is stopped. It lists the project's clips, offers Play/Pause and Restart for the preview, draws a scrub bar with event markers and shows the current time, duration and looping mode. Scrubbing jumps the pose without emitting events. The preview uses its own `Runtime` and variable frame time; it never writes to the scene or enters the replay hash. Dragging an animation onto the hierarchy assigns the clip; the Timeline clip choice is preview-only and does not change the component.
 
 ## Material fields
 

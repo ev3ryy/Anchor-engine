@@ -131,7 +131,7 @@ impl AnimationTable {
         let mut rigs = rigs;
         rigs.sort_by_key(|(id, _)| id.0);
         for (id, path) in rigs {
-            if let Err(err) = self.load_rig(id, &path, runtime, sync) {
+            if let Err(err) = self.load_rig(id, &path, runtime, sync, false) {
                 self.note(err);
             }
         }
@@ -143,7 +143,7 @@ impl AnimationTable {
         let mut clips = clips;
         clips.sort_by_key(|(id, _)| id.0);
         for (id, path) in clips {
-            if let Err(err) = self.load_clip(id, &path, runtime, sync) {
+            if let Err(err) = self.load_clip(id, &path, runtime, sync, false) {
                 self.note(err);
             }
         }
@@ -155,6 +155,7 @@ impl AnimationTable {
         path: &Path,
         runtime: &mut animation::Runtime,
         sync: &mut AnimationSync,
+        defer_sync: bool,
     ) -> Result<(), String> {
         let cooked = asset::rig::ensure_cooked(path).map_err(|err| err.to_string())?;
         if cooked.id != id {
@@ -168,7 +169,11 @@ impl AnimationTable {
         let rig = asset::rig::load_cooked(&cooked.rig).map_err(|err| err.to_string())?;
         let rig = Arc::new(rig);
         let handle = runtime.register_rig(Arc::clone(&rig));
-        sync.register_rig(id, handle);
+        if defer_sync {
+            sync.stage_rig(id, handle);
+        } else {
+            sync.register_rig(id, handle);
+        }
         self.rigs.insert(id, rig);
         Ok(())
     }
@@ -179,6 +184,7 @@ impl AnimationTable {
         path: &Path,
         runtime: &mut animation::Runtime,
         sync: &mut AnimationSync,
+        defer_sync: bool,
     ) -> Result<(), String> {
         let cooked = asset::animation::ensure_cooked(path).map_err(|err| err.to_string())?;
         if cooked.id != id {
@@ -192,17 +198,24 @@ impl AnimationTable {
         let clip = asset::animation::load_cooked(&cooked.anim).map_err(|err| err.to_string())?;
         let clip = Arc::new(clip);
         let handle = runtime.register_clip(Arc::clone(&clip));
-        sync.register_clip(id, handle);
+        if defer_sync {
+            sync.stage_clip(id, handle);
+        } else {
+            sync.register_clip(id, handle);
+        }
         self.clips.insert(id, clip);
         Ok(())
     }
 
-    /// Reloads one `.rig.ron` or `.anim.ron` after a background recook.
-    pub fn hot_reload(
+    /// Reloads one `.rig.ron` or `.anim.ron` after a background recook. `defer_sync` keeps
+    /// active Play instances on the old handles while new handle lookups resolve to the
+    /// recooked asset until the next Play/Stop commits pending handles.
+    pub fn hot_reload_with_defer(
         &mut self,
         path: &Path,
         runtime: &mut animation::Runtime,
         sync: &mut AnimationSync,
+        defer_sync: bool,
     ) -> Result<AssetId, String> {
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
         if name.ends_with(".rig.ron") {
@@ -210,14 +223,14 @@ impl AnimationTable {
             let id = AssetId::parse(&document.guid)
                 .ok_or_else(|| format!("rig guid: {}", document.guid))?;
             self.rig_sources.insert(id, path.to_path_buf());
-            self.load_rig(id, path, runtime, sync)?;
+            self.load_rig(id, path, runtime, sync, defer_sync)?;
             Ok(id)
         } else if name.ends_with(".anim.ron") {
             let document = asset::load_animation(path).map_err(|err| err.to_string())?;
             let id = AssetId::parse(&document.guid)
                 .ok_or_else(|| format!("animation guid: {}", document.guid))?;
             self.clip_sources.insert(id, path.to_path_buf());
-            self.load_clip(id, path, runtime, sync)?;
+            self.load_clip(id, path, runtime, sync, defer_sync)?;
             Ok(id)
         } else {
             Err(format!("{} is not a rig or animation source", path.display()))
@@ -238,6 +251,26 @@ impl AnimationTable {
                 *path = new_path.clone();
             }
         }
+    }
+
+    /// Compatibility diagnostic for the Animator inspector; `Err` is shown, never blocks editing.
+    pub fn compatibility(&self, rig_id: AssetId, clip: Option<AssetId>) -> Result<(), String> {
+        let Some(rig) = self.rigs.get(&rig_id) else {
+            return Err(format!(
+                "rig {} is missing or failed to load",
+                rig_id.canonical()
+            ));
+        };
+        let Some(clip_id) = clip else {
+            return Ok(());
+        };
+        let Some(clip) = self.clips.get(&clip_id) else {
+            return Err(format!(
+                "clip {} is missing or failed to load",
+                clip_id.canonical()
+            ));
+        };
+        clip.check_rig(rig).map_err(|err| err.to_string())
     }
 
     pub fn remove_paths(&mut self, removed: &[PathBuf], sync: &mut AnimationSync) {
@@ -285,11 +318,24 @@ fn owning_animator(scene: &Scene, entity: Entity) -> Option<Entity> {
 
 /// Builds the render skinning frame from the interpolated animation runtime and the
 /// scene hierarchy. Meshes without a matching animator/rig fall back to the bind pose in render.
+#[cfg(test)]
 pub(crate) fn build_skin_frame<'a>(
     scene: &Scene,
     meshes: &MeshTable,
     runtime: &'a animation::Runtime,
     draws: &[Draw],
+) -> Vec<render::SkinEntry<'a>> {
+    build_skin_frame_with_preview(scene, meshes, runtime, draws, None)
+}
+
+/// Same as [`build_skin_frame`], with an optional editor preview palette overriding the
+/// selected entity while playback is stopped.
+pub(crate) fn build_skin_frame_with_preview<'a>(
+    scene: &Scene,
+    meshes: &MeshTable,
+    runtime: &'a animation::Runtime,
+    draws: &[Draw],
+    preview: Option<&'a editor::AnimationPreviewData>,
 ) -> Vec<render::SkinEntry<'a>> {
     let mut entries = Vec::new();
     for draw in draws {
@@ -305,6 +351,21 @@ pub(crate) fn build_skin_frame<'a>(
         let Some(animator) = owning_animator(scene, draw.entity) else {
             continue;
         };
+        if let Some(preview) = preview
+            && preview.entity_key == animator.packed()
+        {
+            if preview.rig_hash != skin.rig_hash || preview.joint_count != skin.joint_count as usize
+            {
+                continue;
+            }
+            let bounds = render::skin_bounds(&preview.palette, mesh.aabb.min, mesh.aabb.max);
+            entries.push(render::SkinEntry {
+                entity: draw.entity,
+                palette: &preview.palette,
+                bounds: Some(bounds),
+            });
+            continue;
+        }
         let Some(instance) = runtime.instance_for_entity(animator.packed()) else {
             continue;
         };
@@ -322,6 +383,38 @@ pub(crate) fn build_skin_frame<'a>(
         });
     }
     entries
+}
+
+/// Validates and atomically writes an edited `.anim.ron`; a failed cook leaves the file untouched.
+pub(crate) fn save_animation_document(
+    path: &Path,
+    document: &animation::ClipDocument,
+) -> Result<(), String> {
+    let _guard = asset::lock_file_ops();
+    let rig_path = asset::animation::resolve_relative(path, &document.rig, "rig")
+        .map_err(|err| err.to_string())?;
+    let cooked_rig = asset::rig::ensure_cooked(&rig_path).map_err(|err| err.to_string())?;
+    let rig = asset::rig::load_cooked(&cooked_rig.rig).map_err(|err| err.to_string())?;
+    let reference = match document.additive_reference.as_deref() {
+        Some(stored) => {
+            let reference_path = asset::animation::resolve_relative(
+                path,
+                stored,
+                "additive_reference",
+            )
+            .map_err(|err| err.to_string())?;
+            let cooked = asset::animation::ensure_cooked(&reference_path)
+                .map_err(|err| err.to_string())?;
+            let clip =
+                asset::animation::load_cooked(&cooked.anim).map_err(|err| err.to_string())?;
+            Some(clip)
+        }
+        None => None,
+    };
+    document
+        .cook_with_reference(&rig, reference.as_ref())
+        .map_err(|err| err.to_string())?;
+    asset::animation::save_clip(path, document).map_err(|err| err.to_string())
 }
 
 #[cfg(test)]
@@ -378,7 +471,9 @@ mod tests {
         assert!(sync.clip_handle(clip_id).is_some());
 
         std::fs::write(&clip, CLIP.replace("2.0", "3.0")).unwrap();
-        let reloaded = table.hot_reload(&clip, &mut runtime, &mut sync).unwrap();
+        let reloaded = table
+            .hot_reload_with_defer(&clip, &mut runtime, &mut sync, false)
+            .unwrap();
         assert_eq!(reloaded, clip_id);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -473,6 +568,56 @@ mod tests {
         let bounds = entries[0].bounds.expect("bounds");
         assert!(bounds.min[0] <= 0.0 && bounds.max[0] >= 1.0);
         assert!(bounds.min[1] <= 0.0 && bounds.max[1] >= 1.0);
+    }
+
+    #[test]
+    fn animation_source_edits_validate_before_the_file_is_replaced() {
+        let root =
+            std::env::temp_dir().join(format!("anchor-app-anim-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("animation")).unwrap();
+        let rig = root.join("animation/hero.rig.ron");
+        let clip = root.join("animation/run.anim.ron");
+        std::fs::write(&rig, RIG).unwrap();
+        std::fs::write(&clip, CLIP).unwrap();
+        let before = std::fs::read_to_string(&clip).unwrap();
+        let mut document = asset::animation::load_clip(&clip).unwrap();
+        document.duration = 0.0;
+        assert!(super::save_animation_document(&clip, &document).is_err());
+        assert_eq!(std::fs::read_to_string(&clip).unwrap(), before);
+
+        let mut document = asset::animation::load_clip(&clip).unwrap();
+        document.name = "sprint".to_string();
+        super::save_animation_document(&clip, &document).unwrap();
+        assert_eq!(
+            asset::animation::load_clip(&clip).unwrap().name,
+            "sprint"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compatibility_reports_missing_or_incompatible_clips() {
+        let mut table = AnimationTable::default();
+        let rig_id = AssetId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+        let clip_id = AssetId::parse("22222222-2222-4222-8222-222222222222").unwrap();
+        assert!(table.compatibility(rig_id, None).is_err());
+        let mut runtime = animation::Runtime::new();
+        let mut sync = AnimationSync::new();
+        let rig = Rig::from_joints(
+            "hero",
+            vec![animation::RigJoint {
+                name: "root".into(),
+                parent: None,
+                rest: animation::Transform::IDENTITY,
+            }],
+        )
+        .unwrap();
+        let rig = Arc::new(rig);
+        let handle = runtime.register_rig(Arc::clone(&rig));
+        sync.register_rig(rig_id, handle);
+        table.rigs.insert(rig_id, rig);
+        assert!(table.compatibility(rig_id, Some(clip_id)).is_err());
     }
 
     #[test]

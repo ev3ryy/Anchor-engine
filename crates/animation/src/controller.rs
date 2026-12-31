@@ -332,6 +332,17 @@ impl Playback {
         self.finished = false;
     }
 
+    /// Direct playback jump used by editor preview scrubbing; does not change speed or looping.
+    pub fn seek_units(&mut self, units: i64) {
+        let duration = i64::from(self.duration_units);
+        self.position = match self.looping {
+            Looping::Once => units.clamp(0, duration),
+            Looping::Loop | Looping::PingPong => units,
+        };
+        self.speed_frac_q = 0;
+        self.finished = false;
+    }
+
     pub fn advance_tick(&mut self) -> PlaybackAdvance {
         let old_position = self.position;
         let duration = self.duration_units as i64;
@@ -990,7 +1001,10 @@ impl AnimationInstance {
         );
 
         self.pair.copy_curr_to_prev();
+        self.blend_current(masks)
+    }
 
+    fn blend_current(&mut self, masks: &[JointMask]) -> Result<(), Error> {
         let Self {
             normal_layers,
             additive_layers,
@@ -1035,6 +1049,42 @@ impl AnimationInstance {
         }
         blend.run(&weighted[..count], &mut pair.curr)?;
         crate::pose::local_to_model(rig, &pair.curr, Mat4::IDENTITY, models)?;
+        Ok(())
+    }
+
+    /// Samples all active layers at `position_units` without advancing playback or emitting events.
+    pub(crate) fn seek_position(
+        &mut self,
+        position_units: i64,
+        masks: &[JointMask],
+    ) -> Result<(), Error> {
+        self.event_count = 0;
+        for layer in &mut self.normal_layers {
+            if !layer.active {
+                continue;
+            }
+            let Some(clip) = layer.clip.as_deref() else {
+                continue;
+            };
+            layer.playback.seek_units(position_units);
+            layer
+                .sampling
+                .sample_into(clip, layer.playback.phase_units(), &mut layer.pose)?;
+        }
+        for layer in &mut self.additive_layers {
+            if !layer.active {
+                continue;
+            }
+            let Some(clip) = layer.clip.as_deref() else {
+                continue;
+            };
+            layer.playback.seek_units(position_units);
+            layer
+                .sampling
+                .sample_into(clip, layer.playback.phase_units(), &mut layer.pose)?;
+        }
+        self.blend_current(masks)?;
+        self.pair.prev.copy_from(&self.pair.curr);
         Ok(())
     }
 

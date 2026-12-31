@@ -60,9 +60,78 @@ impl fmt::Display for RigError {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipError {
+    Parse(String),
+    Format(String),
+    InvalidGuid(String),
+    InvalidVersion(u32),
+    InvalidName(String),
+    InvalidDuration(String),
+    InvalidInput(String),
+    InvalidTrack(String),
+    InvalidKey(String),
+    InvalidEvent { index: usize, reason: String },
+    TooManyKeys(String),
+    TooManyEvents,
+    TooLarge(usize),
+    Quantization(String),
+    F16Overflow(String),
+    RigHashMismatch { stored: u64, expected: u64 },
+    JointCountMismatch { clip: usize, rig: usize },
+    InvalidStream { stream: &'static str, reason: String },
+    InvalidSnapshot { stream: &'static str, index: usize, reason: String },
+    InvalidTime { time: u32, duration: u32 },
+}
+
+impl fmt::Display for ClipError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parse(message) => write!(f, "parse clip document: {message}"),
+            Self::Format(message) => write!(f, "clip format: {message}"),
+            Self::InvalidGuid(guid) => write!(f, "invalid clip guid {guid:?}"),
+            Self::InvalidVersion(version) => {
+                write!(f, "unsupported clip document version {version}")
+            }
+            Self::InvalidName(name) => write!(f, "invalid clip name: {name}"),
+            Self::InvalidDuration(message) => write!(f, "invalid clip duration: {message}"),
+            Self::InvalidInput(message) => write!(f, "invalid clip input: {message}"),
+            Self::InvalidTrack(message) => write!(f, "invalid clip track: {message}"),
+            Self::InvalidKey(message) => write!(f, "invalid clip key: {message}"),
+            Self::InvalidEvent { index, reason } => {
+                write!(f, "invalid clip event {index}: {reason}")
+            }
+            Self::TooManyKeys(message) => write!(f, "too many clip keys: {message}"),
+            Self::TooManyEvents => write!(f, "clip has too many events"),
+            Self::TooLarge(size) => write!(f, "cooked clip is {size} bytes, exceeds the limit"),
+            Self::Quantization(message) => write!(f, "clip quantization: {message}"),
+            Self::F16Overflow(message) => write!(f, "f16 overflow: {message}"),
+            Self::RigHashMismatch { stored, expected } => write!(
+                f,
+                "clip rig hash {stored:#018x} does not match rig hash {expected:#018x}"
+            ),
+            Self::JointCountMismatch { clip, rig } => {
+                write!(f, "clip has {clip} joints, rig has {rig}")
+            }
+            Self::InvalidStream { stream, reason } => {
+                write!(f, "invalid {stream} stream: {reason}")
+            }
+            Self::InvalidSnapshot {
+                stream,
+                index,
+                reason,
+            } => write!(f, "invalid {stream} snapshot {index}: {reason}"),
+            Self::InvalidTime { time, duration } => {
+                write!(f, "time {time} is outside 0..={duration}")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     Math(String),
     Rig(RigError),
+    Clip(ClipError),
 }
 
 impl fmt::Display for Error {
@@ -70,6 +139,7 @@ impl fmt::Display for Error {
         match self {
             Self::Math(message) => write!(f, "animation math: {message}"),
             Self::Rig(error) => write!(f, "rig: {error}"),
+            Self::Clip(error) => write!(f, "clip: {error}"),
         }
     }
 }
@@ -79,5 +149,11 @@ impl std::error::Error for Error {}
 impl From<RigError> for Error {
     fn from(value: RigError) -> Self {
         Self::Rig(value)
+    }
+}
+
+impl From<ClipError> for Error {
+    fn from(value: ClipError) -> Self {
+        Self::Clip(value)
     }
 }

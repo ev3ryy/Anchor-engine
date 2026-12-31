@@ -148,7 +148,7 @@ pub fn format_rig_document(document: &RigDocument) -> Result<String, Error> {
     document.format()
 }
 
-fn valid_guid(text: &str) -> bool {
+pub(crate) fn valid_guid(text: &str) -> bool {
     let hyphenated = text.len() == 36;
     if !hyphenated && text.len() != 32 {
         return false;

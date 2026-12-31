@@ -1,19 +1,42 @@
 //! Deterministic animation math core, rig/pose/skinning reference pipeline and
 //! cooked animation formats.
 
+pub mod clip;
+pub mod cook;
 pub mod det_math;
 pub mod doc;
 pub mod error;
 pub mod format;
 pub mod math;
 pub mod pose;
+pub mod quantization;
 pub mod rig;
+pub mod sampler;
 pub mod skin;
 
+pub use clip::{
+    Clip, ClipEvent, ClipStream, ClipWarning, CookedClip, Looping, MAX_CLIP_NAME_BYTES,
+    MAX_COOKED_CLIP_BYTES, MAX_DURATION_SECONDS, MAX_DURATION_UNITS, MAX_EVENT_NAME_BYTES,
+    MAX_EVENTS, MAX_KEYS_PER_STREAM, MAX_TIMEPOINTS, NEXT_NONE, RootMotionMode, Snapshot,
+    StreamKey, STEP_BIT, TIME_HZ, TRACK_MASK, TRACK_RESERVED_MASK,
+};
+pub use cook::cook_clip_document;
+pub use doc::clip::{
+    BakeDocument, ChannelDocument, ClipDocument, CLIP_DOCUMENT_VERSION, EventDocument,
+    InterpolationDocument, LARGE_ROTATION_GAP_DOT, RotationChannelDocument,
+    RotationKeyDocument, TrackDocument, VectorChannelDocument, VectorKeyDocument,
+    format_clip_document, parse_clip_document,
+};
 pub use doc::rig::{
     JointDocument, RIG_DOCUMENT_VERSION, RigDocument, format_rig_document, parse_rig_document,
 };
-pub use error::{Error, RigError};
+pub use error::{ClipError, Error, RigError};
+pub use format::clip::{
+    ANM_ALIGN, ANM_HEADER_SIZE, ANM_MAGIC, ANM_SECTION_COUNT, ANM_VERSION, decode_anm, encode_anm,
+};
+pub use format::rig::{
+    RIG_ALIGN, RIG_HEADER_SIZE, RIG_MAGIC, RIG_SECTION_COUNT, RIG_VERSION, decode_rig, encode_rig,
+};
 pub use math::{
     Mat4, Quat, Quatx4, Transform, Transformx4, Vec3, Vec3x4, affine_inverse, local_matrix, nlerp,
     normal_matrix, normal_matrix_checked, quat_canonical, quat_conjugate, quat_from_axis_angle,
@@ -23,9 +46,9 @@ pub use math::{
 pub use pose::{
     Pose, PosePair, PoseScratch, local_to_model, local_to_model_range, local_to_model_subtree,
 };
-pub use rig::{MAX_JOINT_NAME_BYTES, MAX_JOINTS, PARENT_NONE, Rig, RigJoint, SOFT_JOINT_LIMIT};
-pub use skin::{SkinMatrix, SkinPalette, SkinVertex, skin_normal, skin_position, skin_tangent};
-
-pub use format::rig::{
-    RIG_ALIGN, RIG_HEADER_SIZE, RIG_MAGIC, RIG_SECTION_COUNT, RIG_VERSION, decode_rig, encode_rig,
+pub use quantization::{
+    F16_MAX_FINITE, FLOAT3_KEY_BYTES, Float3Key, QUAT_KEY_BYTES, QuatKey, decode_f16, encode_f16,
 };
+pub use rig::{MAX_JOINT_NAME_BYTES, MAX_JOINTS, PARENT_NONE, Rig, RigJoint, SOFT_JOINT_LIMIT};
+pub use sampler::sample_reference;
+pub use skin::{SkinMatrix, SkinPalette, SkinVertex, skin_normal, skin_position, skin_tangent};

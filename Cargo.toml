@@ -20,6 +20,8 @@ members = [
     "crates/sim",
     "crates/server",
     "crates/net",
+    "crates/replication",
+    "crates/client",
 ]
 resolver = "3"
 

@@ -753,6 +753,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "client"
+version = "0.1.0"
+dependencies = [
+ "net",
+ "profile",
+ "replication",
+ "scene",
+]
+
+[[package]]
 name = "clipboard-win"
 version = "5.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3705,6 +3715,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "replication"
+version = "0.1.0"
+dependencies = [
+ "blake2",
+ "net",
+ "profile",
+ "scene",
+]
+
+[[package]]
 name = "rfd"
 version = "0.15.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3970,7 +3990,10 @@ dependencies = [
 name = "server"
 version = "0.1.0"
 dependencies = [
+ "client",
+ "net",
  "physics",
+ "replication",
  "scene",
  "sim",
 ]

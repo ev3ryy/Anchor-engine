@@ -1,0 +1,13 @@
+[package]
+name = "replication"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+tracy = ["profile/tracy", "net/tracy", "scene/tracy"]
+
+[dependencies]
+blake2 = "0.11"
+net = { path = "../net" }
+scene = { path = "../scene" }
+profile = { path = "../profile" }

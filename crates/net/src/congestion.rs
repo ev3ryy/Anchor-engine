@@ -62,6 +62,14 @@ impl TokenBucket {
         }
     }
 
+    pub fn available_bytes(&mut self, now_ms: u64) -> u64 {
+        if self.is_unlimited() {
+            return u64::MAX;
+        }
+        self.refill(now_ms);
+        self.tokens_milli / 1000
+    }
+
     pub fn note_dropped(&mut self) {
         self.dropped += 1;
     }

@@ -1,12 +1,16 @@
 //! Authoritative headless server core: exact 64 Hz ticks, no window and no frame accumulator.
 //!
-//! The server depends only on `sim`, `scene` and `physics`; client presentation crates never
-//! enter its dependency graph.
+//! The server depends only on `sim`, `scene`, `physics`, `replication` and `net`; client
+//! presentation crates never enter its dependency graph.
+
+mod host;
 
 use std::fmt;
 
 use physics::{PhysicsSettings, Tick};
 use sim::{ServerGame, SimWorld, Simulation, TickBoundary};
+
+pub use host::{ReplicationConfig, ReplicationHostConfig, ReplicationMetrics, ReplicationServer};
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -24,12 +28,16 @@ impl Default for ServerConfig {
 #[derive(Debug)]
 pub enum Error {
     Sim(sim::Error),
+    Net(net::Error),
+    Replication(replication::Error),
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Sim(err) => write!(f, "server: {err}"),
+            Self::Net(err) => write!(f, "server: {err}"),
+            Self::Replication(err) => write!(f, "server: {err}"),
         }
     }
 }
@@ -39,6 +47,18 @@ impl std::error::Error for Error {}
 impl From<sim::Error> for Error {
     fn from(err: sim::Error) -> Self {
         Self::Sim(err)
+    }
+}
+
+impl From<net::Error> for Error {
+    fn from(err: net::Error) -> Self {
+        Self::Net(err)
+    }
+}
+
+impl From<replication::Error> for Error {
+    fn from(err: replication::Error) -> Self {
+        Self::Replication(err)
     }
 }
 

@@ -104,6 +104,77 @@ impl Physics {
         Ok(nearest)
     }
 
+    /// Every body along `origin + direction * max_distance` on `layer` (every layer when `None`),
+    /// appended to `out` nearest first, one hit per entity. Character controllers are not bodies
+    /// and are never hit.
+    pub fn raycast_all(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        layer: Option<CollisionLayer>,
+        out: &mut Vec<scene::RayHit>,
+    ) -> Result<(), Error> {
+        if !(finite(origin) && finite(direction)) {
+            return Err(Error::Invalid("ray is not finite"));
+        }
+        if !(max_distance.is_finite() && max_distance > 0.0) {
+            return Err(Error::Invalid("ray length must be finite and positive"));
+        }
+        let length = direction.length();
+        if length <= f32::EPSILON {
+            return Err(Error::Invalid("ray direction is zero"));
+        }
+        let unit = direction / length;
+        let ray = oxijolt::RayCast::new(shape::rvec3(origin), shape::vec3(unit * max_distance));
+        let mut filter = oxijolt::QueryFilter::new();
+        if let Some(layers) = layers(layer) {
+            filter = filter.object_layers(layers);
+        }
+        let Ok(hits) = self.world.cast_ray_all(&ray, &filter) else {
+            return Ok(());
+        };
+        let start = out.len();
+        out.extend(hits.into_iter().filter_map(|hit| {
+            Some(scene::RayHit {
+                entity: self.entity_of_body(hit.body)?,
+                point: shape::scene_rvec3(ray.point_at(hit.fraction)),
+                normal: shape::scene_vec3(hit.normal),
+                distance: hit.distance,
+            })
+        }));
+        sort_and_dedup(out, start);
+        Ok(())
+    }
+
+    /// [`Self::raycast_all`] that also reports character capsules, sorted nearest first with one
+    /// hit per entity.
+    pub fn raycast_all_including_characters(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        layer: Option<CollisionLayer>,
+        out: &mut Vec<scene::RayHit>,
+    ) -> Result<(), Error> {
+        self.raycast_all(origin, direction, max_distance, layer, out)?;
+        let length = direction.length();
+        if length <= f32::EPSILON {
+            return Err(Error::Invalid("ray direction is zero"));
+        }
+        let unit = direction / length;
+        let start = out.len();
+        if layer.is_none() || layer == Some(CollisionLayer::Character) {
+            for entry in &self.characters {
+                if let Some(hit) = capsule_ray(entry, origin, unit, max_distance) {
+                    out.push(hit);
+                }
+            }
+        }
+        sort_and_dedup(out, start);
+        Ok(())
+    }
+
     /// Entities whose collider overlaps a sphere at `center`, appended to `out` in ascending
     /// [`Entity`] order and without duplicates.
     pub fn overlaps_sphere(
@@ -252,6 +323,24 @@ impl Physics {
         ))
     }
 
+    /// Angular velocity of `entity` in rad/s, from its dynamic body. `None` for a static,
+    /// kinematic or character entity, or one physics does not simulate.
+    pub fn angular_velocity(&self, entity: Entity) -> Option<Vec3> {
+        let body = self.bodies.get(*self.lookup.get(&entity)? as usize)?;
+        if body.rigid.motion != scene::MotionType::Dynamic {
+            return None;
+        }
+        Some(shape::scene_vec3(
+            self.world.body(body.body).ok()?.angular_velocity(),
+        ))
+    }
+
+    /// Whether the character controller of `entity` stands on a surface. `None` when the entity
+    /// has no character controller.
+    pub fn character_on_ground(&self, entity: Entity) -> Option<bool> {
+        self.character_pose(entity).map(|pose| pose.on_ground)
+    }
+
     /// The entity a body was created for, verified against the body this physics currently
     /// tracks at the entity's slot. A body destroyed since the last drain still resolves through
     /// [`Physics::retired`], so a `Removed` contact can name it.
@@ -324,6 +413,29 @@ impl Physics {
         });
         self.contacts.dedup();
     }
+}
+
+/// Sorts `out[start..]` nearest first with ties by entity index, then keeps the nearest hit per
+/// entity. Entries before `start` are left untouched.
+fn sort_and_dedup(out: &mut Vec<scene::RayHit>, start: usize) {
+    out[start..].sort_unstable_by(|a, b| {
+        a.distance
+            .total_cmp(&b.distance)
+            .then_with(|| a.entity.index().cmp(&b.entity.index()))
+            .then_with(|| a.entity.packed().cmp(&b.entity.packed()))
+    });
+    let mut write = start;
+    for read in start..out.len() {
+        let hit = out[read];
+        if !out[start..write]
+            .iter()
+            .any(|existing| existing.entity == hit.entity)
+        {
+            out[write] = hit;
+            write += 1;
+        }
+    }
+    out.truncate(write);
 }
 
 /// The capsule of `entry` as a segment `a..b` with a radius, against the controller's feet.

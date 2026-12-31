@@ -636,6 +636,7 @@ function M.update(world, self, dt, me)
     if dx ~= 0 or dy ~= 0 then parts[#parts + 1] = "move" end
     local _, wheel = world:scroll()
     if wheel ~= 0 then parts[#parts + 1] = "wheel" end
+    if world:cursor_inside() then parts[#parts + 1] = "cursor" end
     me:set_name(table.concat(parts, ","))
 end
 return M
@@ -662,6 +663,8 @@ fn sampled_input_reaches_a_script() {
     device.set_mouse_button(input::MouseButton::Left, true);
     device.add_mouse_delta(4.0, -2.0);
     device.add_scroll(0.0, 1.0);
+    device.set_cursor(120.0, 80.0);
+    device.set_cursor_inside(true);
 
     let mut game = Game::new(&settings()).unwrap();
     game.set_script_root(&folder.join(script::DEFAULT_ROOT));
@@ -669,7 +672,10 @@ fn sampled_input_reaches_a_script() {
     game.update(&mut scene, None, &device, Capture::default(), 1.0 / 64.0)
         .unwrap();
 
-    assert_eq!(reported_input(&scene, entity), "w,space,left,move,wheel");
+    assert_eq!(
+        reported_input(&scene, entity),
+        "w,space,left,move,wheel,cursor"
+    );
     let _ = std::fs::remove_dir_all(&folder);
 }
 
@@ -701,6 +707,8 @@ fn captured_pointer_is_hidden_from_scripts() {
     device.set_mouse_button(input::MouseButton::Left, true);
     device.add_mouse_delta(4.0, -2.0);
     device.add_scroll(0.0, 1.0);
+    device.set_cursor(120.0, 80.0);
+    device.set_cursor_inside(true);
 
     let mut game = Game::new(&settings()).unwrap();
     game.set_script_root(&folder.join(script::DEFAULT_ROOT));
@@ -713,6 +721,41 @@ fn captured_pointer_is_hidden_from_scripts() {
         .unwrap();
 
     assert_eq!(reported_input(&scene, entity), "");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn active_camera_reaches_a_script() {
+    let (folder, mut scene, entity) = temp_scene(
+        "active-camera",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local camera = world:active_camera()
+    if camera == nil then
+        me:set_name("none")
+    elseif camera == me then
+        me:set_name("camera")
+    else
+        me:set_name("wrong")
+    end
+end
+return M
+"#,
+    );
+    let device = input::Input::default();
+    let mut game = Game::new(&settings()).unwrap();
+    game.set_script_root(&folder.join(script::DEFAULT_ROOT));
+    game.set_playing(true);
+    game.set_active_camera(Some(entity));
+    game.update(&mut scene, None, &device, Capture::default(), 1.0 / 64.0)
+        .unwrap();
+    assert_eq!(reported_input(&scene, entity), "camera");
+
+    game.set_active_camera(None);
+    game.update(&mut scene, None, &device, Capture::default(), 1.0 / 64.0)
+        .unwrap();
+    assert_eq!(reported_input(&scene, entity), "none");
     let _ = std::fs::remove_dir_all(&folder);
 }
 

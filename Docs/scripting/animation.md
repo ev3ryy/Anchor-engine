@@ -1,6 +1,6 @@
 # animation
 
-`animation` is the global playback table for scene `animator` components. Scripts queue clip playback, additive layers and IK goals; `app` hands the queued values to the fixed 64 Hz animation tick. Commands never carry `&mut Scene` or `&mut Runtime`, and scripts cannot read poses, joint matrices, events or playback state.
+`animation` is the global playback table for scene `animator` components. Scripts queue clip playback, additive layers and IK goals; `app` hands the queued values to the fixed 64 Hz animation tick. Commands never carry `&mut Scene` or `&mut Runtime`, and scripts cannot read poses, joint matrices or playback time. `world:animation_finished` and `world:animation_events` read the finished flag and the clip events of the last fixed animation tick.
 
 Clip and rig identifiers are `.anim.ron` and `.rig.ron` `AssetId` GUIDs from the project, never paths. Joint names are resolved at the call against the entity's `animator` rig. IK targets and poles are world-space coordinates; the tick converts them to the animator's model space with that tick's entity world matrix, not the frame's render matrix.
 
@@ -267,6 +267,6 @@ me:set_component("joint_attachment", {
 ## Not exposed to Lua
 
 - Pose matrices, joint world transforms, `joint_world` and animation query helpers: deterministic gameplay uses Rust `Project::tick`.
-- Clip events, root-motion deltas, playback time, finished state and runtime rejection counters.
+- Root-motion deltas, playback time and runtime rejection counters; clip events and the finished flag are read through [`world`](world.md#worldanimation_finished).
 - Adding normal layers or setting layer masks; `animation.add_layer` adds additive layers only.
 - Writing IK targets in model space or reading IK results.

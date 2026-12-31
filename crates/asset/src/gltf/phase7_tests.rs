@@ -479,6 +479,60 @@ fn influence_quantization_truncation_and_zero_weights_warn() {
 }
 
 #[test]
+fn imports_specular_glossiness_materials_as_metallic_roughness() {
+    let root = temp_root("spec-gloss");
+    let mut bin = Bin::new();
+    let positions = bin.positions(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+    let indices = bin.u16s(&[0, 1, 2], "SCALAR", 3);
+    let body = format!(
+        r#""extensionsUsed":["KHR_materials_pbrSpecularGlossiness"],
+        "extensionsRequired":["KHR_materials_pbrSpecularGlossiness"],
+        "scene":0,"scenes":[{{"nodes":[0,1]}}],
+        "nodes":[
+          {{"name":"Metal","mesh":0}},
+          {{"name":"Dielectric","mesh":1}}
+        ],
+        "meshes":[
+          {{"primitives":[{{"attributes":{{"POSITION":{positions}}},"indices":{indices},"material":0}}]}},
+          {{"primitives":[{{"attributes":{{"POSITION":{positions}}},"indices":{indices},"material":1}}]}}
+        ],
+        "materials":[
+          {{"name":"gold","extensions":{{"KHR_materials_pbrSpecularGlossiness":{{
+            "diffuseFactor":[0.0,0.0,0.0,1.0],
+            "specularFactor":[1.0,0.766,0.336],
+            "glossinessFactor":0.75
+          }}}}}},
+          {{"name":"paint","extensions":{{"KHR_materials_pbrSpecularGlossiness":{{
+            "diffuseFactor":[0.5,0.25,0.125,0.8],
+            "specularFactor":[0.04,0.04,0.04],
+            "glossinessFactor":0.5
+          }}}}}}
+        ]"#
+    );
+    let json = finish(&bin, &body);
+    let source = write_glb(&root, "materials.glb", &json, &bin.bytes);
+    let output = root.join("out");
+    let report = crate::import_model(&source, &output).unwrap();
+    assert!(report.warnings.iter().any(|warning| warning.contains("specular-glossiness")));
+    let document = crate::parse_document(&fs::read_to_string(&report.scene).unwrap()).unwrap();
+    let mut materials: Vec<_> = document
+        .materials
+        .values()
+        .map(|path| crate::material::load_material(&output.join(path)).unwrap())
+        .collect();
+    materials.sort_by(|left, right| left.color[0].total_cmp(&right.color[0]));
+    let paint = &materials[0];
+    assert_eq!(paint.color, [0.5, 0.25, 0.125, 0.8]);
+    assert_eq!(paint.metallic, 0.0);
+    assert!((paint.roughness - 0.5).abs() < 1.0e-6);
+    let gold = &materials[1];
+    assert_eq!(gold.color, [1.0, 0.766, 0.336, 1.0]);
+    assert_eq!(gold.metallic, 1.0);
+    assert!((gold.roughness - 0.25).abs() < 1.0e-6);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn invalid_skin_indices_weights_and_animations_are_errors() {
     let root = temp_root("invalid");
     let output = root.join("out");

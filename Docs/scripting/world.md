@@ -204,7 +204,7 @@ end
 world:has(handle: Entity, component: string): boolean
 ```
 
-`component` is a registered component name: the engine's (`"name"`, `"mesh"`, `"light"`, `"collider"`, `"rigid_body"`, `"character"`, `"audio_source"`, `"audio_listener"`, `"particle_emitter"`, `"animator"`, `"joint_attachment"`) or one the project registered. Any other string raises an error.
+`component` is a registered component name: the engine's (`"name"`, `"mesh"`, `"camera"`, `"light"`, `"environment"`, `"collider"`, `"rigid_body"`, `"character"`, `"audio_source"`, `"audio_listener"`, `"particle_emitter"`, `"animator"`, `"joint_attachment"`) or one the project registered. Any other string raises an error.
 
 **Example**
 
@@ -222,7 +222,7 @@ end
 world:component_names(): { string }
 ```
 
-**Returns** every registered component name a script may touch, engine components first. A project component registered in `Project::register_components` is listed, whether or not any entity holds it. `camera`, `environment` and `script` are editor-owned and not listed.
+**Returns** every registered component name a script may touch, engine components first. A project component registered in `Project::register_components` is listed, whether or not any entity holds it. `script` is editor-owned and not listed; `camera` and `environment` are listed and follow [`components.md`](components.md#camera-and-environment).
 
 **Example**
 
@@ -408,6 +408,24 @@ end
 | `normal` | `vector` | Outward surface normal, unit length. |
 | `distance` | `number` | Metres from the origin along the ray. |
 
+## world.raycast_all
+
+**Signature**
+
+```lua
+world:raycast_all(origin: vector, direction: vector, max_distance: number, layer: CollisionLayer?): { RayHit }
+```
+
+**Returns** every body and character capsule along the ray as a list of [`RayHit`](#rayhit) tables, nearest first, one hit per entity. Without `layer` every collider is tested. The arguments follow [`world:raycast`](#worldraycast) and raise the same errors.
+
+**Example**
+
+```lua
+for _, hit in world:raycast_all(origin, direction, 50) do
+    print(hit.distance, hit.entity)
+end
+```
+
 ## world.shape_cast
 
 **Signature**
@@ -466,6 +484,100 @@ local velocity = world:linear_velocity(me)
 local speed = velocity and vector.magnitude(velocity) or 0
 ```
 
+## world.angular_velocity
+
+**Signature**
+
+```lua
+world:angular_velocity(handle: Entity): vector?
+```
+
+**Returns** the entity's angular velocity in radians per second, or `nil` when it has no dynamic body.
+
+**Example**
+
+```lua
+local spin = world:angular_velocity(me)
+if spin and vector.magnitude(spin) > 10 then
+    print("spinning")
+end
+```
+
+## world.character_on_ground
+
+**Signature**
+
+```lua
+world:character_on_ground(handle: Entity): boolean?
+```
+
+**Returns** whether the entity's character controller stands on a surface, or `nil` when the entity has no character controller. The value is from the last simulated tick.
+
+**Example**
+
+```lua
+if world:character_on_ground(me) then
+    print("grounded")
+end
+```
+
+## world.active_camera
+
+**Signature**
+
+```lua
+world:active_camera(): Entity?
+```
+
+**Returns** the handle of the scene camera the frame renders from, or `nil` when no camera exists. The camera is a scene entity: move it with `Entity:set_position`/`Entity:set_rotation` and change its lens with `set_component("camera", ...)`.
+
+**Example**
+
+```lua
+local camera = world:active_camera()
+if camera then
+    camera:set_position(world:position(me) - vector.create(0, 0, 4))
+end
+```
+
+## world.animation_finished
+
+**Signature**
+
+```lua
+world:animation_finished(handle: Entity): boolean?
+```
+
+**Returns** whether the entity's animator has finished its current clip, or `nil` when the entity has no `animator` component or no animation runtime tracks it yet. `true` also holds for a stopped animator. The value is from the last 64 Hz animation tick, not from a command queued this frame.
+
+**Example**
+
+```lua
+if world:animation_finished(me) then
+    animation.crossfade(me, "22222222-2222-4222-8222-222222222222")
+end
+```
+
+## world.animation_events
+
+**Signature**
+
+```lua
+world:animation_events(handle: Entity): { string }
+```
+
+**Returns** the names of the clip events fired for the entity on the last 64 Hz animation tick, in emission order. Empty when no event fired, when the entity has no `animator`, or when no animation runtime tracks it. An event is visible for one frame at most; a frame that ran several ticks reports the events of the last tick.
+
+**Example**
+
+```lua
+for _, name in world:animation_events(me) do
+    if name == "step" then
+        audio.play("11111111-1111-4111-8111-111111111111")
+    end
+end
+```
+
 ## world.contacts
 
 **Signature**
@@ -501,9 +613,7 @@ end
 
 Input is sampled once per frame before any script runs, so every script in a frame sees the same sample. A `pressed` or `released` edge is `true` for exactly one frame.
 
-Keys and buttons held or typed into the editor UI are not reported: a script never sees a key being bound, a value being typed into a field, or a click that is adjusting a gizmo. When the editor consumes the keyboard or pointer, the corresponding masks are empty for that frame.
-
-The cursor position is not exposed.
+Keys and buttons held or typed into the editor UI are not reported: a script never sees a key being bound, a value being typed into a field, or a click that is adjusting a gizmo. When the editor consumes the keyboard or pointer, the corresponding masks are empty for that frame and the cursor reads zero and outside.
 
 ### Key names
 
@@ -644,6 +754,40 @@ world:mouse_delta(): (number, number)
 
 ```lua
 local dx, dy = world:mouse_delta()
+```
+
+## world.cursor
+
+**Signature**
+
+```lua
+world:cursor(): (number, number)
+```
+
+**Returns** the pointer position in window physical pixels as `x, y`, with the origin at the top-left corner of the window. Zero while the pointer is captured or the editor consumes it. In editor Play the position is window-relative, not viewport-relative.
+
+**Example**
+
+```lua
+local x, y = world:cursor()
+```
+
+## world.cursor_inside
+
+**Signature**
+
+```lua
+world:cursor_inside(): boolean
+```
+
+**Returns** whether the pointer is over the window. `false` while the pointer is captured or the editor consumes it.
+
+**Example**
+
+```lua
+if world:cursor_inside() then
+    -- ...
+end
 ```
 
 ## world.scroll

@@ -1,0 +1,12 @@
+[package]
+name = "server"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+tracy = ["sim/tracy", "physics/tracy", "scene/tracy"]
+
+[dependencies]
+physics = { path = "../physics" }
+scene = { path = "../scene" }
+sim = { path = "../sim" }

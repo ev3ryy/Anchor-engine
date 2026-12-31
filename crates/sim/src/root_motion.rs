@@ -59,13 +59,11 @@ pub fn apply_root_motion(
         .map(|matrix| matrix.to_scale_rotation_translation().1)
         .unwrap_or(local.rotation);
 
-    let is_character = ctx
-        .scene
-        .has::<scene::Character>(entity)
-        .unwrap_or(false);
+    let is_character = ctx.scene.has::<scene::Character>(entity).unwrap_or(false);
     if is_character {
         let velocity = character_root_motion_velocity(delta, world_rotation);
-        ctx.out.push(BodyCommand::CharacterVelocity { entity, velocity });
+        ctx.out
+            .push(BodyCommand::CharacterVelocity { entity, velocity });
         let new_rotation = mul_rotation(local.rotation, rotation, local.rotation);
         if new_rotation != local.rotation {
             ctx.commands.set_local_rotation(entity, new_rotation);
@@ -76,9 +74,7 @@ pub fn apply_root_motion(
         };
     }
 
-    let new_translation = local
-        .translation
-        .add_rotated(local.rotation, translation);
+    let new_translation = local.translation.add_rotated(local.rotation, translation);
     let new_rotation = mul_rotation(local.rotation, rotation, local.rotation);
     if new_translation.is_finite() {
         ctx.commands.set_local_position(entity, new_translation);

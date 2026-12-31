@@ -53,12 +53,56 @@ impl<'a> Context<'a> {
     }
 }
 
+/// Presentation and frame layer of a game: input, HUD, audio, effects and debug drawing.
+///
+/// This is the client-only half split out of the old combined [`Project`]. A project's shared
+/// deterministic logic implements [`sim::Simulation`] and is reused by server and client; this
+/// trait owns everything that only exists in a windowed frame loop. The legacy [`Project`] still
+/// carries both halves during the migration and implements this trait through a blanket adapter.
+pub trait ClientGame: Sized + 'static {
+    fn settings(&self) -> GameSettings {
+        GameSettings::default()
+    }
+
+    fn init(&mut self, ctx: &mut Context<'_>) -> Result<(), Error> {
+        let _ = ctx;
+        Ok(())
+    }
+
+    fn update(&mut self, ctx: &mut Context<'_>, dt: f32) {
+        let _ = (ctx, dt);
+    }
+
+    fn post_physics(&mut self, ctx: &mut Context<'_>) {
+        let _ = ctx;
+    }
+
+    fn play(&mut self, ctx: &mut Context<'_>) {
+        let _ = ctx;
+    }
+
+    fn stop(&mut self, ctx: &mut Context<'_>) {
+        let _ = ctx;
+    }
+
+    fn bridge(&self) -> Option<&dyn script::GameApi> {
+        None
+    }
+
+    fn debug_draw(&self, out: &mut Vec<DebugLine>) {
+        let _ = out;
+    }
+}
+
 /// A game built on the engine. The binary the project ships implements this and hands itself to
 /// `app::run`; the engine never names a concrete project.
 ///
 /// Every method has a default, so an empty project is a valid engine build. Data components live
 /// in the scene (the engine's own plus the project's registered ones); resources, systems and
 /// per-process state live in the project.
+///
+/// Temporary migration wrapper: `register_components` and `tick` belong to the shared
+/// [`sim::Simulation`] contract; the remaining methods are the [`ClientGame`] frame layer.
 pub trait Project: Sized + 'static {
     /// Gameplay settings this project starts with. A `project.ron` overrides them.
     fn settings(&self) -> GameSettings {
@@ -127,6 +171,40 @@ pub trait Project: Sized + 'static {
     /// hook must not allocate.
     fn tick(&mut self, ctx: &mut TickContext<'_>) {
         let _ = ctx;
+    }
+}
+
+impl<T: Project> ClientGame for T {
+    fn settings(&self) -> GameSettings {
+        <T as Project>::settings(self)
+    }
+
+    fn init(&mut self, ctx: &mut Context<'_>) -> Result<(), Error> {
+        <T as Project>::init(self, ctx)
+    }
+
+    fn update(&mut self, ctx: &mut Context<'_>, dt: f32) {
+        <T as Project>::update(self, ctx, dt);
+    }
+
+    fn post_physics(&mut self, ctx: &mut Context<'_>) {
+        <T as Project>::post_physics(self, ctx);
+    }
+
+    fn play(&mut self, ctx: &mut Context<'_>) {
+        <T as Project>::play(self, ctx);
+    }
+
+    fn stop(&mut self, ctx: &mut Context<'_>) {
+        <T as Project>::stop(self, ctx);
+    }
+
+    fn bridge(&self) -> Option<&dyn script::GameApi> {
+        <T as Project>::bridge(self)
+    }
+
+    fn debug_draw(&self, out: &mut Vec<DebugLine>) {
+        <T as Project>::debug_draw(self, out);
     }
 }
 

@@ -124,6 +124,6 @@ The global [`ui`](ui.md) table queues HUD primitives, interactive widgets and wo
 - [`modules.md`](modules.md) — module contract details, `require`, lifecycle and errors.
 - `crates/script/defs/engine.d.luau` — the same types, checked by `luau-analyze --defs` in strict mode.
 
-Not exposed to scripts: mouse cursor position and raw mouse buttons, audio/particle/animation playback state, animation poses or events, deterministic particle events or tick commands, budget diagnostics, and the Camera, Environment and Script components. These need `physics` or `app` changes first. HUD widgets expose interaction only through ids and `ui.hovered`/`ui.clicked`/`ui.focused`.
+Not exposed to scripts: audio/particle/animation playback state, animation poses, deterministic particle events or tick commands, budget diagnostics, and the Script component. The camera and environment are scriptable components; `world:active_camera` names the render camera, `world:animation_finished` and `world:animation_events` read the last animation tick, pointer position and inside state are `world:cursor`/`world:cursor_inside`, and HUD widgets still expose interaction through ids and `ui.hovered`/`ui.clicked`/`ui.focused`.
 
 A project's components are part of the scripting surface: register them with `Project::register_components`, derive `Component` with `default = true` when a script may create them, and they are readable and writable by name exactly like the engine's own. Deterministic gameplay still belongs in a Rust tick system, not in a script; Lua is the content layer.

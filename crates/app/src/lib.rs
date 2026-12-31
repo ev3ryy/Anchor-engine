@@ -11,12 +11,14 @@ mod playback;
 mod refs;
 pub mod scaffold;
 mod scene_io;
+mod server;
 mod session;
 mod sounds;
 mod ui_events;
 mod workspace;
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::PathBuf;
 
 use camera::Viewer;
@@ -67,6 +69,8 @@ pub struct Launch {
     /// Project file or folder passed on the command line.
     pub project: Option<PathBuf>,
     pub mode: Mode,
+    /// Optional finite tick budget for `--server`, used by smoke tests.
+    pub ticks: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -75,23 +79,61 @@ pub enum Mode {
     Editor,
     /// Runs the project without the editor UI, for a shipped game build.
     Game,
+    /// Runs the project as a headless authoritative server without a window or frame loop.
+    Server,
 }
 
 impl Launch {
-    /// `--project <path>` names a project; `--game` starts without the editor. A bare first
-    /// argument is accepted as the project, which keeps `engine path/to/project` working.
+    /// `--project <path>` names a project; `--game` starts without the editor; `--server` starts
+    /// headless at the fixed 64 Hz tick. A bare first argument is accepted as the project, which
+    /// keeps `engine path/to/project` working.
     pub fn from_args() -> Self {
         let mut launch = Self::default();
         let mut args = std::env::args_os().skip(1);
         while let Some(arg) = args.next() {
             match arg.to_str() {
                 Some("--game") => launch.mode = Mode::Game,
+                Some("--server") => launch.mode = Mode::Server,
+                Some("--ticks") => {
+                    launch.ticks = args
+                        .next()
+                        .and_then(|value| value.to_str().and_then(|text| text.parse().ok()));
+                }
                 Some("--project") => launch.project = args.next().map(PathBuf::from),
                 Some(text) if text.starts_with('-') => {}
                 _ => launch.project = Some(PathBuf::from(arg)),
             }
         }
         launch
+    }
+}
+
+#[derive(Debug)]
+pub enum RunError {
+    EventLoop(window::winit::error::EventLoopError),
+    Server(server::ServerError),
+}
+
+impl fmt::Display for RunError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EventLoop(err) => write!(formatter, "app: {err}"),
+            Self::Server(err) => write!(formatter, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for RunError {}
+
+impl From<window::winit::error::EventLoopError> for RunError {
+    fn from(err: window::winit::error::EventLoopError) -> Self {
+        Self::EventLoop(err)
+    }
+}
+
+impl From<server::ServerError> for RunError {
+    fn from(err: server::ServerError) -> Self {
+        Self::Server(err)
     }
 }
 
@@ -490,7 +532,7 @@ impl<P: game::Project> App<P> {
             self.game.reset_particles();
             self.game.particles_mut().clear_effects();
             self.animation_sync.commit_pending();
-            self.animation_sync.clear_script_commands();
+            self.animation_sync.clear_commands();
             self.animation_runtime.reset();
             self.animation_driver.reset();
             self.animation_commands.clear();
@@ -507,7 +549,7 @@ impl<P: game::Project> App<P> {
         if next == editor::PlaybackState::Stopped && previous != next {
             self.game.stop(&mut self.scene);
             self.animation_sync.commit_pending();
-            self.animation_sync.clear_script_commands();
+            self.animation_sync.clear_commands();
             self.animation_runtime.reset();
             self.animation_driver.reset();
             self.animation_restart_required = false;
@@ -556,6 +598,8 @@ impl<P: game::Project> App<P> {
             _ => {}
         }
         if entering {
+            let camera = self.view.active_game(&self.scene);
+            self.game.set_active_camera(camera);
             let api = self.project.bridge();
             if let Err(err) = self
                 .game
@@ -877,7 +921,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 let mut hud_capture = ui::Capture::default();
                 if playback_state != editor::PlaybackState::Stopped {
                     let target = match self.mode {
-                        Mode::Game => {
+                        Mode::Game | Mode::Server => {
                             let size = self
                                 .window
                                 .as_ref()
@@ -1156,6 +1200,8 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         }
                         self.project.debug_draw(&mut self.project_debug_lines);
                     }
+                    let camera = self.view.active_game(&self.scene);
+                    self.game.set_active_camera(camera);
                     let api = self.project.bridge();
                     if let Err(err) = self.game.update_with_bridge(
                         &mut self.scene,
@@ -1164,6 +1210,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         capture,
                         dt,
                         api,
+                        Some(&self.animation_runtime),
                     ) {
                         self.game_status.set(err.to_string());
                     }
@@ -1183,7 +1230,10 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 }
                 let animation_commands = self.game.take_animation_commands();
                 if !animation_commands.is_empty() {
-                    self.animation_sync.queue_script_commands(animation_commands);
+                    game::queue_script_animation_commands(
+                        &mut self.animation_sync,
+                        animation_commands,
+                    );
                 }
                 self.scene.update();
                 if self.playback.playing() {
@@ -1450,7 +1500,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 // Without the editor the scene fills the window: game mode has no dock, so there is
                 // no viewport rectangle to render into.
                 let target = match self.mode {
-                    Mode::Game => render::RenderTarget::Swapchain,
+                    Mode::Game | Mode::Server => render::RenderTarget::Swapchain,
                     Mode::Editor => self
                         .editor
                         .as_ref()
@@ -1706,7 +1756,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                                     && self.hud.pointer_mode() == ui::PointerMode::Free));
                         // Game mode has no viewport rectangle: the whole window looks.
                         self.looking = match (self.mode, self.editor.as_ref()) {
-                            (Mode::Game, _) => !hud_captures,
+                            (Mode::Game | Mode::Server, _) => !hud_captures,
                             (Mode::Editor, Some(editor)) => {
                                 editor.pointer_in_viewport(cursor)
                                     && !editor.egui_is_using_pointer()
@@ -1816,10 +1866,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
     }
 }
 
-pub fn run<P: game::Project>(
-    project: P,
-    launch: Launch,
-) -> Result<(), window::winit::error::EventLoopError> {
+pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), RunError> {
     let _ = rayon::ThreadPoolBuilder::new()
         .thread_name(|index| format!("rayon-{index}"))
         .start_handler(|_| {
@@ -1827,6 +1874,9 @@ pub fn run<P: game::Project>(
             profile::set_thread_name(&name);
         })
         .build_global();
+    if launch.mode == Mode::Server {
+        return server::run(project, launch).map_err(RunError::Server);
+    }
     let pending_workspace = launch.project.clone();
     let mode = launch.mode;
     let event_loop = EventLoop::builder().build()?;
@@ -1913,6 +1963,7 @@ pub fn run<P: game::Project>(
         cursor_escape_released: false,
         ime_allowed: false,
     })
+    .map_err(RunError::EventLoop)
 }
 
 fn map_ui_cursor_icon(icon: ui::CursorIcon) -> window::winit::window::CursorIcon {

@@ -131,6 +131,8 @@ struct Importer<'a> {
     saw_blend: bool,
     saw_double: bool,
     saw_emissive: bool,
+    saw_spec_gloss: bool,
+    saw_spec_gloss_texture: bool,
     triangles: usize,
 }
 
@@ -171,6 +173,8 @@ impl<'a> Importer<'a> {
             saw_blend: false,
             saw_double: false,
             saw_emissive: false,
+            saw_spec_gloss: false,
+            saw_spec_gloss_texture: false,
             triangles: 0,
         }
     }
@@ -884,9 +888,49 @@ impl<'a> Importer<'a> {
             .ok_or_else(|| Error::Import(format!("missing material {index}")))?;
         self.note_material(&material);
         let pbr = material.pbr_metallic_roughness();
+        let spec_gloss = material.pbr_specular_glossiness();
         let sampler = self.sampler_of(&material);
+        let (color, base_color_texture, metallic, roughness) = match &spec_gloss {
+            Some(extension) => {
+                if !self.saw_spec_gloss {
+                    self.saw_spec_gloss = true;
+                    self.warnings.push(
+                        "specular-glossiness materials are converted to metallic-roughness"
+                            .into(),
+                    );
+                }
+                if extension.specular_glossiness_texture().is_some()
+                    && !self.saw_spec_gloss_texture
+                {
+                    self.saw_spec_gloss_texture = true;
+                    self.warnings
+                        .push("specular-glossiness texture is not imported".into());
+                }
+                let diffuse = extension.diffuse_factor();
+                let specular = extension.specular_factor();
+                let glossiness = extension.glossiness_factor();
+                let metallic = spec_gloss_metallic(diffuse, specular);
+                let color = if metallic > 0.0 {
+                    [specular[0], specular[1], specular[2], diffuse[3]]
+                } else {
+                    diffuse
+                };
+                (
+                    color,
+                    extension.diffuse_texture(),
+                    metallic,
+                    (1.0 - glossiness).clamp(0.0, 1.0),
+                )
+            }
+            None => (
+                pbr.base_color_factor(),
+                pbr.base_color_texture(),
+                pbr.metallic_factor(),
+                pbr.roughness_factor(),
+            ),
+        };
         let albedo = self.material_texture(
-            pbr.base_color_texture().as_ref(),
+            base_color_texture.as_ref(),
             TextureUsage::Color,
             1.0,
             false,
@@ -929,11 +973,11 @@ impl<'a> Importer<'a> {
         let relative = format!("materials/{stem}.mat.ron");
         let file = Material {
             guid: guid.clone(),
-            color: pbr.base_color_factor(),
+            color,
             albedo,
             sampler,
-            metallic: pbr.metallic_factor(),
-            roughness: pbr.roughness_factor(),
+            metallic,
+            roughness,
             alpha_cutoff,
             normal,
             orm,
@@ -985,8 +1029,14 @@ impl<'a> Importer<'a> {
 
     fn sampler_of(&mut self, material: &gltf::Material<'_>) -> MaterialSampler {
         let pbr = material.pbr_metallic_roughness();
-        let texture = pbr
-            .base_color_texture()
+        let spec_gloss = material.pbr_specular_glossiness();
+        let spec_gloss_texture = spec_gloss.as_ref().and_then(|extension| {
+            extension
+                .diffuse_texture()
+                .or_else(|| extension.specular_glossiness_texture())
+        });
+        let texture = spec_gloss_texture
+            .or_else(|| pbr.base_color_texture())
             .map(|info| info.texture())
             .or_else(|| pbr.metallic_roughness_texture().map(|info| info.texture()))
             .or_else(|| material.normal_texture().map(|info| info.texture()))
@@ -1233,6 +1283,19 @@ impl<'a> Importer<'a> {
             candidate = format!("{stem}-{n}");
             n += 1;
         }
+    }
+}
+
+/// A specular-glossiness material with black diffuse and non-black specular is metal;
+/// anything else maps to a dielectric with diffuse as base color.
+fn spec_gloss_metallic(diffuse: [f32; 4], specular: [f32; 3]) -> f32 {
+    let diffuse_luminance =
+        0.2126 * diffuse[0] + 0.7152 * diffuse[1] + 0.0722 * diffuse[2];
+    let specular_max = specular[0].max(specular[1]).max(specular[2]);
+    if diffuse_luminance <= 1.0e-4 && specular_max > 1.0e-4 {
+        1.0
+    } else {
+        0.0
     }
 }
 

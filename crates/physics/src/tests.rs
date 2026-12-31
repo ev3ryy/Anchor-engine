@@ -989,6 +989,40 @@ fn raycast_respects_the_layer_filter_and_the_length() {
 }
 
 #[test]
+fn raycast_all_lists_every_hit_nearest_first_and_honours_the_layer() {
+    let mut scene = Scene::new();
+    let ground = floor(&mut scene);
+    let cube = cube(&mut scene, Vec3::new(0.0, 3.0, 0.0));
+    scene.update();
+    let mut physics = Physics::new(&settings()).unwrap();
+    physics.sync(&scene);
+
+    let mut hits = Vec::new();
+    physics
+        .raycast_all(Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_Y, 100.0, None, &mut hits)
+        .unwrap();
+    let entities: Vec<_> = hits.iter().map(|hit| hit.entity).collect();
+    assert_eq!(entities, vec![cube, ground], "{hits:?}");
+    assert!(hits[0].distance < hits[1].distance, "{hits:?}");
+
+    let mut world_hits = Vec::new();
+    physics
+        .raycast_all(
+            Vec3::new(0.0, 10.0, 0.0),
+            Vec3::NEG_Y,
+            100.0,
+            Some(scene::CollisionLayer::World),
+            &mut world_hits,
+        )
+        .unwrap();
+    assert_eq!(world_hits.len(), 1, "{world_hits:?}");
+    assert_eq!(world_hits[0].entity, ground);
+
+    assert_eq!(physics.angular_velocity(cube), Some(Vec3::ZERO));
+    assert_eq!(physics.angular_velocity(ground), None);
+}
+
+#[test]
 fn raycast_rejects_non_finite_and_zero_length_input() {
     let mut scene = Scene::new();
     floor(&mut scene);

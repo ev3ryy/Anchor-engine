@@ -1,9 +1,5 @@
 mod animation;
-mod particles;
 mod project;
-mod resources;
-mod root_motion;
-mod schedule;
 
 #[cfg(test)]
 mod tests;
@@ -23,15 +19,15 @@ pub use ::particles::{
     ParticleCommandBuffer, ParticleEvent, ParticleEventKind,
 };
 pub use ::animation::RootMotionDelta;
-pub use animation::{AnimationFrame, AnimationSync, AnimationTick, TickAnimationEvent};
-pub use particles::{ParticleRuntime, ParticleTick};
-pub use project::{Context, DebugLine, Empty, Project, ProjectHook};
-pub use resources::{Resources, Rng};
-pub use root_motion::{
-    RootMotionApplied, apply_root_motion, character_root_motion_velocity,
-};
-pub use schedule::{Schedule, SystemContext, TickContext};
+pub use animation::queue_script_animation_commands;
+pub use project::{ClientGame, Context, DebugLine, Empty, Project, ProjectHook};
 pub use script::resolve_module;
+pub use sim::{
+    AnimationCommand, AnimationFrame, AnimationIkGoal, AnimationSync, AnimationTick, Epoch,
+    NetId, NetIds, NetState, ParticleRuntime, ParticleTick, Resources, RootMotionApplied, Rng,
+    Schedule, Simulation, StateHasher, SystemContext, TickAnimationEvent, TickContext, TickPhase,
+    apply_root_motion, character_root_motion_velocity, scene_hash, state_hash,
+};
 
 /// [`script::Query`] over the current physics state.
 ///
@@ -40,6 +36,7 @@ pub use script::resolve_module;
 /// backend still runs its scripts.
 struct QueryView<'a> {
     physics: Option<&'a physics::Physics>,
+    animation: Option<&'a ::animation::Runtime>,
 }
 
 impl script::Query for QueryView<'_> {
@@ -55,6 +52,22 @@ impl script::Query for QueryView<'_> {
         };
         physics
             .raycast_including_characters(origin, direction, max_distance, layer)
+            .map_err(|err| script::Error::Runtime(err.to_string()))
+    }
+
+    fn raycast_all(
+        &self,
+        origin: scene::Vec3,
+        direction: scene::Vec3,
+        max_distance: f32,
+        layer: Option<scene::CollisionLayer>,
+        out: &mut Vec<scene::RayHit>,
+    ) -> Result<(), script::Error> {
+        let Some(physics) = self.physics else {
+            return Ok(());
+        };
+        physics
+            .raycast_all_including_characters(origin, direction, max_distance, layer, out)
             .map_err(|err| script::Error::Runtime(err.to_string()))
     }
 
@@ -79,6 +92,35 @@ impl script::Query for QueryView<'_> {
 
     fn linear_velocity(&self, entity: Entity) -> Option<scene::Vec3> {
         self.physics?.linear_velocity(entity)
+    }
+
+    fn angular_velocity(&self, entity: Entity) -> Option<scene::Vec3> {
+        self.physics?.angular_velocity(entity)
+    }
+
+    fn character_on_ground(&self, entity: Entity) -> Option<bool> {
+        self.physics?.character_on_ground(entity)
+    }
+
+    fn animation_finished(&self, entity: Entity) -> Option<bool> {
+        let runtime = self.animation?;
+        let instance = runtime.instance_for_entity(entity.packed())?;
+        Some(instance.is_finished())
+    }
+
+    fn animation_events(&self, entity: Entity, out: &mut Vec<String>) {
+        let Some(runtime) = self.animation else {
+            return;
+        };
+        let Some(instance) = runtime.instance_for_entity(entity.packed()) else {
+            return;
+        };
+        out.extend(
+            instance
+                .events()
+                .iter()
+                .filter_map(|event| runtime.event_name(event).map(str::to_string)),
+        );
     }
 
     fn shape_cast(
@@ -140,6 +182,8 @@ fn snapshot(input: &input::Input, capture: Capture) -> script::InputState {
         }
         state.mouse_delta = input.mouse_delta();
         state.scroll = input.scroll();
+        state.cursor = input.cursor();
+        state.cursor_inside = input.cursor_inside();
     }
     state
 }
@@ -254,6 +298,8 @@ pub struct Game {
     status: Option<String>,
     tick: u64,
     particles: ParticleRuntime,
+    /// Scene camera the app renders from this frame, exposed to scripts as `world:active_camera`.
+    active_camera: Option<Entity>,
 }
 
 impl Game {
@@ -284,6 +330,7 @@ impl Game {
             status: None,
             tick: 0,
             particles: ParticleRuntime::new(),
+            active_camera: None,
         })
     }
 
@@ -390,8 +437,12 @@ impl Game {
             tick: 0,
             time: 0.0,
             input: script::InputState::default(),
+            active_camera: self.active_camera,
         };
-        let query = QueryView { physics };
+        let query = QueryView {
+            physics,
+            animation: None,
+        };
         if let Err(err) = host.start_global(scene, &query, frame) {
             host.note_failure(&err);
         }
@@ -488,6 +539,12 @@ impl Game {
         }
     }
 
+    /// Sets the scene camera the frame renders from, read by scripts as `world:active_camera`.
+    /// Called by `app` before `start` and before every script frame; `None` when no camera exists.
+    pub fn set_active_camera(&mut self, entity: Option<Entity>) {
+        self.active_camera = entity;
+    }
+
     /// UI commands scripts queued this frame, in emission order. `app` replays them into the HUD
     /// builder and hands the frame back with [`Self::recycle_ui_commands`].
     pub fn take_ui_commands(&mut self) -> script::UiCommandFrame {
@@ -526,10 +583,12 @@ impl Game {
         capture: Capture,
         dt: f32,
     ) -> Result<(), Error> {
-        self.update_with_bridge(scene, physics, input, capture, dt, None)
+        self.update_with_bridge(scene, physics, input, capture, dt, None, None)
     }
 
-    /// [`Self::update`] with the project's bridge, refreshed before the scripts run.
+    /// [`Self::update`] with the project's bridge, refreshed before the scripts run, and the
+    /// animation runtime scripts read finished state and clip events from. `None` makes those
+    /// queries report nothing.
     #[allow(clippy::too_many_arguments)]
     pub fn update_with_bridge(
         &mut self,
@@ -539,12 +598,13 @@ impl Game {
         capture: Capture,
         dt: f32,
         api: Option<&dyn script::GameApi>,
+        animation: Option<&::animation::Runtime>,
     ) -> Result<(), Error> {
         if !self.playing {
             return Ok(());
         }
         let state = snapshot(input, capture);
-        let query = QueryView { physics };
+        let query = QueryView { physics, animation };
         let sim_tick = physics.map_or(0, |physics| physics.tick().0);
         self.run_scripts(scene, &query, state, dt, sim_tick, api)?;
         Ok(())
@@ -600,6 +660,7 @@ impl Game {
             // that runs no tick (or drops a backlog) does not drift a gameplay timer.
             time: sim_tick as f32 * physics::TICK_INTERVAL,
             input,
+            active_camera: self.active_camera,
         };
         self.emitted.clear();
         self.debug_lines.clear();
@@ -1138,9 +1199,10 @@ fn merge_mesh(
         model: scene::Model::Primitive(scene::Primitive::Cube),
         material: scene::DEFAULT_MATERIAL,
     });
-    let model = match value.primitive {
-        Some(primitive) => scene::Model::Primitive(primitive),
-        None => current.model,
+    let model = match (value.mesh, value.primitive) {
+        (Some(mesh), _) => scene::Model::Mesh(mesh),
+        (None, Some(primitive)) => scene::Model::Primitive(primitive),
+        (None, None) => current.model,
     };
     scene::MeshRenderer {
         model,

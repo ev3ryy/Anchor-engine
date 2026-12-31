@@ -15,7 +15,7 @@ scene = { path = "../scene" }
 serde = { version = "1", features = ["derive"] }
 ttf-parser = "0.25"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "hdr", "exr"] }
-gltf = { version = "1.4", features = ["import", "names", "extensions", "KHR_texture_transform"] }
+gltf = { version = "1.4", features = ["import", "names", "extensions", "KHR_texture_transform", "KHR_materials_pbrSpecularGlossiness"] }
 lewton = "0.10"
 particles = { path = "../particles" }
 animation_crate = { package = "animation", path = "../animation" }

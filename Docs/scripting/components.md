@@ -14,7 +14,7 @@ Scripts read components as tables and write them with descriptor tables. Both us
 | audio bus | `master`, `music`, `sfx`, `ui` |
 | animation looping | `once`, `loop`, `ping_pong` |
 | animation root motion | `none`, `extract` |
-| component | any registered name: `name`, `mesh`, `light`, `collider`, `rigid_body`, `character`, `audio_source`, `audio_listener`, `particle_emitter`, `animator`, `joint_attachment`, and the project's own |
+| component | any registered name: `name`, `mesh`, `camera`, `light`, `environment`, `collider`, `rigid_body`, `character`, `audio_source`, `audio_listener`, `particle_emitter`, `animator`, `joint_attachment`, and the project's own |
 
 An unknown value raises a Lua error naming the field and the value.
 
@@ -38,7 +38,30 @@ Field kinds map to Lua as follows:
 | `enum` | variant name as `string`, the raw number when the field names no variants |
 | `Option<T>` | `T?`, `nil` for absent |
 
-A component with a field type outside this table (`Nested` from `Option` of a non-field, or a custom field kind) is refused on write. A component whose type has no `Default` cannot be created by `set_component`; the write is dropped. Its typed `set_*` adds it. Camera, environment and script are editor-owned: scripts cannot read or write them.
+A component with a field type outside this table (`Nested` from `Option` of a non-field, or a custom field kind) is refused on write. A component whose type has no `Default` cannot be created by `set_component`; the write is dropped. Its typed `set_*` adds it. `script` is editor-owned: scripts cannot read or write it. `camera` and `environment` are readable and writable on an entity that holds them; an absent one is not created.
+
+## Camera and environment
+
+`camera` and `environment` are engine components, readable and writable through `world:get_component`, `Entity:set_component` and `world:query`. `world:active_camera` returns the entity the frame renders from; the camera's pose is the entity's transform.
+
+### Camera fields
+
+| Field | Type | Meaning |
+|---|---|---|
+| `fov_y` | `number` | Vertical field of view, radians. |
+| `near` | `number` | Near clip distance, metres. |
+| `far` | `number` | Far clip distance, metres. |
+
+### Environment fields
+
+| Field | Type | Meaning |
+|---|---|---|
+| `sky` | `vector` | Linear sky color. |
+| `ground` | `vector` | Linear ground color. |
+| `ambient_intensity` | `number` | Ambient intensity. |
+| `skybox` | `string?` | Skybox `AssetId` GUID, `nil` for none. |
+| `skybox_intensity` | `number` | Skybox intensity. |
+| `skybox_rotation` | `number` | Skybox yaw around +Y, radians. |
 
 ## Audio components
 
@@ -115,10 +138,11 @@ A component that a script adds through `set_component` is created on the first w
 
 | Field | Type | Default |
 |---|---|---|
-| `primitive` | `Primitive?` | `cube` |
+| `primitive` | `Primitive?` | `cube` when neither `primitive` nor `mesh` is given |
+| `mesh` | `string?` | none |
 | `material` | `string?` | the editor's default material |
 
-`material` is a material GUID from the scene. Omitting it uses the built-in grey material.
+`material` is a material GUID from the scene; `mesh` is an imported mesh (`MSH1`) `AssetId` GUID. Give at most one of `primitive` and `mesh`; both together raise an error. Omitting `material` uses the built-in grey material or keeps the current material on a partial update.
 
 ### MeshInfo
 
@@ -127,6 +151,7 @@ Read from `world:mesh`.
 | Field | Type |
 |---|---|
 | `primitive` | `Primitive?` (absent for imported meshes) |
+| `mesh` | `string?` (present for imported meshes) |
 | `material` | `string?` (absent for the default material) |
 
 ## LightDescriptor

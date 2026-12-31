@@ -8,9 +8,14 @@ use crate::{Command, Query, SandboxConfig, ScriptHost};
 #[derive(Default)]
 struct StubQuery {
     hit: Option<scene::RayHit>,
+    hits: Vec<scene::RayHit>,
     overlaps: Vec<scene::Entity>,
     contacts: Vec<scene::Contact>,
     velocities: Vec<(scene::Entity, Vec3)>,
+    angular: Vec<(scene::Entity, Vec3)>,
+    grounded: Vec<(scene::Entity, bool)>,
+    animation_finished: Vec<(scene::Entity, bool)>,
+    animation_events: Vec<(scene::Entity, Vec<String>)>,
 }
 
 impl Query for StubQuery {
@@ -35,6 +40,18 @@ impl Query for StubQuery {
         Ok(())
     }
 
+    fn raycast_all(
+        &self,
+        _origin: Vec3,
+        _direction: Vec3,
+        max_distance: f32,
+        _layer: Option<scene::CollisionLayer>,
+        out: &mut Vec<scene::RayHit>,
+    ) -> Result<(), crate::Error> {
+        out.extend(self.hits.iter().filter(|hit| hit.distance <= max_distance));
+        Ok(())
+    }
+
     fn contacts(&self) -> &[scene::Contact] {
         &self.contacts
     }
@@ -44,6 +61,37 @@ impl Query for StubQuery {
             .iter()
             .find(|(candidate, _)| *candidate == entity)
             .map(|(_, velocity)| *velocity)
+    }
+
+    fn angular_velocity(&self, entity: scene::Entity) -> Option<Vec3> {
+        self.angular
+            .iter()
+            .find(|(candidate, _)| *candidate == entity)
+            .map(|(_, velocity)| *velocity)
+    }
+
+    fn character_on_ground(&self, entity: scene::Entity) -> Option<bool> {
+        self.grounded
+            .iter()
+            .find(|(candidate, _)| *candidate == entity)
+            .map(|(_, grounded)| *grounded)
+    }
+
+    fn animation_finished(&self, entity: scene::Entity) -> Option<bool> {
+        self.animation_finished
+            .iter()
+            .find(|(candidate, _)| *candidate == entity)
+            .map(|(_, finished)| *finished)
+    }
+
+    fn animation_events(&self, entity: scene::Entity, out: &mut Vec<String>) {
+        if let Some((_, events)) = self
+            .animation_events
+            .iter()
+            .find(|(candidate, _)| *candidate == entity)
+        {
+            out.extend(events.iter().cloned());
+        }
     }
 
     fn shape_cast(
@@ -84,6 +132,7 @@ fn frame(dt: f32) -> crate::Frame {
         tick: 0,
         time: 0.0,
         input: crate::InputState::default(),
+        active_camera: None,
     }
 }
 
@@ -93,6 +142,7 @@ fn frame_with_input(dt: f32, input: crate::InputState) -> crate::Frame {
         tick: 0,
         time: 0.0,
         input,
+        active_camera: None,
     }
 }
 
@@ -723,6 +773,7 @@ return M
         tick: 7,
         time: 1.5,
         input: crate::InputState::default(),
+        active_camera: None,
     };
     host.update_instance(&instance, &scene, &no_query(), frame)
         .unwrap();
@@ -1129,6 +1180,254 @@ return M
         .unwrap();
     host.update_instance(&instance, &scene, &queries, frame(0.0))
         .unwrap();
+}
+
+#[test]
+fn angular_velocity_and_ground_state_come_from_the_query() {
+    let root = temp_root("angular-ground");
+    write(
+        &root,
+        "probe.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local angular = world:angular_velocity(me)
+    if angular == nil then error("expected angular velocity") end
+    if angular.z ~= 2 then error("wrong angular velocity") end
+    if world:character_on_ground(me) ~= true then error("expected grounded") end
+    local other = world:find("Other")
+    if world:angular_velocity(other) ~= nil then error("expected nil angular velocity") end
+    if world:character_on_ground(other) ~= nil then error("expected nil ground state") end
+end
+return M
+"#,
+    );
+    let (mut scene, entity) = named_scene("Root");
+    let other = scene.spawn();
+    scene.insert(other, Name::new("Other")).unwrap();
+    scene.update();
+    let queries = StubQuery {
+        angular: vec![(entity, Vec3::new(0.0, 0.0, 2.0))],
+        grounded: vec![(entity, true)],
+        ..StubQuery::default()
+    };
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &queries, entity, "probe.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &queries, frame(0.0))
+        .unwrap();
+}
+
+#[test]
+fn animation_finished_and_events_read_the_query() {
+    let root = temp_root("animation-state");
+    write(
+        &root,
+        "probe.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    if world:animation_finished(me) ~= true then error("expected finished") end
+    local events = world:animation_events(me)
+    if #events ~= 2 then error("wrong event count: " .. #events) end
+    if events[1] ~= "step" or events[2] ~= "land" then error("wrong events") end
+    local other = world:find("Other")
+    if world:animation_finished(other) ~= nil then error("expected nil finished") end
+    if #world:animation_events(other) ~= 0 then error("expected no events") end
+end
+return M
+"#,
+    );
+    let (mut scene, entity) = named_scene("Root");
+    let other = scene.spawn();
+    scene.insert(other, Name::new("Other")).unwrap();
+    scene
+        .insert(
+            entity,
+            scene::Animator {
+                rig: scene::AssetId::default(),
+                clip: None,
+                playing: true,
+                looping: None,
+                speed: 1.0,
+                root_motion: scene::AnimatorRootMotion::None,
+            },
+        )
+        .unwrap();
+    scene.update();
+    let queries = StubQuery {
+        animation_finished: vec![(entity, true)],
+        animation_events: vec![(entity, vec!["step".into(), "land".into()])],
+        ..StubQuery::default()
+    };
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &queries, entity, "probe.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &queries, frame(0.0))
+        .unwrap();
+}
+
+#[test]
+fn raycast_all_returns_every_hit_as_a_table() {
+    let root = temp_root("raycast-all");
+    write(
+        &root,
+        "probe.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local hits = world:raycast_all(vector.create(0, 10, 0), vector.create(0, -1, 0), 20, "world")
+    if #hits ~= 2 then error("wrong hit count: " .. #hits) end
+    if hits[1].entity ~= world:find("Near") then error("first hit wrong") end
+    if hits[2].entity ~= me then error("second hit wrong") end
+    if hits[1].distance ~= 2 or hits[2].distance ~= 5 then error("wrong distances") end
+    if #world:raycast_all(vector.create(0, 10, 0), vector.create(0, -1, 0), 3) ~= 1 then
+        error("max_distance was not applied")
+    end
+end
+return M
+"#,
+    );
+    let (mut scene, entity) = named_scene("Root");
+    let near = scene.spawn();
+    scene.insert(near, Name::new("Near")).unwrap();
+    scene.update();
+    let hit = |entity, distance| scene::RayHit {
+        entity,
+        point: Vec3::new(0.0, 10.0 - distance, 0.0),
+        normal: Vec3::Y,
+        distance,
+    };
+    let queries = StubQuery {
+        hits: vec![hit(near, 2.0), hit(entity, 5.0)],
+        ..StubQuery::default()
+    };
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &queries, entity, "probe.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &queries, frame(0.0))
+        .unwrap();
+}
+
+#[test]
+fn cursor_and_active_camera_are_read_from_the_frame() {
+    let root = temp_root("cursor-camera");
+    write(
+        &root,
+        "probe.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local x, y = world:cursor()
+    if x ~= 120 or y ~= 80 then error("wrong cursor: " .. x .. "," .. y) end
+    if not world:cursor_inside() then error("expected the cursor inside") end
+    if world:active_camera() ~= me then error("wrong active camera") end
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let input = crate::InputState {
+        cursor: [120.0, 80.0],
+        cursor_inside: true,
+        ..crate::InputState::default()
+    };
+    let frame = crate::Frame {
+        dt: 0.0,
+        tick: 0,
+        time: 0.0,
+        input,
+        active_camera: Some(entity),
+    };
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "probe.luau", frame)
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame)
+        .unwrap();
+}
+
+#[test]
+fn meshes_address_imported_meshes_by_guid() {
+    const MESH_A: &str = "33333333-3333-4333-8333-333333333333";
+    const MESH_B: &str = "44444444-4444-4444-8444-444444444444";
+    let root = temp_root("mesh-guid");
+    write(
+        &root,
+        "mesh.luau",
+        &format!(
+            r#"
+local M = {{}}
+function M.update(world, self, dt, me)
+    local mesh = world:mesh(me)
+    if mesh == nil then error("mesh missing") end
+    if mesh.mesh ~= "{MESH_A}" then error("wrong mesh: " .. tostring(mesh.mesh)) end
+    if mesh.primitive ~= nil then error("imported mesh reported a primitive") end
+    me:set_mesh({{ mesh = "{MESH_B}" }})
+    world:spawn({{ name = "Prop", mesh = {{ mesh = "{MESH_A}" }} }})
+end
+return M
+"#
+        ),
+    );
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    let mesh_a = scene::AssetId::parse(MESH_A).unwrap();
+    let mesh_b = scene::AssetId::parse(MESH_B).unwrap();
+    scene
+        .insert(
+            entity,
+            scene::MeshRenderer {
+                model: scene::Model::Mesh(mesh_a),
+                material: scene::DEFAULT_MATERIAL,
+            },
+        )
+        .unwrap();
+    scene.update();
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "mesh.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    let commands = drain(&host);
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    let Command::SetMesh { value, .. } = &commands[0] else {
+        panic!("expected SetMesh, got {:?}", commands[0]);
+    };
+    assert_eq!(value.mesh, Some(mesh_b));
+    let Command::Spawn { descriptor, .. } = &commands[1] else {
+        panic!("expected Spawn, got {:?}", commands[1]);
+    };
+    assert_eq!(descriptor.mesh.as_ref().and_then(|mesh| mesh.mesh), Some(mesh_a));
+}
+
+#[test]
+fn set_mesh_rejects_a_descriptor_with_both_primitive_and_mesh() {
+    let root = temp_root("mesh-both");
+    write(
+        &root,
+        "probe.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    me:set_mesh({ primitive = "cube", mesh = "33333333-3333-4333-8333-333333333333" })
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "probe.luau", frame(0.0))
+        .unwrap();
+    assert!(
+        host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+            .is_err()
+    );
 }
 
 #[test]
@@ -1572,7 +1871,7 @@ return M
 }
 
 #[test]
-fn set_component_rejects_an_unknown_field_and_an_editor_owned_component() {
+fn set_component_rejects_an_unknown_field_and_the_editor_owned_script_component() {
     let root = temp_root("component-rejects");
     write(
         &root,
@@ -1597,23 +1896,99 @@ return M
 
     write(
         &root,
-        "camera.luau",
+        "script.luau",
         r#"
 local M = {}
 function M.update(world, self, dt, me)
-    me:set_component("camera", { fov_y = 1.0 })
+    me:set_component("script", { module = "other.luau" })
 end
 return M
 "#,
     );
     let instance = host
-        .start_instance(&scene, &no_query(), player, "camera.luau", frame(0.0))
+        .start_instance(&scene, &no_query(), player, "script.luau", frame(0.0))
         .unwrap();
     assert!(
         host.update_instance(&instance, &scene, &no_query(), frame(0.0))
             .is_err()
     );
 }
+
+#[test]
+fn camera_and_environment_components_are_scriptable() {
+    let root = temp_root("camera-environment");
+    write(
+        &root,
+        "camera.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local names = world:component_names()
+    local seen_camera, seen_environment = false, false
+    for _, name in names do
+        if name == "camera" then seen_camera = true end
+        if name == "environment" then seen_environment = true end
+    end
+    if not (seen_camera and seen_environment) then error("engine components hidden") end
+    if not world:has(me, "camera") then error("camera component missing") end
+    local camera = world:get_component(me, "camera")
+    if math.abs(camera.fov_y - 1.2) > 1e-4 then error("wrong fov: " .. tostring(camera.fov_y)) end
+    me:set_component("camera", { fov_y = 1.0, near = 0.2 })
+    local environment = world:get_component(me, "environment")
+    if math.abs(environment.ambient_intensity - 0.5) > 1e-4 then
+        error("wrong ambient: " .. tostring(environment.ambient_intensity))
+    end
+    me:set_component("environment", { ambient_intensity = 0.25 })
+end
+return M
+"#,
+    );
+    let mut scene = Scene::new();
+    let player = scene.spawn();
+    scene.insert(player, Name::new("Player")).unwrap();
+    scene
+        .insert(
+            player,
+            scene::Camera {
+                fov_y: 1.2,
+                near: 0.1,
+                far: 100.0,
+            },
+        )
+        .unwrap();
+    scene
+        .insert(
+            player,
+            scene::Environment {
+                sky: Vec3::ONE,
+                ground: Vec3::ZERO,
+                ambient_intensity: 0.5,
+                skybox: None,
+                skybox_intensity: 1.0,
+                skybox_rotation: 0.0,
+            },
+        )
+        .unwrap();
+    scene.update();
+
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), player, "camera.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    let commands = drain(&host);
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    let [Command::SetComponent { id: camera, fields: camera_fields, .. }, Command::SetComponent { id: environment, .. }] =
+        commands.as_slice()
+    else {
+        panic!("expected two component writes, got {commands:?}");
+    };
+    assert_eq!(*camera, scene::ComponentId::Camera);
+    assert!(camera_fields.iter().any(|(field, _)| field.name == "fov_y"));
+    assert_eq!(*environment, scene::ComponentId::Environment);
+}
+
 
 #[test]
 fn query_joins_components_and_for_each_visits_every_match() {

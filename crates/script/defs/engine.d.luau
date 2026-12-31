@@ -25,6 +25,7 @@ export type Entity = {
 
 export type MeshDescriptor = {
     primitive: Primitive?,
+    mesh: string?,
     material: string?,
 }
 
@@ -86,6 +87,7 @@ export type SpawnDescriptor = {
 
 export type MeshInfo = {
     primitive: Primitive?,
+    mesh: string?,
     material: string?,
 }
 
@@ -173,9 +175,15 @@ export type World = {
     rigid_body: (self: World, handle: Entity) -> RigidBodyInfo?,
     character: (self: World, handle: Entity) -> CharacterInfo?,
     raycast: (self: World, origin: vector, direction: vector, max_distance: number, layer: CollisionLayer?) -> RayHit?,
+    raycast_all: (self: World, origin: vector, direction: vector, max_distance: number, layer: CollisionLayer?) -> { RayHit },
     shape_cast: (self: World, shape: ColliderDescriptor, origin: vector, rotation: { number }?, direction: vector, max_distance: number, layer: CollisionLayer?) -> RayHit?,
     overlaps_sphere: (self: World, center: vector, radius: number, layer: CollisionLayer?) -> { Entity },
     linear_velocity: (self: World, handle: Entity) -> vector?,
+    angular_velocity: (self: World, handle: Entity) -> vector?,
+    character_on_ground: (self: World, handle: Entity) -> boolean?,
+    active_camera: (self: World) -> Entity?,
+    animation_finished: (self: World, handle: Entity) -> boolean?,
+    animation_events: (self: World, handle: Entity) -> { string },
     contacts: (self: World) -> { Contact },
     spawn: (self: World, descriptor: SpawnDescriptor?) -> Entity,
     debug_line: (self: World, a: vector, b: vector, color: vector?) -> (),
@@ -187,6 +195,8 @@ export type World = {
     mouse_released: (self: World, button: MouseButton) -> boolean,
     mouse_delta: (self: World) -> (number, number),
     scroll: (self: World) -> (number, number),
+    cursor: (self: World) -> (number, number),
+    cursor_inside: (self: World) -> boolean,
 }
 
 -- Project bridge. Optional: an engine-only build has no `game` global, so a script that may run

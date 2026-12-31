@@ -432,4 +432,4 @@ All coordinates are logical points; world marker `position` arguments are world-
 
 ## Not exposed
 
-Raw cursor position, mouse buttons and scroll are not exposed to UI scripts; use widget ids and `ui.hovered`/`ui.clicked`/`ui.focused`.
+The `ui` table does not expose raw cursor position, mouse buttons or scroll; use widget ids and `ui.hovered`/`ui.clicked`/`ui.focused`. Gameplay scripts read the pointer through [`world:cursor`](world.md#worldcursor) and [`world:cursor_inside`](world.md#worldcursor_inside).

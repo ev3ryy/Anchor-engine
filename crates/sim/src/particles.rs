@@ -9,11 +9,11 @@ use particles::{
 };
 use scene::{AssetId, TickAccess};
 
-/// Fixed-tick CPU particle simulation owned by the game layer.
+/// Fixed-tick CPU particle simulation owned by the simulation layer.
 ///
 /// Scene-attached instances and command-created deterministic instances live in one runtime; the
-/// command queue is split from the runtime so `Project::tick` can read this tick's events and queue
-/// commands for the next tick at the same time.
+/// command queue is split from the runtime so `Simulation`/`Project::tick` can read this tick's
+/// events and queue commands for the next tick at the same time.
 pub struct ParticleRuntime {
     pub cpu: CpuRuntime,
     pub commands: ParticleCommandBuffer,
@@ -132,7 +132,7 @@ impl ParticleRuntime {
         self.snapshot.clear();
     }
 
-    /// Runs one fixed tick before `Project::tick`: scene sync, collider snapshot and CPU step.
+    /// Runs one fixed tick before the gameplay systems: scene sync, collider snapshot and CPU step.
     pub fn step_tick(&mut self, tick: u64, scene: &TickAccess<'_>) {
         let mut layers = 0u32;
         for instance in self.cpu.instances() {
@@ -201,7 +201,7 @@ impl ParticleRuntime {
     }
 }
 
-/// Read-only view of the particle tick handed to `Project::tick`.
+/// Read-only view of the particle tick handed to a tick system.
 pub struct ParticleTick<'a> {
     runtime: &'a CpuRuntime,
 }

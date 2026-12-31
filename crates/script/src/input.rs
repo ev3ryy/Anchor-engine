@@ -16,6 +16,10 @@ pub struct InputState {
     pub mouse_delta: [f32; 2],
     /// Wheel notches accumulated this frame.
     pub scroll: [f32; 2],
+    /// Pointer position in window physical pixels. Zero while the pointer is captured.
+    pub cursor: [f32; 2],
+    /// Whether the pointer is over the window. False while the pointer is captured.
+    pub cursor_inside: bool,
 }
 
 /// Key names in `input::Key::ALL` order.

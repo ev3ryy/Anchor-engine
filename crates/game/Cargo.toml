@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-tracy = ["profile/tracy"]
+tracy = ["profile/tracy", "sim/tracy"]
 
 [dependencies]
 animation = { path = "../animation" }
@@ -16,5 +16,6 @@ physics = { path = "../physics" }
 profile = { path = "../profile" }
 scene = { path = "../scene" }
 script = { path = "../script" }
+sim = { path = "../sim" }
 serde = { version = "1", features = ["derive"] }
 ui = { path = "../ui" }

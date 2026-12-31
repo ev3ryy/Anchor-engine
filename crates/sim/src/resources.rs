@@ -1,8 +1,8 @@
 //! Type-keyed state a system owns, separate from the entities it runs on.
 //!
 //! Resources hold what the scene does not: a clip buffer, a running score, a seeded generator. A
-//! deterministic resource is seeded from [`crate::GameSettings::seed`] and advances only inside
-//! the fixed tick.
+//! deterministic resource is seeded from project settings and advances only inside the fixed
+//! tick.
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;

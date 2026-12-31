@@ -45,6 +45,8 @@ pub struct Frame {
     pub time: f32,
     /// Local input sampled for this frame; empty before the first update or while scripts start.
     pub input: InputState,
+    /// Entity of the scene camera the frame renders from, when one is active.
+    pub active_camera: Option<scene::Entity>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

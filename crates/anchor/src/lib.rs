@@ -16,6 +16,7 @@ pub use render;
 pub use scene;
 pub use scene_macros;
 pub use script;
+pub use sim;
 pub use ui;
 pub use window;
 

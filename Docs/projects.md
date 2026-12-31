@@ -57,6 +57,7 @@ Every field except `name`, `version` and `editor` has a default, so a minimal fi
 ```sh
 cargo run -- --project path/to/my-game        # editor, project loaded
 cargo run -- --game --project path/to/my-game # game, no editor UI
+cargo run -- --server path/to/my-game         # headless server, fixed 64 Hz ticks
 cargo run -- path/to/my-game                  # bare path is the project
 ```
 
@@ -102,6 +103,32 @@ The engine never invokes Cargo. `rust.package` and `rust.bin` in `project.ron` a
 | `tick` | once per 64 Hz tick, before the world advances | Deterministic gameplay: movement, weapons, damage, timers. Receives a `TickContext`. |
 | `bridge` | every frame | The `GameApi` exposed to Luau as `game`. |
 | `debug_draw` | every frame | Debug lines. |
+
+### Shared simulation, client and server
+
+The deterministic simulation contract is `sim::Simulation` in the `sim` crate.
+`register_components` registers project components before a scene exists; `build_schedule` returns
+a `sim::Schedule` whose fixed `sim::TickPhase` order is `Input`, `Movement`, `Actions`, `PostStep`,
+`Rules`. Systems registered with `add_predicted_tick_in` form the client prediction whitelist: the
+server runs every system, the client prediction path runs only the whitelist. `sim::SimWorld` owns
+an exact headless tick (`step`), exact `Physics::write_back`, `Resources`, deterministic particles
+and animation synchronization, `NetId`/`Epoch` identity state, and a replay `state_hash`. The crate
+has no script, audio, UI, render or window dependency.
+
+`sim::ServerGame` is the server-only rules layer outside the tick; its `on_tick` receives an
+immutable `TickBoundary`. `game::ClientGame` is the client frame layer (`update`, `post_physics`,
+`play`, `stop`, `bridge`, `debug_draw`). The legacy `game::Project` remains the temporary combined
+wrapper and implements `ClientGame` through a blanket adapter.
+
+The engine does not name concrete games. A game is its own Cargo project outside the engine
+repository; its binary passes `Launch` to `app::run` and can select the headless server mode with
+`--server`: `cargo run --release -- "D:/ProjectA/project.ron" --server` runs the project without a
+window or frame accumulator, stepping exactly one 64 Hz tick per server tick and writing exact
+poses back (`Physics::write_back`). `--ticks N` ends the server after `N` ticks for smoke tests.
+The same `sim` contract and `Simulation` interface are used by the project's shared crate when it
+is split into client and server targets later. Server mode does not create a window or event loop
+at runtime; the project binary still links the engine crates, and a dedicated server target that
+excludes client crates remains the later packaging step.
 
 ### Frame order
 

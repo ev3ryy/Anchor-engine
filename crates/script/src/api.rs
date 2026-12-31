@@ -515,8 +515,11 @@ impl UserData for WorldView<'_> {
                 return Ok(Value::Nil);
             };
             let table = lua.create_table()?;
-            if let scene::Model::Primitive(primitive) = mesh.model {
-                table.set("primitive", primitive_name(primitive))?;
+            match mesh.model {
+                scene::Model::Primitive(primitive) => {
+                    table.set("primitive", primitive_name(primitive))?;
+                }
+                scene::Model::Mesh(id) => table.set("mesh", id.canonical())?,
             }
             if mesh.material != scene::DEFAULT_MATERIAL {
                 table.set("material", mesh.material.canonical())?;
@@ -644,6 +647,40 @@ impl UserData for WorldView<'_> {
         );
 
         methods.add_method(
+            "raycast_all",
+            |lua,
+             world,
+             (origin, direction, max_distance, layer): (
+                Vector,
+                Vector,
+                f32,
+                Option<String>,
+            )| {
+                let origin = to_vec3(origin);
+                let direction = to_vec3(direction);
+                if !(origin.is_finite() && direction.is_finite()) {
+                    return Err(mlua::Error::runtime("world: invalid ray"));
+                }
+                let layer = layer.map(|text| read_layer(&text)).transpose()?;
+                let mut hits = Vec::new();
+                world
+                    .queries
+                    .raycast_all(origin, direction, max_distance, layer, &mut hits)
+                    .map_err(|err| mlua::Error::runtime(format!("world: {err}")))?;
+                let mut tables = Vec::with_capacity(hits.len());
+                for hit in hits {
+                    let table = lua.create_table()?;
+                    table.set("entity", world.handle(hit.entity))?;
+                    table.set("point", vector(hit.point))?;
+                    table.set("normal", vector(hit.normal))?;
+                    table.set("distance", hit.distance)?;
+                    tables.push(table);
+                }
+                Ok(tables)
+            },
+        );
+
+        methods.add_method(
             "overlaps_sphere",
             |_, world, (center, radius, layer): (Vector, f32, Option<String>)| {
                 let layer = layer.map(|text| read_layer(&text)).transpose()?;
@@ -700,6 +737,53 @@ impl UserData for WorldView<'_> {
         methods.add_method("linear_velocity", |_, world, handle: AnyUserData| {
             let entity = world.entity(handle)?;
             Ok(world.queries.linear_velocity(entity).map(vector))
+        });
+
+        methods.add_method("angular_velocity", |_, world, handle: AnyUserData| {
+            let entity = world.entity(handle)?;
+            Ok(world.queries.angular_velocity(entity).map(vector))
+        });
+
+        methods.add_method("character_on_ground", |_, world, handle: AnyUserData| {
+            let entity = world.entity(handle)?;
+            Ok(world.queries.character_on_ground(entity))
+        });
+
+        methods.add_method("active_camera", |_, world, ()| {
+            Ok(world
+                .frame
+                .active_camera
+                .filter(|entity| world.scene.components(*entity).is_ok())
+                .map(|entity| world.handle(entity)))
+        });
+
+        methods.add_method("animation_finished", |_, world, handle: AnyUserData| {
+            let entity = world.entity(handle)?;
+            if world
+                .scene
+                .get::<scene::Animator>(entity)
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                return Ok(None);
+            }
+            Ok(world.queries.animation_finished(entity))
+        });
+
+        methods.add_method("animation_events", |_, world, handle: AnyUserData| {
+            let entity = world.entity(handle)?;
+            let mut events = Vec::new();
+            if world
+                .scene
+                .get::<scene::Animator>(entity)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                world.queries.animation_events(entity, &mut events);
+            }
+            Ok(events)
         });
 
         methods.add_method("contacts", |lua, world, ()| {
@@ -786,6 +870,17 @@ impl UserData for WorldView<'_> {
 
         methods.add_method("scroll", |_, world, ()| {
             Ok((world.frame.input.scroll[0], world.frame.input.scroll[1]))
+        });
+
+        methods.add_method("cursor", |_, world, ()| {
+            Ok((
+                world.frame.input.cursor[0],
+                world.frame.input.cursor[1],
+            ))
+        });
+
+        methods.add_method("cursor_inside", |_, world, ()| {
+            Ok(world.frame.input.cursor_inside)
         });
 
         methods.add_method(
@@ -911,13 +1006,10 @@ fn component_id_lua(name: &str) -> mlua::Result<ComponentId> {
     crate::command::component_id(name).map_err(|err| mlua::Error::runtime(err.to_string()))
 }
 
-/// Camera, environment and script have no script-side writes: they are the editor's, and a
-/// script that renamed a module or moved the view would fight the frame loop.
+/// `script` stays editor-owned: a script that rewrote the module path of a live instance would
+/// fight the host. Camera and environment are ordinary data components `app` reads every frame.
 fn scriptable(id: ComponentId) -> bool {
-    !matches!(
-        id,
-        ComponentId::Camera | ComponentId::Environment | ComponentId::Script
-    )
+    id != ComponentId::Script
 }
 
 fn require_scriptable(id: ComponentId, name: &str) -> mlua::Result<()> {
@@ -1225,6 +1317,18 @@ fn read_mesh(table: &Table) -> mlua::Result<MeshDescriptor> {
         ),
         None => None,
     };
+    let mesh = match table.get::<Option<String>>("mesh")? {
+        Some(text) => Some(
+            scene::AssetId::parse(&text)
+                .ok_or_else(|| mlua::Error::runtime(format!("mesh: invalid mesh id: {text}")))?,
+        ),
+        None => None,
+    };
+    if primitive.is_some() && mesh.is_some() {
+        return Err(mlua::Error::runtime(
+            "mesh: give either primitive or mesh, not both",
+        ));
+    }
     let material =
         match table.get::<Option<String>>("material")? {
             Some(text) => Some(scene::AssetId::parse(&text).ok_or_else(|| {
@@ -1234,6 +1338,7 @@ fn read_mesh(table: &Table) -> mlua::Result<MeshDescriptor> {
         };
     Ok(MeshDescriptor {
         primitive,
+        mesh,
         material,
     })
 }

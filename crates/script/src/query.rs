@@ -19,6 +19,17 @@ pub trait Query {
         layer: Option<CollisionLayer>,
     ) -> Result<Option<RayHit>, Error>;
 
+    /// Every body and character capsule along the ray, appended to `out` nearest first, one hit
+    /// per entity. Entries already in `out` are kept ahead of the new hits.
+    fn raycast_all(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        layer: Option<CollisionLayer>,
+        out: &mut Vec<RayHit>,
+    ) -> Result<(), Error>;
+
     /// Appends the entities overlapping a sphere in ascending [`Entity`] order. Entries already
     /// in `out` are kept.
     fn overlaps_sphere(
@@ -34,6 +45,21 @@ pub trait Query {
 
     /// Linear velocity in m/s, or `None` when the entity has no simulated velocity.
     fn linear_velocity(&self, entity: Entity) -> Option<Vec3>;
+
+    /// Angular velocity in rad/s, or `None` when the entity has no dynamic body.
+    fn angular_velocity(&self, entity: Entity) -> Option<Vec3>;
+
+    /// Whether a character controller is standing on a surface, or `None` when the entity has no
+    /// character controller.
+    fn character_on_ground(&self, entity: Entity) -> Option<bool>;
+
+    /// Whether the entity's animator has finished its current clip, or `None` when no animation
+    /// runtime tracks the entity.
+    fn animation_finished(&self, entity: Entity) -> Option<bool>;
+
+    /// Names of the clip events fired for `entity` on the last fixed animation tick, appended to
+    /// `out`.
+    fn animation_events(&self, entity: Entity, out: &mut Vec<String>);
 
     /// Sweeps `shape`, in `origin` and `rotation`, along `direction` for `max_distance` metres and
     /// reports the first body it meets. Character controllers are not swept.

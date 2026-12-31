@@ -1,14 +1,45 @@
-//! System execution: an ordered list of functions run over the scene, per frame or per tick.
+//! System execution: fixed phases of ordered systems over the scene.
 //!
-//! Systems are plain function pointers, so the run order is registration order and nothing is
-//! allocated while they run. A system that changes structure records it in
-//! [`scene::CommandBuffer`]; the schedule applies the buffer between phases.
+//! Systems are plain function pointers, so a phase runs in a fixed order and nothing is allocated
+//! while they run. A system that changes structure records it in [`scene::CommandBuffer`]; the
+//! schedule applies the buffer between frame phases.
 
 use particles::ParticleCommandBuffer;
 use physics::{BodyCommand, Physics, Tick};
 use scene::{CommandBuffer, Scene};
 
 use crate::{AnimationTick, ParticleTick, Resources};
+
+/// Fixed tick phases. The order is part of the simulation contract and never depends on
+/// registration order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TickPhase {
+    Input,
+    Movement,
+    Actions,
+    PostStep,
+    Rules,
+}
+
+impl TickPhase {
+    pub const ALL: [Self; 5] = [
+        Self::Input,
+        Self::Movement,
+        Self::Actions,
+        Self::PostStep,
+        Self::Rules,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Input => 0,
+            Self::Movement => 1,
+            Self::Actions => 2,
+            Self::PostStep => 3,
+            Self::Rules => 4,
+        }
+    }
+}
 
 /// What a per-frame system reads and writes.
 pub struct SystemContext<'a> {
@@ -44,16 +75,39 @@ pub struct TickContext<'a> {
     pub animation: AnimationTick<'a>,
 }
 
+impl TickContext<'_> {
+    pub fn epoch(&self) -> crate::Epoch {
+        self.resources
+            .get::<crate::NetState>()
+            .map_or(crate::Epoch::ZERO, crate::NetState::epoch)
+    }
+}
+
 type System = fn(&mut SystemContext<'_>);
 type TickSystem = fn(&mut TickContext<'_>);
 
+#[derive(Clone, Copy)]
+struct TickEntry {
+    system: TickSystem,
+    predicted: bool,
+}
+
 /// Registered systems and their order. `Update` runs before the command buffer is applied,
-/// `PostUpdate` after it; the `Tick` phase runs inside every fixed tick.
-#[derive(Default)]
+/// `PostUpdate` after it; the fixed tick phases run in [`TickPhase::ALL`] order inside every tick.
 pub struct Schedule {
     update: Vec<System>,
     post_update: Vec<System>,
-    tick: Vec<TickSystem>,
+    phases: [Vec<TickEntry>; 5],
+}
+
+impl Default for Schedule {
+    fn default() -> Self {
+        Self {
+            update: Vec::new(),
+            post_update: Vec::new(),
+            phases: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+        }
+    }
 }
 
 impl Schedule {
@@ -73,9 +127,33 @@ impl Schedule {
         self
     }
 
+    /// Adds a tick system to the default [`TickPhase::Rules`] phase.
     #[must_use]
-    pub fn add_tick(mut self, system: TickSystem) -> Self {
-        self.tick.push(system);
+    pub fn add_tick(self, system: TickSystem) -> Self {
+        self.add_tick_in(TickPhase::Rules, system)
+    }
+
+    #[must_use]
+    pub fn add_tick_in(mut self, phase: TickPhase, system: TickSystem) -> Self {
+        self.phases[phase.index()].push(TickEntry {
+            system,
+            predicted: false,
+        });
+        self
+    }
+
+    /// Adds a tick system that is part of the client prediction whitelist.
+    #[must_use]
+    pub fn add_predicted_tick(self, system: TickSystem) -> Self {
+        self.add_predicted_tick_in(TickPhase::Rules, system)
+    }
+
+    #[must_use]
+    pub fn add_predicted_tick_in(mut self, phase: TickPhase, system: TickSystem) -> Self {
+        self.phases[phase.index()].push(TickEntry {
+            system,
+            predicted: true,
+        });
         self
     }
 
@@ -117,12 +195,29 @@ impl Schedule {
         apply(scene, commands);
     }
 
-    /// Runs the tick systems in registration order. The caller (`physics::step_with`) applies
-    /// the buffer and steps the world afterwards.
+    /// Runs all tick systems in fixed phase order. The caller (`physics::step_with`) applies the
+    /// buffer and steps the world afterwards.
     pub fn run_tick(&self, ctx: &mut TickContext<'_>) {
-        for system in &self.tick {
-            system(ctx);
+        for phase in &self.phases {
+            for entry in phase {
+                (entry.system)(ctx);
+            }
         }
+    }
+
+    /// Runs only the tick systems marked as part of the prediction whitelist, in fixed phase order.
+    pub fn run_predicted_tick(&self, ctx: &mut TickContext<'_>) {
+        for phase in &self.phases {
+            for entry in phase {
+                if entry.predicted {
+                    (entry.system)(ctx);
+                }
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.phases.iter().all(Vec::is_empty)
     }
 }
 

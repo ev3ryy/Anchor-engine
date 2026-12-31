@@ -17,6 +17,9 @@ members = [
     "crates/particles",
     "crates/animation",
     "crates/ui",
+    "crates/sim",
+    "crates/server",
+    "crates/net",
 ]
 resolver = "3"
 

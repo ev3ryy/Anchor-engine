@@ -25,7 +25,7 @@ pub(crate) struct GameHud {
 impl GameHud {
     pub(crate) fn new(mode: Mode) -> Self {
         let pointer_mode = match mode {
-            Mode::Game => ui::PointerMode::Captured,
+            Mode::Game | Mode::Server => ui::PointerMode::Captured,
             Mode::Editor => ui::PointerMode::Free,
         };
         let ctx = ui::Context::new().with_pointer_mode(pointer_mode);

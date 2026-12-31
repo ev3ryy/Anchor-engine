@@ -260,9 +260,68 @@ export type ParticleEmitterFields = {
     size_scale: number,
 }
 
+export type AnimationLoop = "once" | "loop" | "ping_pong"
+export type AnimationRootMotion = "none" | "extract"
+export type AnimationIkKind = "aim" | "two_bone"
+export type AnimationPlayOptions = {
+    looping: AnimationLoop?,
+    speed: number?,
+}
+export type AnimationCrossFadeOptions = {
+    duration: number?,
+    looping: AnimationLoop?,
+    speed: number?,
+}
+export type AnimationLayerOptions = {
+    weight: number?,
+    looping: AnimationLoop?,
+    speed: number?,
+}
+export type AnimationIkOptions = {
+    kind: AnimationIkKind?,
+    weight: number?,
+    twist: number?,
+    pole: vector?,
+    forward: vector?,
+    offset: vector?,
+    up: vector?,
+    start: string?,
+    mid: string?,
+    mid_axis: vector?,
+    soften: number?,
+}
+export type AnimationLayer = {}
+export type Animation = {
+    play: (self: Animation, entity: Entity, clip: string, opts: AnimationPlayOptions?) -> (),
+    crossfade: (self: Animation, entity: Entity, clip: string, opts: AnimationCrossFadeOptions?) -> (),
+    stop: (self: Animation, entity: Entity) -> (),
+    pause: (self: Animation, entity: Entity, paused: boolean?) -> (),
+    set_speed: (self: Animation, entity: Entity, speed: number) -> (),
+    add_layer: (self: Animation, entity: Entity, clip: string, opts: AnimationLayerOptions?) -> AnimationLayer,
+    remove_layer: (self: Animation, entity: Entity, layer: AnimationLayer) -> (),
+    set_ik_goal: (self: Animation, entity: Entity, joint: string, target: vector, opts: AnimationIkOptions?) -> (),
+    clear_ik_goal: (self: Animation, entity: Entity, joint: string) -> (),
+}
+export type AnimatorFields = {
+    rig: string,
+    clip: string?,
+    playing: boolean,
+    looping: AnimationLoop?,
+    speed: number,
+    root_motion: AnimationRootMotion,
+}
+export type JointAttachmentFields = {
+    animator: Entity?,
+    joint: string,
+    translation: vector,
+    rotation: { x: number, y: number, z: number, w: number },
+    scale: vector,
+}
+
 declare game: Game?
 declare audio: Audio
 declare particles: Particles
+declare animation: Animation
 
 export type UiRect = { x: number, y: number, w: number, h: number }
 export type UiPoint = { x: number, y: number }

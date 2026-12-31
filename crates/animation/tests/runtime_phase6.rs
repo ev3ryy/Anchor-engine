@@ -432,6 +432,7 @@ fn additive_masks_ik_goals_and_invalid_commands() {
             mask: None,
             looping: None,
             speed: 1.0,
+            tag: 0,
         })
         .unwrap();
     runtime.step_tick(2).unwrap();
@@ -490,6 +491,7 @@ fn additive_masks_ik_goals_and_invalid_commands() {
             mask: None,
             looping: None,
             speed: 1.0,
+            tag: 0,
         })
         .unwrap();
     runtime
@@ -813,6 +815,7 @@ fn replay_hash_is_stable_across_shards_order_and_render_alpha() {
                             mask: None,
                             looping: None,
                             speed: 1.0,
+            tag: 0,
                         })
                         .unwrap();
                 }
@@ -920,6 +923,7 @@ fn step_tick_does_not_allocate_after_warmup() {
             mask: Some(mask_handle),
             looping: None,
             speed: 1.0,
+            tag: 0,
         })
         .unwrap();
     for tick in 0..4 {

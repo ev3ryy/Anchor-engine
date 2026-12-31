@@ -82,10 +82,18 @@ pub(crate) struct AnimationTable {
     clip_sources: HashMap<AssetId, PathBuf>,
     rigs: HashMap<AssetId, Arc<Rig>>,
     clips: HashMap<AssetId, Arc<Clip>>,
+    catalog: script::AnimationCatalog,
     status: Option<String>,
 }
 
 impl AnimationTable {
+    pub fn with_catalog(catalog: script::AnimationCatalog) -> Self {
+        Self {
+            catalog,
+            ..Self::default()
+        }
+    }
+
     pub fn note(&mut self, message: String) {
         if self.status.is_none() {
             self.status = Some(message);
@@ -121,6 +129,7 @@ impl AnimationTable {
         self.clip_sources = clip_sources;
         self.rigs.clear();
         self.clips.clear();
+        self.catalog.clear();
         self.status = None;
         sync.clear();
         let rigs: Vec<(AssetId, PathBuf)> = self
@@ -167,6 +176,8 @@ impl AnimationTable {
             ));
         }
         let rig = asset::rig::load_cooked(&cooked.rig).map_err(|err| err.to_string())?;
+        let rig_hash = rig.rig_hash();
+        let joint_names = rig.names().to_vec();
         let rig = Arc::new(rig);
         let handle = runtime.register_rig(Arc::clone(&rig));
         if defer_sync {
@@ -175,6 +186,7 @@ impl AnimationTable {
             sync.register_rig(id, handle);
         }
         self.rigs.insert(id, rig);
+        self.catalog.set_rig(id, rig_hash, joint_names);
         Ok(())
     }
 
@@ -196,6 +208,7 @@ impl AnimationTable {
             ));
         }
         let clip = asset::animation::load_cooked(&cooked.anim).map_err(|err| err.to_string())?;
+        let rig_hash = clip.rig_hash();
         let clip = Arc::new(clip);
         let handle = runtime.register_clip(Arc::clone(&clip));
         if defer_sync {
@@ -204,6 +217,7 @@ impl AnimationTable {
             sync.register_clip(id, handle);
         }
         self.clips.insert(id, clip);
+        self.catalog.set_clip(id, rig_hash);
         Ok(())
     }
 
@@ -284,6 +298,7 @@ impl AnimationTable {
         for id in rigs {
             self.rig_sources.remove(&id);
             self.rigs.remove(&id);
+            self.catalog.remove_rig(id);
             sync.remove_rig(id);
         }
         let clips: Vec<AssetId> = self
@@ -295,6 +310,7 @@ impl AnimationTable {
         for id in clips {
             self.clip_sources.remove(&id);
             self.clips.remove(&id);
+            self.catalog.remove_clip(id);
             sync.remove_clip(id);
         }
     }

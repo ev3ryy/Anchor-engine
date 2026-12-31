@@ -12,7 +12,9 @@ Scripts read components as tables and write them with descriptor tables. Both us
 | motion | `static`, `kinematic`, `dynamic` |
 | collision layer | `world`, `prop`, `character` |
 | audio bus | `master`, `music`, `sfx`, `ui` |
-| component | any registered name: `name`, `mesh`, `light`, `collider`, `rigid_body`, `character`, `audio_source`, `audio_listener`, `particle_emitter`, and the project's own |
+| animation looping | `once`, `loop`, `ping_pong` |
+| animation root motion | `none`, `extract` |
+| component | any registered name: `name`, `mesh`, `light`, `collider`, `rigid_body`, `character`, `audio_source`, `audio_listener`, `particle_emitter`, `animator`, `joint_attachment`, and the project's own |
 
 An unknown value raises a Lua error naming the field and the value.
 
@@ -83,6 +85,31 @@ A component that a script adds through `set_component` is created on the first w
 | `rate_scale` | `number` | `1` | Emission rate scale, clamped to `0..64` on apply. |
 | `time_scale` | `number` | `1` | Time scale, clamped to `0..4` on apply. |
 | `size_scale` | `number` | `1` | Size scale, clamped to `0..1024` on apply. |
+
+## Animation components
+
+`animator` and `joint_attachment` are engine components, readable and writable through `world:get_component` and `Entity:set_component`. The dedicated [`animation`](animation.md) table queues playback, additive layers and IK goals for the runtime.
+
+### Animator fields
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `rig` | `string` (AssetId GUID) | zero GUID | Rig shared by skeletal meshes under this entity. |
+| `clip` | `string?` | `nil` | Default clip; `nil` leaves the rig in rest pose. |
+| `playing` | `boolean` | `true` | Whether the default clip plays. |
+| `looping` | `AnimationLoop?` | `nil` | Playback mode override; `nil` uses the clip default. |
+| `speed` | `number` | `1` | Speed multiplier, clamped to `-16..16` on apply. |
+| `root_motion` | `AnimationRootMotion` | `none` | Whether the cooked root-motion track is extracted. |
+
+### JointAttachment fields
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `animator` | `Entity?` | `nil` | Owning animator; `nil` uses the nearest ancestor with `animator`. |
+| `joint` | `string` | `""` | Joint name in the animator's rig. |
+| `translation` | `vector` | `(0, 0, 0)` | Offset translation in the joint's local space. |
+| `rotation` | `{ x, y, z, w }` | identity | Offset rotation in the joint's local space, normalized on write. |
+| `scale` | `vector` | `(1, 1, 1)` | Offset scale in the joint's local space. |
 
 ## MeshDescriptor
 

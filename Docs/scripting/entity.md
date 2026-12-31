@@ -203,7 +203,7 @@ me:set_character({ height = 1.8, radius = 0.35 })
 handle:set_component(component: string, fields: { [string]: any }): ()
 ```
 
-Adds or updates a component by its registered name and writes the named fields; a field not in `fields` keeps its current value, or the type's default when the entity lacks the component. This is how a project component is written from Lua; the typed `set_mesh` and siblings are the equivalent for the engine's own.
+Adds or updates a component by its registered name and writes the named fields; a field not in `fields` keeps its current value, or the type's default when the entity lacks the component. This is how a project component is written from Lua; the typed `set_mesh` and siblings are the equivalent for the engine's own. `animator` and `joint_attachment` fields are listed in [`components.md`](components.md#animation-components); animation playback commands use the [`animation`](animation.md) table.
 
 Field values follow the schema kinds, the same forms [`world:get_component`](world.md#worldget_component) returns. An enum takes its variant name. A component whose type has no default cannot be added this way; the write is dropped on apply. Add it through the typed `set_*` instead. Camera, environment and script are editor-owned and raise an error. An unknown component or field name raises an error.
 

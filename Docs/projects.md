@@ -117,6 +117,8 @@ The engine never invokes Cargo. `rust.package` and `rust.bin` in `project.ron` a
 
 Particle presentation commands from Lua are processed in the frame layer; deterministic particle simulation and physics share the fixed 64 Hz tick. `ParticleRuntime::step_tick` runs before `Project::tick`, applying commands due for that tick and producing that tick's events. Visual particle effects never change deterministic state.
 
+Animation also runs in the fixed 64 Hz tick: `App` owns the `animation::Runtime` and `game::AnimationSync`, and `AnimationSync::sync_scene_and_step` syncs scene `Animator` components, applies queued Lua `animation` commands (resolving joint names, converting world-space IK targets with the tick's entity world matrix) and advances every instance before `Project::tick`. `Context::animation` is the interpolated `AnimationFrame` for the frame that draws; `TickContext::animation` and `Project::tick` see the `AnimationTick` of that tick (poses, `joint_world`, events and root-motion delta). Scripted animation commands never change the scene's `Animator` component; root motion is applied by the project through `game::apply_root_motion` or the equivalent body command.
+
 ### Interpolation
 
 The world ticks at 64 Hz and the loop draws at the display's rate, so a frame usually covers a
@@ -254,6 +256,7 @@ fn update(&mut self, ctx: &mut Context<'_>, dt: f32) {
 | `out` | `&mut Vec<BodyCommand>` | Impulses, velocities and character velocities, applied in this tick before the solver. |
 | `particles` | `ParticleTick<'_>` | Read-only view of this tick's deterministic particle events (`events`, `events_dropped`), alive count, last tick and instances. |
 | `particle_commands` | `&mut ParticleCommandBuffer` | Bounded command queue for deterministic particle start/stop/params/burst/create/remove; commands apply on the next fixed tick. |
+| `animation` | `AnimationTick<'_>` | This tick's pose (`local_pose`, `local_transform`), `model_matrix`/`joint_world`, events, status, `root_motion` delta and `root_motion_enabled`. |
 
 `SimView::alpha` is the interpolation weight the frame that contains this tick will draw with,
 `0..1`. The scene a hook reads holds poses blended by it; `SimView::character_position` and
@@ -315,7 +318,7 @@ Prefabs are Rust-only: Lua spawns through `world:spawn` and `Entity:set_componen
 
 ## Components
 
-A component is a cloneable struct stored per entity in the scene. The engine's own components (`name`, `mesh`, `camera`, `light`, `environment`, `collider`, `rigid_body`, `character`, `script`) are always registered; a project adds its own through `Project::register_components`, which `app::run` calls before the first scene exists:
+A component is a cloneable struct stored per entity in the scene. The engine's own components (`name`, `mesh`, `camera`, `light`, `environment`, `collider`, `rigid_body`, `character`, `script`, `audio_source`, `audio_listener`, `particle_emitter`, `animator`, `joint_attachment`) are always registered; a project adds its own through `Project::register_components`, which `app::run` calls before the first scene exists:
 
 ```rust
 use anchor::scene::{Component, Registry};

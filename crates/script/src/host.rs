@@ -99,6 +99,7 @@ pub struct ScriptHost {
     /// table, so a handle kept across frames reads the entity instead of raising forever.
     resolved: Rc<RefCell<HashMap<u64, Entity>>>,
     audio: Rc<crate::audio::AudioShared>,
+    animation: Rc<crate::animation::AnimationShared>,
     particles: Rc<crate::particles::ParticleShared>,
     ui: Rc<crate::ui::UiShared>,
     printed: Rc<RefCell<Vec<String>>>,
@@ -154,6 +155,7 @@ impl ScriptHost {
         let queue_seed = Rc::new(RefCell::new(Vec::new()));
         let resolved_seed = Rc::new(RefCell::new(HashMap::new()));
         let audio = crate::audio::AudioShared::new();
+        let animation = crate::animation::AnimationShared::new();
         let particles = crate::particles::ParticleShared::new();
         let ui = crate::ui::UiShared::new();
         let bridge =
@@ -163,6 +165,7 @@ impl ScriptHost {
             lua.globals().set("game", table).map_err(Error::from)?;
         }
         crate::audio::install(&lua, &audio).map_err(Error::from)?;
+        crate::animation::install(&lua, &animation).map_err(Error::from)?;
         crate::particles::install(&lua, &particles).map_err(Error::from)?;
         crate::ui::install(&lua, &ui).map_err(Error::from)?;
         lua.sandbox(true).map_err(Error::from)?;
@@ -202,6 +205,7 @@ impl ScriptHost {
             tokens: Rc::new(Cell::new(0)),
             resolved: resolved_seed,
             audio,
+            animation,
             particles,
             ui,
             printed,
@@ -215,8 +219,24 @@ impl ScriptHost {
         self.tokens.set(0);
         self.resolved.borrow_mut().clear();
         self.audio.reset();
+        self.animation.reset();
         self.particles.reset();
         self.ui.reset();
+    }
+
+    /// Shares the loaded rig/clip catalog so `animation.set_ik_goal` can resolve joint names.
+    pub fn set_animation_catalog(&self, catalog: crate::AnimationCatalog) {
+        self.animation.set_catalog(catalog);
+    }
+
+    /// Collects the animation commands scripts queued since the last drain.
+    pub fn drain_animation_commands(&self, out: &mut Vec<crate::AnimationCommand>) {
+        self.animation.drain_commands(out);
+    }
+
+    /// Whether the animation command queue dropped commands since the last call.
+    pub fn take_animation_overflow(&self) -> bool {
+        self.animation.take_overflow()
     }
 
     /// Invalidates one `Sound` handle when its voice finishes or is stopped. A later Lua call on
@@ -464,6 +484,7 @@ impl ScriptHost {
         self.global = None;
         self.queue.borrow_mut().clear();
         self.audio.reset();
+        self.animation.reset();
         self.particles.reset();
         self.ui.reset();
     }
@@ -521,6 +542,7 @@ impl ScriptHost {
         run: impl FnOnce(&ScriptHost, &mlua::AnyUserData) -> mlua::Result<R>,
     ) -> Result<R, Error> {
         self.budget.set(0);
+        self.animation.sync_scene(scene);
         let lua = self.lua.clone();
         let queue = Rc::clone(&self.queue);
         let tokens = Rc::clone(&self.tokens);

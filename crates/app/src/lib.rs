@@ -490,6 +490,7 @@ impl<P: game::Project> App<P> {
             self.game.reset_particles();
             self.game.particles_mut().clear_effects();
             self.animation_sync.commit_pending();
+            self.animation_sync.clear_script_commands();
             self.animation_runtime.reset();
             self.animation_driver.reset();
             self.animation_commands.clear();
@@ -506,6 +507,7 @@ impl<P: game::Project> App<P> {
         if next == editor::PlaybackState::Stopped && previous != next {
             self.game.stop(&mut self.scene);
             self.animation_sync.commit_pending();
+            self.animation_sync.clear_script_commands();
             self.animation_runtime.reset();
             self.animation_driver.reset();
             self.animation_restart_required = false;
@@ -1179,6 +1181,10 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         self.game.recycle_ui_commands(frame);
                     }
                 }
+                let animation_commands = self.game.take_animation_commands();
+                if !animation_commands.is_empty() {
+                    self.animation_sync.queue_script_commands(animation_commands);
+                }
                 self.scene.update();
                 if self.playback.playing() {
                     let commands = self.game.take_particle_commands();
@@ -1843,6 +1849,8 @@ pub fn run<P: game::Project>(
     scene::with_registry_mut(|registry| project.register_components(registry));
     let scene = scene::Scene::new();
     let settings = project.settings();
+    let game = game::Game::new(&settings).expect("game host init");
+    let animations = animations::AnimationTable::with_catalog(game.animation_catalog());
     event_loop.run_app(&mut App {
         project,
         editor: None,
@@ -1864,7 +1872,7 @@ pub fn run<P: game::Project>(
         sounds: sounds::AudioRuntime::new(&audio::AudioSettings::default()),
         particles: particles::ParticleTable::default(),
         particle_frame: ::particles::ParticleFrame::default(),
-        animations: animations::AnimationTable::default(),
+        animations,
         animation_runtime: animation::Runtime::new(),
         animation_sync: game::AnimationSync::new(),
         animation_driver: animations::AnimationDriver::default(),
@@ -1876,7 +1884,7 @@ pub fn run<P: game::Project>(
         skybox_gpu: None,
         extract: scene::Extract::default(),
         physics,
-        game: game::Game::new(&settings).expect("game host init"),
+        game,
         playback: Playback::new(),
         last_frame: None,
         looking: false,

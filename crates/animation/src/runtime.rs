@@ -504,6 +504,7 @@ impl Runtime {
                 mask,
                 looping,
                 speed,
+                tag,
                 ..
             } => {
                 let clip_handle = clip;
@@ -513,11 +514,15 @@ impl Runtime {
                 let speed_q = quantize_speed(speed)?;
                 let mode = looping.unwrap_or(default_looping);
                 let instance = self.instance_mut(slot_index)?;
-                instance.add_additive(clip, clip_handle, weight, mask, mode, speed_q)
+                instance.add_additive(clip, clip_handle, weight, mask, mode, speed_q, tag)
             }
             AnimationCommand::ClearAdditive { slot, .. } => {
                 let instance = self.instance_mut(slot_index)?;
                 instance.clear_additive(slot)
+            }
+            AnimationCommand::ClearTaggedAdditive { tag, .. } => {
+                let instance = self.instance_mut(slot_index)?;
+                instance.clear_tagged_additive(tag)
             }
             AnimationCommand::SetIkGoal { goal, .. } => {
                 let instance = self.instance_mut(slot_index)?;

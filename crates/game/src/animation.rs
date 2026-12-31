@@ -31,6 +31,7 @@ pub struct AnimationSync {
     latest_clips: HashMap<AssetId, ClipHandle>,
     entries: Vec<SyncEntry>,
     descriptors: Vec<SceneDescriptor>,
+    script_commands: Vec<script::AnimationCommand>,
     last_error: Option<String>,
     last_report: SyncReport,
     missing_rigs: u64,
@@ -52,6 +53,7 @@ impl AnimationSync {
             latest_clips: HashMap::new(),
             entries: Vec::with_capacity(animation::DEFAULT_MAX_INSTANCES),
             descriptors: Vec::with_capacity(animation::DEFAULT_MAX_INSTANCES),
+            script_commands: Vec::with_capacity(script::MAX_ANIMATION_COMMANDS),
             last_error: None,
             last_report: SyncReport::default(),
             missing_rigs: 0,
@@ -66,10 +68,38 @@ impl AnimationSync {
         self.latest_clips.clear();
         self.entries.clear();
         self.descriptors.clear();
+        self.script_commands.clear();
         self.last_error = None;
         self.last_report = SyncReport::default();
         self.missing_rigs = 0;
         self.missing_clips = 0;
+    }
+
+    /// Queues script animation commands for the next fixed tick. Commands that do not fit the
+    /// runtime queue are dropped with a status diagnostic.
+    pub fn queue_script_commands(
+        &mut self,
+        commands: impl IntoIterator<Item = script::AnimationCommand>,
+    ) {
+        for command in commands {
+            if self.script_commands.len() < animation::MAX_PENDING_COMMANDS {
+                self.script_commands.push(command);
+            } else if self.last_error.is_none() {
+                self.last_error =
+                    Some("animation: script command queue is full; extra commands dropped".into());
+                break;
+            }
+        }
+    }
+
+    pub fn clear_script_commands(&mut self) {
+        self.script_commands.clear();
+    }
+
+    fn note_error(&mut self, message: String) {
+        if self.last_error.is_none() {
+            self.last_error = Some(message);
+        }
     }
 
     pub fn register_rig(&mut self, id: AssetId, handle: RigHandle) {
@@ -187,11 +217,188 @@ impl AnimationSync {
         }
         let report = runtime.sync_scene(&self.descriptors);
         self.last_report = report;
+        self.apply_script_commands(runtime);
         if let Err(err) = runtime.step_tick(tick) {
             self.last_error = Some(err.to_string());
         }
         report
     }
+
+    fn resolve_script_clip(&mut self, id: AssetId) -> Option<animation::ClipHandle> {
+        let handle = self.clips.get(&id).copied();
+        if handle.is_none() {
+            self.note_error(format!(
+                "animation: clip {} is missing or failed to load",
+                id.canonical()
+            ));
+        }
+        handle
+    }
+
+    fn apply_script_commands(&mut self, runtime: &mut Runtime) {
+        if self.script_commands.is_empty() {
+            return;
+        }
+        let mut commands = std::mem::take(&mut self.script_commands);
+        for command in commands.iter().copied() {
+            self.apply_script_command(command, runtime);
+        }
+        commands.clear();
+        self.script_commands = commands;
+    }
+
+    fn apply_script_command(&mut self, command: script::AnimationCommand, runtime: &mut Runtime) {
+        let entity = match command.target() {
+            script::Target::Entity(entity) => entity,
+            script::Target::Token(_) => {
+                self.note_error("animation: command target was not resolved".into());
+                return;
+            }
+        };
+        let Some(instance) = runtime.instance_id_for_entity(entity.packed()) else {
+            self.note_error(format!(
+                "animation: entity {} has no active animator",
+                entity.index()
+            ));
+            return;
+        };
+        let queued = match command {
+            script::AnimationCommand::Play {
+                clip,
+                looping,
+                speed,
+                ..
+            } => {
+                let Some(clip) = self.resolve_script_clip(clip) else {
+                    return;
+                };
+                animation::AnimationCommand::Play {
+                    instance,
+                    clip,
+                    looping: looping.map(map_looping),
+                    speed,
+                }
+            }
+            script::AnimationCommand::CrossFade {
+                clip,
+                duration_ticks,
+                looping,
+                speed,
+                ..
+            } => {
+                let Some(clip) = self.resolve_script_clip(clip) else {
+                    return;
+                };
+                animation::AnimationCommand::CrossFade {
+                    instance,
+                    clip,
+                    duration_ticks,
+                    looping: looping.map(map_looping),
+                    speed,
+                }
+            }
+            script::AnimationCommand::Stop { .. } => animation::AnimationCommand::Stop { instance },
+            script::AnimationCommand::Pause { paused, .. } => {
+                animation::AnimationCommand::Pause { instance, paused }
+            }
+            script::AnimationCommand::SetSpeed { speed, .. } => {
+                animation::AnimationCommand::SetSpeed { instance, speed }
+            }
+            script::AnimationCommand::AddLayer {
+                clip,
+                layer,
+                weight,
+                looping,
+                speed,
+                ..
+            } => {
+                let Some(clip) = self.resolve_script_clip(clip) else {
+                    return;
+                };
+                animation::AnimationCommand::AddAdditive {
+                    instance,
+                    clip,
+                    weight,
+                    mask: None,
+                    looping: looping.map(map_looping),
+                    speed,
+                    tag: layer.tag(),
+                }
+            }
+            script::AnimationCommand::RemoveLayer { layer, .. } => {
+                animation::AnimationCommand::ClearTaggedAdditive {
+                    instance,
+                    tag: layer.tag(),
+                }
+            }
+            script::AnimationCommand::SetIkGoal { goal, .. } => {
+                let Some(world) = runtime.entity_world(entity.packed()) else {
+                    self.note_error(format!(
+                        "animation: entity {} has no tick world matrix",
+                        entity.index()
+                    ));
+                    return;
+                };
+                let Some(inverse) = animation::affine_inverse(world) else {
+                    self.note_error("animation: entity world matrix is singular".into());
+                    return;
+                };
+                let goal = match goal {
+                    script::AnimationIkGoal::TwoBone {
+                        start,
+                        mid,
+                        end,
+                        target,
+                        pole,
+                        mid_axis,
+                        soften,
+                        twist,
+                        weight,
+                    } => animation::IkConstraint::TwoBone(animation::TwoBoneIk {
+                        start,
+                        mid,
+                        end,
+                        target: inverse.transform_point(to_anim_vec3(target)),
+                        pole: inverse.transform_point(to_anim_vec3(pole)),
+                        mid_axis: to_anim_vec3(mid_axis),
+                        soften,
+                        twist,
+                        weight,
+                    }),
+                    script::AnimationIkGoal::Aim {
+                        joint,
+                        forward,
+                        offset,
+                        target,
+                        up,
+                        pole,
+                        twist,
+                        weight,
+                    } => animation::IkConstraint::Aim(animation::AimIk {
+                        joint,
+                        forward: to_anim_vec3(forward),
+                        offset: to_anim_vec3(offset),
+                        target: inverse.transform_point(to_anim_vec3(target)),
+                        up: to_anim_vec3(up),
+                        pole: inverse.transform_vector(to_anim_vec3(pole)),
+                        twist,
+                        weight,
+                    }),
+                };
+                animation::AnimationCommand::SetIkGoal { instance, goal }
+            }
+            script::AnimationCommand::ClearIkGoal { joint, .. } => {
+                animation::AnimationCommand::ClearIkGoal { instance, joint }
+            }
+        };
+        if let Err(err) = runtime.queue_command(queued) {
+            self.note_error(format!("animation: {err}"));
+        }
+    }
+}
+
+fn to_anim_vec3(value: scene::Vec3) -> animation::Vec3 {
+    animation::Vec3::new(value.x, value.y, value.z)
 }
 
 fn map_looping(looping: AnimatorLoop) -> Looping {
@@ -1041,5 +1248,148 @@ mod tests {
             scene.update();
         }
         assert_eq!(direct_runtime.state_hash(), physics_runtime.state_hash());
+    }
+
+    #[test]
+    fn lua_animation_commands_reach_the_fixed_tick() {
+        let (rig, clip, rig_id, clip_id) = fixture();
+        let rig_hash = rig.rig_hash();
+        let folder = std::env::temp_dir().join(format!(
+            "engine-game-{}-lua-animation",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&folder);
+        let scripts = folder.join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(
+            scripts.join("drive.luau"),
+            r#"
+local M = {}
+function M.update(world, self, dt, me)
+    self.frame = (self.frame or 0) + 1
+    local clip = "22222222-2222-4222-8222-222222222222"
+    if self.frame == 1 then
+        animation.play(me, clip, { looping = "loop", speed = 1 })
+        self.layer = animation.add_layer(me, clip, { weight = 0.5 })
+        animation.set_ik_goal(me, "child", vector.create(10, 0, -1), {
+            forward = vector.create(0, 0, -1),
+            pole = vector.create(1, 0, 0),
+            weight = 1,
+        })
+    elseif self.frame == 2 then
+        animation.remove_layer(me, self.layer)
+    elseif self.frame == 3 then
+        animation.play(me, "33333333-3333-4333-8333-333333333333")
+    end
+end
+return M
+"#,
+        )
+        .unwrap();
+
+        let mut scene = Scene::new();
+        let entity = scene.spawn();
+        scene
+            .insert(
+                entity,
+                Animator {
+                    rig: rig_id,
+                    clip: None,
+                    playing: true,
+                    looping: None,
+                    speed: 1.0,
+                    root_motion: AnimatorRootMotion::None,
+                },
+            )
+            .unwrap();
+        scene
+            .insert(
+                entity,
+                scene::Script {
+                    module: "drive.luau".to_string(),
+                },
+            )
+            .unwrap();
+        scene
+            .set_local_position(entity, Vec3::new(10.0, 0.0, 0.0))
+            .unwrap();
+        scene.update();
+
+        let mut game = crate::Game::new(&crate::GameSettings::default()).unwrap();
+        game.set_script_root(&scripts);
+        game.set_playing(true);
+        let catalog = game.animation_catalog();
+        catalog.set_rig(rig_id, rig_hash, vec!["root".into(), "child".into()]);
+        catalog.set_clip(clip_id, rig_hash);
+
+        let mut runtime = Runtime::new();
+        let rig_handle = runtime.register_rig(rig);
+        let clip_handle = runtime.register_clip(clip);
+        let mut sync = AnimationSync::new();
+        sync.register_rig(rig_id, rig_handle);
+        sync.register_clip(clip_id, clip_handle);
+
+        let mut run_frame = |game: &mut crate::Game, runtime: &mut Runtime, sync: &mut AnimationSync, tick: u64| {
+            game.update(
+                &mut scene,
+                None,
+                &input::Input::default(),
+                crate::Capture::default(),
+                1.0 / 64.0,
+            )
+            .unwrap();
+            let commands = game.take_animation_commands();
+            sync.queue_script_commands(commands);
+            sync.sync_scene_and_step(tick, &scene.tick_access(), None, runtime);
+        };
+
+        run_frame(&mut game, &mut runtime, &mut sync, 0);
+        let instance = runtime.instance_for_entity(entity.packed()).unwrap();
+        assert_eq!(
+            instance.normal_layer(0).map(|layer| layer.clip),
+            Some(clip_handle)
+        );
+        assert_eq!(instance.active_additive_layers(), 1);
+        let goal = instance.ik_goals()[0].expect("ik goal");
+        let animation::IkConstraint::Aim(aim) = goal else {
+            panic!("expected aim goal");
+        };
+        assert!((aim.target.x).abs() < 1e-4, "{:?}", aim.target);
+        assert!((aim.target.y).abs() < 1e-4, "{:?}", aim.target);
+        assert!((aim.target.z + 1.0).abs() < 1e-4, "{:?}", aim.target);
+        assert_eq!(aim.joint, 1);
+        assert!((aim.forward.z + 1.0).abs() < 1e-4);
+
+        run_frame(&mut game, &mut runtime, &mut sync, 1);
+        assert_eq!(
+            runtime
+                .instance_for_entity(entity.packed())
+                .unwrap()
+                .active_additive_layers(),
+            0
+        );
+        assert_eq!(
+            runtime
+                .instance_for_entity(entity.packed())
+                .unwrap()
+                .normal_layer(0)
+                .map(|layer| layer.clip),
+            Some(clip_handle)
+        );
+
+        run_frame(&mut game, &mut runtime, &mut sync, 2);
+        let warning = sync.take_error().expect("missing clip warning");
+        assert!(warning.contains("missing or failed to load"), "{warning}");
+        assert_eq!(
+            runtime
+                .instance_for_entity(entity.packed())
+                .unwrap()
+                .normal_layer(0)
+                .map(|layer| layer.clip),
+            Some(clip_handle)
+        );
+
+        game.stop(&mut scene);
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

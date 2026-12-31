@@ -230,6 +230,12 @@ pub struct Game {
     particle_commands: Vec<script::ParticleCommand>,
     /// Particle commands queued by `start` callbacks are kept for the first frame's queue.
     particle_from_start: bool,
+    /// Animation commands scripts queued this frame, applied by `app` on the next tick.
+    animation_commands: Vec<script::AnimationCommand>,
+    /// Animation commands queued by `start` callbacks are kept for the first frame's queue.
+    animation_from_start: bool,
+    /// Rig metadata shared with the script host for joint-name lookup.
+    animation_catalog: script::AnimationCatalog,
     /// Drained UI command frame reused across frames by `take_ui_commands`.
     ui_frame_pool: script::UiCommandFrame,
     /// Snapshot installed before the host exists (scripts disabled or start not run yet).
@@ -262,6 +268,9 @@ impl Game {
             audio_from_start: false,
             particle_commands: Vec::new(),
             particle_from_start: false,
+            animation_commands: Vec::new(),
+            animation_from_start: false,
+            animation_catalog: script::AnimationCatalog::new(),
             ui_frame_pool: script::UiCommandFrame::default(),
             pending_ui_snapshot: None,
             playing: false,
@@ -320,6 +329,11 @@ impl Game {
         self.particles.reset();
     }
 
+    /// Rig joint metadata shared with the script host.
+    pub fn animation_catalog(&self) -> script::AnimationCatalog {
+        self.animation_catalog.clone()
+    }
+
     /// Frames of scripts run since Play started.
     pub fn tick(&self) -> u64 {
         self.tick
@@ -353,6 +367,8 @@ impl Game {
         self.audio_from_start = false;
         self.particle_commands.clear();
         self.particle_from_start = false;
+        self.animation_commands.clear();
+        self.animation_from_start = false;
         self.tick = 0;
         self.status = None;
         self.host = None;
@@ -366,6 +382,7 @@ impl Game {
         scene.update();
         let root = self.script_root.clone();
         let mut host = ScriptHost::with_bridge(&root, &self.settings.sandbox(), api)?;
+        host.set_animation_catalog(self.animation_catalog.clone());
         host.set_particle_catalog(self.particles.deterministic_catalog());
         host.reset_tokens();
         let frame = Frame {
@@ -404,6 +421,14 @@ impl Game {
             );
         }
         self.particle_from_start = !self.particle_commands.is_empty();
+        host.drain_animation_commands(&mut self.animation_commands);
+        if host.take_animation_overflow() {
+            note(
+                &mut self.status,
+                "script: animation command queue limit reached; extra commands dropped",
+            );
+        }
+        self.animation_from_start = !self.animation_commands.is_empty();
         let mut out = Vec::new();
         host.drain_commands(&mut out);
         let mut lines = Vec::new();
@@ -438,6 +463,8 @@ impl Game {
         self.audio_from_start = false;
         self.particle_commands.clear();
         self.particle_from_start = false;
+        self.animation_commands.clear();
+        self.animation_from_start = false;
         self.particles.reset();
         self.pending_ui_snapshot = None;
     }
@@ -544,6 +571,11 @@ impl Game {
         } else {
             self.particle_commands.clear();
         }
+        if self.animation_from_start {
+            self.animation_from_start = false;
+        } else {
+            self.animation_commands.clear();
+        }
         let pending_ui_snapshot = self.pending_ui_snapshot.take();
         if self.host.is_none() {
             if !self.settings.scripts_enabled {
@@ -648,6 +680,13 @@ impl Game {
                     "script: particle command queue limit reached; extra commands dropped",
                 );
             }
+            host.drain_animation_commands(&mut self.animation_commands);
+            if host.take_animation_overflow() {
+                note(
+                    &mut self.status,
+                    "script: animation command queue limit reached; extra commands dropped",
+                );
+            }
         }
         if let Some(host) = self.host.as_ref() {
             apply(
@@ -662,6 +701,7 @@ impl Game {
         }
         self.audio_from_start = false;
         self.particle_from_start = false;
+        self.animation_from_start = false;
         self.tick += 1;
         Ok(())
     }
@@ -730,6 +770,21 @@ impl Game {
     /// them and translates them into visual particle instances.
     pub fn take_particle_commands(&mut self) -> Vec<script::ParticleCommand> {
         std::mem::take(&mut self.particle_commands)
+    }
+
+    /// Animation commands scripts queued this frame, in emission order, with spawn tokens
+    /// resolved to their entities. `app` queues them for the next fixed tick.
+    pub fn take_animation_commands(&mut self) -> Vec<script::AnimationCommand> {
+        let mut commands = std::mem::take(&mut self.animation_commands);
+        for command in &mut commands {
+            if let Target::Token(_) = command.target() {
+                if let Some(entity) = resolve(command.target(), &self.resolved) {
+                    command.set_target(Target::Entity(entity));
+                }
+            }
+        }
+        commands.retain(|command| matches!(command.target(), Target::Entity(_)));
+        commands
     }
 
     /// Marks a script `ParticleEffect` handle stale after its instance stopped or finished.

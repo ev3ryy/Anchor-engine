@@ -100,6 +100,8 @@ The global [`audio`](audio.md) table queues presentation commands the same way. 
 
 The global [`particles`](particles.md) table starts and adjusts visual particle effects. Deterministic particle effects and their collision/death events stay in Rust `Project::tick`; scripts cannot start them or read particle state.
 
+The global [`animation`](animation.md) table queues clip playback, additive layers and IK goals for scene `animator` components. Commands apply on the fixed animation tick; scripts cannot read poses, joint matrices, clip events or playback state.
+
 The global [`ui`](ui.md) table queues HUD primitives, interactive widgets and world-space markers projected with the active game camera. Commands are replayed into the engine UI paint list after the scripts run and drawn after the scene's post process; widgets read the interaction snapshot taken before the scripts. UI is presentation-only: it never enters the fixed tick or replay hash.
 
 ## Sandbox
@@ -117,10 +119,11 @@ The global [`ui`](ui.md) table queues HUD primitives, interactive widgets and wo
 - [`components.md`](components.md) — component descriptor tables and which fields each accepts.
 - [`audio.md`](audio.md) — sounds, `Sound` handles and audio buses.
 - [`particles.md`](particles.md) — visual particle effects, `ParticleEffect` handles and the `particle_emitter` fields.
+- [`animation.md`](animation.md) — clip playback, additive layers, IK goals and the `animator`/`joint_attachment` fields.
 - [`ui.md`](ui.md) - HUD primitives, widgets, interaction snapshot, layers, clipping and world-space markers.
 - [`modules.md`](modules.md) — module contract details, `require`, lifecycle and errors.
 - `crates/script/defs/engine.d.luau` — the same types, checked by `luau-analyze --defs` in strict mode.
 
-Not exposed to scripts: mouse cursor position and raw mouse buttons, audio/particle playback state, deterministic particle events or tick commands, budget diagnostics, and the Camera, Environment and Script components. These need `physics` or `app` changes first. HUD widgets expose interaction only through ids and `ui.hovered`/`ui.clicked`/`ui.focused`.
+Not exposed to scripts: mouse cursor position and raw mouse buttons, audio/particle/animation playback state, animation poses or events, deterministic particle events or tick commands, budget diagnostics, and the Camera, Environment and Script components. These need `physics` or `app` changes first. HUD widgets expose interaction only through ids and `ui.hovered`/`ui.clicked`/`ui.focused`.
 
 A project's components are part of the scripting surface: register them with `Project::register_components`, derive `Component` with `default = true` when a script may create them, and they are readable and writable by name exactly like the engine's own. Deterministic gameplay still belongs in a Rust tick system, not in a script; Lua is the content layer.

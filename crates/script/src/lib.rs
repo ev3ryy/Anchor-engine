@@ -1,3 +1,4 @@
+mod animation;
 mod api;
 mod audio;
 mod bridge;
@@ -11,6 +12,11 @@ mod ui;
 #[cfg(test)]
 mod tests;
 
+pub use animation::{
+    AnimationCatalog, AnimationCommand, AnimationIkGoal, AnimationLayerId,
+    MAX_ANIMATION_COMMANDS, MAX_ANIMATION_SPEED, MAX_FADE_SECONDS, MAX_LAYER_WEIGHT,
+    MAX_LIVE_ANIMATION_LAYERS, MAX_TWIST,
+};
 pub use api::resolve_module;
 pub use audio::{AudioCommand, MAX_AUDIO_COMMANDS, MAX_LIVE_SOUNDS, SoundId};
 pub use bridge::{BridgeCall, BridgeValue, GameApi};

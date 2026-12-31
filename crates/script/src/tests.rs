@@ -3065,3 +3065,431 @@ return M
     let ui_frame = drain_ui(&host);
     assert_eq!(ui_frame.commands.len(), 1);
 }
+
+fn animation_scene(animator_clip: Option<scene::AssetId>) -> (Scene, scene::Entity, scene::AssetId) {
+    let rig_id = scene::AssetId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene.insert(entity, Name::new("Root")).unwrap();
+    scene
+        .insert(
+            entity,
+            scene::Animator {
+                rig: rig_id,
+                clip: animator_clip,
+                playing: true,
+                looping: None,
+                speed: 1.0,
+                root_motion: scene::AnimatorRootMotion::None,
+            },
+        )
+        .unwrap();
+    scene.update();
+    (scene, entity, rig_id)
+}
+
+fn animation_catalog(rig: scene::AssetId, rig_hash: u64, clip: Option<(scene::AssetId, u64)>) -> crate::AnimationCatalog {
+    let catalog = crate::AnimationCatalog::new();
+    catalog.set_rig(
+        rig,
+        rig_hash,
+        vec!["root".to_string(), "mid".to_string(), "end".to_string()],
+    );
+    if let Some((clip, hash)) = clip {
+        catalog.set_clip(clip, hash);
+    }
+    catalog
+}
+
+fn drain_animation(host: &ScriptHost) -> Vec<crate::AnimationCommand> {
+    let mut out = Vec::new();
+    host.drain_animation_commands(&mut out);
+    out
+}
+
+#[test]
+fn animation_commands_carry_resolved_joints_and_clamped_options() {
+    let root = temp_root("animation-commands");
+    write(
+        &root,
+        "animation.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local clip = "22222222-2222-4222-8222-222222222222"
+    animation.play(me, clip, { looping = "ping_pong", speed = 99 })
+    animation.crossfade(me, clip, { duration = 0.5, looping = "loop", speed = -99 })
+    animation.pause(me)
+    animation.pause(me, false)
+    animation.set_speed(me, -100)
+    animation.stop(me)
+    local layer = animation.add_layer(me, clip, { weight = 9, speed = 50, looping = "once" })
+    animation.set_ik_goal(me, "end", vector.create(1, 2, 3), {
+        kind = "two_bone",
+        start = "root",
+        mid = "mid",
+        pole = vector.create(0, 0, 1),
+        mid_axis = vector.create(0, 0, 2),
+        twist = 100,
+        weight = 5,
+        soften = 5,
+    })
+    animation.set_ik_goal(me, "root", vector.create(4, 5, 6), {
+        kind = "aim",
+        forward = vector.create(0, 0, -2),
+        up = vector.create(0, 1, 0),
+        offset = vector.create(0, 0, 0.2),
+        pole = vector.create(1, 0, 0),
+        twist = -100,
+        weight = 0.5,
+    })
+    animation.clear_ik_goal(me, "mid")
+    animation.remove_layer(me, layer)
+end
+return M
+"#,
+    );
+    let (scene, entity, rig_id) = animation_scene(None);
+    let clip_id = scene::AssetId::parse("22222222-2222-4222-8222-222222222222").unwrap();
+    let catalog = animation_catalog(rig_id, 7, Some((clip_id, 7)));
+    let mut host = host(&root);
+    host.set_animation_catalog(catalog);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "animation.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    let commands = drain_animation(&host);
+    assert_eq!(commands.len(), 11, "{commands:?}");
+    assert!(matches!(
+        &commands[0],
+        crate::AnimationCommand::Play { target, clip, looping, speed }
+            if *target == crate::Target::Entity(entity)
+                && *clip == clip_id
+                && *looping == Some(scene::AnimatorLoop::PingPong)
+                && *speed == crate::MAX_ANIMATION_SPEED
+    ));
+    assert!(matches!(
+        &commands[1],
+        crate::AnimationCommand::CrossFade { duration_ticks, looping, speed, .. }
+            if *duration_ticks == 32
+                && *looping == Some(scene::AnimatorLoop::Loop)
+                && *speed == -crate::MAX_ANIMATION_SPEED
+    ));
+    assert!(matches!(&commands[2], crate::AnimationCommand::Pause { paused: true, .. }));
+    assert!(matches!(&commands[3], crate::AnimationCommand::Pause { paused: false, .. }));
+    assert!(matches!(&commands[4], crate::AnimationCommand::SetSpeed { speed, .. } if *speed == -crate::MAX_ANIMATION_SPEED));
+    assert!(matches!(&commands[5], crate::AnimationCommand::Stop { .. }));
+    let layer_id = match &commands[6] {
+        crate::AnimationCommand::AddLayer { clip, layer, weight, speed, looping, .. } => {
+            assert_eq!(*clip, clip_id);
+            assert_eq!(*weight, crate::MAX_LAYER_WEIGHT);
+            assert_eq!(*speed, crate::MAX_ANIMATION_SPEED);
+            assert_eq!(*looping, Some(scene::AnimatorLoop::Once));
+            *layer
+        }
+        other => panic!("expected add_layer, got {other:?}"),
+    };
+    assert!(matches!(
+        &commands[7],
+        crate::AnimationCommand::SetIkGoal {
+            goal: crate::AnimationIkGoal::TwoBone { start, mid, end, target, pole, mid_axis, soften, twist, weight },
+            ..
+        } if *start == 0 && *mid == 1 && *end == 2
+            && *target == Vec3::new(1.0, 2.0, 3.0)
+            && *pole == Vec3::new(0.0, 0.0, 1.0)
+            && (*mid_axis - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-5
+            && *soften == 1.0
+            && *twist == crate::MAX_TWIST
+            && *weight == 1.0
+    ));
+    assert!(matches!(
+        &commands[8],
+        crate::AnimationCommand::SetIkGoal {
+            goal: crate::AnimationIkGoal::Aim { joint, forward, offset, target, up, pole, twist, weight },
+            ..
+        } if *joint == 0
+            && (*forward - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-5
+            && *up == Vec3::Y
+            && *offset == Vec3::new(0.0, 0.0, 0.2)
+            && *target == Vec3::new(4.0, 5.0, 6.0)
+            && *pole == Vec3::X
+            && *twist == -crate::MAX_TWIST
+            && *weight == 0.5
+    ));
+    assert!(matches!(&commands[9], crate::AnimationCommand::ClearIkGoal { joint: 1, .. }));
+    assert!(matches!(
+        &commands[10],
+        crate::AnimationCommand::RemoveLayer { layer, .. } if *layer == layer_id
+    ));
+}
+
+#[test]
+fn animation_arguments_and_components_are_validated_before_queueing() {
+    let root = temp_root("animation-validation");
+    write(
+        &root,
+        "bad.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local clip = "22222222-2222-4222-8222-222222222222"
+    local bad_clip = "33333333-3333-4333-8333-333333333333"
+    local function rejects(body)
+        if pcall(body) then error("a bad animation call was accepted") end
+    end
+    local animator = world:get_component(me, "animator")
+    if animator == nil or animator.playing ~= true then error("animator component missing") end
+    me:set_component("animator", { playing = false, speed = 2, looping = "ping_pong" })
+    me:set_component("joint_attachment", { joint = "end", translation = vector.create(1, 2, 3) })
+    rejects(function() animation.play(me, "not-a-guid") end)
+    rejects(function() animation.play(me, bad_clip) end)
+    rejects(function() animation.play(me, clip, { looping = "sideways" }) end)
+    rejects(function() animation.play(me, clip, { speed = 0 / 0 }) end)
+    rejects(function() animation.crossfade(me, clip, { duration = math.huge }) end)
+    rejects(function() animation.set_speed(me, math.huge) end)
+    rejects(function() animation.set_ik_goal(me, "missing", vector.create(0, 0, 0)) end)
+    rejects(function() animation.set_ik_goal(me, "end", vector.create(0 / 0, 0, 0)) end)
+    rejects(function() animation.set_ik_goal(me, "end", vector.create(1, 2, 3), { kind = "bad" }) end)
+    rejects(function() animation.set_ik_goal(me, "end", vector.create(1, 2, 3), { kind = "two_bone" }) end)
+    rejects(function() animation.set_ik_goal(me, "end", vector.create(1, 2, 3), { kind = "two_bone", start = "root", mid = "mid", mid_axis = vector.create(0, 0, 0) }) end)
+    rejects(function() animation.set_ik_goal(me, "root", vector.create(1, 2, 3), { forward = vector.create(0, 0, 0) }) end)
+    rejects(function() animation.set_ik_goal(me, "root", vector.create(1, 2, 3), { weight = 0 / 0 }) end)
+    rejects(function() animation.clear_ik_goal(me, "missing") end)
+    local layer = animation.add_layer(me, clip, { weight = 0.5 })
+    animation.remove_layer(me, layer)
+    rejects(function() animation.remove_layer(me, layer) end)
+    animation.play(me, clip)
+    animation.add_layer(me, clip)
+end
+return M
+"#,
+    );
+    let (mut scene, entity, rig_id) = animation_scene(None);
+    let clip_id = scene::AssetId::parse("22222222-2222-4222-8222-222222222222").unwrap();
+    let bad_clip = scene::AssetId::parse("33333333-3333-4333-8333-333333333333").unwrap();
+    let catalog = animation_catalog(rig_id, 7, Some((clip_id, 7)));
+    catalog.set_clip(bad_clip, 99);
+    scene
+        .insert(
+            entity,
+            scene::JointAttachment {
+                animator: None,
+                joint: "end".to_string(),
+                translation: Vec3::ZERO,
+                rotation: scene::Quat::IDENTITY,
+                scale: Vec3::ONE,
+            },
+        )
+        .unwrap();
+    scene.update();
+    let mut host = host(&root);
+    host.set_animation_catalog(catalog);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "bad.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    let commands = drain_animation(&host);
+    assert_eq!(commands.len(), 4, "{commands:?}");
+    assert!(matches!(&commands[0], crate::AnimationCommand::AddLayer { .. }));
+    assert!(matches!(&commands[1], crate::AnimationCommand::RemoveLayer { .. }));
+    assert!(matches!(&commands[2], crate::AnimationCommand::Play { .. }));
+    assert!(matches!(&commands[3], crate::AnimationCommand::AddLayer { .. }));
+    let mut scene_commands = Vec::new();
+    host.drain_commands(&mut scene_commands);
+    assert!(matches!(
+        scene_commands.as_slice(),
+        [
+            Command::SetComponent { fields: first, .. },
+            Command::SetComponent { fields: second, .. }
+        ] if first.len() == 3 && second.len() == 2
+    ));
+}
+
+#[test]
+fn animation_queue_limits_and_layer_handles_are_bounded() {
+    let root = temp_root("animation-limits");
+    write(
+        &root,
+        "limits.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local clip = "22222222-2222-4222-8222-222222222222"
+    for i = 1, 64 do
+        animation.set_speed(me, 1)
+    end
+    local ok, err = pcall(function() animation.play(me, clip) end)
+    if ok or not tostring(err):find("command queue is full", 1, true) then
+        error("expected play queue error, got: " .. tostring(err))
+    end
+    animation.pause(me, false)
+end
+return M
+"#,
+    );
+    let (scene, entity, rig_id) = animation_scene(None);
+    let clip_id = scene::AssetId::parse("22222222-2222-4222-8222-222222222222").unwrap();
+    let catalog = animation_catalog(rig_id, 7, Some((clip_id, 7)));
+    let mut first_host = host(&root);
+    first_host.set_animation_catalog(catalog);
+    let instance = first_host
+        .start_instance(&scene, &no_query(), entity, "limits.luau", frame(0.0))
+        .unwrap();
+    first_host
+        .update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    let commands = drain_animation(&first_host);
+    assert_eq!(commands.len(), crate::MAX_ANIMATION_COMMANDS);
+    assert!(first_host.take_animation_overflow());
+
+    let root = temp_root("animation-layer-limits");
+    write(
+        &root,
+        "layers.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local clip = "22222222-2222-4222-8222-222222222222"
+    local entities = world:query({ "animator" })
+    self.phase = self.phase or 0
+    if self.phase < 2 then
+        local start = self.phase * 16 + 1
+        for index = start, start + 15 do
+            for i = 1, 4 do
+                local layer = animation.add_layer(entities[index], clip)
+                if entities[index] == me and i == 1 then self.first = layer end
+            end
+        end
+        self.phase += 1
+    elseif self.phase == 2 then
+        local ok, err = pcall(function() animation.add_layer(entities[33], clip) end)
+        if ok or not tostring(err):find("too many live animation layers", 1, true) then
+            error("expected layer limit, got: " .. tostring(err))
+        end
+        animation.remove_layer(me, self.first)
+        animation.add_layer(me, clip)
+        self.phase = 3
+    end
+end
+return M
+"#,
+    );
+    let mut scene = Scene::new();
+    let rig_id = scene::AssetId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+    for _ in 0..33 {
+        let entity = scene.spawn();
+        scene
+            .insert(
+                entity,
+                scene::Animator {
+                    rig: rig_id,
+                    clip: None,
+                    playing: true,
+                    looping: None,
+                    speed: 1.0,
+                    root_motion: scene::AnimatorRootMotion::None,
+                },
+            )
+            .unwrap();
+    }
+    scene.update();
+    let first = scene.iter::<scene::Animator>().next().unwrap().0;
+    let catalog = animation_catalog(rig_id, 7, Some((clip_id, 7)));
+    let mut second = host(&root);
+    second.set_animation_catalog(catalog);
+    let instance = second
+        .start_instance(&scene, &no_query(), first, "layers.luau", frame(0.0))
+        .unwrap();
+    let mut total = 0;
+    for expected in [64, 64, 2] {
+        second
+            .update_instance(&instance, &scene, &no_query(), frame(0.0))
+            .unwrap();
+        let commands = drain_animation(&second);
+        assert_eq!(commands.len(), expected, "{commands:?}");
+        total += commands.len();
+    }
+    // 32 * 4 adds, one remove, one more add.
+    assert_eq!(total, 32 * 4 + 2);
+}
+
+#[test]
+fn animation_documentation_example_runs_through_lua() {
+    let root = temp_root("animation-doc-example");
+    write(
+        &root,
+        "example.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    local run = "22222222-2222-4222-8222-222222222222"
+    local wave = "44444444-4444-4444-8444-444444444444"
+
+    animation.play(me, run, { looping = "loop", speed = 1.0 })
+
+    local layer = animation.add_layer(me, wave, { weight = 0.5 })
+    animation.set_ik_goal(me, "hand", vector.create(1.0, 1.5, 0.0), {
+        kind = "aim",
+        forward = vector.create(0, 0, -1),
+        up = vector.create(0, 1, 0),
+        pole = vector.create(1, 0, 0),
+        weight = 1.0,
+    })
+
+    animation.crossfade(me, run, { duration = 0.25, looping = "loop" })
+    animation.remove_layer(me, layer)
+    animation.clear_ik_goal(me, "hand")
+end
+return M
+"#,
+    );
+    let rig_id = scene::AssetId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+    let run_id = scene::AssetId::parse("22222222-2222-4222-8222-222222222222").unwrap();
+    let wave_id = scene::AssetId::parse("44444444-4444-4444-8444-444444444444").unwrap();
+    let mut scene = Scene::new();
+    let entity = scene.spawn();
+    scene
+        .insert(
+            entity,
+            scene::Animator {
+                rig: rig_id,
+                clip: Some(run_id),
+                playing: true,
+                looping: None,
+                speed: 1.0,
+                root_motion: scene::AnimatorRootMotion::None,
+            },
+        )
+        .unwrap();
+    scene.update();
+    let catalog = crate::AnimationCatalog::new();
+    catalog.set_rig(rig_id, 5, vec!["root".to_string(), "hand".to_string()]);
+    catalog.set_clip(run_id, 5);
+    catalog.set_clip(wave_id, 5);
+    let mut host = host(&root);
+    host.set_animation_catalog(catalog);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "example.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    let commands = drain_animation(&host);
+    assert_eq!(commands.len(), 6, "{commands:?}");
+    assert!(matches!(&commands[0], crate::AnimationCommand::Play { .. }));
+    assert!(matches!(&commands[1], crate::AnimationCommand::AddLayer { .. }));
+    assert!(matches!(
+        &commands[2],
+        crate::AnimationCommand::SetIkGoal {
+            goal: crate::AnimationIkGoal::Aim { joint: 1, .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        &commands[3],
+        crate::AnimationCommand::CrossFade { duration_ticks: 16, looping: Some(scene::AnimatorLoop::Loop), .. }
+    ));
+    assert!(matches!(&commands[4], crate::AnimationCommand::RemoveLayer { .. }));
+    assert!(matches!(&commands[5], crate::AnimationCommand::ClearIkGoal { joint: 1, .. }));
+}

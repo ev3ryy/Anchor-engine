@@ -99,10 +99,16 @@ pub enum AnimationCommand {
         mask: Option<MaskHandle>,
         looping: Option<Looping>,
         speed: f32,
+        /// Script-facing layer tag; `0` means unmanaged by a layer handle.
+        tag: u64,
     },
     ClearAdditive {
         instance: InstanceId,
         slot: Option<u8>,
+    },
+    ClearTaggedAdditive {
+        instance: InstanceId,
+        tag: u64,
     },
     SetIkGoal {
         instance: InstanceId,
@@ -172,11 +178,16 @@ impl AnimationCommand {
             mask,
             looping: None,
             speed: 1.0,
+            tag: 0,
         }
     }
 
     pub fn clear_additive(instance: InstanceId, slot: Option<u8>) -> Self {
         Self::ClearAdditive { instance, slot }
+    }
+
+    pub fn clear_tagged_additive(instance: InstanceId, tag: u64) -> Self {
+        Self::ClearTaggedAdditive { instance, tag }
     }
 
     pub fn set_layer_mask(
@@ -201,6 +212,7 @@ impl AnimationCommand {
             | Self::SetWeight { instance, .. }
             | Self::AddAdditive { instance, .. }
             | Self::ClearAdditive { instance, .. }
+            | Self::ClearTaggedAdditive { instance, .. }
             | Self::SetIkGoal { instance, .. }
             | Self::ClearIkGoal { instance, .. }
             | Self::SetLayerMask { instance, .. } => *instance,
@@ -438,6 +450,7 @@ struct Layer {
     weight: f32,
     fade: Option<Fade>,
     mask: Option<MaskHandle>,
+    tag: u64,
     sampling: SamplingCache,
     pose: Pose,
 }
@@ -452,6 +465,7 @@ impl Layer {
             weight: 0.0,
             fade: None,
             mask: None,
+            tag: 0,
             sampling: SamplingCache::new(),
             pose: Pose::new(joint_count),
         }
@@ -465,6 +479,7 @@ impl Layer {
         self.weight = 0.0;
         self.fade = None;
         self.mask = None;
+        self.tag = 0;
     }
 
     fn start(
@@ -486,6 +501,7 @@ impl Layer {
         self.weight = weight;
         self.fade = fade;
         self.mask = None;
+        self.tag = 0;
     }
 }
 
@@ -822,6 +838,7 @@ impl AnimationInstance {
         mask: Option<MaskHandle>,
         looping: Looping,
         speed_q: i32,
+        tag: u64,
     ) -> Result<(), RuntimeError> {
         if !weight.is_finite() {
             return Err(RuntimeError::NonFinite("additive weight".to_string()));
@@ -838,6 +855,19 @@ impl AnimationInstance {
             .ok_or(RuntimeError::NoLayerSlot)?;
         self.additive_layers[free].start(clip, clip_handle, looping, speed_q, weight, None);
         self.additive_layers[free].mask = mask;
+        self.additive_layers[free].tag = tag;
+        Ok(())
+    }
+
+    pub(crate) fn clear_tagged_additive(&mut self, tag: u64) -> Result<(), RuntimeError> {
+        if tag == 0 {
+            return Ok(());
+        }
+        for layer in &mut self.additive_layers {
+            if layer.active && layer.tag == tag {
+                layer.clear();
+            }
+        }
         Ok(())
     }
 
@@ -1201,6 +1231,7 @@ impl AnimationInstance {
                 }
                 None => hash.write_bool(false),
             }
+            hash.write_u64(layer.tag);
         }
         for goal in self.ik_goals {
             match goal {

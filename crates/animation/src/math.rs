@@ -642,7 +642,19 @@ pub fn local_matrix(transform: &Transform) -> Mat4 {
 /// `inverse_transpose_3x3(m)` embedded in a `Mat4` with zero translation and
 /// the affine bottom row. Degenerate or non-finite input falls back to identity.
 pub fn normal_matrix(matrix: Mat4) -> Mat4 {
-    let m = matrix.sanitize();
+    match normal_matrix_checked(matrix) {
+        Some(normal) => normal,
+        None => Mat4::IDENTITY,
+    }
+}
+
+/// Checked variant of [`normal_matrix`]: `None` for non-finite or degenerate
+/// upper 3x3 (absolute determinant `<= 1e-12`).
+pub fn normal_matrix_checked(matrix: Mat4) -> Option<Mat4> {
+    if !matrix.is_finite() {
+        return None;
+    }
+    let m = matrix;
     let a00 = m.cols[0][0];
     let a01 = m.cols[1][0];
     let a02 = m.cols[2][0];
@@ -658,7 +670,7 @@ pub fn normal_matrix(matrix: Mat4) -> Mat4 {
     let minor2 = a10 * a21 - a11 * a20;
     let det = (a00 * minor0 - a01 * minor1) + a02 * minor2;
     if !det.is_finite() || det.abs() <= NORMALIZE_EPSILON_SQ {
-        return Mat4::IDENTITY;
+        return None;
     }
     let inv_det = 1.0 / det;
     let c00 = a11 * a22 - a12 * a21;
@@ -671,13 +683,80 @@ pub fn normal_matrix(matrix: Mat4) -> Mat4 {
     let c21 = a02 * a10 - a00 * a12;
     let c22 = a00 * a11 - a01 * a10;
 
-    Mat4::from_cols([
+    let normal = Mat4::from_cols([
         [c00 * inv_det, c10 * inv_det, c20 * inv_det, 0.0],
         [c01 * inv_det, c11 * inv_det, c21 * inv_det, 0.0],
         [c02 * inv_det, c12 * inv_det, c22 * inv_det, 0.0],
         [0.0, 0.0, 0.0, 1.0],
-    ])
-    .sanitize()
+    ]);
+    if normal.is_finite() {
+        Some(normal)
+    } else {
+        None
+    }
+}
+
+/// Inverse of an affine `Mat4` (bottom row `0, 0, 0, 1`). Returns `None` for a
+/// non-finite, non-affine or degenerate matrix (absolute determinant `<= 1e-12`).
+pub fn affine_inverse(matrix: Mat4) -> Option<Mat4> {
+    if !matrix.is_finite() {
+        return None;
+    }
+    let m = matrix;
+    if m.cols[0][3] != 0.0 || m.cols[1][3] != 0.0 || m.cols[2][3] != 0.0 || m.cols[3][3] != 1.0 {
+        return None;
+    }
+    let a00 = m.cols[0][0];
+    let a01 = m.cols[1][0];
+    let a02 = m.cols[2][0];
+    let a10 = m.cols[0][1];
+    let a11 = m.cols[1][1];
+    let a12 = m.cols[2][1];
+    let a20 = m.cols[0][2];
+    let a21 = m.cols[1][2];
+    let a22 = m.cols[2][2];
+
+    let c00 = a11 * a22 - a12 * a21;
+    let c01 = a12 * a20 - a10 * a22;
+    let c02 = a10 * a21 - a11 * a20;
+    let c10 = a02 * a21 - a01 * a22;
+    let c11 = a00 * a22 - a02 * a20;
+    let c12 = a01 * a20 - a00 * a21;
+    let c20 = a01 * a12 - a02 * a11;
+    let c21 = a02 * a10 - a00 * a12;
+    let c22 = a00 * a11 - a01 * a10;
+
+    let det = (a00 * c00 + a01 * c01) + a02 * c02;
+    if !det.is_finite() || det.abs() <= NORMALIZE_EPSILON_SQ {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let b00 = c00 * inv_det;
+    let b01 = c10 * inv_det;
+    let b02 = c20 * inv_det;
+    let b10 = c01 * inv_det;
+    let b11 = c11 * inv_det;
+    let b12 = c21 * inv_det;
+    let b20 = c02 * inv_det;
+    let b21 = c12 * inv_det;
+    let b22 = c22 * inv_det;
+    let tx = m.cols[3][0];
+    let ty = m.cols[3][1];
+    let tz = m.cols[3][2];
+    let inv_tx = -((b00 * tx + b01 * ty) + b02 * tz);
+    let inv_ty = -((b10 * tx + b11 * ty) + b12 * tz);
+    let inv_tz = -((b20 * tx + b21 * ty) + b22 * tz);
+    let inverse = Mat4::from_cols([
+        [b00, b10, b20, 0.0],
+        [b01, b11, b21, 0.0],
+        [b02, b12, b22, 0.0],
+        [inv_tx, inv_ty, inv_tz, 1.0],
+    ]);
+    if inverse.is_finite() {
+        Some(inverse)
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]

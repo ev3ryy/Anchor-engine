@@ -88,6 +88,14 @@ impl Pose {
         true
     }
 
+    pub(crate) fn mark_joint_valid(&mut self, joint: usize) {
+        if joint < self.joint_count
+            && let Some(word) = self.valid.get_mut(joint / 64)
+        {
+            *word |= 1u64 << (joint % 64);
+        }
+    }
+
     pub fn clear_valid(&mut self) {
         for word in &mut self.valid {
             *word = 0;

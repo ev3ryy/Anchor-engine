@@ -996,7 +996,7 @@ fn corrupted_and_truncated_anm_are_rejected_without_panics() {
     write_u32_at(&mut bad, 24, 1);
     assert!(decode_anm(&bad).is_err());
     bad = bytes.clone();
-    write_u32_at(&mut bad, 24, TIME_HZ);
+    write_u32_at(&mut bad, 24, 2 * TIME_HZ);
     assert!(decode_anm(&bad).is_err());
     bad = bytes.clone();
     write_u32_at(&mut bad, 16, 0);
@@ -1156,7 +1156,7 @@ fn corrupted_and_truncated_anm_are_rejected_without_panics() {
     bad = bytes.clone();
     bad[names.start + 8] = 0;
     assert!(decode_anm(&bad).is_err());
-    assert_eq!(layout.snap_count, 0);
+    assert_eq!(layout.snap_count, 2);
     assert_eq!(layout.snapshots, layout.values + layout.key_count * 6);
 
     // Deterministic mutations must never panic.

@@ -14,6 +14,7 @@ pub const MAX_EVENTS: usize = 4096;
 pub const MAX_DURATION_SECONDS: f32 = 3600.0;
 pub const MAX_DURATION_UNITS: u32 = 3600 * TIME_HZ;
 pub const MAX_COOKED_CLIP_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_SNAPSHOT_SECTION_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CLIP_NAME_BYTES: usize = 128;
 pub const MAX_EVENT_NAME_BYTES: usize = 128;
 

@@ -5,11 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::clip::{
     Clip, ClipEvent, ClipStream, ClipWarning, CookedClip, MAX_CLIP_NAME_BYTES,
     MAX_DURATION_SECONDS, MAX_DURATION_UNITS, MAX_EVENT_NAME_BYTES, MAX_EVENTS,
-    MAX_KEYS_PER_STREAM, MAX_TIMEPOINTS, NEXT_NONE, STEP_BIT, StreamKey, TIME_HZ, TRACK_MASK,
+    MAX_KEYS_PER_STREAM, MAX_SNAPSHOT_SECTION_BYTES, MAX_TIMEPOINTS, NEXT_NONE, STEP_BIT, Snapshot,
+    StreamKey, TIME_HZ, TRACK_MASK,
 };
 use crate::det_math::round_ties_even_i64;
 use crate::doc::clip::{
-    ChannelDocument, ClipDocument, CLIP_DOCUMENT_VERSION, InterpolationDocument,
+    CLIP_DOCUMENT_VERSION, ChannelDocument, ClipDocument, InterpolationDocument,
     LARGE_ROTATION_GAP_DOT, RotationKeyDocument, TrackDocument, VectorKeyDocument,
 };
 use crate::doc::rig::valid_guid;
@@ -31,6 +32,7 @@ pub fn cook_clip_document(document: &ClipDocument, rig: &Rig) -> Result<CookedCl
 
     let duration_units = duration_to_units(&document.name, document.duration)?;
     let joint_count = rig.joint_count();
+    let snapshot_stride_units = choose_snapshot_stride(duration_units, joint_count);
     let mut doc_tracks: Vec<Option<&TrackDocument>> = vec![None; joint_count];
     for track in &document.tracks {
         let joint = match rig.find_joint(&track.joint) {
@@ -70,6 +72,7 @@ pub fn cook_clip_document(document: &ClipDocument, rig: &Rig) -> Result<CookedCl
         &document.name,
         document.duration,
         duration_units,
+        snapshot_stride_units,
         "translation",
         rig,
         &doc_tracks,
@@ -79,6 +82,7 @@ pub fn cook_clip_document(document: &ClipDocument, rig: &Rig) -> Result<CookedCl
         &document.name,
         document.duration,
         duration_units,
+        snapshot_stride_units,
         "rotation",
         rig,
         &doc_tracks,
@@ -88,6 +92,7 @@ pub fn cook_clip_document(document: &ClipDocument, rig: &Rig) -> Result<CookedCl
         &document.name,
         document.duration,
         duration_units,
+        snapshot_stride_units,
         "scale",
         rig,
         &doc_tracks,
@@ -103,13 +108,37 @@ pub fn cook_clip_document(document: &ClipDocument, rig: &Rig) -> Result<CookedCl
         document.looping,
         false,
         document.root_motion,
-        0,
+        snapshot_stride_units,
         translation,
         rotation,
         scale,
         events,
     );
     Ok(CookedClip { clip, warnings })
+}
+
+fn choose_snapshot_stride(duration_units: u32, joint_count: usize) -> u32 {
+    let entry_bytes = (joint_count.saturating_mul(4).saturating_add(4)) as u64;
+    let budget = MAX_SNAPSHOT_SECTION_BYTES as u64;
+    let duration_units = u64::from(duration_units);
+    let mut stride = u64::from(TIME_HZ);
+    loop {
+        let count = duration_units / stride + 1;
+        let total = count
+            .checked_mul(entry_bytes)
+            .and_then(|bytes| bytes.checked_mul(3))
+            .unwrap_or(u64::MAX);
+        if total <= budget {
+            return u32::try_from(stride).unwrap_or(0);
+        }
+        if stride > duration_units {
+            return 0;
+        }
+        stride = match stride.checked_mul(2) {
+            Some(next) if next <= u64::from(u32::MAX) => next,
+            _ => return 0,
+        };
+    }
 }
 
 fn validate_clip_name(name: &str) -> Result<(), Error> {
@@ -366,6 +395,7 @@ fn cook_stream<K: CookStream>(
     clip_name: &str,
     duration: f32,
     duration_units: u32,
+    snapshot_stride_units: u32,
     channel_name: &str,
     rig: &Rig,
     doc_tracks: &[Option<&TrackDocument>],
@@ -387,10 +417,9 @@ fn cook_stream<K: CookStream>(
                     );
                     let key_time = K::key_time(key);
                     if !key_time.is_finite() {
-                        return Err(ClipError::InvalidKey(format!(
-                            "{context}: non-finite time"
-                        ))
-                        .into());
+                        return Err(
+                            ClipError::InvalidKey(format!("{context}: non-finite time")).into()
+                        );
                     }
                     if key_time < 0.0 || key_time > duration {
                         return Err(ClipError::InvalidKey(format!(
@@ -605,5 +634,102 @@ fn cook_stream<K: CookStream>(
         keys.push(StreamKey::new(time_index, track_step, NEXT_NONE, encoded));
     }
 
-    Ok(ClipStream::from_parts(timepoints, keys, Vec::new()))
+    let snapshots = build_snapshots(
+        clip_name,
+        channel_name,
+        &timepoints,
+        &keys,
+        joint_count,
+        duration_units,
+        snapshot_stride_units,
+    )?;
+    Ok(ClipStream::from_parts(timepoints, keys, snapshots))
+}
+
+fn build_snapshots<V: Copy>(
+    clip_name: &str,
+    channel_name: &str,
+    timepoints: &[u32],
+    keys: &[StreamKey<V>],
+    joint_count: usize,
+    duration_units: u32,
+    stride: u32,
+) -> Result<Vec<Snapshot>, Error> {
+    if stride == 0 {
+        return Ok(Vec::new());
+    }
+    let snapshot_count = (duration_units / stride + 1) as usize;
+    let mut snapshots = Vec::with_capacity(snapshot_count);
+    let mut left = vec![NEXT_NONE; joint_count];
+    let mut cursor = 0usize;
+    for index in 0..snapshot_count {
+        let snapshot_time_u64 = (index as u64) * u64::from(stride);
+        let snapshot_time = match u32::try_from(snapshot_time_u64) {
+            Ok(time) => time,
+            Err(_) => {
+                return Err(ClipError::InvalidStream {
+                    stream: "clip",
+                    reason: format!(
+                        "clip {clip_name:?} channel {channel_name}: snapshot time overflows u32"
+                    ),
+                }
+                .into());
+            }
+        };
+        while cursor < keys.len() {
+            let key = match keys.get(cursor) {
+                Some(key) => key,
+                None => break,
+            };
+            let key_time = match timepoints.get(key.time_index() as usize) {
+                Some(time) => *time,
+                None => {
+                    return Err(ClipError::InvalidStream {
+                        stream: "clip",
+                        reason: format!(
+                            "clip {clip_name:?} channel {channel_name}: key {cursor} time_index is out of bounds"
+                        ),
+                    }
+                    .into());
+                }
+            };
+            if key_time > snapshot_time {
+                break;
+            }
+            let track = key.track() as usize;
+            let cursor_u32 = match u32::try_from(cursor) {
+                Ok(value) => value,
+                Err(_) => {
+                    return Err(ClipError::TooManyKeys(format!(
+                        "clip {clip_name:?} channel {channel_name}: key index {cursor} exceeds u32"
+                    ))
+                    .into());
+                }
+            };
+            match left.get_mut(track) {
+                Some(slot) => *slot = cursor_u32,
+                None => {
+                    return Err(ClipError::InvalidStream {
+                        stream: "clip",
+                        reason: format!(
+                            "clip {clip_name:?} channel {channel_name}: key {cursor} track {track} is outside joint_count"
+                        ),
+                    }
+                    .into());
+                }
+            }
+            cursor += 1;
+        }
+        let cursor_u32 = match u32::try_from(cursor) {
+            Ok(value) => value,
+            Err(_) => {
+                return Err(ClipError::TooManyKeys(format!(
+                    "clip {clip_name:?} channel {channel_name}: cursor {cursor} exceeds u32"
+                ))
+                .into());
+            }
+        };
+        snapshots.push(Snapshot::new(left.clone(), cursor_u32));
+    }
+    Ok(snapshots)
 }

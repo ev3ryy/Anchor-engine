@@ -13,11 +13,11 @@ impl Viewer {
         }
     }
 
-    /// Full-flight controls. `looking` requires the right mouse button; `keyboard_captured` is set
-    /// while egui owns the keyboard.
+    /// Full-flight controls. `looking` is true while the right mouse button is held; movement and
+    /// look both require it. `keyboard_captured` is set while egui owns the keyboard.
     pub fn drive(&mut self, input: &input::Input, dt: f32, looking: bool, keyboard_captured: bool) {
         let mut wish = [0.0; 3];
-        if !keyboard_captured {
+        if looking && !keyboard_captured {
             let ctrl = input.key(input::Key::ControlLeft) || input.key(input::Key::ControlRight);
             if input.key(input::Key::D) && !ctrl {
                 wish[0] += 1.0;

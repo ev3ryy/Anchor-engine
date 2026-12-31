@@ -100,14 +100,14 @@ impl ObjectGizmo {
     }
 
     fn shortcuts(&mut self, ui: &mut egui::Ui) {
-        if ui.ctx().text_edit_focused() {
+        if ui.ctx().text_edit_focused() || ui.input(|input| input.pointer.secondary_down()) {
             return;
         }
         let next = ui.input_mut(|input| {
             [
-                (egui::Key::Num1, Kind::Translate),
-                (egui::Key::Num2, Kind::Rotate),
-                (egui::Key::Num3, Kind::Scale),
+                (egui::Key::W, Kind::Translate),
+                (egui::Key::E, Kind::Rotate),
+                (egui::Key::R, Kind::Scale),
             ]
             .into_iter()
             .find(|(key, _)| input.consume_key(egui::Modifiers::NONE, *key))
@@ -194,9 +194,9 @@ impl ObjectGizmo {
             .inner_margin(4)
             .show(&mut overlay, |ui| {
                 ui.horizontal(|ui| {
-                    kind_button(ui, &mut self.kind, Kind::Translate, "Move");
-                    kind_button(ui, &mut self.kind, Kind::Rotate, "Rotate");
-                    kind_button(ui, &mut self.kind, Kind::Scale, "Scale");
+                    kind_button(ui, &mut self.kind, Kind::Translate, "Move", "W");
+                    kind_button(ui, &mut self.kind, Kind::Rotate, "Rotate", "E");
+                    kind_button(ui, &mut self.kind, Kind::Scale, "Scale", "R");
                     ui.separator();
                     orientation_button(ui, &mut self.orientation, GizmoOrientation::Local, "Local");
                     orientation_button(
@@ -230,8 +230,12 @@ fn pointer_state(ui: &egui::Ui) -> Pointer {
     })
 }
 
-fn kind_button(ui: &mut egui::Ui, kind: &mut Kind, next: Kind, label: &str) {
-    if ui.selectable_label(*kind == next, label).clicked() {
+fn kind_button(ui: &mut egui::Ui, kind: &mut Kind, next: Kind, label: &str, key: &str) {
+    if ui
+        .selectable_label(*kind == next, label)
+        .on_hover_text(format!("{label} ({key})"))
+        .clicked()
+    {
         *kind = next;
     }
 }

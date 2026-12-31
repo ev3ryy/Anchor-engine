@@ -1436,7 +1436,7 @@ fn audio_components_keep_their_engine_ids_and_schema() {
         ComponentId::for_engine_name("particle_emitter"),
         Some(ComponentId::ParticleEmitter)
     );
-    assert_eq!(ComponentId::ENGINE.len(), 12);
+    assert_eq!(ComponentId::ENGINE.len(), 14);
     assert_eq!(ComponentId::ENGINE_NAMES.len(), ComponentId::ENGINE.len());
 
     let source = <super::AudioSource as Component>::schema();

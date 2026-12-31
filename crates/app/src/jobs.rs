@@ -1627,8 +1627,29 @@ impl<P: game::Project> App<P> {
                                 editor.forget_asset(&path);
                                 editor.refresh_assets();
                             }
-                            self.file_status
-                                .set(format!("Cooked {} ({id})", path.display()));
+                            let name = path
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or("");
+                            if name.ends_with(".rig.ron") || name.ends_with(".anim.ron") {
+                                match self.animations.hot_reload(
+                                    &path,
+                                    &mut self.animation_runtime,
+                                    &mut self.animation_sync,
+                                ) {
+                                    Ok(asset) => self.file_status.set(format!(
+                                        "Reloaded {} ({}) (restart Play to apply)",
+                                        path.display(),
+                                        asset.canonical()
+                                    )),
+                                    Err(err) => self
+                                        .file_status
+                                        .set(format!("Animation reload failed: {err}")),
+                                }
+                            } else {
+                                self.file_status
+                                    .set(format!("Cooked {} ({id})", path.display()));
+                            }
                         }
                         Err(err) => self.file_status.set(err),
                     }
@@ -1828,6 +1849,7 @@ impl<P: game::Project> App<P> {
         self.meshes.apply_moves(&moved);
         self.sounds.apply_moves(&moved, &rewritten);
         self.particles.apply_moves(&moved);
+        self.animations.apply_moves(&moved);
         let rewritten_keys: HashSet<String> =
             rewritten.iter().map(|path| asset::path_key(path)).collect();
         let mut skybox_changed = false;
@@ -1931,6 +1953,8 @@ impl<P: game::Project> App<P> {
         }
         self.sounds.remove_paths(removed);
         self.particles.remove_paths(removed);
+        self.animations
+            .remove_paths(removed, &mut self.animation_sync);
         let mut skybox_removed = false;
         self.skyboxes.retain(|_, path| {
             let remove = removed_keys.contains(&asset::path_key(path));

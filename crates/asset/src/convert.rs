@@ -1,14 +1,14 @@
 use scene::{
-    AssetId, AudioBus, AudioListener, AudioSource, Camera, Character, Collider, ColliderShape,
-    CollisionLayer, Environment, Light, MeshRenderer, Model, MotionType, Name, ParticleEmitter,
-    RigidBody, Scene, Script,
+    Animator, AnimatorLoop, AnimatorRootMotion, AssetId, AudioBus, AudioListener, AudioSource,
+    Camera, Character, Collider, ColliderShape, CollisionLayer, Environment, Light, MeshRenderer,
+    Model, MotionType, Name, ParticleEmitter, RigidBody, Scene, Script,
 };
 
 use crate::document::{
-    AudioBusValue, AudioListenerValue, AudioSourceValue, CameraValue, CharacterValue,
-    ColliderShapeValue, ColliderValue, CollisionLayerValue, Document, EnvironmentValue, LightKind,
-    LightValue, MeshValue, MotionTypeValue, Node, ParticleEmitterValue, PrimitiveValue,
-    RigidBodyValue, ScriptValue,
+    AnimatorLoopValue, AnimatorRootMotionValue, AnimatorValue, AudioBusValue, AudioListenerValue,
+    AudioSourceValue, CameraValue, CharacterValue, ColliderShapeValue, ColliderValue,
+    CollisionLayerValue, Document, EnvironmentValue, LightKind, LightValue, MeshValue,
+    MotionTypeValue, Node, ParticleEmitterValue, PrimitiveValue, RigidBodyValue, ScriptValue,
 };
 use crate::resolve::{self, from_transform};
 use crate::{Assets, Error};
@@ -117,6 +117,9 @@ pub fn document_to_scene_with_report(
                 .insert(entity, particle_emitter)
                 .expect("fresh entity");
         }
+        if let Some(animator) = node.animator {
+            scene.insert(entity, animator).expect("fresh entity");
+        }
         spawned.push(entity);
     }
     // Project components after every node exists: an entity-valued field names another node.
@@ -199,6 +202,8 @@ fn scene_to_document_inner(
         ids.insert(*entity, (index as u32) + 1);
     }
     let mut nodes = Vec::with_capacity(order.len());
+    let mut rig_refs = std::collections::BTreeSet::new();
+    let mut animation_refs = std::collections::BTreeSet::new();
     for entity in order {
         let parent = scene
             .parent(entity)
@@ -353,6 +358,30 @@ fn scene_to_document_inner(
                 time_scale: emitter.time_scale,
                 size_scale: emitter.size_scale,
             });
+        let animator = scene
+            .get::<Animator>(entity)
+            .expect("live entity")
+            .map(|animator| {
+                rig_refs.insert(animator.rig);
+                if let Some(clip) = animator.clip {
+                    animation_refs.insert(clip);
+                }
+                AnimatorValue {
+                    rig: animator.rig.canonical(),
+                    clip: animator.clip.map(|clip| clip.canonical()),
+                    playing: animator.playing,
+                    looping: animator.looping.map(|looping| match looping {
+                        AnimatorLoop::Once => AnimatorLoopValue::Once,
+                        AnimatorLoop::Loop => AnimatorLoopValue::Loop,
+                        AnimatorLoop::PingPong => AnimatorLoopValue::PingPong,
+                    }),
+                    speed: animator.speed,
+                    root_motion: match animator.root_motion {
+                        AnimatorRootMotion::None => AnimatorRootMotionValue::None,
+                        AnimatorRootMotion::Extract => AnimatorRootMotionValue::Extract,
+                    },
+                }
+            });
         let extensions = scene::values::read_extensions(
             scene,
             entity,
@@ -378,10 +407,22 @@ fn scene_to_document_inner(
             audio_source,
             audio_listener,
             particle_emitter,
-            animator: None,
+            animator,
             extensions,
             prefab: None,
         });
+    }
+    let mut rigs = std::collections::BTreeMap::new();
+    for id in rig_refs {
+        if let Some(path) = asset_path(id) {
+            rigs.insert(id.canonical(), path);
+        }
+    }
+    let mut animations = std::collections::BTreeMap::new();
+    for id in animation_refs {
+        if let Some(path) = asset_path(id) {
+            animations.insert(id.canonical(), path);
+        }
     }
     Ok(Document {
         guid: guid.canonical(),
@@ -390,8 +431,8 @@ fn scene_to_document_inner(
         meshes: std::collections::BTreeMap::new(),
         sounds: std::collections::BTreeMap::new(),
         particles: std::collections::BTreeMap::new(),
-        rigs: std::collections::BTreeMap::new(),
-        animations: std::collections::BTreeMap::new(),
+        rigs,
+        animations,
         game_camera: game_camera.and_then(|entity| ids.get(&entity).copied()),
     })
 }

@@ -12,6 +12,7 @@ use crate::controller::{
 };
 use crate::error::{Error, RuntimeError};
 use crate::events::{AnimationEvent, EventScratch};
+use crate::math::Mat4;
 use crate::rig::Rig;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -22,6 +23,8 @@ pub struct SceneDescriptor {
     pub playing: bool,
     pub looping: Option<Looping>,
     pub speed: f32,
+    /// Deterministic entity world matrix at the start of the tick, used by `joint_world`.
+    pub world: Mat4,
 }
 
 impl SceneDescriptor {
@@ -33,6 +36,7 @@ impl SceneDescriptor {
             playing: true,
             looping: None,
             speed: 1.0,
+            world: Mat4::IDENTITY,
         }
     }
 
@@ -48,6 +52,11 @@ impl SceneDescriptor {
 
     pub fn with_speed(mut self, speed: f32) -> Self {
         self.speed = speed;
+        self
+    }
+
+    pub fn with_world(mut self, world: Mat4) -> Self {
+        self.world = world;
         self
     }
 }
@@ -66,6 +75,7 @@ struct Slot {
     generation: u32,
     seen: u64,
     entity_key: u64,
+    world: Mat4,
     descriptor: Option<SceneDescriptor>,
     instance: Option<AnimationInstance>,
 }
@@ -286,6 +296,7 @@ impl Runtime {
                     continue;
                 }
                 self.slots[idx].seen = epoch;
+                self.slots[idx].world = descriptor.world;
                 let changed = match self.slots[idx].descriptor {
                     Some(old) => !descriptor_eq(&old, descriptor),
                     None => true,
@@ -340,6 +351,7 @@ impl Runtime {
                     slot.active = true;
                     slot.seen = epoch;
                     slot.entity_key = descriptor.entity_key;
+                    slot.world = descriptor.world;
                     slot.descriptor = Some(*descriptor);
                     InstanceId {
                         index: idx as u32,
@@ -368,6 +380,7 @@ impl Runtime {
                 slot.active = false;
                 slot.instance = None;
                 slot.descriptor = None;
+                slot.world = Mat4::IDENTITY;
                 report.removed = report.removed.saturating_add(1);
             }
         }
@@ -636,6 +649,7 @@ impl Runtime {
             slot.active = false;
             slot.seen = 0;
             slot.entity_key = 0;
+            slot.world = Mat4::IDENTITY;
             slot.descriptor = None;
             slot.instance = None;
         }
@@ -677,6 +691,21 @@ impl Runtime {
             return None;
         }
         slot.instance.as_ref().map(AnimationInstance::id)
+    }
+
+    pub fn instance_for_entity(&self, entity_key: u64) -> Option<&AnimationInstance> {
+        let index = self.lookup_find(entity_key)?;
+        let slot = self.slots.get(index)?;
+        if !slot.active {
+            return None;
+        }
+        slot.instance.as_ref()
+    }
+
+    pub fn entity_world(&self, entity_key: u64) -> Option<Mat4> {
+        let index = self.lookup_find(entity_key)?;
+        let slot = self.slots.get(index)?;
+        slot.active.then_some(slot.world)
     }
 }
 

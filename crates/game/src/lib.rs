@@ -1,3 +1,4 @@
+mod animation;
 mod particles;
 mod project;
 mod resources;
@@ -20,6 +21,7 @@ pub use ::particles::{
     ContactReason, CpuInstance, DeathReason, InstanceParams, ParticleCommand,
     ParticleCommandBuffer, ParticleEvent, ParticleEventKind,
 };
+pub use animation::{AnimationFrame, AnimationSync, AnimationTick, TickAnimationEvent};
 pub use particles::{ParticleRuntime, ParticleTick};
 pub use project::{Context, DebugLine, Empty, Project, ProjectHook};
 pub use resources::{Resources, Rng};

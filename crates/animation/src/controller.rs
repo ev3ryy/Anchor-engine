@@ -6,7 +6,7 @@ use crate::blend::{BlendContext, JointMask, WeightedLayer};
 use crate::clip::{Clip, Looping};
 use crate::error::{Error, RuntimeError};
 use crate::events::{AnimationEvent, EventScratch, MAX_EVENTS_PER_TICK};
-use crate::math::{Quat, Transform, Vec3};
+use crate::math::{Mat4, Quat, Transform, Vec3};
 use crate::pose::{Pose, PosePair};
 use crate::rig::Rig;
 use crate::sampler::SamplingCache;
@@ -498,6 +498,8 @@ pub struct AnimationInstance {
     rig: Arc<Rig>,
     pair: PosePair,
     render: Pose,
+    models: Vec<Mat4>,
+    render_models: Vec<Mat4>,
     blend: BlendContext,
     normal_layers: [Layer; MAX_NORMAL_LAYERS],
     additive_layers: [Layer; MAX_ADDITIVE_LAYERS],
@@ -514,11 +516,14 @@ impl AnimationInstance {
     pub(crate) fn new(id: InstanceId, entity_key: u64, rig: Arc<Rig>) -> Self {
         let joint_count = rig.joint_count();
         let events = [AnimationEvent::EMPTY; MAX_EVENTS_PER_TICK];
+        let rest_models = rig.rest_model_matrices();
         Self {
             id,
             entity_key,
             pair: PosePair::from_rest(&rig),
             render: Pose::from_rest(&rig),
+            models: rest_models.clone(),
+            render_models: rest_models,
             blend: BlendContext::from_rig(&rig),
             normal_layers: std::array::from_fn(|_| Layer::new(joint_count)),
             additive_layers: std::array::from_fn(|_| Layer::new(joint_count)),
@@ -559,6 +564,31 @@ impl AnimationInstance {
 
     pub fn render_pose(&self) -> &Pose {
         &self.render
+    }
+
+    pub fn model_matrix(&self, joint: usize) -> Option<Mat4> {
+        self.models.get(joint).copied()
+    }
+
+    pub fn render_model_matrix(&self, joint: usize) -> Option<Mat4> {
+        self.render_models.get(joint).copied()
+    }
+
+    pub fn is_finished(&self) -> bool {
+        if self.stopped {
+            return true;
+        }
+        let mut any = false;
+        for layer in &self.normal_layers {
+            if !layer.active || layer.clip.is_none() {
+                continue;
+            }
+            any = true;
+            if !layer.playback.finished() {
+                return false;
+            }
+        }
+        !any
     }
 
     pub fn events(&self) -> &[AnimationEvent] {
@@ -959,6 +989,8 @@ impl AnimationInstance {
             additive_layers,
             blend,
             pair,
+            rig,
+            models,
             ..
         } = self;
         let dummy = WeightedLayer::new(&normal_layers[0].pose, 0.0);
@@ -995,6 +1027,7 @@ impl AnimationInstance {
             count += 1;
         }
         blend.run(&weighted[..count], &mut pair.curr)?;
+        crate::pose::local_to_model(rig, &pair.curr, Mat4::IDENTITY, models)?;
         Ok(())
     }
 
@@ -1029,6 +1062,12 @@ impl AnimationInstance {
                 self.render.mark_joint_valid(base + lane);
             }
         }
+        let _ = crate::pose::local_to_model(
+            &self.rig,
+            &self.render,
+            Mat4::IDENTITY,
+            &mut self.render_models,
+        );
     }
 
     pub(crate) fn hash_state(&self, hash: &mut Fnv1a64) {

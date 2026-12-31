@@ -1,15 +1,16 @@
 use std::collections::HashMap;
 
 use scene::{
-    AssetId, AudioBus, AudioListener, AudioSource, Camera, Character, Collider, ColliderShape,
-    CollisionLayer, Environment, Light, Model, MotionType, ParticleEmitter, Quat, RigidBody,
-    Transform, Vec3, Vec4,
+    Animator, AnimatorLoop, AnimatorRootMotion, AssetId, AudioBus, AudioListener, AudioSource,
+    Camera, Character, Collider, ColliderShape, CollisionLayer, Environment, Light, Model,
+    MotionType, ParticleEmitter, Quat, RigidBody, Transform, Vec3, Vec4,
 };
 
 use crate::document::{
-    AudioBusValue, AudioListenerValue, AudioSourceValue, CharacterValue, ColliderShapeValue,
-    ColliderValue, CollisionLayerValue, Document, MotionTypeValue, Node, Override,
-    ParticleEmitterValue, RigidBodyValue, TransformValue,
+    AnimatorLoopValue, AnimatorRootMotionValue, AnimatorValue, AudioBusValue, AudioListenerValue,
+    AudioSourceValue, CharacterValue, ColliderShapeValue, ColliderValue, CollisionLayerValue,
+    Document, MotionTypeValue, Node, Override, ParticleEmitterValue, RigidBodyValue,
+    TransformValue,
 };
 use crate::{Assets, Error};
 
@@ -38,6 +39,7 @@ pub struct ResolvedNode {
     pub audio_source: Option<AudioSource>,
     pub audio_listener: Option<AudioListener>,
     pub particle_emitter: Option<ParticleEmitter>,
+    pub animator: Option<Animator>,
     /// The node's project components, by name and field. Untrusted until a registry validates it.
     pub extensions: scene::values::Extensions,
 }
@@ -153,6 +155,10 @@ pub fn resolve(
                     size_scale: emitter.size_scale,
                 }),
             },
+            animator: match &node.animator {
+                None => None,
+                Some(animator) => Some(resolve_animator(assets, animator)?),
+            },
             extensions: node.extensions,
         });
     }
@@ -175,7 +181,41 @@ struct Expanded {
     audio_source: Option<AudioSourceValue>,
     audio_listener: Option<AudioListenerValue>,
     particle_emitter: Option<ParticleEmitterValue>,
+    animator: Option<AnimatorValue>,
     extensions: scene::values::Extensions,
+}
+
+fn resolve_animator(assets: &Assets, value: &AnimatorValue) -> Result<Animator, Error> {
+    let rig = match AssetId::parse(&value.rig) {
+        Some(id) => id,
+        None => assets.material(&value.rig).unwrap_or_default(),
+    };
+    let clip = match value.clip.as_deref() {
+        None => None,
+        Some(reference) if reference.trim().is_empty() => None,
+        Some(reference) => match AssetId::parse(reference) {
+            Some(id) => Some(id),
+            None => assets.material(reference).ok(),
+        },
+    };
+    if !value.speed.is_finite() {
+        return Err(Error::Parse("animator speed is not finite".to_string()));
+    }
+    Ok(Animator {
+        rig,
+        clip,
+        playing: value.playing,
+        looping: value.looping.map(|looping| match looping {
+            AnimatorLoopValue::Once => AnimatorLoop::Once,
+            AnimatorLoopValue::Loop => AnimatorLoop::Loop,
+            AnimatorLoopValue::PingPong => AnimatorLoop::PingPong,
+        }),
+        speed: value.speed.clamp(-16.0, 16.0),
+        root_motion: match value.root_motion {
+            AnimatorRootMotionValue::None => AnimatorRootMotion::None,
+            AnimatorRootMotionValue::Extract => AnimatorRootMotion::Extract,
+        },
+    })
 }
 
 /// Validates a script module path from an untrusted document.
@@ -289,6 +329,9 @@ fn place(
         if node.particle_emitter.is_some() {
             root.particle_emitter.clone_from(&node.particle_emitter);
         }
+        if node.animator.is_some() {
+            root.animator.clone_from(&node.animator);
+        }
         for (name, fields) in &node.extensions {
             root.extensions.insert(name.clone(), fields.clone());
         }
@@ -328,6 +371,7 @@ fn place(
         audio_source: node.audio_source.clone(),
         audio_listener: node.audio_listener.clone(),
         particle_emitter: node.particle_emitter.clone(),
+        animator: node.animator.clone(),
         extensions: node.extensions.clone(),
     });
     for child in nodes
@@ -384,6 +428,9 @@ fn apply_override(nodes: &mut [Node], replacement: &Override) -> Result<(), Erro
     }
     if let Some(particle_emitter) = &replacement.particle_emitter {
         node.particle_emitter = Some(particle_emitter.clone());
+    }
+    if let Some(animator) = &replacement.animator {
+        node.animator = Some(animator.clone());
     }
     Ok(())
 }

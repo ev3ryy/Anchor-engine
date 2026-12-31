@@ -67,7 +67,7 @@ pub struct MaterialRef {
 
 #[repr(C)]
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, bytemuck::Pod, bytemuck::Zeroable,
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, bytemuck::Pod, bytemuck::Zeroable,
 )]
 pub struct AssetId(pub [u8; 16]);
 
@@ -453,6 +453,125 @@ impl Default for ParticleEmitter {
             rate_scale: 1.0,
             time_scale: 1.0,
             size_scale: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AnimatorLoop {
+    #[default]
+    Once,
+    Loop,
+    PingPong,
+}
+
+impl Field for AnimatorLoop {
+    const KIND: FieldKind = FieldKind::Enum;
+    const VARIANTS: &'static [&'static str] = &["once", "loop", "ping_pong"];
+
+    fn to_value(&self) -> FieldValue {
+        FieldValue::Enum(match self {
+            Self::Once => 0,
+            Self::Loop => 1,
+            Self::PingPong => 2,
+        })
+    }
+
+    fn from_value(value: &FieldValue) -> Option<Self> {
+        let FieldValue::Enum(kind) = value else {
+            return None;
+        };
+        Some(match kind {
+            0 => Self::Once,
+            1 => Self::Loop,
+            2 => Self::PingPong,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AnimatorRootMotion {
+    #[default]
+    None,
+    Extract,
+}
+
+impl Field for AnimatorRootMotion {
+    const KIND: FieldKind = FieldKind::Enum;
+    const VARIANTS: &'static [&'static str] = &["none", "extract"];
+
+    fn to_value(&self) -> FieldValue {
+        FieldValue::Enum(match self {
+            Self::None => 0,
+            Self::Extract => 1,
+        })
+    }
+
+    fn from_value(value: &FieldValue) -> Option<Self> {
+        let FieldValue::Enum(kind) = value else {
+            return None;
+        };
+        Some(match kind {
+            0 => Self::None,
+            1 => Self::Extract,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AnimatorStatus {
+    /// No usable rig/clip asset: the animator is not bound to a runtime instance.
+    Inert,
+    /// Bound, but no clip is playing: the rig rests in its rest pose.
+    RestPose,
+    /// A clip is playing.
+    Ok,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, crate::Component)]
+#[component(name = "animator", crate = crate, default = true)]
+pub struct Animator {
+    pub rig: AssetId,
+    pub clip: Option<AssetId>,
+    pub playing: bool,
+    pub looping: Option<AnimatorLoop>,
+    pub speed: f32,
+    pub root_motion: AnimatorRootMotion,
+}
+
+impl Default for Animator {
+    fn default() -> Self {
+        Self {
+            rig: AssetId([0; 16]),
+            clip: None,
+            playing: true,
+            looping: None,
+            speed: 1.0,
+            root_motion: AnimatorRootMotion::None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, crate::Component)]
+#[component(name = "joint_attachment", crate = crate, default = true)]
+pub struct JointAttachment {
+    pub animator: Option<Entity>,
+    pub joint: String,
+    pub translation: Vec3,
+    pub rotation: Quat,
+    pub scale: Vec3,
+}
+
+impl Default for JointAttachment {
+    fn default() -> Self {
+        Self {
+            animator: None,
+            joint: String::new(),
+            translation: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
         }
     }
 }

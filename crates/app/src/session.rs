@@ -19,6 +19,8 @@ impl<P: game::Project> App<P> {
             &self.meshes.files(),
             &self.sounds.files(),
             &self.particles.files(),
+            &self.animations.rig_files(),
+            &self.animations.animation_files(),
             &self.skyboxes,
             self.view.game,
             self.loaded_document.as_ref(),
@@ -86,6 +88,8 @@ impl<P: game::Project> App<P> {
                 let wanted_meshes = self.wanted_meshes(&loaded, directory);
                 let wanted_sounds = self.wanted_sounds(&loaded, directory);
                 let wanted_particles = self.wanted_particles(&loaded, directory);
+                let wanted_rigs = self.wanted_rigs(&loaded, directory);
+                let wanted_animations = self.wanted_animations(&loaded, directory);
                 self.particles.set_search_roots(self.particle_search_roots());
                 self.drop_unused_assets(&wanted_materials, &wanted_meshes);
                 self.load_materials(&wanted_materials);
@@ -93,6 +97,16 @@ impl<P: game::Project> App<P> {
                 self.sounds.scene_changed(wanted_sounds);
                 self.particles
                     .scene_changed(wanted_particles, self.render.as_mut());
+                self.animation_runtime.reset();
+                self.animation_sync.clear();
+                self.animation_driver.reset();
+                self.animations.scene_changed(
+                    wanted_rigs,
+                    wanted_animations,
+                    &mut self.animation_runtime,
+                    &mut self.animation_sync,
+                );
+                let animation_status = self.animations.take_status();
                 let assets = started.elapsed().saturating_sub(parsed);
                 let texture_count = {
                     let _guard = asset::lock_file_ops();
@@ -130,6 +144,9 @@ impl<P: game::Project> App<P> {
                     ),
                 };
                 self.file_status.set(opened);
+                if let Some(status) = animation_status {
+                    self.game_status.set(status);
+                }
             }
             Err(err) => {
                 eprintln!("failed to open scene: {err}");
@@ -203,6 +220,42 @@ impl<P: game::Project> App<P> {
         for (guid, stored) in &loaded.particles {
             let Some(id) = scene::AssetId::parse(guid) else {
                 self.file_status.set(format!("particle guid: {guid}"));
+                continue;
+            };
+            wanted.insert(id, asset::resolve_stored_in(stored, &roots));
+        }
+        wanted
+    }
+
+    fn wanted_rigs(
+        &mut self,
+        loaded: &scene_io::Loaded,
+        directory: &Path,
+    ) -> HashMap<scene::AssetId, PathBuf> {
+        let mut wanted = HashMap::new();
+        let roots = self.asset_roots(directory);
+        let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+        for (guid, stored) in &loaded.rigs {
+            let Some(id) = scene::AssetId::parse(guid) else {
+                self.file_status.set(format!("rig guid: {guid}"));
+                continue;
+            };
+            wanted.insert(id, asset::resolve_stored_in(stored, &roots));
+        }
+        wanted
+    }
+
+    fn wanted_animations(
+        &mut self,
+        loaded: &scene_io::Loaded,
+        directory: &Path,
+    ) -> HashMap<scene::AssetId, PathBuf> {
+        let mut wanted = HashMap::new();
+        let roots = self.asset_roots(directory);
+        let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+        for (guid, stored) in &loaded.animations {
+            let Some(id) = scene::AssetId::parse(guid) else {
+                self.file_status.set(format!("animation guid: {guid}"));
                 continue;
             };
             wanted.insert(id, asset::resolve_stored_in(stored, &roots));

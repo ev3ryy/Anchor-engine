@@ -1,3 +1,4 @@
+mod animations;
 mod camera;
 mod hud;
 mod hud_images;
@@ -109,6 +110,12 @@ pub struct App<P: game::Project> {
     sounds: sounds::AudioRuntime,
     particles: particles::ParticleTable,
     particle_frame: ::particles::ParticleFrame,
+    animations: animations::AnimationTable,
+    animation_runtime: animation::Runtime,
+    animation_sync: game::AnimationSync,
+    animation_driver: animations::AnimationDriver,
+    animation_commands: scene::CommandBuffer,
+    animation_out: Vec<physics::BodyCommand>,
     gpu: HashMap<scene::AssetId, materials::GpuSlot>,
     skyboxes: HashMap<scene::AssetId, PathBuf>,
     skybox_gpu: Option<(scene::AssetId, render::TextureId)>,
@@ -207,6 +214,7 @@ impl<P: game::Project> App<P> {
             tick,
             alpha: 1.0,
             playing: false,
+            animation: game::AnimationFrame::new(&self.animation_runtime),
         };
         if let Err(err) = self.project.init(&mut ctx) {
             self.file_status.set(err.to_string());
@@ -457,6 +465,10 @@ impl<P: game::Project> App<P> {
             self.console.clear();
             self.game.reset_particles();
             self.game.particles_mut().clear_effects();
+            self.animation_runtime.reset();
+            self.animation_driver.reset();
+            self.animation_commands.clear();
+            self.animation_out.clear();
             self.particles.clear_instances(self.render.as_mut());
             let roots = self.particle_search_roots();
             self.particles.set_search_roots(roots);
@@ -468,6 +480,8 @@ impl<P: game::Project> App<P> {
         }
         if next == editor::PlaybackState::Stopped && previous != next {
             self.game.stop(&mut self.scene);
+            self.animation_runtime.reset();
+            self.animation_driver.reset();
             self.particles.clear_instances(self.render.as_mut());
             let tick = self.physics.as_ref().map_or(0, |physics| physics.tick().0);
             let mut discard = ui::Context::new();
@@ -486,6 +500,7 @@ impl<P: game::Project> App<P> {
                 tick,
                 alpha: 1.0,
                 playing: false,
+                animation: game::AnimationFrame::new(&self.animation_runtime),
             };
             self.project.stop(&mut ctx);
         }
@@ -536,6 +551,7 @@ impl<P: game::Project> App<P> {
                 tick,
                 alpha: 1.0,
                 playing: true,
+                animation: game::AnimationFrame::new(&self.animation_runtime),
             };
             self.project.play(&mut ctx);
         }
@@ -1056,6 +1072,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                                 tick,
                                 alpha,
                                 playing: true,
+                                animation: game::AnimationFrame::new(&self.animation_runtime),
                             };
                             self.project.update(&mut ctx, dt);
                         } else {
@@ -1075,6 +1092,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                                 tick,
                                 alpha,
                                 playing: true,
+                                animation: game::AnimationFrame::new(&self.animation_runtime),
                             };
                             self.project.update(&mut ctx, dt);
                         }
@@ -1128,7 +1146,12 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         self.file_status.set(status);
                     }
                 }
-                if let Some(physics) = self.physics.as_mut() {
+                let physics_stepped = self
+                    .physics
+                    .as_ref()
+                    .is_some_and(|physics| physics.enabled());
+                if physics_stepped {
+                    let physics = self.physics.as_mut().expect("checked above");
                     let _span = profile::span!("physics", profile::COLOR_PHYSICS);
                     physics.sync(&self.scene);
                     if self.playback.playing() {
@@ -1137,6 +1160,8 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                             project: &mut self.project,
                             resources: &mut self.resources,
                             particles: self.game.particles_mut(),
+                            animation: &mut self.animation_runtime,
+                            animation_sync: &mut self.animation_sync,
                         };
                         match physics.advance_with(dt, Some(&mut self.scene), Some(&mut hook)) {
                             Ok(_) => {
@@ -1155,6 +1180,23 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                             }
                         }
                     }
+                } else if self.playback.playing() {
+                    step_animation_fallback(self, dt);
+                }
+                if let Some(err) = self.animation_sync.take_error() {
+                    self.game_status.set(format!("Animation: {err}"));
+                }
+                {
+                    let alpha = if self.playback.state != editor::PlaybackState::Playing {
+                        1.0
+                    } else if physics_stepped {
+                        self.physics
+                            .as_ref()
+                            .map_or(1.0, |physics| physics.interpolation_alpha())
+                    } else {
+                        self.animation_driver.fraction()
+                    };
+                    self.animation_runtime.prepare_render(alpha);
                 }
                 let playing = self.playback.state != editor::PlaybackState::Stopped;
                 // The project places its game camera from the poses this frame draws, which only
@@ -1190,6 +1232,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                             tick,
                             alpha,
                             playing: true,
+                            animation: game::AnimationFrame::new(&self.animation_runtime),
                         };
                         self.project.post_physics(&mut ctx);
                     } else {
@@ -1209,6 +1252,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                             tick,
                             alpha,
                             playing: true,
+                            animation: game::AnimationFrame::new(&self.animation_runtime),
                         };
                         self.project.post_physics(&mut ctx);
                     }
@@ -1735,6 +1779,12 @@ pub fn run<P: game::Project>(
         sounds: sounds::AudioRuntime::new(&audio::AudioSettings::default()),
         particles: particles::ParticleTable::default(),
         particle_frame: ::particles::ParticleFrame::default(),
+        animations: animations::AnimationTable::default(),
+        animation_runtime: animation::Runtime::new(),
+        animation_sync: game::AnimationSync::new(),
+        animation_driver: animations::AnimationDriver::default(),
+        animation_commands: scene::CommandBuffer::new(),
+        animation_out: Vec::new(),
         gpu: HashMap::new(),
         skyboxes: HashMap::new(),
         skybox_gpu: None,
@@ -1795,6 +1845,74 @@ fn material_bindings(table: &materials::MaterialTable) -> Vec<editor::MaterialBi
             error: view.error,
         })
         .collect()
+}
+
+fn step_animation_fallback<P: game::Project>(app: &mut App<P>, dt: f32) {
+    app.animation_driver.accumulate(dt);
+    let max_steps = app.animation_driver.max_steps();
+    let mut steps = 0;
+    while steps < max_steps && app.animation_driver.consume() {
+        let has_physics = app.physics.as_ref().is_some_and(|physics| physics.enabled());
+        if has_physics {
+            let App {
+                project,
+                resources,
+                scene,
+                game,
+                animation_runtime,
+                animation_sync,
+                animation_driver,
+                animation_commands,
+                animation_out,
+                physics,
+                ..
+            } = app;
+            let physics_ref = physics.as_ref().expect("checked enabled");
+            let tick = animation_driver.tick();
+            let sim = physics::SimView {
+                tick: physics::Tick(tick),
+                physics: physics_ref,
+                alpha: animation_driver.fraction(),
+            };
+            let mut hook = game::ProjectHook {
+                project: &mut *project,
+                resources: &mut *resources,
+                particles: game.particles_mut(),
+                animation: &mut *animation_runtime,
+                animation_sync: &mut *animation_sync,
+            };
+            animation_commands.clear();
+            animation_out.clear();
+            physics::TickHook::tick(
+                &mut hook,
+                &sim,
+                scene.tick_access(),
+                animation_commands,
+                animation_out,
+            );
+            if !animation_commands.is_empty() {
+                animation_commands.apply(scene);
+                scene.update();
+            }
+            animation_driver.advance_tick();
+        } else {
+            let App {
+                scene,
+                animation_runtime,
+                animation_sync,
+                animation_driver,
+                ..
+            } = app;
+            let tick = animation_driver.tick();
+            let access = scene.tick_access();
+            animation_sync.sync_scene_and_step(tick, &access, None, animation_runtime);
+            animation_driver.advance_tick();
+        }
+        steps += 1;
+    }
+    if steps == max_steps {
+        app.animation_driver.drop_backlog();
+    }
 }
 
 fn sync_materials_of<P: game::Project>(app: &mut App<P>) {

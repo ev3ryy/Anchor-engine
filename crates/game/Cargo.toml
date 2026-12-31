@@ -7,6 +7,7 @@ edition = "2024"
 tracy = ["profile/tracy"]
 
 [dependencies]
+animation = { path = "../animation" }
 audio = { path = "../audio" }
 input = { path = "../input" }
 notify = "8"

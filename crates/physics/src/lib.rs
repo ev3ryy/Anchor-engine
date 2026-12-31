@@ -734,8 +734,9 @@ impl Physics {
             hook.tick(&sim, scene.tick_access(), &mut structural, &mut out);
         }
         let affects_physics = structural.changes_physics();
+        let had_commands = !structural.is_empty();
         let structure_changed = structural.apply(scene);
-        if structure_changed {
+        if structure_changed || had_commands {
             scene.update();
         }
         if affects_physics {
@@ -784,6 +785,31 @@ impl Physics {
     pub fn character_velocity(&self, entity: Entity) -> Option<Vec3> {
         let slot = *self.character_lookup.get(&entity)? as usize;
         self.characters.get(slot).map(|entry| entry.state.velocity)
+    }
+
+    /// Deterministic world matrix of `entity` from physics' own state at the start of a tick.
+    ///
+    /// Bodies and characters report their simulated pose instead of the scene's last write-back,
+    /// which may lag by several ticks in a frame that runs more than one step.
+    pub fn entity_world(&self, entity: Entity) -> Option<scene::Mat4> {
+        if let Some(slot) = self.character_lookup.get(&entity) {
+            let entry = self.characters.get(*slot as usize)?;
+            return Some(scene::Mat4::from_rotation_translation(
+                scene::Quat::IDENTITY,
+                entry.pose().position,
+            ));
+        }
+        let slot = *self.lookup.get(&entity)? as usize;
+        let entry = self.bodies.get(slot)?;
+        let pose = body::pose_of(&self.world, entry.body).ok()?;
+        Some(scene::Mat4::from_rotation_translation(
+            pose.rotation,
+            pose.translation,
+        ))
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.settings.enabled
     }
 
     /// Applies settings that can change at runtime. `worker_threads` is read when the world is

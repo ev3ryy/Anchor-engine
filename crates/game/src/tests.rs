@@ -1176,6 +1176,8 @@ mod systems {
         physics.sync(&scene);
         let mut resources = Resources::new();
         let mut particles = crate::ParticleRuntime::new();
+        let mut animation = ::animation::Runtime::new();
+        let mut animation_sync = crate::AnimationSync::new();
         let mut suite = Suite {
             schedule: Schedule::new().add_tick(start_of_tick),
         };
@@ -1183,6 +1185,8 @@ mod systems {
             project: &mut suite,
             resources: &mut resources,
             particles: &mut particles,
+            animation: &mut animation,
+            animation_sync: &mut animation_sync,
         };
         for _ in 0..2 {
             physics
@@ -1351,6 +1355,8 @@ mod replay {
         });
         resources.insert(TickLog::default());
         let mut particles = crate::ParticleRuntime::new();
+        let mut animation = ::animation::Runtime::new();
+        let mut animation_sync = crate::AnimationSync::new();
         let mut suite = Suite {
             schedule: Schedule::new().add_tick(tick_system),
         };
@@ -1363,6 +1369,8 @@ mod replay {
                 project: &mut suite,
                 resources: &mut resources,
                 particles: &mut particles,
+                animation: &mut animation,
+                animation_sync: &mut animation_sync,
             };
             let before = physics.tick().0;
             physics
@@ -1408,6 +1416,8 @@ mod replay {
             }],
         });
         let mut particles = crate::ParticleRuntime::new();
+        let mut animation = ::animation::Runtime::new();
+        let mut animation_sync = crate::AnimationSync::new();
         let mut suite = Suite {
             schedule: Schedule::new().add_tick(tick_system),
         };
@@ -1416,6 +1426,8 @@ mod replay {
                 project: &mut suite,
                 resources: &mut resources,
                 particles: &mut particles,
+                animation: &mut animation,
+                animation_sync: &mut animation_sync,
             };
             physics
                 .advance_with(physics::TICK_INTERVAL, Some(&mut scene), Some(&mut hook))
@@ -1426,6 +1438,8 @@ mod replay {
             project: &mut suite,
             resources: &mut resources,
             particles: &mut particles,
+            animation: &mut animation,
+            animation_sync: &mut animation_sync,
         };
         // Ticks 1..=5; the event applied on tick 5 and left the queue then.
         for _ in 0..5 {
@@ -1957,6 +1971,8 @@ mod particle_replay {
         physics.sync(&scene);
         let mut resources = Resources::new();
         let mut particles = ParticleRuntime::new();
+        let mut animation = ::animation::Runtime::new();
+        let mut animation_sync = crate::AnimationSync::new();
         let mut desc = CpuInstanceDesc::new(Arc::new(cook_text(RON).unwrap()));
         desc.seed = seed;
         desc.component_seed = seed;
@@ -1979,6 +1995,8 @@ mod particle_replay {
                 project: &mut project,
                 resources: &mut resources,
                 particles: &mut particles,
+                animation: &mut animation,
+                animation_sync: &mut animation_sync,
             };
             let before = physics.tick().0;
             physics

@@ -43,9 +43,13 @@ impl ComponentId {
     pub const AudioListener: Self = Self(10);
     #[allow(non_upper_case_globals)]
     pub const ParticleEmitter: Self = Self(11);
+    #[allow(non_upper_case_globals)]
+    pub const Animator: Self = Self(12);
+    #[allow(non_upper_case_globals)]
+    pub const JointAttachment: Self = Self(13);
 
     /// The engine's components in registration order. Ids match the associated constants.
-    pub const ENGINE: [Self; 12] = [
+    pub const ENGINE: [Self; 14] = [
         Self::Name,
         Self::Mesh,
         Self::Camera,
@@ -58,6 +62,8 @@ impl ComponentId {
         Self::AudioSource,
         Self::AudioListener,
         Self::ParticleEmitter,
+        Self::Animator,
+        Self::JointAttachment,
     ];
 
     pub const fn from_raw(raw: u16) -> Option<Self> {
@@ -98,7 +104,7 @@ impl ComponentId {
     }
 
     /// File-form names of the engine's components, indexed like [`Self::ENGINE`].
-    pub const ENGINE_NAMES: [&'static str; 12] = [
+    pub const ENGINE_NAMES: [&'static str; 14] = [
         "name",
         "mesh",
         "camera",
@@ -111,6 +117,8 @@ impl ComponentId {
         "audio_source",
         "audio_listener",
         "particle_emitter",
+        "animator",
+        "joint_attachment",
     ];
 
     /// The engine id a stored component name names, or `None` for a project component.
@@ -271,6 +279,8 @@ fn engine_slot(name: &str) -> Option<ComponentId> {
         "audio_source" => 9,
         "audio_listener" => 10,
         "particle_emitter" => 11,
+        "animator" => 12,
+        "joint_attachment" => 13,
         _ => return None,
     };
     Some(ComponentId(index))
@@ -280,8 +290,8 @@ fn engine_slot(name: &str) -> Option<ComponentId> {
 /// created; ids are the associated constants on [`ComponentId`].
 pub fn register_engine_components(registry: &mut Registry) {
     use crate::components::{
-        AudioListener, AudioSource, Camera, Character, Collider, Environment, Light, MeshRenderer,
-        Name, ParticleEmitter, RigidBody, Script,
+        Animator, AudioListener, AudioSource, Camera, Character, Collider, Environment,
+        JointAttachment, Light, MeshRenderer, Name, ParticleEmitter, RigidBody, Script,
     };
     let _ = registry.register::<Name>();
     let _ = registry.register::<MeshRenderer>();
@@ -295,6 +305,8 @@ pub fn register_engine_components(registry: &mut Registry) {
     let _ = registry.register::<AudioSource>();
     let _ = registry.register::<AudioListener>();
     let _ = registry.register::<ParticleEmitter>();
+    let _ = registry.register::<Animator>();
+    let _ = registry.register::<JointAttachment>();
 }
 
 fn global() -> &'static RwLock<Registry> {

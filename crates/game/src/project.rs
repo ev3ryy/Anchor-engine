@@ -41,6 +41,8 @@ pub struct Context<'a> {
     /// against the world and stutters.
     pub alpha: f32,
     pub playing: bool,
+    /// Interpolated render poses and joint matrices prepared for this frame.
+    pub animation: crate::AnimationFrame<'a>,
 }
 
 impl<'a> Context<'a> {
@@ -161,6 +163,10 @@ pub struct ProjectHook<'a, P: Project> {
     /// Deterministic project state the tick phase reads and writes; persists across ticks.
     pub resources: &'a mut crate::Resources,
     pub particles: &'a mut crate::ParticleRuntime,
+    /// App-owned animation runtime; stepped before `Project::tick`.
+    pub animation: &'a mut ::animation::Runtime,
+    /// Scene-to-runtime handle table and reusable sync scratch.
+    pub animation_sync: &'a mut crate::AnimationSync,
 }
 
 impl<P: Project> physics::TickHook for ProjectHook<'_, P> {
@@ -173,7 +179,14 @@ impl<P: Project> physics::TickHook for ProjectHook<'_, P> {
     ) {
         let tick = sim.tick.0;
         self.particles.step_tick(tick, &scene);
+        self.animation_sync.sync_scene_and_step(
+            tick,
+            &scene,
+            Some(sim.physics),
+            self.animation,
+        );
         let (particles, particle_commands) = self.particles.tick_view();
+        let animation = crate::AnimationTick::new(self.animation);
         let mut ctx = TickContext {
             tick: sim.tick,
             physics: sim.physics,
@@ -183,6 +196,7 @@ impl<P: Project> physics::TickHook for ProjectHook<'_, P> {
             out,
             particles,
             particle_commands,
+            animation,
         };
         self.project.tick(&mut ctx);
     }

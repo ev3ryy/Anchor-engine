@@ -64,6 +64,11 @@ impl<'a> TickAccess<'a> {
         self.scene.get::<Name>(entity)
     }
 
+    /// Creation order of `entity`; deterministic order for tick-side scene syncing.
+    pub fn spawn_seq(&self, entity: Entity) -> Option<u64> {
+        self.scene.spawn_seq(entity)
+    }
+
     /// Entities that lost component `id` after the consumer's recorded epoch.
     pub fn removed_since(
         &self,

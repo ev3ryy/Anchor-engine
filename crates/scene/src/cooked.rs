@@ -1100,9 +1100,16 @@ fn project_entries(
     let mut entries = Vec::new();
     let mut blobs = Vec::new();
     for (id, schema, _) in registry {
-        // ParticleEmitter is an engine component serialized through the schema table so its
-        // `ComponentKey` and schema hash follow every other field-bearing component.
-        if id.is_engine() && *id != ComponentId::ParticleEmitter {
+        // Field-bearing engine components added after the fixed sections use the schema table, so
+        // their `ComponentKey` and schema hash follow every other field-bearing component.
+        if id.is_engine()
+            && !matches!(
+                *id,
+                ComponentId::ParticleEmitter
+                    | ComponentId::Animator
+                    | ComponentId::JointAttachment
+            )
+        {
             continue;
         }
         let Some(column) = scene.erased_column(*id) else {
@@ -1623,7 +1630,16 @@ impl<'a> CookedScene<'a> {
             }
             let name = string_at(entry.name, strings, string_bytes).ok_or(Error::Range)?;
             let engine_mask = match ComponentId::for_engine_name(name) {
-                Some(id) if id == ComponentId::ParticleEmitter => 1u32 << id.raw(),
+                Some(id)
+                    if matches!(
+                        id,
+                        ComponentId::ParticleEmitter
+                            | ComponentId::Animator
+                            | ComponentId::JointAttachment
+                    ) =>
+                {
+                    1u32 << id.raw()
+                }
                 Some(_) => return Err(Error::Component),
                 None => 0,
             };

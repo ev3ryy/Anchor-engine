@@ -13,9 +13,7 @@ pub struct Loaded {
     pub meshes: BTreeMap<String, String>,
     pub sounds: BTreeMap<String, String>,
     pub particles: BTreeMap<String, String>,
-    #[allow(dead_code)]
     pub rigs: BTreeMap<String, String>,
-    #[allow(dead_code)]
     pub animations: BTreeMap<String, String>,
     pub skyboxes: HashMap<AssetId, PathBuf>,
     pub game_camera: Option<scene::Entity>,
@@ -82,6 +80,8 @@ pub fn write(
     meshes: &[(AssetId, PathBuf)],
     sounds: &[(AssetId, PathBuf)],
     particles: &[(AssetId, PathBuf)],
+    rigs: &[(AssetId, PathBuf)],
+    animations: &[(AssetId, PathBuf)],
     skyboxes: &HashMap<AssetId, PathBuf>,
     game_camera: Option<scene::Entity>,
     previous: Option<&asset::Document>,
@@ -91,6 +91,8 @@ pub fn write(
         .chain(meshes)
         .chain(sounds)
         .chain(particles)
+        .chain(rigs)
+        .chain(animations)
         .cloned()
         .chain(skyboxes.iter().map(|(id, path)| (*id, path.clone())))
         .collect();
@@ -310,8 +312,8 @@ fn preserve_unknown(document: &mut asset::Document, previous: Option<&asset::Doc
     }
 }
 
-/// Keeps animation tables and node animators written by an earlier save while the scene has no
-/// runtime `Animator` component yet (phase 8 owns that component).
+/// Keeps animation tables written by an earlier save when this save has no source path for them
+/// (a scene reopened without a project). Node animators roundtrip through `scene::Animator`.
 fn preserve_animation_metadata(document: &mut asset::Document, previous: Option<&asset::Document>) {
     let Some(previous) = previous else {
         return;
@@ -443,6 +445,8 @@ mod tests {
             &meshes,
             &[],
             &[],
+            &[],
+            &[],
             &HashMap::new(),
             None,
             None,
@@ -487,6 +491,8 @@ mod tests {
             &scene,
             guid,
             &path,
+            &[],
+            &[],
             &[],
             &[],
             &[],
@@ -637,6 +643,8 @@ mod tests {
             &[],
             &[],
             &[(effect_id, effect_path.clone())],
+            &[],
+            &[],
             &HashMap::new(),
             None,
             None,
@@ -697,6 +705,8 @@ mod tests {
             &[],
             &[(sound_id, sound_path.clone())],
             &[],
+            &[],
+            &[],
             &HashMap::new(),
             None,
             None,
@@ -725,6 +735,105 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&root);
     }
+    #[test]
+    fn animator_and_animation_tables_roundtrip_through_cooked_and_document() {
+        let root = std::env::temp_dir().join(format!(
+            "anchor-scene-animator-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("animation")).unwrap();
+        let path = root.join("main.ron");
+        let guid = "11111111-1111-4111-8111-111111111111";
+        let rig_guid = "22222222-2222-4222-8222-222222222222";
+        let clip_guid = "33333333-3333-4333-8333-333333333333";
+        let rig_id = scene::AssetId::parse(rig_guid).unwrap();
+        let clip_id = scene::AssetId::parse(clip_guid).unwrap();
+        let rig_path = root.join("animation/hero.rig.ron");
+        let clip_path = root.join("animation/run.anim.ron");
+        std::fs::write(
+            &rig_path,
+            r#"(
+                version: 1,
+                guid: "22222222-2222-4222-8222-222222222222",
+                name: "hero",
+                joints: [(name: "root", parent: None)],
+            )"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &clip_path,
+            r#"(
+                version: 1,
+                guid: "33333333-3333-4333-8333-333333333333",
+                name: "run",
+                rig: "hero.rig.ron",
+                duration: 1.0,
+                looping: loop,
+            )"#,
+        )
+        .unwrap();
+        let mut scene = scene::Scene::new();
+        let hero = scene.spawn();
+        scene.insert(hero, scene::Name::new("Hero")).unwrap();
+        let animator = scene::Animator {
+            rig: rig_id,
+            clip: Some(clip_id),
+            playing: false,
+            looping: Some(scene::AnimatorLoop::PingPong),
+            speed: 2.0,
+            root_motion: scene::AnimatorRootMotion::Extract,
+        };
+        scene.insert(hero, animator).unwrap();
+        scene.update();
+
+        write(
+            &scene,
+            guid,
+            &path,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[(rig_id, rig_path.clone())],
+            &[(clip_id, clip_path.clone())],
+            &HashMap::new(),
+            None,
+            None,
+        )
+        .expect("save scene");
+        let saved = asset::parse_document(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved.rigs.get(rig_guid).map(String::as_str),
+            Some("animation/hero.rig.ron")
+        );
+        assert_eq!(
+            saved.animations.get(clip_guid).map(String::as_str),
+            Some("animation/run.anim.ron")
+        );
+        let saved_animator = saved.nodes[0].animator.as_ref().unwrap();
+        assert_eq!(saved_animator.rig, rig_guid);
+        assert_eq!(saved_animator.clip.as_deref(), Some(clip_guid));
+        assert_eq!(saved_animator.looping, Some(asset::AnimatorLoopValue::PingPong));
+        assert_eq!(saved_animator.speed, 2.0);
+        assert_eq!(saved_animator.root_motion, asset::AnimatorRootMotionValue::Extract);
+
+        for from_cooked in [true, false] {
+            if !from_cooked {
+                std::fs::remove_dir_all(root.join("cooked")).unwrap();
+            }
+            let loaded = read(&path).expect("load scene");
+            assert_eq!(loaded.rigs, saved.rigs);
+            assert_eq!(loaded.animations, saved.animations);
+            let hero = loaded.scene.find_named("Hero").expect("hero");
+            assert_eq!(
+                loaded.scene.get::<scene::Animator>(hero).unwrap(),
+                Some(&animator)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn saving_preserves_imported_animation_tables_and_animators() {
         let root = std::env::temp_dir().join(format!(
@@ -785,6 +894,8 @@ mod tests {
             &loaded.scene,
             &loaded.guid,
             &path,
+            &[],
+            &[],
             &[],
             &[],
             &[],

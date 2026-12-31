@@ -8,7 +8,7 @@ use particles::ParticleCommandBuffer;
 use physics::{BodyCommand, Physics, Tick};
 use scene::{CommandBuffer, Scene};
 
-use crate::{ParticleTick, Resources};
+use crate::{AnimationTick, ParticleTick, Resources};
 
 /// What a per-frame system reads and writes.
 pub struct SystemContext<'a> {
@@ -40,6 +40,8 @@ pub struct TickContext<'a> {
     pub particles: ParticleTick<'a>,
     /// Commands queued here apply on the next fixed tick.
     pub particle_commands: &'a mut ParticleCommandBuffer,
+    /// Poses, joint matrices, events and root state computed for this tick.
+    pub animation: AnimationTick<'a>,
 }
 
 type System = fn(&mut SystemContext<'_>);

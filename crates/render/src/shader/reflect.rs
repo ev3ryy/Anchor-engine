@@ -15,6 +15,7 @@ const BINDLESS_MATERIALS: u32 = 2;
 const BINDLESS_PARAMS: u32 = 3;
 const BINDLESS_WORLDS: u32 = 4;
 const BINDLESS_LIGHTS: u32 = 5;
+const BINDLESS_SKIN_MATRICES: u32 = 6;
 const SAMPLER_COUNT: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -349,9 +350,11 @@ fn canonical(binding: &Binding) -> Result<(), String> {
     let (ty, runtime_array, count) = match binding.binding {
         BINDLESS_TEXTURES => (vk::DescriptorType::SAMPLED_IMAGE, true, 0),
         BINDLESS_SAMPLERS => (vk::DescriptorType::SAMPLER, false, SAMPLER_COUNT),
-        BINDLESS_MATERIALS | BINDLESS_PARAMS | BINDLESS_WORLDS | BINDLESS_LIGHTS => {
-            (vk::DescriptorType::STORAGE_BUFFER, false, 1)
-        }
+        BINDLESS_MATERIALS
+        | BINDLESS_PARAMS
+        | BINDLESS_WORLDS
+        | BINDLESS_LIGHTS
+        | BINDLESS_SKIN_MATRICES => (vk::DescriptorType::STORAGE_BUFFER, false, 1),
         other => {
             return Err(format!(
                 "descriptor set 0 binding {other} is not part of the bindless layout"
@@ -516,6 +519,8 @@ mod tests {
         assert_eq!(find_binding(set, 4).count, 1);
         assert_eq!(find_binding(set, 5).ty, vk::DescriptorType::STORAGE_BUFFER);
         assert_eq!(find_binding(set, 5).count, 1);
+        assert_eq!(find_binding(set, 6).ty, vk::DescriptorType::STORAGE_BUFFER);
+        assert_eq!(find_binding(set, 6).count, 1);
     }
 
     #[test]
@@ -594,6 +599,57 @@ mod tests {
         set.iter()
             .find(|slot| slot.binding == binding)
             .unwrap_or_else(|| panic!("missing binding {binding}"))
+    }
+
+    #[test]
+    fn reflects_the_skinned_pass_contracts() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders");
+        let temp = std::env::temp_dir().join("engine-shader-reflect-skin");
+        fs::create_dir_all(&temp).expect("temp dir");
+        let limits = Limits {
+            max_push_constants_size: 128,
+            max_bound_descriptor_sets: 4,
+        };
+        let compile = |name: &str, stage: &str, entry: &str| {
+            let output = temp.join(format!("{name}.{stage}.spv"));
+            compile::compile_stage(
+                &dir.join(format!("{name}.slang")),
+                entry,
+                stage,
+                &dir,
+                Optimize::Debug,
+                &output,
+            )
+            .expect("skinned slangc");
+            words::spirv_words(&fs::read(&output).expect("read skinned spv"))
+                .expect("skinned words")
+        };
+        let cases: &[(&str, bool, &[u32])] = &[
+            ("visibility_skinned", true, &[0, 2, 3, 4]),
+            ("visibility_cutout_skinned", true, &[0, 2, 3, 4]),
+            ("shadow_skinned", false, &[0, 3, 4]),
+            ("shadow_cutout_skinned", true, &[0, 2, 3, 4]),
+            ("silhouette_skinned", false, &[0, 3, 4]),
+        ];
+        for &(name, has_fragment, expected_inputs) in cases {
+            let vertex = compile(name, "vertex", "vertexMain");
+            let fragment = has_fragment.then(|| compile(name, "fragment", "fragmentMain"));
+            let interface = reflect_graphics(
+                &vertex,
+                "vertexMain",
+                fragment.as_deref(),
+                has_fragment.then_some("fragmentMain"),
+                &limits,
+            )
+            .expect("reflect skinned");
+            validate_bindless(&interface).expect("skinned bindless contract");
+            assert_eq!(interface.vertex_inputs, expected_inputs, "{name}");
+            let set = interface.sets.first().expect("set 0");
+            let skin = find_binding(set, 6);
+            assert_eq!(skin.ty, vk::DescriptorType::STORAGE_BUFFER, "{name}");
+            assert_eq!(skin.count, 1, "{name}");
+            assert!(!skin.runtime_array, "{name}");
+        }
     }
 
     #[test]

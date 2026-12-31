@@ -162,10 +162,38 @@ fn render_viewport(
     width: u32,
     height: u32,
 ) -> Result<(), String> {
+    render_viewport_skin(
+        context,
+        camera,
+        frame,
+        draws,
+        &crate::SkinFrame::empty(),
+        selection,
+        lights,
+        environment,
+        width,
+        height,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_viewport_skin(
+    context: &mut Context,
+    camera: &Camera,
+    frame: &ParticleFrame,
+    draws: &[scene::Draw],
+    skin: &crate::SkinFrame<'_>,
+    selection: &[scene::Entity],
+    lights: &[scene::ExtractedLight],
+    environment: Option<scene::ExtractedEnvironment>,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
     let status = context
         .draw(
             camera,
             draws,
+            skin,
             selection,
             lights,
             environment,
@@ -885,12 +913,283 @@ fn run_checks(window: &Window) -> Result<(), String> {
 
 fn combined_hardware_checks(window: &Window) -> Result<(), String> {
     run_checks(window)?;
+    skinned_checks(window)?;
     crate::ui_tests::checks(window)
 }
 
 #[test]
 fn particle_pipeline_draws_through_offscreen_viewport() {
     run_hardware(combined_hardware_checks).unwrap();
+}
+
+fn skinned_texture(context: &mut Context) -> Result<crate::TextureId, String> {
+    let row = [
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255,
+    ];
+    let mut pixels = Vec::with_capacity(4 * 4 * 4);
+    for _ in 0..4 {
+        pixels.extend_from_slice(&row);
+    }
+    context
+        .create_texture(4, 4, &pixels)
+        .map_err(|error| format!("skin texture: {error}"))
+}
+
+fn skinned_mesh() -> scene::MeshData {
+    use scene::{MeshVertex, SkinVertex};
+    let vertices = vec![
+        MeshVertex {
+            position: [-0.5, -0.5, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.0, 0.0],
+        },
+        MeshVertex {
+            position: [0.5, -0.5, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            uv: [1.0, 0.0],
+        },
+        MeshVertex {
+            position: [0.5, 0.5, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            uv: [1.0, 1.0],
+        },
+        MeshVertex {
+            position: [-0.5, 0.5, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.0, 1.0],
+        },
+    ];
+    let skin = scene::MeshSkin {
+        rig: scene::AssetId([7; 16]),
+        rig_hash: 7,
+        joint_count: 1,
+        vertices: vec![
+            SkinVertex {
+                joints: [0, 0, 0, 0],
+                weights: [255, 0, 0, 0],
+            };
+            4
+        ],
+    };
+    scene::MeshData::from_parts_with_skin(vertices, vec![0, 1, 2, 0, 2, 3], Some(skin))
+        .expect("mesh")
+}
+
+fn translated_skin(x: f32) -> animation::SkinMatrix {
+    let matrix = animation::Mat4::from_cols([
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [x, 0.0, 0.0, 1.0],
+    ]);
+    animation::SkinMatrix {
+        skin: matrix,
+        normal: animation::normal_matrix(matrix),
+    }
+}
+
+fn skinned_checks(window: &Window) -> Result<(), String> {
+    use crate::{Outline, TextureClass};
+    let mut context =
+        Context::new(window, 64, 64).map_err(|error| format!("context: {error}"))?;
+    let mut settings = RenderSettings::default();
+    settings.tonemap = TonemapMode::None;
+    settings.bloom_enabled = false;
+    settings.fxaa_enabled = false;
+    settings.vignette_enabled = false;
+    settings.gamma_correct = false;
+    context
+        .set_settings(settings)
+        .map_err(|error| format!("settings: {error}"))?;
+    context.outline = Outline {
+        color: [0.0; 4],
+        width: 0,
+    };
+    let texture = skinned_texture(&mut context)?;
+    let unlit = context
+        .create_material(MaterialDesc::Unlit {
+            color: [1.0, 1.0, 1.0, 1.0],
+            albedo: texture,
+            sampler: SamplerId::NearestClamp,
+        })
+        .map_err(|error| format!("unlit: {error}"))?;
+    let pbr = context
+        .create_material(MaterialDesc::Pbr {
+            color: [1.0, 1.0, 1.0, 1.0],
+            metallic: 0.0,
+            roughness: 0.8,
+            alpha_cutoff: 0.5,
+            albedo: texture,
+            normal: context.fallback_texture(TextureClass::Normal),
+            orm: context.fallback_texture(TextureClass::Orm),
+            sampler: SamplerId::NearestClamp,
+        })
+        .map_err(|error| format!("pbr: {error}"))?;
+    let mesh = skinned_mesh();
+    let asset_id = scene::AssetId([0x42; 16]);
+    context.queue_mesh(asset_id, &mesh);
+    let entity = scene::Entity::from_saved(5);
+    let empty = ParticleFrame::default();
+    let size = 64u32;
+    let mut camera = Camera::new();
+    camera.set_pose(Vec3::new(0.0, 0.0, 3.0), 0.0, 0.0);
+    camera.set_lens(60.0_f32.to_radians(), 0.1, 100.0);
+
+    let draw = |material: crate::MaterialId| {
+        vec![scene::Draw {
+            entity,
+            world: Mat4::IDENTITY,
+            model: scene::Model::Mesh(asset_id),
+            material: scene::MaterialRef {
+                index: material.index,
+                generation: material.generation,
+            },
+        }]
+    };
+    let draws = draw(unlit);
+
+    let identity = [translated_skin(0.0)];
+    let identity_bounds = crate::skin_bounds(&identity, mesh.aabb.min, mesh.aabb.max);
+    let identity_entries = [crate::SkinEntry {
+        entity,
+        palette: &identity,
+        bounds: Some(identity_bounds),
+    }];
+    render_viewport_skin(
+        &mut context,
+        &camera,
+        &empty,
+        &draws,
+        &crate::SkinFrame::new(&identity_entries),
+        &[],
+        &[],
+        None,
+        size,
+        size,
+    )?;
+    let (bind_pixels, srgb) = read_viewport_size(&mut context, size, size)?;
+    let bind_center = pixel_at(&bind_pixels, size, 32, 32, srgb);
+    if !(bind_center[1] > 0.8 && bind_center[0] < 0.2 && bind_center[2] < 0.2) {
+        return Err(format!("bind pose center {bind_center:?}, expected green"));
+    }
+
+    let moved = [translated_skin(1.0)];
+    let moved_bounds = crate::skin_bounds(&moved, mesh.aabb.min, mesh.aabb.max);
+    let moved_entries = [crate::SkinEntry {
+        entity,
+        palette: &moved,
+        bounds: Some(moved_bounds),
+    }];
+    render_viewport_skin(
+        &mut context,
+        &camera,
+        &empty,
+        &draws,
+        &crate::SkinFrame::new(&moved_entries),
+        &[],
+        &[],
+        None,
+        size,
+        size,
+    )?;
+    let (moved_pixels, srgb) = read_viewport_size(&mut context, size, size)?;
+    let old_center = pixel_at(&moved_pixels, size, 32, 32, srgb);
+    if !near(old_center, [0.02, 0.02, 0.02], 0.03) {
+        return Err(format!(
+            "skinned draw left a pixel at the bind position: {old_center:?}"
+        ));
+    }
+    let moved_pixel = pixel_at(&moved_pixels, size, 50, 32, srgb);
+    if !(moved_pixel[1] > 0.8 && moved_pixel[0] < 0.2 && moved_pixel[2] < 0.2) {
+        return Err(format!(
+            "skinned pixel {moved_pixel:?}, expected the middle green texel (compute skinning)"
+        ));
+    }
+    let diagnostics = context.skin_diagnostics();
+    if diagnostics.skinned_draws == 0
+        || diagnostics.palette_joints != 1
+        || diagnostics.palette_fallbacks != 0
+        || diagnostics.palette_overflows != 0
+    {
+        return Err(format!("skin diagnostics {diagnostics:?}"));
+    }
+
+    // The moved quad lies inside a camera aimed at x = 4 while the bind AABB is off-screen;
+    // culling only keeps it because the frame supplies the skinned local bounds.
+    let far = [translated_skin(4.0)];
+    let far_bounds = crate::skin_bounds(&far, mesh.aabb.min, mesh.aabb.max);
+    let far_entries = [crate::SkinEntry {
+        entity,
+        palette: &far,
+        bounds: Some(far_bounds),
+    }];
+    let mut far_camera = Camera::new();
+    far_camera.set_pose(Vec3::new(4.0, 0.0, 3.0), 0.0, 0.0);
+    far_camera.set_lens(60.0_f32.to_radians(), 0.1, 100.0);
+    render_viewport_skin(
+        &mut context,
+        &far_camera,
+        &empty,
+        &draws,
+        &crate::SkinFrame::new(&far_entries),
+        &[],
+        &[],
+        None,
+        size,
+        size,
+    )?;
+    let (far_pixels, srgb) = read_viewport_size(&mut context, size, size)?;
+    let far_center = pixel_at(&far_pixels, size, 32, 32, srgb);
+    if !(far_center[1] > 0.8 && far_center[0] < 0.2 && far_center[2] < 0.2) {
+        return Err(format!(
+            "skinned bounds were not used for culling: {far_center:?}"
+        ));
+    }
+
+    // Cutout PBR material, a shadow-casting directional light and a selection outline exercise
+    // visibility_cutout_skinned, shadow_skinned, shadow_cutout_skinned and silhouette_skinned.
+    let pbr_draws = draw(pbr);
+    let light = scene::ExtractedLight {
+        entity: scene::Entity::from_saved(6),
+        position: Vec3::new(0.0, 2.0, 2.0),
+        direction: Vec3::new(0.1, -0.2, -1.0).normalize(),
+        color: Vec3::ONE,
+        intensity: 3.0,
+        light_type: crate::material::LIGHT_DIRECTIONAL,
+        range: 0.0,
+        inner_cone_cos: 0.0,
+        outer_cone_cos: 0.0,
+    };
+    context.outline = Outline {
+        color: [1.0, 0.0, 0.0, 1.0],
+        width: 2,
+    };
+    render_viewport_skin(
+        &mut context,
+        &camera,
+        &empty,
+        &pbr_draws,
+        &crate::SkinFrame::new(&moved_entries),
+        &[entity],
+        std::slice::from_ref(&light),
+        None,
+        size,
+        size,
+    )?;
+    let (cutout_pixels, srgb) = read_viewport_size(&mut context, size, size)?;
+    let cutout_pixel = pixel_at(&cutout_pixels, size, 50, 32, srgb);
+    let changed = cutout_pixels
+        .chunks_exact(4)
+        .zip(moved_pixels.chunks_exact(4))
+        .filter(|(left, right)| left != right)
+        .count();
+    if cutout_pixel[0] == 0.0 && cutout_pixel[1] == 0.0 && cutout_pixel[2] == 0.0 {
+        return Err(format!("cutout/skinned draw is black: {cutout_pixel:?}"));
+    }
+    if changed <= 64 {
+        return Err("cutout/shadow/silhouette passes drew nothing".to_string());
+    }
+    Ok(())
 }
 
 fn setup_particle_context(context: &mut Context) -> Result<(Camera, u32), String> {

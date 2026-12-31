@@ -7,6 +7,7 @@ edition = "2024"
 tracy = ["profile/tracy"]
 
 [dependencies]
+animation = { path = "../animation" }
 ash = "0.38.0"
 bytemuck = { version = "1.21", features = ["derive"] }
 profile = { path = "../profile" }

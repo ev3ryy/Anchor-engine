@@ -11,117 +11,128 @@ pub struct Modules {
 }
 
 #[derive(Clone, Copy)]
+pub struct VertexBinding {
+    pub binding: u32,
+    pub stride: u32,
+}
+
+#[derive(Clone, Copy)]
 pub struct VertexAttribute {
     pub location: u32,
+    pub binding: u32,
     pub format: vk::Format,
     pub offset: u32,
 }
 
 #[derive(Clone, Copy)]
 pub struct VertexLayout {
-    pub stride: u32,
+    pub bindings: &'static [VertexBinding],
     pub attributes: &'static [VertexAttribute],
 }
 
+const fn binding(binding: u32, stride: u32) -> VertexBinding {
+    VertexBinding { binding, stride }
+}
+
+const fn attribute(
+    location: u32,
+    binding: u32,
+    format: vk::Format,
+    offset: u32,
+) -> VertexAttribute {
+    VertexAttribute {
+        location,
+        binding,
+        format,
+        offset,
+    }
+}
+
+const MESH_BINDING: VertexBinding = binding(0, 32);
+const SKIN_BINDING: VertexBinding = binding(1, 12);
+
+const POSITION_ONLY_ATTRIBUTES: &[VertexAttribute] = &[attribute(
+    0,
+    0,
+    vk::Format::R32G32B32_SFLOAT,
+    0,
+)];
+
+const POSITION_UV_ATTRIBUTES: &[VertexAttribute] = &[
+    attribute(0, 0, vk::Format::R32G32B32_SFLOAT, 0),
+    attribute(2, 0, vk::Format::R32G32_SFLOAT, 24),
+];
+
 const POSITION_ONLY_VERTEX: VertexLayout = VertexLayout {
-    stride: 32,
-    attributes: &[VertexAttribute {
-        location: 0,
-        format: vk::Format::R32G32B32_SFLOAT,
-        offset: 0,
-    }],
+    bindings: &[MESH_BINDING],
+    attributes: POSITION_ONLY_ATTRIBUTES,
 };
 
 const POSITION_UV_VERTEX: VertexLayout = VertexLayout {
-    stride: 32,
+    bindings: &[MESH_BINDING],
+    attributes: POSITION_UV_ATTRIBUTES,
+};
+
+const POSITION_ONLY_SKINNED: VertexLayout = VertexLayout {
+    bindings: &[MESH_BINDING, SKIN_BINDING],
     attributes: &[
-        VertexAttribute {
-            location: 0,
-            format: vk::Format::R32G32B32_SFLOAT,
-            offset: 0,
-        },
-        VertexAttribute {
-            location: 2,
-            format: vk::Format::R32G32_SFLOAT,
-            offset: 24,
-        },
+        attribute(0, 0, vk::Format::R32G32B32_SFLOAT, 0),
+        attribute(3, 1, vk::Format::R16G16B16A16_UINT, 0),
+        attribute(4, 1, vk::Format::R8G8B8A8_UNORM, 8),
     ],
 };
 
-const UI_RECT_VERTEX: VertexLayout = VertexLayout {
-    stride: 48,
+const POSITION_UV_SKINNED: VertexLayout = VertexLayout {
+    bindings: &[MESH_BINDING, SKIN_BINDING],
     attributes: &[
-        VertexAttribute {
-            location: 0,
-            format: vk::Format::R32G32_SFLOAT,
-            offset: 0,
-        },
-        VertexAttribute {
-            location: 1,
-            format: vk::Format::R32G32B32A32_SFLOAT,
-            offset: 8,
-        },
-        VertexAttribute {
-            location: 2,
-            format: vk::Format::R32G32B32A32_SFLOAT,
-            offset: 24,
-        },
-        VertexAttribute {
-            location: 3,
-            format: vk::Format::R32_UINT,
-            offset: 40,
-        },
-        VertexAttribute {
-            location: 4,
-            format: vk::Format::R32_UINT,
-            offset: 44,
-        },
+        attribute(0, 0, vk::Format::R32G32B32_SFLOAT, 0),
+        attribute(2, 0, vk::Format::R32G32_SFLOAT, 24),
+        attribute(3, 1, vk::Format::R16G16B16A16_UINT, 0),
+        attribute(4, 1, vk::Format::R8G8B8A8_UNORM, 8),
+    ],
+};
+
+const UI_MESH_BINDING: VertexBinding = binding(0, 48);
+const UI_IMAGE_BINDING: VertexBinding = binding(0, 32);
+
+const UI_RECT_VERTEX: VertexLayout = VertexLayout {
+    bindings: &[UI_MESH_BINDING],
+    attributes: &[
+        attribute(0, 0, vk::Format::R32G32_SFLOAT, 0),
+        attribute(1, 0, vk::Format::R32G32B32A32_SFLOAT, 8),
+        attribute(2, 0, vk::Format::R32G32B32A32_SFLOAT, 24),
+        attribute(3, 0, vk::Format::R32_UINT, 40),
+        attribute(4, 0, vk::Format::R32_UINT, 44),
     ],
 };
 
 const UI_IMAGE_VERTEX: VertexLayout = VertexLayout {
-    stride: 32,
+    bindings: &[UI_IMAGE_BINDING],
     attributes: &[
-        VertexAttribute {
-            location: 0,
-            format: vk::Format::R32G32_SFLOAT,
-            offset: 0,
-        },
-        VertexAttribute {
-            location: 1,
-            format: vk::Format::R32G32_SFLOAT,
-            offset: 8,
-        },
-        VertexAttribute {
-            location: 2,
-            format: vk::Format::R32_UINT,
-            offset: 16,
-        },
-        VertexAttribute {
-            location: 3,
-            format: vk::Format::R32_UINT,
-            offset: 20,
-        },
-        VertexAttribute {
-            location: 4,
-            format: vk::Format::R32_UINT,
-            offset: 24,
-        },
-        VertexAttribute {
-            location: 5,
-            format: vk::Format::R32_UINT,
-            offset: 28,
-        },
+        attribute(0, 0, vk::Format::R32G32_SFLOAT, 0),
+        attribute(1, 0, vk::Format::R32G32_SFLOAT, 8),
+        attribute(2, 0, vk::Format::R32_UINT, 16),
+        attribute(3, 0, vk::Format::R32_UINT, 20),
+        attribute(4, 0, vk::Format::R32_UINT, 24),
+        attribute(5, 0, vk::Format::R32_UINT, 28),
     ],
 };
 
-pub fn vertex_layout(name: &str) -> Option<VertexLayout> {
-    match name {
-        "shadow" => Some(POSITION_ONLY_VERTEX),
-        "visibility" | "visibility_cutout" | "shadow_cutout" => Some(POSITION_UV_VERTEX),
-        "silhouette" => Some(POSITION_ONLY_VERTEX),
-        "ui_rect" => Some(UI_RECT_VERTEX),
-        "ui_image" => Some(UI_IMAGE_VERTEX),
+pub fn vertex_layout(name: &str, skinned: bool) -> Option<VertexLayout> {
+    let base = name.strip_suffix("_skinned").unwrap_or(name);
+    match base {
+        "shadow" | "silhouette" => Some(if skinned {
+            POSITION_ONLY_SKINNED
+        } else {
+            POSITION_ONLY_VERTEX
+        }),
+        "visibility" | "visibility_cutout" | "shadow_cutout" => Some(if skinned {
+            POSITION_UV_SKINNED
+        } else {
+            POSITION_UV_VERTEX
+        }),
+        "ui_rect" if !skinned => Some(UI_RECT_VERTEX),
+        "ui_image" if !skinned => Some(UI_IMAGE_VERTEX),
         _ => None,
     }
 }
@@ -168,19 +179,23 @@ fn vertex_input(
     let Some(layout) = layout else {
         return (Vec::new(), Vec::new());
     };
-    let bindings = vec![
-        vk::VertexInputBindingDescription::default()
-            .binding(0)
-            .stride(layout.stride)
-            .input_rate(vk::VertexInputRate::VERTEX),
-    ];
+    let bindings = layout
+        .bindings
+        .iter()
+        .map(|binding| {
+            vk::VertexInputBindingDescription::default()
+                .binding(binding.binding)
+                .stride(binding.stride)
+                .input_rate(vk::VertexInputRate::VERTEX)
+        })
+        .collect();
     let attributes = layout
         .attributes
         .iter()
         .map(|attribute| {
             vk::VertexInputAttributeDescription::default()
                 .location(attribute.location)
-                .binding(0)
+                .binding(attribute.binding)
                 .format(attribute.format)
                 .offset(attribute.offset)
         })
@@ -359,5 +374,107 @@ pub fn create_graphics(
             }
             Err(err.into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ash::vk;
+
+    use super::{VertexLayout, vertex_layout};
+
+    fn attribute(layout: &VertexLayout, location: u32) -> super::VertexAttribute {
+        *layout
+            .attributes
+            .iter()
+            .find(|attribute| attribute.location == location)
+            .unwrap_or_else(|| panic!("missing attribute {location}"))
+    }
+
+    #[test]
+    fn static_mesh_layouts_use_only_binding_zero() {
+        for (name, expected_locations) in [
+            ("shadow", vec![0]),
+            ("silhouette", vec![0]),
+            ("visibility", vec![0, 2]),
+            ("visibility_cutout", vec![0, 2]),
+            ("shadow_cutout", vec![0, 2]),
+        ] {
+            let layout = vertex_layout(name, false).expect("static layout");
+            assert_eq!(layout.bindings.len(), 1, "{name}");
+            assert_eq!(layout.bindings[0].binding, 0);
+            assert_eq!(layout.bindings[0].stride, 32);
+            let mut locations: Vec<u32> = layout
+                .attributes
+                .iter()
+                .map(|attribute| attribute.location)
+                .collect();
+            locations.sort_unstable();
+            assert_eq!(locations, expected_locations, "{name}");
+            assert!(layout.attributes.iter().all(|attribute| attribute.binding == 0));
+        }
+    }
+
+    #[test]
+    fn skinned_layouts_add_binding_one_joints_and_weights() {
+        for name in [
+            "shadow",
+            "shadow_skinned",
+            "silhouette",
+            "silhouette_skinned",
+        ] {
+            let layout = vertex_layout(name, true).expect("skinned position layout");
+            assert_eq!(layout.bindings.len(), 2, "{name}");
+            assert_eq!(layout.bindings[0].binding, 0);
+            assert_eq!(layout.bindings[0].stride, 32);
+            assert_eq!(layout.bindings[1].binding, 1);
+            assert_eq!(layout.bindings[1].stride, 12);
+            let joints = attribute(&layout, 3);
+            assert_eq!(joints.binding, 1);
+            assert_eq!(joints.format, vk::Format::R16G16B16A16_UINT);
+            assert_eq!(joints.offset, 0);
+            let weights = attribute(&layout, 4);
+            assert_eq!(weights.binding, 1);
+            assert_eq!(weights.format, vk::Format::R8G8B8A8_UNORM);
+            assert_eq!(weights.offset, 8);
+            assert!(
+                layout.attributes.iter().all(|attribute| attribute.location != 1),
+                "{name}: normals are not a vertex input"
+            );
+        }
+        for name in ["visibility", "visibility_cutout", "shadow_cutout"] {
+            let layout = vertex_layout(name, true).expect("skinned uv layout");
+            assert_eq!(layout.bindings.len(), 2, "{name}");
+            assert_eq!(attribute(&layout, 0).binding, 0);
+            assert_eq!(attribute(&layout, 2).binding, 0);
+            assert_eq!(attribute(&layout, 2).offset, 24);
+            assert_eq!(attribute(&layout, 3).binding, 1);
+            assert_eq!(attribute(&layout, 4).binding, 1);
+            assert!(!layout
+                .attributes
+                .iter()
+                .any(|attribute| attribute.location == 1));
+        }
+    }
+
+    #[test]
+    fn ui_and_unknown_layouts_ignore_skinning() {
+        let rect = vertex_layout("ui_rect", false).expect("ui rect");
+        assert_eq!(rect.bindings.len(), 1);
+        assert_eq!(rect.bindings[0].stride, 48);
+        let image = vertex_layout("ui_image", false).expect("ui image");
+        assert_eq!(image.bindings.len(), 1);
+        assert_eq!(image.bindings[0].stride, 32);
+        assert!(vertex_layout("ui_rect", true).is_none());
+        assert!(vertex_layout("ui_image", true).is_none());
+        assert!(vertex_layout("post", false).is_none());
+        assert!(vertex_layout("post", true).is_none());
+    }
+
+    #[test]
+    fn skinned_suffix_resolves_to_the_skinned_layout() {
+        let layout = vertex_layout("visibility_skinned", true).expect("layout");
+        assert_eq!(layout.bindings.len(), 2);
+        assert_eq!(attribute(&layout, 3).binding, 1);
     }
 }

@@ -1,5 +1,6 @@
 #include "bindless.slang"
 #include "frame.slang"
+#include "skin_lib.slang"
 import pbr;
 
 struct Fetched {
@@ -13,6 +14,11 @@ uint load_index(uint64_t address, uint byte_offset) {
     return pointer[0];
 }
 
+uint2 load_uint2(uint64_t address, uint byte_offset) {
+    uint* pointer = (uint*)(address + byte_offset);
+    return uint2(pointer[0], pointer[1]);
+}
+
 float3 load_float3(uint64_t address, uint byte_offset) {
     float3* pointer = (float3*)(address + byte_offset);
     return pointer[0];
@@ -23,12 +29,34 @@ float2 load_float2(uint64_t address, uint byte_offset) {
     return pointer[0];
 }
 
+uint4 load_skin_joints(uint64_t address, uint byte_offset) {
+    uint2 raw = load_uint2(address, byte_offset);
+    return uint4(raw.x & 0xFFFFu, raw.x >> 16, raw.y & 0xFFFFu, raw.y >> 16);
+}
+
+float4 load_skin_weights(uint64_t address, uint byte_offset) {
+    uint raw = load_index(address, byte_offset);
+    return float4(
+        float(raw & 0xFFu),
+        float((raw >> 8) & 0xFFu),
+        float((raw >> 16) & 0xFFu),
+        float(raw >> 24)
+    ) / 255.0;
+}
+
 Fetched fetch_vertex(InstanceData instance, uint vertex_index) {
     uint64_t address = instance.vertex_address + uint64_t(vertex_index) * 32;
     Fetched vertex;
     vertex.position = load_float3(address, 0);
     vertex.normal = load_float3(address, 12);
     vertex.uv = load_float2(address, 24);
+    if (instance.skin_base != SKIN_NONE && instance.skin_address != 0) {
+        uint64_t skin_address = instance.skin_address + uint64_t(vertex_index) * 12;
+        uint4 joints = load_skin_joints(skin_address, 0);
+        float4 weights = load_skin_weights(skin_address, 8);
+        vertex.position = skin_position(instance, joints, weights, vertex.position);
+        vertex.normal = skin_normal(instance, joints, weights, vertex.normal);
+    }
     return vertex;
 }
 

@@ -10,9 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use animation::{Clip, Rig};
-use scene::AssetId;
+use scene::{AssetId, Draw, Entity, Model, Scene};
 
 use game::AnimationSync;
+
+use crate::meshes::MeshTable;
 
 const MAX_FRAME_DT: f32 = 0.25;
 const MAX_STEPS: u32 = 4;
@@ -263,7 +265,63 @@ impl AnimationTable {
             sync.remove_clip(id);
         }
     }
+}
 
+fn owning_animator(scene: &Scene, entity: Entity) -> Option<Entity> {
+    let mut current = Some(entity);
+    while let Some(candidate) = current {
+        if scene
+            .get::<scene::Animator>(candidate)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return Some(candidate);
+        }
+        current = scene.parent(candidate).ok().flatten();
+    }
+    None
+}
+
+/// Builds the render skinning frame from the interpolated animation runtime and the
+/// scene hierarchy. Meshes without a matching animator/rig fall back to the bind pose in render.
+pub(crate) fn build_skin_frame<'a>(
+    scene: &Scene,
+    meshes: &MeshTable,
+    runtime: &'a animation::Runtime,
+    draws: &[Draw],
+) -> Vec<render::SkinEntry<'a>> {
+    let mut entries = Vec::new();
+    for draw in draws {
+        let Model::Mesh(id) = draw.model else {
+            continue;
+        };
+        let Some(mesh) = meshes.get(id) else {
+            continue;
+        };
+        let Some(skin) = mesh.skin.as_ref() else {
+            continue;
+        };
+        let Some(animator) = owning_animator(scene, draw.entity) else {
+            continue;
+        };
+        let Some(instance) = runtime.instance_for_entity(animator.packed()) else {
+            continue;
+        };
+        if instance.rig().rig_hash() != skin.rig_hash
+            || instance.joint_count() != skin.joint_count as usize
+        {
+            continue;
+        }
+        let palette = instance.render_palette().entries();
+        let bounds = render::skin_bounds(palette, mesh.aabb.min, mesh.aabb.max);
+        entries.push(render::SkinEntry {
+            entity: draw.entity,
+            palette,
+            bounds: Some(bounds),
+        });
+    }
+    entries
 }
 
 #[cfg(test)]
@@ -323,6 +381,98 @@ mod tests {
         let reloaded = table.hot_reload(&clip, &mut runtime, &mut sync).unwrap();
         assert_eq!(reloaded, clip_id);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skin_frame_finds_the_animator_ancestor_and_computes_bounds() {
+        let rig_id = AssetId([1; 16]);
+        let rig = Rig::from_joints(
+            "hero",
+            vec![
+                animation::RigJoint {
+                    name: "root".into(),
+                    parent: None,
+                    rest: animation::Transform::IDENTITY,
+                },
+                animation::RigJoint {
+                    name: "child".into(),
+                    parent: Some("root".into()),
+                    rest: animation::Transform::IDENTITY,
+                },
+            ],
+        )
+        .unwrap();
+        let mut scene = Scene::new();
+        let root = scene.spawn();
+        let mesh_entity = scene.spawn_child(root).unwrap();
+        scene
+            .insert(
+                root,
+                scene::Animator {
+                    rig: rig_id,
+                    ..scene::Animator::default()
+                },
+            )
+            .unwrap();
+        scene.update();
+        let vertices = vec![
+            scene::MeshVertex {
+                position: [0.0, 0.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.0, 0.0],
+            },
+            scene::MeshVertex {
+                position: [1.0, 0.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [1.0, 0.0],
+            },
+            scene::MeshVertex {
+                position: [0.0, 1.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.0, 1.0],
+            },
+        ];
+        let skin = scene::MeshSkin {
+            rig: rig_id,
+            rig_hash: rig.rig_hash(),
+            joint_count: 2,
+            vertices: vec![
+                scene::SkinVertex {
+                    joints: [0, 0, 0, 0],
+                    weights: [255, 0, 0, 0],
+                };
+                3
+            ],
+        };
+        let mesh = scene::MeshData::from_parts_with_skin(vertices, vec![0, 1, 2], Some(skin))
+            .unwrap();
+        let mesh_id = AssetId([2; 16]);
+        let mut meshes = MeshTable::default();
+        meshes.insert_loaded(mesh_id, Path::new("hero.mesh"), mesh);
+        let mut runtime = animation::Runtime::new();
+        let handle = runtime.register_rig(Arc::new(rig));
+        runtime.sync_scene(&[animation::SceneDescriptor::new(
+            root.packed(),
+            Some(handle),
+            None,
+        )]);
+        runtime.prepare_render(0.0);
+        let draws = [Draw {
+            entity: mesh_entity,
+            world: scene::Mat4::IDENTITY,
+            model: Model::Mesh(mesh_id),
+            material: scene::MaterialRef {
+                index: 0,
+                generation: 0,
+            },
+        }];
+        let entries = build_skin_frame(&scene, &meshes, &runtime, &draws);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].entity, mesh_entity);
+        assert_eq!(entries[0].palette.len(), 2);
+        let bounds = entries[0].bounds.expect("bounds");
+        assert!(bounds.min[0] <= 0.0 && bounds.max[0] >= 1.0);
+        assert!(bounds.min[1] <= 0.0 && bounds.max[1] >= 1.0);
     }
 
     #[test]

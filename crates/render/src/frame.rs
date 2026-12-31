@@ -48,11 +48,13 @@ pub struct FrameData {
 pub struct InstanceData {
     pub vertex_address: u64,
     pub index_address: u64,
+    pub skin_address: u64,
     pub material_index: u32,
     pub index_offset: u32,
+    /// Base entry in the frame skin palette, or [`crate::skin::SKIN_NONE`] for static draws.
+    pub skin_base: u32,
     /// Selection coverage for the shade pass, which writes it into the HDR alpha channel.
     pub selected: u32,
-    pub pad0: u32,
 }
 
 #[repr(C)]
@@ -79,7 +81,11 @@ pub struct BloomPush {
     pub outline_width: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<InstanceData>() == 32);
+const _: () = assert!(std::mem::size_of::<InstanceData>() == 40);
+const _: () = assert!(std::mem::offset_of!(InstanceData, skin_address) == 16);
+const _: () = assert!(std::mem::offset_of!(InstanceData, material_index) == 24);
+const _: () = assert!(std::mem::offset_of!(InstanceData, skin_base) == 32);
+const _: () = assert!(std::mem::offset_of!(InstanceData, selected) == 36);
 const _: () = assert!(std::mem::size_of::<BloomPush>() == 96);
 
 struct DepthArray {

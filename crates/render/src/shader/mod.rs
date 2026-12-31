@@ -213,7 +213,12 @@ impl ShaderSet {
             return;
         }
         self.mesh_samples = samples;
-        for name in ["visibility", "visibility_cutout"] {
+        for name in [
+            "visibility",
+            "visibility_cutout",
+            "visibility_skinned",
+            "visibility_cutout_skinned",
+        ] {
             let Some(program) = self.programs.get_mut(name) else {
                 continue;
             };
@@ -225,7 +230,13 @@ impl ShaderSet {
     }
 
     fn raster_samples(&self, name: &str) -> vk::SampleCountFlags {
-        if matches!(name, "visibility" | "visibility_cutout") {
+        if matches!(
+            name,
+            "visibility"
+                | "visibility_cutout"
+                | "visibility_skinned"
+                | "visibility_cutout_skinned"
+        ) {
             self.mesh_samples
         } else {
             vk::SampleCountFlags::TYPE_1
@@ -448,7 +459,8 @@ impl ShaderSet {
         } else if !state::is_fullscreen(&name) {
             reflect::validate_bindless(&interface).map_err(Error::ShaderInterface)?;
         }
-        let vertex_layout = pipeline::vertex_layout(&name);
+        let skinned = name.ends_with("_skinned");
+        let vertex_layout = pipeline::vertex_layout(&name, skinned);
         check_vertex_inputs(&name, &interface.vertex_inputs, vertex_layout)?;
         let state = state::description(&name);
         let gpu = self.build_gpu(
@@ -556,7 +568,7 @@ impl ShaderSet {
         let depth_format = if state::is_fullscreen(name)
             || state::is_particle_shader(name)
             || state::is_ui_shader(name)
-            || name == "silhouette"
+            || matches!(name, "silhouette" | "silhouette_skinned")
         {
             vk::Format::UNDEFINED
         } else {
@@ -633,7 +645,7 @@ impl ShaderSet {
             if state::is_fullscreen(name)
                 || state::is_particle_shader(name)
                 || state::is_ui_shader(name)
-                || name == "silhouette"
+                || matches!(name, "silhouette" | "silhouette_skinned")
             {
                 vk::Format::UNDEFINED
             } else {
@@ -872,9 +884,11 @@ fn embedded_program(program: &embedded::EmbeddedProgram) -> Result<Compiled, Err
 
 fn program_color(name: &str, swapchain: vk::Format) -> Option<vk::Format> {
     match name {
-        "shadow" | "shadow_cutout" => None,
-        "visibility" | "visibility_cutout" => Some(vk::Format::R32G32_UINT),
-        "bloom_down" | "bloom_up" | "particle" | "silhouette" => {
+        "shadow" | "shadow_cutout" | "shadow_skinned" | "shadow_cutout_skinned" => None,
+        "visibility" | "visibility_cutout" | "visibility_skinned" | "visibility_cutout_skinned" => {
+            Some(vk::Format::R32G32_UINT)
+        }
+        "bloom_down" | "bloom_up" | "particle" | "silhouette" | "silhouette_skinned" => {
             Some(vk::Format::R16G16B16A16_SFLOAT)
         }
         _ => Some(swapchain),

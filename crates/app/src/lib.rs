@@ -1408,6 +1408,13 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 let editor = std::cell::RefCell::new(self.editor.take());
                 let draw = {
                     let _span = profile::span!("draw", profile::COLOR_FRAME);
+                    let skin_entries = animations::build_skin_frame(
+                        &self.scene,
+                        &self.meshes,
+                        &self.animation_runtime,
+                        &self.extract.draws,
+                    );
+                    let skin_frame = render::SkinFrame::new(&skin_entries);
                     let Some(render) = self.render.as_mut() else {
                         self.editor = editor.into_inner();
                         profile::frame_mark();
@@ -1432,6 +1439,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     let draw = render.draw(
                         &self.view.free,
                         &self.extract.draws,
+                        &skin_frame,
                         &selection,
                         &self.extract.lights,
                         self.extract.environment,

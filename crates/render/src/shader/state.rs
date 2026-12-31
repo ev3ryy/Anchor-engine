@@ -39,7 +39,7 @@ impl GraphicsState {
 pub fn description(name: &str) -> GraphicsState {
     match name {
         // Point-cube faces have no Y-flip; CSM/spot do. Skip cull so both stay valid.
-        "shadow" | "shadow_cutout" => GraphicsState {
+        "shadow" | "shadow_cutout" | "shadow_skinned" | "shadow_cutout_skinned" => GraphicsState {
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
             cull: vk::CullModeFlags::NONE,
             front_face: vk::FrontFace::COUNTER_CLOCKWISE,
@@ -84,7 +84,7 @@ pub fn description(name: &str) -> GraphicsState {
             depth_compare: vk::CompareOp::ALWAYS,
             blend: BlendMode::PremultipliedAlpha,
         },
-        "silhouette" => GraphicsState {
+        "silhouette" | "silhouette_skinned" => GraphicsState {
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
             cull: vk::CullModeFlags::NONE,
             front_face: vk::FrontFace::COUNTER_CLOCKWISE,

@@ -65,10 +65,14 @@ pub(crate) fn bounds(primitive: Primitive) -> crate::culling::Bounds {
 pub(crate) struct DrawMesh {
     pub vertex: vk::Buffer,
     pub index: vk::Buffer,
+    pub skin: vk::Buffer,
     pub vertex_address: u64,
     pub index_address: u64,
+    pub skin_address: u64,
     pub vertex_offset: vk::DeviceSize,
     pub index_offset: vk::DeviceSize,
+    pub skin_offset: vk::DeviceSize,
+    pub skinned: bool,
     /// Host-visible primitives are published with a host write barrier.
     /// Device-local imports are published by the copy that filled them.
     pub host: bool,
@@ -108,10 +112,14 @@ impl Cache {
         std::array::from_fn(|index| DrawMesh {
             vertex: self.slots[index].vertices.buffer,
             index: self.slots[index].indices.buffer,
+            skin: vk::Buffer::null(),
             vertex_address: self.slots[index].vertices.device_address(device),
             index_address: self.slots[index].indices.device_address(device),
+            skin_address: 0,
             vertex_offset: 0,
             index_offset: 0,
+            skin_offset: 0,
+            skinned: false,
             host: true,
         })
     }

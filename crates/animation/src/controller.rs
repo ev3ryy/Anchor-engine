@@ -500,6 +500,7 @@ pub struct AnimationInstance {
     render: Pose,
     models: Vec<Mat4>,
     render_models: Vec<Mat4>,
+    render_palette: crate::skin::SkinPalette,
     blend: BlendContext,
     normal_layers: [Layer; MAX_NORMAL_LAYERS],
     additive_layers: [Layer; MAX_ADDITIVE_LAYERS],
@@ -517,6 +518,7 @@ impl AnimationInstance {
         let joint_count = rig.joint_count();
         let events = [AnimationEvent::EMPTY; MAX_EVENTS_PER_TICK];
         let rest_models = rig.rest_model_matrices();
+        let render_palette = crate::skin::SkinPalette::from_rig(&rig);
         Self {
             id,
             entity_key,
@@ -524,6 +526,7 @@ impl AnimationInstance {
             render: Pose::from_rest(&rig),
             models: rest_models.clone(),
             render_models: rest_models,
+            render_palette,
             blend: BlendContext::from_rig(&rig),
             normal_layers: std::array::from_fn(|_| Layer::new(joint_count)),
             additive_layers: std::array::from_fn(|_| Layer::new(joint_count)),
@@ -572,6 +575,10 @@ impl AnimationInstance {
 
     pub fn render_model_matrix(&self, joint: usize) -> Option<Mat4> {
         self.render_models.get(joint).copied()
+    }
+
+    pub fn render_palette(&self) -> &crate::skin::SkinPalette {
+        &self.render_palette
     }
 
     pub fn is_finished(&self) -> bool {
@@ -1068,6 +1075,9 @@ impl AnimationInstance {
             Mat4::IDENTITY,
             &mut self.render_models,
         );
+        let _ = self
+            .render_palette
+            .compute(&self.rig, &self.render_models);
     }
 
     pub(crate) fn hash_state(&self, hash: &mut Fnv1a64) {

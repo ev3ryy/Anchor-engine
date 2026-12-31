@@ -20,6 +20,7 @@ pub mod primitive;
 mod queue;
 mod settings;
 mod shader;
+mod skin;
 mod surface;
 mod swapchain;
 mod sync;
@@ -35,6 +36,10 @@ pub use camera::Camera;
 pub use material::{MaterialDesc, MaterialId, mip_bias_quarters, with_mip_bias};
 pub use particle::ParticleGpuDiagnostics;
 pub use settings::{MsaaSamples, RenderSettings, TonemapMode, effective_msaa};
+pub use skin::{
+    MAX_SKIN_JOINTS, SKIN_NONE, SKIN_PALETTE_CAPACITY, SkinBounds, SkinDiagnostics, SkinEntry,
+    SkinFrame, skin_bounds,
+};
 pub use texture::{
     ImageLevel, PlannedCopy, SamplerId, TextureClass, TextureFormat, TextureId, level_extent,
     mip_count, plan_copies,
@@ -237,6 +242,9 @@ pub struct Context {
     draw_order: Vec<usize>,
     draw_batches: Vec<instances::Batch>,
     draw_list: instances::DrawList,
+    skin_draws: Vec<skin::SkinDraw>,
+    skin_lookup: Vec<(scene::Entity, usize)>,
+    skin_diagnostics: SkinDiagnostics,
     outline: Outline,
     settings: RenderSettings,
     sample_support: vk::SampleCountFlags,
@@ -399,6 +407,9 @@ impl Context {
             draw_order: Vec::new(),
             draw_batches: Vec::new(),
             draw_list: instances::DrawList::new(),
+            skin_draws: Vec::new(),
+            skin_lookup: Vec::new(),
+            skin_diagnostics: SkinDiagnostics::default(),
             outline: Outline::default(),
             settings,
             sample_support,
@@ -635,6 +646,7 @@ impl Context {
         &mut self,
         camera: &Camera,
         draws: &[scene::Draw],
+        skin: &SkinFrame<'_>,
         selection: &[scene::Entity],
         lights: &[scene::ExtractedLight],
         environment: Option<scene::ExtractedEnvironment>,
@@ -793,6 +805,76 @@ impl Context {
             self.poll_textures()?;
         }
 
+        let mut skin_draws = std::mem::take(&mut self.skin_draws);
+        {
+            let mut diagnostics = SkinDiagnostics::default();
+            skin_draws.clear();
+            if draws_scene {
+                let mut lookup = std::mem::take(&mut self.skin_lookup);
+                lookup.clear();
+                lookup.extend(skin.entries.iter().enumerate().map(|(index, entry)| {
+                    (entry.entity, index)
+                }));
+                lookup.sort_unstable_by_key(|(entity, _)| entity.packed());
+                let mut cursor = 0usize;
+                for &draw_index in &self.draw_order {
+                    let draw = &draws[draw_index];
+                    let mut plan = skin::SkinDraw::static_draw();
+                    if let scene::Model::Mesh(id) = draw.model
+                        && let Some(joint_count) = self.meshes.skin_joint_count(id)
+                    {
+                        diagnostics.skinned_draws = diagnostics.skinned_draws.saturating_add(1);
+                        let entry = lookup
+                            .binary_search_by_key(&draw.entity.packed(), |(entity, _)| {
+                                entity.packed()
+                            })
+                            .ok()
+                            .and_then(|position| skin.entries.get(lookup[position].1));
+                        let joints = joint_count as usize;
+                        let mut base = None;
+                        if let Some(entry) = entry
+                            && entry.palette.len() >= joints
+                        {
+                            if cursor
+                                .checked_add(joints)
+                                .is_some_and(|end| end <= skin::SKIN_PALETTE_CAPACITY)
+                            {
+                                let candidate = cursor as u32;
+                                if self
+                                    .bindless
+                                    .write_skin_palette(candidate, &entry.palette[..joints])
+                                {
+                                    cursor += joints;
+                                    diagnostics.palette_joints = diagnostics
+                                        .palette_joints
+                                        .saturating_add(joints as u32);
+                                    base = Some(candidate);
+                                }
+                            } else {
+                                diagnostics.palette_overflows =
+                                    diagnostics.palette_overflows.saturating_add(1);
+                            }
+                        }
+                        plan.base = match base {
+                            Some(base) => base,
+                            None => {
+                                diagnostics.palette_fallbacks =
+                                    diagnostics.palette_fallbacks.saturating_add(1);
+                                skin::SKIN_NONE
+                            }
+                        };
+                        plan.bounds = base
+                            .and_then(|_| entry)
+                            .and_then(|entry| entry.bounds)
+                            .map(SkinBounds::to_bounds);
+                    }
+                    skin_draws.push(plan);
+                }
+                self.skin_lookup = lookup;
+            }
+            self.skin_diagnostics = diagnostics;
+        }
+
         let index = image_index as usize;
         let swapchain_image = self.swapchain.images[index];
         let swapchain_view = self.swapchain.views[index];
@@ -833,7 +915,7 @@ impl Context {
         let mut draw_list = std::mem::take(&mut self.draw_list);
         if draws_scene {
             let _span = profile::span!("cull", profile::COLOR_RENDER);
-            let bounds = instance_bounds(draws, &self.draw_order, &self.meshes);
+            let bounds = instance_bounds(draws, &self.draw_order, &self.meshes, &skin_draws);
             let layers = shadow_layer_culls(&prepared);
             let index_counts = self.primitives.index_counts();
             instances::fill_draw_list(
@@ -884,10 +966,11 @@ impl Context {
                 frame::InstanceData {
                     vertex_address: 0,
                     index_address: 0,
+                    skin_address: 0,
                     material_index: 0,
                     index_offset: 0,
+                    skin_base: skin::SKIN_NONE,
                     selected: 0,
-                    pad0: 0,
                 };
                 self.draw_order.len()
             ];
@@ -907,13 +990,22 @@ impl Context {
                         generation: draw.material.generation,
                     })
                     .unwrap_or(0);
+                let skin_base = skin_draws
+                    .get(slot)
+                    .map_or(skin::SKIN_NONE, |draw| draw.base);
+                let skin_address = if skin_base == skin::SKIN_NONE {
+                    0
+                } else {
+                    mesh.skin_address
+                };
                 records[slot] = frame::InstanceData {
                     vertex_address: mesh.vertex_address,
                     index_address: mesh.index_address,
+                    skin_address,
                     material_index,
                     index_offset: 0,
+                    skin_base,
                     selected: u32::from(selection.contains(&draw.entity)),
-                    pad0: 0,
                 };
             }
             if scene.is_some() {
@@ -927,6 +1019,7 @@ impl Context {
                 );
                 self.frame.write_instances(&records);
             }
+            self.skin_draws = skin_draws;
             (meshes, descriptor_set, material_buffers, cutout)
         };
         let selection_active = !selection.is_empty();
@@ -939,10 +1032,17 @@ impl Context {
                     self.shaders.compute("shade_msaa")?
                 },
                 visibility: self.shaders.pipeline("visibility", &[])?,
+                visibility_skinned: self.shaders.pipeline("visibility_skinned", &[])?,
                 visibility_cutout: self.shaders.pipeline("visibility_cutout", &[])?,
+                visibility_cutout_skinned: self
+                    .shaders
+                    .pipeline("visibility_cutout_skinned", &[])?,
                 shadow: self.shaders.pipeline("shadow", &[])?,
+                shadow_skinned: self.shaders.pipeline("shadow_skinned", &[])?,
                 silhouette: self.shaders.pipeline("silhouette", &[])?,
+                silhouette_skinned: self.shaders.pipeline("silhouette_skinned", &[])?,
                 shadow_cutout: self.shaders.pipeline("shadow_cutout", &[])?,
+                shadow_cutout_skinned: self.shaders.pipeline("shadow_cutout_skinned", &[])?,
                 bloom_down: self.shaders.pipeline("bloom_down", &[])?,
                 bloom_up: self.shaders.pipeline("bloom_up", &[])?,
                 post: self.shaders.pipeline("post", &[])?,
@@ -1172,6 +1272,11 @@ impl Context {
         self.device.graphics.handle
     }
 
+    /// Diagnostics of the most recently prepared frame's skin palettes.
+    pub fn skin_diagnostics(&self) -> SkinDiagnostics {
+        self.skin_diagnostics
+    }
+
     fn ensure_viewport(&mut self, width: u32, height: u32) -> Result<(), Error> {
         let format = self.swapchain.format;
         let extent = vk::Extent2D { width, height };
@@ -1249,10 +1354,15 @@ struct FrameShaders {
     cull: shader::DrawBinding,
     shade: shader::DrawBinding,
     visibility: shader::DrawBinding,
+    visibility_skinned: shader::DrawBinding,
     visibility_cutout: shader::DrawBinding,
+    visibility_cutout_skinned: shader::DrawBinding,
     shadow: shader::DrawBinding,
+    shadow_skinned: shader::DrawBinding,
     silhouette: shader::DrawBinding,
+    silhouette_skinned: shader::DrawBinding,
     shadow_cutout: shader::DrawBinding,
+    shadow_cutout_skinned: shader::DrawBinding,
     bloom_down: shader::DrawBinding,
     bloom_up: shader::DrawBinding,
     post: shader::DrawBinding,
@@ -1420,17 +1530,22 @@ fn instance_bounds(
     draws: &[scene::Draw],
     order: &[usize],
     meshes: &meshes::MeshCache,
+    skin_draws: &[skin::SkinDraw],
 ) -> Vec<culling::Bounds> {
     order
         .iter()
-        .map(|&index| {
+        .enumerate()
+        .map(|(slot, &index)| {
             let draw = &draws[index];
-            let local = match draw.model {
-                scene::Model::Primitive(primitive) => primitive::bounds(primitive),
-                scene::Model::Mesh(id) => {
-                    meshes.bounds(id).unwrap_or_else(culling::Bounds::infinite)
-                }
-            };
+            let local = skin_draws
+                .get(slot)
+                .and_then(|skin| skin.bounds)
+                .unwrap_or_else(|| match draw.model {
+                    scene::Model::Primitive(primitive) => primitive::bounds(primitive),
+                    scene::Model::Mesh(id) => {
+                        meshes.bounds(id).unwrap_or_else(culling::Bounds::infinite)
+                    }
+                });
             culling::transform_bounds(local, draw.world)
         })
         .collect()
@@ -1966,8 +2081,12 @@ fn record_shadows(
                 draw_geometry(
                     device,
                     command_buffer,
-                    drawn.shadow,
-                    drawn.shadow_cutout,
+                    GeometrySet {
+                        opaque: drawn.shadow,
+                        opaque_skinned: drawn.shadow_skinned,
+                        cutout: drawn.shadow_cutout,
+                        cutout_skinned: drawn.shadow_cutout_skinned,
+                    },
                     descriptor_set,
                     frame_set,
                     layer_batches,
@@ -2120,8 +2239,12 @@ fn record_visibility(
         draw_geometry(
             device,
             command_buffer,
-            drawn.visibility,
-            drawn.visibility_cutout,
+            GeometrySet {
+                opaque: drawn.visibility,
+                opaque_skinned: drawn.visibility_skinned,
+                cutout: drawn.visibility_cutout,
+                cutout_skinned: drawn.visibility_cutout_skinned,
+            },
             descriptor_set,
             targets.descriptor_set(),
             visible,
@@ -2318,8 +2441,7 @@ fn record_silhouette(
         draw_geometry(
             device,
             command_buffer,
-            drawn.silhouette,
-            drawn.silhouette,
+            GeometrySet::single(drawn.silhouette, drawn.silhouette_skinned),
             descriptor_set,
             targets.descriptor_set(),
             visible,
@@ -2771,11 +2893,39 @@ fn draw_fullscreen(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct GeometrySet {
+    opaque: shader::DrawBinding,
+    opaque_skinned: shader::DrawBinding,
+    cutout: shader::DrawBinding,
+    cutout_skinned: shader::DrawBinding,
+}
+
+impl GeometrySet {
+    fn single(opaque: shader::DrawBinding, opaque_skinned: shader::DrawBinding) -> Self {
+        Self {
+            opaque,
+            opaque_skinned,
+            cutout: opaque,
+            cutout_skinned: opaque_skinned,
+        }
+    }
+
+    fn pick(&self, cutout: bool, skinned: bool) -> shader::DrawBinding {
+        match (cutout, skinned) {
+            (false, false) => self.opaque,
+            (false, true) => self.opaque_skinned,
+            (true, false) => self.cutout,
+            (true, true) => self.cutout_skinned,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_geometry(
     device: &ash::Device,
     command_buffer: vk::CommandBuffer,
-    opaque: shader::DrawBinding,
-    cutout_pipeline: shader::DrawBinding,
+    geometry: GeometrySet,
     bindless: vk::DescriptorSet,
     frame_set: vk::DescriptorSet,
     batches: &[instances::Batch],
@@ -2791,6 +2941,7 @@ fn draw_geometry(
             std::mem::size_of::<material::FramePush>(),
         )
     };
+    let opaque = geometry.opaque;
     unsafe {
         device.cmd_bind_pipeline(
             command_buffer,
@@ -2833,11 +2984,13 @@ fn draw_geometry(
             }],
         );
     }
-    let mut bound_cutout = false;
+    let mut bound = (false, false);
     for (index, batch) in batches.iter().enumerate() {
+        let mesh = meshes[index];
         let is_cutout = split && cutout.get(index).copied().unwrap_or(false);
-        if is_cutout != bound_cutout {
-            let pipeline = if is_cutout { cutout_pipeline } else { opaque };
+        let key = (is_cutout, mesh.skinned);
+        if key != bound {
+            let pipeline = geometry.pick(key.0, key.1);
             unsafe {
                 device.cmd_bind_pipeline(
                     command_buffer,
@@ -2845,21 +2998,29 @@ fn draw_geometry(
                     pipeline.pipeline,
                 )
             };
-            bound_cutout = is_cutout;
+            bound = key;
         }
-        let mesh = meshes[index];
         frame.material_index = batch.material_index;
         frame.instance_base = batch.begin;
         let tail = unsafe {
             std::slice::from_raw_parts((&frame.material_index as *const u32).cast::<u8>(), 8)
         };
         unsafe {
-            device.cmd_bind_vertex_buffers(
-                command_buffer,
-                0,
-                &[mesh.vertex],
-                &[mesh.vertex_offset],
-            );
+            if mesh.skinned {
+                device.cmd_bind_vertex_buffers(
+                    command_buffer,
+                    0,
+                    &[mesh.vertex, mesh.skin],
+                    &[mesh.vertex_offset, mesh.skin_offset],
+                );
+            } else {
+                device.cmd_bind_vertex_buffers(
+                    command_buffer,
+                    0,
+                    &[mesh.vertex],
+                    &[mesh.vertex_offset],
+                );
+            }
             device.cmd_bind_index_buffer(
                 command_buffer,
                 mesh.index,

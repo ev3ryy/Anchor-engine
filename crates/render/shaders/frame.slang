@@ -34,10 +34,11 @@ struct ClusterGroup {
 struct InstanceData {
     uint64_t vertex_address;
     uint64_t index_address;
+    uint64_t skin_address;
     uint material_index;
     uint index_offset;
+    uint skin_base;
     uint selected;
-    uint pad0;
 };
 
 [[vk::binding(0, 1)]]

@@ -177,6 +177,7 @@ pub(crate) fn checks(window: &Window) -> Result<(), String> {
         .draw(
             &camera,
             &[],
+            &crate::SkinFrame::empty(),
             &[],
             &[],
             None,
@@ -212,6 +213,7 @@ pub(crate) fn checks(window: &Window) -> Result<(), String> {
         .draw(
             &camera,
             &[],
+            &crate::SkinFrame::empty(),
             &[],
             &[],
             None,
@@ -260,6 +262,7 @@ pub(crate) fn checks(window: &Window) -> Result<(), String> {
         .draw(
             &camera,
             &[],
+            &crate::SkinFrame::empty(),
             &[],
             &[],
             None,
@@ -318,6 +321,7 @@ pub(crate) fn checks(window: &Window) -> Result<(), String> {
         .draw(
             &camera,
             &[],
+            &crate::SkinFrame::empty(),
             &[],
             &[],
             None,

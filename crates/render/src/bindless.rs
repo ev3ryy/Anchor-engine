@@ -1,8 +1,10 @@
+use animation::SkinMatrix;
 use ash::{Device, Instance, vk};
 
 use crate::Error;
 use crate::gpu::GpuBuffer;
 use crate::instances;
+use crate::skin;
 use crate::material::{
     GpuLight, HEADER_STRIDE, LIGHT_CAPACITY, LIGHT_STRIDE, MATERIAL_CAPACITY, MaterialDesc,
     MaterialId, MaterialStore, PARAM_STRIDE,
@@ -39,6 +41,7 @@ pub struct Bindless {
     params: GpuBuffer,
     worlds: GpuBuffer,
     lights: GpuBuffer,
+    skin_matrices: GpuBuffer,
     textures: TextureStore,
     materials: MaterialStore,
 }
@@ -180,6 +183,30 @@ impl Bindless {
             }
         };
 
+        let skin_bytes = (skin::MAX_SKIN_JOINTS * std::mem::size_of::<SkinMatrix>())
+            as vk::DeviceSize;
+        let skin_matrices = match GpuBuffer::host_visible(
+            instance,
+            physical_device,
+            device,
+            skin_bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+        ) {
+            Ok(buffer) => buffer,
+            Err(err) => {
+                drop(lights);
+                drop(worlds);
+                drop(params);
+                drop(headers);
+                unsafe {
+                    device.destroy_descriptor_pool(pool, None);
+                    device.destroy_pipeline_layout(pipeline_layout, None);
+                    device.destroy_descriptor_set_layout(set_layout, None);
+                }
+                return Err(err);
+            }
+        };
+
         let mut heap = Self {
             device: device.clone(),
             set_layout,
@@ -191,6 +218,7 @@ impl Bindless {
             params,
             worlds,
             lights,
+            skin_matrices,
             textures: TextureStore::new(instance, physical_device, device, texture_capacity),
             materials: MaterialStore::new(MATERIAL_CAPACITY),
         };
@@ -198,10 +226,12 @@ impl Bindless {
         let params = heap.params.buffer;
         let worlds = heap.worlds.buffer;
         let lights = heap.lights.buffer;
+        let skin = heap.skin_matrices.buffer;
         heap.write_buffer(2, header)?;
         heap.write_buffer(3, params)?;
         heap.write_buffer(4, worlds)?;
         heap.write_buffer(5, lights)?;
+        heap.write_buffer(6, skin)?;
         heap.create_samplers(anisotropy)?;
         Ok(heap)
     }
@@ -388,13 +418,33 @@ impl Bindless {
         self.materials.is_cutout(index)
     }
 
-    pub fn host_buffers(&self) -> [vk::Buffer; 4] {
+    pub fn host_buffers(&self) -> [vk::Buffer; 5] {
         [
             self.headers.buffer,
             self.params.buffer,
             self.worlds.buffer,
             self.lights.buffer,
+            self.skin_matrices.buffer,
         ]
+    }
+
+    pub fn write_skin_palette(&mut self, base: u32, palette: &[SkinMatrix]) -> bool {
+        let start = base as usize;
+        let end = match start.checked_add(palette.len()) {
+            Some(end) => end,
+            None => return false,
+        };
+        if end > skin::SKIN_PALETTE_CAPACITY {
+            return false;
+        }
+        let mapped = self.skin_matrices.mapped().cast::<SkinMatrix>();
+        for (offset, entry) in palette.iter().enumerate() {
+            // SAFETY: every slot from `start` to `end` is inside the host-mapped palette.
+            unsafe {
+                mapped.add(start + offset).write(*entry);
+            }
+        }
+        true
     }
 
     pub fn write_lights(&mut self, lights: &[GpuLight], count: u32) {
@@ -556,9 +606,15 @@ fn create_set_layout(
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(1)
             .stage_flags(stages),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(6)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(mesh),
     ];
     let flags = [
         vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND,
+        vk::DescriptorBindingFlags::empty(),
         vk::DescriptorBindingFlags::empty(),
         vk::DescriptorBindingFlags::empty(),
         vk::DescriptorBindingFlags::empty(),
@@ -610,7 +666,7 @@ fn create_pool(device: &Device, texture_capacity: u32) -> Result<vk::DescriptorP
         },
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_BUFFER,
-            descriptor_count: 4,
+            descriptor_count: 5,
         },
     ];
     let info = vk::DescriptorPoolCreateInfo::default()

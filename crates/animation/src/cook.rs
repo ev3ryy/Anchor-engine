@@ -15,11 +15,21 @@ use crate::doc::clip::{
 };
 use crate::doc::rig::valid_guid;
 use crate::error::{ClipError, Error};
-use crate::math::{Quat, Vec3};
+use crate::math::{Quat, Transform, Vec3};
+use crate::pose::Pose;
 use crate::quantization::{Float3Key, QuatKey};
 use crate::rig::Rig;
+use crate::sampler::SamplingCache;
 
 pub fn cook_clip_document(document: &ClipDocument, rig: &Rig) -> Result<CookedClip, Error> {
+    cook_clip_document_with_reference(document, rig, None)
+}
+
+pub fn cook_clip_document_with_reference(
+    document: &ClipDocument,
+    rig: &Rig,
+    reference: Option<&Clip>,
+) -> Result<CookedClip, Error> {
     if document.version != CLIP_DOCUMENT_VERSION {
         return Err(ClipError::InvalidVersion(document.version).into());
     }
@@ -28,11 +38,92 @@ pub fn cook_clip_document(document: &ClipDocument, rig: &Rig) -> Result<CookedCl
     }
     validate_clip_name(&document.name)?;
     validate_rig_path(&document.name, &document.rig)?;
+    if let Some(reference_path) = &document.additive_reference {
+        validate_reference_path(&document.name, reference_path)?;
+        if !document.additive {
+            return Err(ClipError::InvalidInput(format!(
+                "clip {:?}: additive_reference requires additive: true",
+                document.name
+            ))
+            .into());
+        }
+    }
     validate_bake(document)?;
 
     let duration_units = duration_to_units(&document.name, document.duration)?;
+    let snapshot_stride_units = choose_snapshot_stride(duration_units, rig.joint_count());
+    let mut warnings = Vec::new();
+    if document.additive && document.additive_reference.is_some() {
+        let reference_path = document
+            .additive_reference
+            .as_deref()
+            .unwrap_or_default();
+        let reference_clip = match reference {
+            Some(clip) => clip,
+            None => {
+                return Err(ClipError::InvalidInput(format!(
+                    "clip {:?}: additive reference {reference_path:?} was not supplied to the cook",
+                    document.name
+                ))
+                .into());
+            }
+        };
+        if reference_clip.is_additive() {
+            return Err(ClipError::InvalidInput(format!(
+                "clip {:?}: additive reference {reference_path:?} is itself additive",
+                document.name
+            ))
+            .into());
+        }
+        reference_clip.check_rig(rig)?;
+        if duration_units > reference_clip.duration_units() {
+            return Err(ClipError::InvalidInput(format!(
+                "clip {:?}: duration {} units exceeds additive reference {reference_path:?} duration {} units",
+                document.name,
+                duration_units,
+                reference_clip.duration_units()
+            ))
+            .into());
+        }
+        let target = cook_plain_clip(
+            document,
+            rig,
+            duration_units,
+            snapshot_stride_units,
+            false,
+            &mut warnings,
+        )?;
+        let clip = cook_additive_relative(
+            document,
+            rig,
+            duration_units,
+            snapshot_stride_units,
+            &target,
+            reference_clip,
+        )?;
+        return Ok(CookedClip { clip, warnings });
+    }
+
+    let clip = cook_plain_clip(
+        document,
+        rig,
+        duration_units,
+        snapshot_stride_units,
+        document.additive,
+        &mut warnings,
+    )?;
+    Ok(CookedClip { clip, warnings })
+}
+
+fn cook_plain_clip(
+    document: &ClipDocument,
+    rig: &Rig,
+    duration_units: u32,
+    snapshot_stride_units: u32,
+    additive: bool,
+    warnings: &mut Vec<ClipWarning>,
+) -> Result<Clip, Error> {
     let joint_count = rig.joint_count();
-    let snapshot_stride_units = choose_snapshot_stride(duration_units, joint_count);
     let mut doc_tracks: Vec<Option<&TrackDocument>> = vec![None; joint_count];
     for track in &document.tracks {
         let joint = match rig.find_joint(&track.joint) {
@@ -67,7 +158,6 @@ pub fn cook_clip_document(document: &ClipDocument, rig: &Rig) -> Result<CookedCl
         }
     }
 
-    let mut warnings = Vec::new();
     let translation = cook_stream::<TranslationKind>(
         &document.name,
         document.duration,
@@ -76,7 +166,7 @@ pub fn cook_clip_document(document: &ClipDocument, rig: &Rig) -> Result<CookedCl
         "translation",
         rig,
         &doc_tracks,
-        &mut warnings,
+        warnings,
     )?;
     let rotation = cook_stream::<RotationKind>(
         &document.name,
@@ -86,7 +176,7 @@ pub fn cook_clip_document(document: &ClipDocument, rig: &Rig) -> Result<CookedCl
         "rotation",
         rig,
         &doc_tracks,
-        &mut warnings,
+        warnings,
     )?;
     let scale = cook_stream::<ScaleKind>(
         &document.name,
@@ -96,25 +186,24 @@ pub fn cook_clip_document(document: &ClipDocument, rig: &Rig) -> Result<CookedCl
         "scale",
         rig,
         &doc_tracks,
-        &mut warnings,
+        warnings,
     )?;
     let events = cook_events(document, duration_units)?;
 
-    let clip = Clip::from_parts(
+    Ok(Clip::from_parts(
         document.name.clone(),
         rig.rig_hash(),
         duration_units,
         joint_count,
         document.looping,
-        false,
+        additive,
         document.root_motion,
         snapshot_stride_units,
         translation,
         rotation,
         scale,
         events,
-    );
-    Ok(CookedClip { clip, warnings })
+    ))
 }
 
 fn choose_snapshot_stride(duration_units: u32, joint_count: usize) -> u32 {
@@ -155,6 +244,21 @@ fn validate_rig_path(clip_name: &str, path: &str) -> Result<(), Error> {
     if path.is_empty() || path.len() > 1024 || path.contains('\0') {
         return Err(ClipError::InvalidInput(format!(
             "clip {clip_name:?}: rig path must be 1..=1024 UTF-8 bytes without NUL"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_reference_path(clip_name: &str, path: &str) -> Result<(), Error> {
+    validate_rig_path(clip_name, path)?;
+    if path.starts_with('/')
+        || path.starts_with('\\')
+        || path.contains(':')
+        || path.split(['/', '\\']).any(|segment| segment == "..")
+    {
+        return Err(ClipError::InvalidInput(format!(
+            "clip {clip_name:?}: additive reference path {path:?} must stay within the project root"
         ))
         .into());
     }
@@ -493,6 +597,30 @@ fn cook_stream<K: CookStream>(
         per_track.push(entries);
     }
 
+    encode_stream_from_values(
+        clip_name,
+        channel_name,
+        duration_units,
+        snapshot_stride_units,
+        rig,
+        per_track,
+        K::encode,
+    )
+}
+
+fn encode_stream_from_values<V: Copy, Key: Copy, F>(
+    clip_name: &str,
+    channel_name: &str,
+    duration_units: u32,
+    snapshot_stride_units: u32,
+    rig: &Rig,
+    per_track: Vec<Vec<(u32, V, bool)>>,
+    encode: F,
+) -> Result<ClipStream<Key>, Error>
+where
+    F: Fn(V) -> Result<Key, Error>,
+{
+    let joint_count = rig.joint_count();
     let mut unique_times: BTreeSet<u32> = BTreeSet::new();
     for entries in &per_track {
         for (units, _, _) in entries {
@@ -540,7 +668,7 @@ fn cook_stream<K: CookStream>(
         .into());
     }
 
-    let mut flat: Vec<(u16, u16, bool, K::Value)> = Vec::with_capacity(total_keys);
+    let mut flat: Vec<(u16, u16, bool, V)> = Vec::with_capacity(total_keys);
     for (track_index, entries) in per_track.iter().enumerate() {
         let track = match u16::try_from(track_index) {
             Ok(track) if track & !TRACK_MASK == 0 => track,
@@ -585,10 +713,10 @@ fn cook_stream<K: CookStream>(
     }
 
     let key_count = flat.len();
-    let mut keys: Vec<StreamKey<K::Key>> = Vec::with_capacity(key_count);
+    let mut keys: Vec<StreamKey<Key>> = Vec::with_capacity(key_count);
     let mut last_for_track: Vec<u32> = vec![NEXT_NONE; joint_count];
     for (index, (time_index, track, step, value)) in flat.into_iter().enumerate() {
-        let encoded = K::encode(value).map_err(|error| {
+        let encoded = encode(value).map_err(|error| {
             let joint_name = rig.name_of(track as usize).unwrap_or("");
             let time_units = timepoints.get(time_index as usize).copied().unwrap_or(0);
             ClipError::InvalidKey(format!(
@@ -644,6 +772,215 @@ fn cook_stream<K: CookStream>(
         snapshot_stride_units,
     )?;
     Ok(ClipStream::from_parts(timepoints, keys, snapshots))
+}
+
+fn cook_additive_relative(
+    document: &ClipDocument,
+    rig: &Rig,
+    duration_units: u32,
+    snapshot_stride_units: u32,
+    target: &Clip,
+    reference: &Clip,
+) -> Result<Clip, Error> {
+    let translation = derive_stream(
+        &document.name,
+        "translation",
+        rig,
+        duration_units,
+        snapshot_stride_units,
+        target,
+        reference,
+        target.translation(),
+        reference.translation(),
+        |target, reference| Ok(target.translation.sub(reference.translation)),
+        Float3Key::encode,
+    )?;
+    let rotation = derive_stream(
+        &document.name,
+        "rotation",
+        rig,
+        duration_units,
+        snapshot_stride_units,
+        target,
+        reference,
+        target.rotation(),
+        reference.rotation(),
+        |target, reference| {
+            let delta = reference
+                .rotation
+                .normalize_or(Quat::IDENTITY)
+                .conjugate()
+                .mul(target.rotation.normalize_or(Quat::IDENTITY))
+                .normalize_or(Quat::IDENTITY)
+                .positive_w();
+            Ok(delta)
+        },
+        QuatKey::encode,
+    )?;
+    let scale = derive_stream(
+        &document.name,
+        "scale",
+        rig,
+        duration_units,
+        snapshot_stride_units,
+        target,
+        reference,
+        target.scale(),
+        reference.scale(),
+        |target, reference| {
+            let mut result = [1.0f32; 3];
+            for (index, component) in [
+                (target.scale.x, reference.scale.x),
+                (target.scale.y, reference.scale.y),
+                (target.scale.z, reference.scale.z),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (target_value, reference_value) = component;
+                if reference_value.abs() < 1.0e-6 || !reference_value.is_finite() {
+                    return Err(format!(
+                        "additive reference scale component {index} is near zero ({reference_value})"
+                    ));
+                }
+                result[index] = target_value / reference_value;
+            }
+            Ok(Vec3::new(result[0], result[1], result[2]))
+        },
+        Float3Key::encode,
+    )?;
+    Ok(Clip::from_parts(
+        document.name.clone(),
+        rig.rig_hash(),
+        duration_units,
+        rig.joint_count(),
+        document.looping,
+        true,
+        document.root_motion,
+        snapshot_stride_units,
+        translation,
+        rotation,
+        scale,
+        target.events().to_vec(),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn derive_stream<TK: Copy, RK: Copy, V: Copy, Key: Copy>(
+    clip_name: &str,
+    channel_name: &str,
+    rig: &Rig,
+    duration_units: u32,
+    snapshot_stride_units: u32,
+    target: &Clip,
+    reference: &Clip,
+    target_stream: &ClipStream<TK>,
+    reference_stream: &ClipStream<RK>,
+    mut delta: impl FnMut(Transform, Transform) -> Result<V, String>,
+    encode: impl Fn(V) -> Result<Key, Error>,
+) -> Result<ClipStream<Key>, Error> {
+    let joint_count = rig.joint_count();
+    let mut track_times: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); joint_count];
+    collect_stream_times(
+        clip_name,
+        channel_name,
+        target_stream,
+        target_stream.timepoints(),
+        joint_count,
+        duration_units,
+        &mut track_times,
+    )?;
+    collect_stream_times(
+        clip_name,
+        channel_name,
+        reference_stream,
+        reference_stream.timepoints(),
+        joint_count,
+        duration_units,
+        &mut track_times,
+    )?;
+    let mut target_cache = SamplingCache::new();
+    let mut reference_cache = SamplingCache::new();
+    let mut target_pose = Pose::new(joint_count);
+    let mut reference_pose = Pose::new(joint_count);
+    let mut per_track: Vec<Vec<(u32, V, bool)>> = Vec::with_capacity(joint_count);
+    for (joint, times) in track_times.iter().enumerate() {
+        let mut entries = Vec::with_capacity(times.len());
+        for &time in times {
+            target_cache.sample_into(target, time, &mut target_pose)?;
+            reference_cache.sample_into(reference, time, &mut reference_pose)?;
+            let target_joint = target_pose.joint(joint).ok_or_else(|| {
+                ClipError::InvalidInput(format!(
+                    "clip {clip_name:?} channel {channel_name}: target pose has no joint {joint}"
+                ))
+            })?;
+            let reference_joint = reference_pose.joint(joint).ok_or_else(|| {
+                ClipError::InvalidInput(format!(
+                    "clip {clip_name:?} channel {channel_name}: additive reference pose has no joint {joint}"
+                ))
+            })?;
+            let value = delta(target_joint, reference_joint).map_err(|reason| {
+                ClipError::InvalidInput(format!(
+                    "clip {clip_name:?} joint {:?} channel {channel_name} time {time}: {reason}",
+                    rig.name_of(joint).unwrap_or("")
+                ))
+            })?;
+            entries.push((time, value, false));
+        }
+        per_track.push(entries);
+    }
+    encode_stream_from_values(
+        clip_name,
+        channel_name,
+        duration_units,
+        snapshot_stride_units,
+        rig,
+        per_track,
+        encode,
+    )
+}
+
+fn collect_stream_times<TK: Copy>(
+    clip_name: &str,
+    channel_name: &str,
+    stream: &ClipStream<TK>,
+    timepoints: &[u32],
+    joint_count: usize,
+    duration_units: u32,
+    track_times: &mut [BTreeSet<u32>],
+) -> Result<(), Error> {
+    for (index, key) in stream.keys().iter().enumerate() {
+        let track = key.track() as usize;
+        let time = timepoints
+            .get(key.time_index() as usize)
+            .copied()
+            .ok_or_else(|| {
+                ClipError::InvalidStream {
+                    stream: "clip",
+                    reason: format!(
+                        "clip {clip_name:?} channel {channel_name}: key {index} time index {} is out of bounds",
+                        key.time_index()
+                    ),
+                }
+            })?;
+        if time > duration_units {
+            continue;
+        }
+        let slot = track_times.get_mut(track).ok_or_else(|| {
+            ClipError::InvalidStream {
+                stream: "clip",
+                reason: format!(
+                    "clip {clip_name:?} channel {channel_name}: key {index} track {track} is outside joint_count {joint_count}"
+                ),
+            }
+        })?;
+        slot.insert(time);
+    }
+    for times in track_times.iter_mut() {
+        times.insert(0);
+        times.insert(duration_units);
+    }
+    Ok(())
 }
 
 fn build_snapshots<V: Copy>(

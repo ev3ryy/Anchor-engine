@@ -128,10 +128,53 @@ impl fmt::Display for ClipError {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BlendError {
+    InvalidInput(String),
+    NonFinite(String),
+    JointCountMismatch { pose: usize, expected: usize },
+    MaskLengthMismatch { mask: usize, expected: usize },
+    PoseBlockCount { pose: usize, expected: usize },
+    WeightOutOfRange(String),
+    OutputJointCount { output: usize, expected: usize },
+    BlockRange { start: usize, end: usize, block_count: usize },
+}
+
+impl fmt::Display for BlendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(message) => write!(f, "invalid blend input: {message}"),
+            Self::NonFinite(field) => write!(f, "non-finite value in {field}"),
+            Self::JointCountMismatch { pose, expected } => {
+                write!(f, "pose has {pose} joints, expected {expected}")
+            }
+            Self::MaskLengthMismatch { mask, expected } => {
+                write!(f, "mask has {mask} joints, expected {expected}")
+            }
+            Self::PoseBlockCount { pose, expected } => {
+                write!(f, "pose has {pose} SoA4 blocks, expected {expected}")
+            }
+            Self::WeightOutOfRange(message) => write!(f, "layer weight out of range: {message}"),
+            Self::OutputJointCount { output, expected } => {
+                write!(f, "output pose has {output} joints, expected {expected}")
+            }
+            Self::BlockRange {
+                start,
+                end,
+                block_count,
+            } => write!(
+                f,
+                "block range {start}..{end} exceeds 0..{block_count}"
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     Math(String),
     Rig(RigError),
     Clip(ClipError),
+    Blend(BlendError),
 }
 
 impl fmt::Display for Error {
@@ -140,7 +183,14 @@ impl fmt::Display for Error {
             Self::Math(message) => write!(f, "animation math: {message}"),
             Self::Rig(error) => write!(f, "rig: {error}"),
             Self::Clip(error) => write!(f, "clip: {error}"),
+            Self::Blend(error) => write!(f, "blend: {error}"),
         }
+    }
+}
+
+impl From<BlendError> for Error {
+    fn from(value: BlendError) -> Self {
+        Self::Blend(value)
     }
 }
 

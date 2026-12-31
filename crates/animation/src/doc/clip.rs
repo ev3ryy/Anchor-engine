@@ -233,6 +233,10 @@ pub struct ClipDocument {
     pub looping: Looping,
     #[serde(default)]
     pub root_motion: RootMotionMode,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub additive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additive_reference: Option<String>,
     #[serde(default)]
     pub bake: BakeDocument,
     #[serde(default)]
@@ -256,6 +260,14 @@ impl ClipDocument {
 
     pub fn cook(&self, rig: &Rig) -> Result<CookedClip, Error> {
         cook_clip_document(self, rig)
+    }
+
+    pub fn cook_with_reference(
+        &self,
+        rig: &Rig,
+        reference: Option<&crate::clip::Clip>,
+    ) -> Result<CookedClip, Error> {
+        crate::cook::cook_clip_document_with_reference(self, rig, reference)
     }
 
     pub fn validate(&self, rig: &Rig) -> Result<(), Error> {

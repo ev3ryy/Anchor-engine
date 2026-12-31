@@ -1111,6 +1111,8 @@ mod tests {
             duration: 1.0,
             looping: Looping::Loop,
             root_motion: RootMotionMode::None,
+            additive: false,
+            additive_reference: None,
             bake: BakeDocument::default(),
             events: Vec::new(),
             tracks,

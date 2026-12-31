@@ -90,6 +90,8 @@ fn document(name: &str, duration: f32, tracks: Vec<TrackDocument>) -> ClipDocume
         duration,
         looping: Looping::Loop,
         root_motion: RootMotionMode::None,
+        additive: false,
+        additive_reference: None,
         bake: BakeDocument::default(),
         events: Vec::new(),
         tracks,

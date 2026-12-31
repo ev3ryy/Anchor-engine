@@ -1,0 +1,17 @@
+[package]
+name = "animation"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+tracy = ["profile/tracy"]
+
+[lints.cargo]
+unused_dependencies = "allow"
+
+[dependencies]
+bytemuck = { version = "1.21", features = ["derive"] }
+glam = { version = "0.30", features = ["bytemuck"] }
+profile = { path = "../profile" }
+ron = "0.10"
+serde = { version = "1", features = ["derive"] }

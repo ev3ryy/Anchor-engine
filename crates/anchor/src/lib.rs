@@ -4,6 +4,7 @@
 //! engine crates it may reach. `ENGINE_ROOT` is where the engine's workspace lives, which a
 //! scaffolded project uses to write its own manifest.
 
+pub use animation;
 pub use app;
 pub use audio;
 pub use game;

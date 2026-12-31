@@ -9,8 +9,8 @@ use scene::{
 use crate::document::{
     AnimatorLoopValue, AnimatorRootMotionValue, AnimatorValue, AudioBusValue, AudioListenerValue,
     AudioSourceValue, CharacterValue, ColliderShapeValue, ColliderValue, CollisionLayerValue,
-    Document, MotionTypeValue, Node, Override, ParticleEmitterValue, RigidBodyValue,
-    TransformValue,
+    Document, JointAttachmentValue, MotionTypeValue, Node, Override, ParticleEmitterValue,
+    RigidBodyValue, TransformValue,
 };
 use crate::{Assets, Error};
 
@@ -40,6 +40,7 @@ pub struct ResolvedNode {
     pub audio_listener: Option<AudioListener>,
     pub particle_emitter: Option<ParticleEmitter>,
     pub animator: Option<Animator>,
+    pub joint_attachment: Option<JointAttachmentValue>,
     /// The node's project components, by name and field. Untrusted until a registry validates it.
     pub extensions: scene::values::Extensions,
 }
@@ -159,6 +160,7 @@ pub fn resolve(
                 None => None,
                 Some(animator) => Some(resolve_animator(assets, animator)?),
             },
+            joint_attachment: node.joint_attachment,
             extensions: node.extensions,
         });
     }
@@ -182,6 +184,7 @@ struct Expanded {
     audio_listener: Option<AudioListenerValue>,
     particle_emitter: Option<ParticleEmitterValue>,
     animator: Option<AnimatorValue>,
+    joint_attachment: Option<JointAttachmentValue>,
     extensions: scene::values::Extensions,
 }
 
@@ -332,6 +335,9 @@ fn place(
         if node.animator.is_some() {
             root.animator.clone_from(&node.animator);
         }
+        if node.joint_attachment.is_some() {
+            root.joint_attachment.clone_from(&node.joint_attachment);
+        }
         for (name, fields) in &node.extensions {
             root.extensions.insert(name.clone(), fields.clone());
         }
@@ -372,6 +378,7 @@ fn place(
         audio_listener: node.audio_listener.clone(),
         particle_emitter: node.particle_emitter.clone(),
         animator: node.animator.clone(),
+        joint_attachment: node.joint_attachment.clone(),
         extensions: node.extensions.clone(),
     });
     for child in nodes

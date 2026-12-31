@@ -44,8 +44,8 @@ pub use cook::{cook, instantiate_or_recook};
 pub use document::{
     AnimatorLoopValue, AnimatorRootMotionValue, AnimatorValue, AudioBusValue, AudioListenerValue,
     AudioSourceValue, CameraValue, ColliderShapeValue, ColliderValue, CollisionLayerValue,
-    Document, EnvironmentValue, LightKind, LightValue, MeshValue, Node, Override,
-    ParticleEmitterValue, PrefabInstance, PrimitiveValue, RigidBodyValue, ScriptValue,
+    Document, EnvironmentValue, JointAttachmentValue, LightKind, LightValue, MeshValue, Node,
+    Override, ParticleEmitterValue, PrefabInstance, PrimitiveValue, RigidBodyValue, ScriptValue,
     TransformValue,
 };
 pub use font::{

@@ -3,10 +3,10 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use animation::{
-    AnimationCommand, BakeDocument, ChannelDocument, Clip, ClipDocument, EventDocument, IkGoal,
-    InterpolationDocument, JointMask, LayerRef, Looping, Playback, Rig, RigJoint, RootMotionMode,
-    RotationChannelDocument, Runtime, RuntimeError, SceneDescriptor, TrackDocument, Vec3,
-    VectorChannelDocument, VectorKeyDocument, quantize_speed,
+    AimIk, AnimationCommand, BakeDocument, ChannelDocument, Clip, ClipDocument, EventDocument,
+    IkConstraint, InterpolationDocument, JointMask, LayerRef, Looping, Playback, Rig, RigJoint,
+    RootMotionMode, RotationChannelDocument, Runtime, RuntimeError, SceneDescriptor, TrackDocument,
+    Vec3, VectorChannelDocument, VectorKeyDocument, quantize_speed,
 };
 
 struct TrackingAllocator;
@@ -513,37 +513,47 @@ fn additive_masks_ik_goals_and_invalid_commands() {
     runtime
         .queue_command(AnimationCommand::SetIkGoal {
             instance: id,
-            goal: IkGoal {
+            goal: IkConstraint::Aim(AimIk {
                 joint: 0,
+                forward: Vec3::Y,
+                offset: Vec3::ZERO,
                 target: Vec3::new(1.0, 2.0, 3.0),
+                up: Vec3::X,
                 pole: Vec3::new(0.0, 1.0, 0.0),
+                twist: 0.0,
                 weight: 2.0,
-            },
+            }),
         })
         .unwrap();
     runtime
         .queue_command(AnimationCommand::SetIkGoal {
             instance: id,
-            goal: IkGoal {
+            goal: IkConstraint::Aim(AimIk {
                 joint: 1,
+                forward: Vec3::Y,
+                offset: Vec3::ZERO,
                 target: Vec3::new(-1.0, 0.0, 0.0),
+                up: Vec3::X,
                 pole: Vec3::new(0.0, 0.0, 1.0),
+                twist: 0.0,
                 weight: 0.5,
-            },
+            }),
         })
         .unwrap();
     runtime.step_tick(7).unwrap();
     let goals = runtime.instance(id).unwrap().ik_goals();
     assert_eq!(goals.iter().filter(|goal| goal.is_some()).count(), 2);
-    assert_eq!(goals[0].unwrap().weight, 1.0);
-    assert_eq!(goals[1].unwrap().weight, 0.5);
+    assert!((goals[0].unwrap().weight() - 1.0).abs() < 1e-6);
+    assert!((goals[1].unwrap().weight() - 0.5).abs() < 1e-6);
 
     runtime
         .queue_command(AnimationCommand::ClearIkGoal { instance: id, joint: 0 })
         .unwrap();
     runtime.step_tick(8).unwrap();
-    assert!(runtime.instance(id).unwrap().ik_goals()[0].is_none());
-    assert!(runtime.instance(id).unwrap().ik_goals()[1].is_some());
+    let goals = runtime.instance(id).unwrap().ik_goals();
+    assert_eq!(goals.iter().filter(|goal| goal.is_some()).count(), 1);
+    assert_eq!(goals[0].unwrap().joint(), 1);
+    assert!(goals[1].is_none());
 }
 
 #[test]

@@ -63,6 +63,8 @@ pub struct Node {
     pub particle_emitter: Option<ParticleEmitterValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animator: Option<AnimatorValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint_attachment: Option<JointAttachmentValue>,
     /// Project components this node carries: component name → field name → value.
     ///
     /// The editor writes it from the schema; a name the loading process has not registered is
@@ -134,6 +136,29 @@ impl AnimatorValue {
             looping: None,
             speed: 1.0,
             root_motion: AnimatorRootMotionValue::None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JointAttachmentValue {
+    /// Node id of the animator entity; `None` uses the nearest ancestor with an `Animator`.
+    pub animator: Option<u32>,
+    pub joint: String,
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+}
+
+impl Default for JointAttachmentValue {
+    fn default() -> Self {
+        Self {
+            animator: None,
+            joint: String::new(),
+            translation: [0.0, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0, 1.0, 1.0],
         }
     }
 }

@@ -385,6 +385,116 @@ pub(crate) fn build_skin_frame_with_preview<'a>(
     entries
 }
 
+pub(crate) struct AttachmentUpdate {
+    pub changed: bool,
+    pub warning: Option<String>,
+}
+
+/// Places every `JointAttachment` node at its joint's interpolated render pose.
+///
+/// Runs after `Runtime::prepare_render` and before the frame is extracted, so attachments are a
+/// presentation transform and never touch the simulation tick.
+pub(crate) fn update_joint_attachments(
+    scene: &mut Scene,
+    runtime: &animation::Runtime,
+) -> AttachmentUpdate {
+    let mut pending = Vec::new();
+    for (entity, attachment) in scene.iter::<scene::JointAttachment>() {
+        pending.push((entity, attachment.clone()));
+    }
+    pending.sort_unstable_by_key(|(entity, _)| entity.index());
+    let mut changed = false;
+    let mut warning = None;
+    for (entity, attachment) in pending {
+        let animator_entity = match attachment.animator {
+            Some(host) => Some(host),
+            None => owning_animator(scene, entity),
+        };
+        let Some(animator_entity) = animator_entity else {
+            warning.get_or_insert_with(|| {
+                format!(
+                    "joint attachment entity {} has no animator",
+                    entity.index()
+                )
+            });
+            continue;
+        };
+        let Some(instance) = runtime.instance_for_entity(animator_entity.packed()) else {
+            warning.get_or_insert_with(|| {
+                format!(
+                    "joint attachment entity {} has no active animator",
+                    entity.index()
+                )
+            });
+            continue;
+        };
+        let Some(joint) = instance.rig().find_joint(&attachment.joint) else {
+            warning.get_or_insert_with(|| {
+                format!(
+                    "joint attachment entity {} references missing joint {:?}",
+                    entity.index(),
+                    attachment.joint
+                )
+            });
+            continue;
+        };
+        let Some(model) = instance.render_model_matrix(joint) else {
+            continue;
+        };
+        let animator_world = match scene.world(animator_entity) {
+            Ok(matrix) => matrix,
+            Err(_) => continue,
+        };
+        let offset = animation::Transform {
+            translation: animation::Vec3::from_glam(attachment.translation),
+            rotation: animation::Quat::from_glam(attachment.rotation),
+            scale: animation::Vec3::from_glam(attachment.scale),
+        };
+        let world_attachment = animation::Mat4::from_glam(animator_world)
+            .mul(model)
+            .mul(animation::local_matrix(&offset));
+        let local_matrix = match scene.parent(entity) {
+            Ok(Some(parent)) => {
+                let Ok(parent_world) = scene.world(parent) else {
+                    continue;
+                };
+                let animator_mat = animation::Mat4::from_glam(parent_world);
+                let Some(inverse) = animation::affine_inverse(animator_mat) else {
+                    warning.get_or_insert_with(|| {
+                        format!(
+                            "joint attachment entity {} has a singular parent",
+                            entity.index()
+                        )
+                    });
+                    continue;
+                };
+                inverse.mul(world_attachment)
+            }
+            _ => world_attachment,
+        };
+        let (scale, rotation, translation) = local_matrix.to_glam().to_scale_rotation_translation();
+        if !translation.is_finite() || !rotation.is_finite() || !scale.is_finite() {
+            continue;
+        }
+        let Ok(local) = scene.local(entity) else {
+            continue;
+        };
+        if local.translation != translation {
+            let _ = scene.set_local_position(entity, translation);
+            changed = true;
+        }
+        if local.rotation != rotation {
+            let _ = scene.set_local_rotation(entity, rotation);
+            changed = true;
+        }
+        if local.scale != scale {
+            let _ = scene.set_local_scale(entity, scale);
+            changed = true;
+        }
+    }
+    AttachmentUpdate { changed, warning }
+}
+
 /// Validates and atomically writes an edited `.anim.ron`; a failed cook leaves the file untouched.
 pub(crate) fn save_animation_document(
     path: &Path,
@@ -618,6 +728,192 @@ mod tests {
         sync.register_rig(rig_id, handle);
         table.rigs.insert(rig_id, rig);
         assert!(table.compatibility(rig_id, Some(clip_id)).is_err());
+    }
+
+    fn assert_mat_approx(actual: animation::Mat4, expected: animation::Mat4, eps: f32) {
+        for col in 0..4 {
+            for row in 0..4 {
+                let a = actual.cols[col][row];
+                let b = expected.cols[col][row];
+                assert!(
+                    (a - b).abs() <= eps,
+                    "column {col} row {row}: {a} vs {b}\n{actual:?}\n{expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn joint_attachment_follows_interpolated_joint_and_entity_motion() {
+        let rig = Arc::new(
+            Rig::from_joints(
+                "hero",
+                vec![
+                    animation::RigJoint {
+                        name: "root".into(),
+                        parent: None,
+                        rest: animation::Transform::IDENTITY,
+                    },
+                    animation::RigJoint {
+                        name: "child".into(),
+                        parent: Some("root".into()),
+                        rest: animation::Transform {
+                            translation: animation::Vec3::new(0.0, 1.0, 0.0),
+                            ..animation::Transform::IDENTITY
+                        },
+                    },
+                ],
+            )
+            .unwrap(),
+        );
+        let document = animation::ClipDocument {
+            version: 1,
+            guid: "22222222-2222-4222-8222-222222222222".to_string(),
+            name: "move".to_string(),
+            rig: "hero.rig.ron".to_string(),
+            duration: 0.5,
+            looping: animation::Looping::Loop,
+            root_motion: animation::RootMotionMode::None,
+            additive: false,
+            additive_reference: None,
+            bake: animation::BakeDocument::default(),
+            events: Vec::new(),
+            tracks: vec![animation::TrackDocument {
+                joint: "child".to_string(),
+                translation: animation::ChannelDocument {
+                    interpolation: animation::InterpolationDocument::Linear,
+                    keys: vec![
+                        animation::VectorKeyDocument {
+                            time: 0.0,
+                            value: [0.0, 1.0, 0.0],
+                        },
+                        animation::VectorKeyDocument {
+                            time: 0.5,
+                            value: [0.0, 2.0, 0.0],
+                        },
+                    ],
+                },
+                rotation: animation::RotationChannelDocument::default(),
+                scale: animation::VectorChannelDocument::default(),
+            }],
+        };
+        let clip = Arc::new(document.cook(&rig).unwrap().clip);
+        let mut scene = Scene::new();
+        let animator_entity = scene.spawn();
+        scene
+            .set_local_position(animator_entity, scene::Vec3::new(10.0, 0.0, 0.0))
+            .unwrap();
+        scene
+            .set_local_rotation(
+                animator_entity,
+                scene::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            )
+            .unwrap();
+        scene
+            .insert(
+                animator_entity,
+                scene::Animator {
+                    rig: AssetId([1; 16]),
+                    ..scene::Animator::default()
+                },
+            )
+            .unwrap();
+        let attachment = scene.spawn_child(animator_entity).unwrap();
+        scene
+            .insert(
+                attachment,
+                scene::JointAttachment {
+                    animator: None,
+                    joint: "child".to_string(),
+                    translation: scene::Vec3::new(0.0, 0.0, 1.0),
+                    rotation: scene::Quat::IDENTITY,
+                    scale: scene::Vec3::ONE,
+                },
+            )
+            .unwrap();
+        scene.update();
+        assert_eq!(scene.world(attachment).unwrap().w_axis.x, 10.0);
+
+        let mut runtime = animation::Runtime::new();
+        let rig_handle = runtime.register_rig(Arc::clone(&rig));
+        let clip_handle = runtime.register_clip(clip);
+        runtime.sync_scene(&[animation::SceneDescriptor::new(
+            animator_entity.packed(),
+            Some(rig_handle),
+            Some(clip_handle),
+        )]);
+        runtime.step_tick(0).unwrap();
+        let offset = animation::local_matrix(&animation::Transform {
+            translation: animation::Vec3::new(0.0, 0.0, 1.0),
+            rotation: animation::Quat::IDENTITY,
+            scale: animation::Vec3::ONE,
+        });
+        let world_start = prepare_and_read_attachment(
+            &mut scene,
+            &mut runtime,
+            0.0,
+            attachment,
+            animator_entity,
+            offset,
+        )
+        .to_glam();
+        let world_mid = prepare_and_read_attachment(
+            &mut scene,
+            &mut runtime,
+            0.5,
+            attachment,
+            animator_entity,
+            offset,
+        )
+        .to_glam();
+        assert!(
+            (world_mid.w_axis.y - world_start.w_axis.y).abs() > 1e-4,
+            "attachment must interpolate with the pose"
+        );
+
+        // Move and rotate the animator entity: the attachment follows through world space.
+        scene
+            .set_local_position(animator_entity, scene::Vec3::new(20.0, 5.0, 0.0))
+            .unwrap();
+        scene
+            .set_local_rotation(animator_entity, scene::Quat::IDENTITY)
+            .unwrap();
+        scene.update();
+        let moved = prepare_and_read_attachment(
+            &mut scene,
+            &mut runtime,
+            0.5,
+            attachment,
+            animator_entity,
+            offset,
+        )
+        .to_glam();
+        assert!((moved.w_axis.x - 20.0).abs() < 1e-4);
+        assert!((moved.w_axis.y - 5.0).abs() > 1.0);
+    }
+
+    fn prepare_and_read_attachment(
+        scene: &mut Scene,
+        runtime: &mut animation::Runtime,
+        alpha: f32,
+        attachment: scene::Entity,
+        animator_entity: scene::Entity,
+        offset: animation::Mat4,
+    ) -> animation::Mat4 {
+        runtime.prepare_render(alpha);
+        let update = super::update_joint_attachments(scene, runtime);
+        assert!(update.warning.is_none(), "{:?}", update.warning);
+        scene.update();
+        let instance = runtime
+            .instance_for_entity(animator_entity.packed())
+            .unwrap();
+        let model = instance.render_model_matrix(1).unwrap();
+        let expected = animation::Mat4::from_glam(scene.world(animator_entity).unwrap())
+            .mul(model)
+            .mul(offset);
+        let actual = animation::Mat4::from_glam(scene.world(attachment).unwrap());
+        assert_mat_approx(actual, expected, 1e-4);
+        actual
     }
 
     #[test]

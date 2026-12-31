@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::blend::JointMask;
-use crate::clip::{Clip, Looping};
+use crate::clip::{Clip, Looping, RootMotionMode};
 use crate::controller::{
     AnimationCommand, AnimationInstance, ClipHandle, DEFAULT_MAX_INSTANCES, Fnv1a64, InstanceId,
     MAX_PENDING_COMMANDS, MaskHandle, RigHandle, SPEED_Q_ONE, quantize_speed,
@@ -23,6 +23,8 @@ pub struct SceneDescriptor {
     pub playing: bool,
     pub looping: Option<Looping>,
     pub speed: f32,
+    /// Whether the instance extracts root motion from clips that cooked with `extract`.
+    pub root_motion: RootMotionMode,
     /// Deterministic entity world matrix at the start of the tick, used by `joint_world`.
     pub world: Mat4,
 }
@@ -36,6 +38,7 @@ impl SceneDescriptor {
             playing: true,
             looping: None,
             speed: 1.0,
+            root_motion: RootMotionMode::None,
             world: Mat4::IDENTITY,
         }
     }
@@ -52,6 +55,11 @@ impl SceneDescriptor {
 
     pub fn with_speed(mut self, speed: f32) -> Self {
         self.speed = speed;
+        self
+    }
+
+    pub fn with_root_motion(mut self, root_motion: RootMotionMode) -> Self {
+        self.root_motion = root_motion;
         self
     }
 
@@ -732,6 +740,7 @@ fn descriptor_eq(a: &SceneDescriptor, b: &SceneDescriptor) -> bool {
         && a.clip == b.clip
         && a.playing == b.playing
         && a.looping == b.looping
+        && a.root_motion == b.root_motion
         && (a.speed == b.speed || (a.speed.is_nan() && b.speed.is_nan()))
 }
 
@@ -758,6 +767,7 @@ fn initialize_instance(
     if !started {
         instance.clear_all();
     }
+    instance.set_root_motion_enabled(descriptor.root_motion == RootMotionMode::Extract);
     instance.set_paused(!descriptor.playing);
 }
 
@@ -780,6 +790,9 @@ fn update_instance(
     }
     if old.looping != new.looping {
         instance.apply_descriptor_looping(new.looping);
+    }
+    if old.root_motion != new.root_motion {
+        instance.set_root_motion_enabled(new.root_motion == RootMotionMode::Extract);
     }
     if old.speed != new.speed
         && let Ok(speed_q) = quantize_speed(new.speed)

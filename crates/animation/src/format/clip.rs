@@ -10,6 +10,7 @@ use crate::clip::{
 use crate::error::{ClipError, Error};
 use crate::quantization::{Float3Key, QuatKey};
 use crate::rig::MAX_JOINTS;
+use crate::root_motion::{RootMotionKey, RootMotionTrack};
 
 pub const ANM_MAGIC: [u8; 4] = *b"ANM1";
 pub const ANM_VERSION: u32 = 1;
@@ -130,6 +131,7 @@ pub fn encode_anm(clip: &Clip) -> Result<Vec<u8>, Error> {
     let rotation = encode_stream(clip.rotation(), joint_count)?;
     let scale = encode_stream(clip.scale(), joint_count)?;
     let (event_names, events) = encode_events(clip)?;
+    let root_motion = encode_root_motion(clip)?;
     let empty: [u8; 0] = [];
     let sections: [&[u8]; ANM_SECTION_COUNT] = [
         &translation,
@@ -137,7 +139,7 @@ pub fn encode_anm(clip: &Clip) -> Result<Vec<u8>, Error> {
         &scale,
         &event_names,
         &events,
-        &empty,
+        &root_motion,
         &empty,
     ];
 
@@ -210,6 +212,167 @@ pub fn encode_anm(clip: &Clip) -> Result<Vec<u8>, Error> {
         return Err(ClipError::TooLarge(out.len()).into());
     }
     Ok(out)
+}
+
+fn encode_root_motion(clip: &Clip) -> Result<Vec<u8>, Error> {
+    let Some(track) = clip.root_motion_track() else {
+        return Ok(Vec::new());
+    };
+    if track.is_empty() {
+        return Ok(Vec::new());
+    }
+    track.validate(clip.duration_units())?;
+    let keys = track.keys();
+    let mut out = Vec::with_capacity(ROOT_MOTION_HEADER_BYTES + keys.len() * ROOT_MOTION_KEY_BYTES);
+    push_u32(&mut out, u32_from_usize(keys.len(), "root motion key count")?);
+    push_u32(&mut out, 0);
+    for key in keys {
+        push_u32(&mut out, key.time_units);
+        out.push(key.flags);
+        out.extend_from_slice(&[0u8; 3]);
+        for value in [
+            key.translation.x,
+            key.translation.y,
+            key.translation.z,
+            key.rotation.x,
+            key.rotation.y,
+            key.rotation.z,
+            key.rotation.w,
+        ] {
+            push_u32(&mut out, value.to_bits());
+        }
+    }
+    Ok(out)
+}
+
+const ROOT_MOTION_HEADER_BYTES: usize = 8;
+const ROOT_MOTION_KEY_BYTES: usize = 4 + 1 + 3 + 7 * 4;
+
+fn decode_root_motion(
+    section: &[u8],
+    duration_units: u32,
+    root_motion: RootMotionMode,
+) -> Result<Option<RootMotionTrack>, Error> {
+    if section.is_empty() {
+        return Ok(None);
+    }
+    if root_motion != RootMotionMode::Extract {
+        return Err(ClipError::Format(
+            "root motion section is present without the root_motion flag".to_string(),
+        )
+        .into());
+    }
+    if section.len() < ROOT_MOTION_HEADER_BYTES {
+        return Err(ClipError::InvalidStream {
+            stream: "root motion",
+            reason: format!(
+                "section is {} bytes, shorter than the {ROOT_MOTION_HEADER_BYTES}-byte header",
+                section.len()
+            ),
+        }
+        .into());
+    }
+    let key_count = read_u32(section, 0)? as usize;
+    if key_count > MAX_KEYS_PER_STREAM {
+        return Err(ClipError::TooManyKeys(format!(
+            "root motion stream has {key_count} keys, max {MAX_KEYS_PER_STREAM}"
+        ))
+        .into());
+    }
+    if read_u32(section, 4)? != 0 {
+        return Err(ClipError::Format(
+            "root motion section reserved field is non-zero".to_string(),
+        )
+        .into());
+    }
+    let expected = ROOT_MOTION_HEADER_BYTES
+        .checked_add(
+            key_count
+                .checked_mul(ROOT_MOTION_KEY_BYTES)
+                .ok_or_else(|| ClipError::InvalidStream {
+                    stream: "root motion",
+                    reason: "section size overflow".to_string(),
+                })?,
+        )
+        .ok_or_else(|| ClipError::InvalidStream {
+            stream: "root motion",
+            reason: "section size overflow".to_string(),
+        })?;
+    if section.len() != expected {
+        return Err(ClipError::InvalidStream {
+            stream: "root motion",
+            reason: format!(
+                "section is {} bytes, expected {expected}",
+                section.len()
+            ),
+        }
+        .into());
+    }
+    let mut keys = Vec::with_capacity(key_count);
+    let mut previous_time: Option<u32> = None;
+    for index in 0..key_count {
+        let offset = ROOT_MOTION_HEADER_BYTES + index * ROOT_MOTION_KEY_BYTES;
+        let time_units = read_u32(section, offset)?;
+        if let Some(previous) = previous_time
+            && time_units <= previous
+        {
+            return Err(ClipError::InvalidStream {
+                stream: "root motion",
+                reason: format!(
+                    "key {index} time {time_units} is not strictly greater than previous {previous}"
+                ),
+            }
+            .into());
+        }
+        previous_time = Some(time_units);
+        let flags = *section
+            .get(offset + 4)
+            .ok_or_else(|| ClipError::Format("root motion key flag is missing".to_string()))?;
+        for pad in 0..3 {
+            if section.get(offset + 5 + pad).copied().unwrap_or(1) != 0 {
+                return Err(ClipError::Format(
+                    "root motion key padding is non-zero".to_string(),
+                )
+                .into());
+            }
+        }
+        let mut values = [0.0f32; 7];
+        for (component, slot) in values.iter_mut().enumerate() {
+            let bits = read_u32(section, offset + 8 + component * 4)?;
+            let value = f32::from_bits(bits);
+            if !value.is_finite() {
+                return Err(ClipError::InvalidStream {
+                    stream: "root motion",
+                    reason: format!("key {index} has a non-finite value"),
+                }
+                .into());
+            }
+            *slot = value;
+        }
+        let translation = crate::math::Vec3::new(values[0], values[1], values[2]);
+        let rotation = crate::math::Quat::new(values[3], values[4], values[5], values[6]);
+        if !(rotation.length_sq() > 1e-12) {
+            return Err(ClipError::InvalidStream {
+                stream: "root motion",
+                reason: format!("key {index} has a zero rotation quaternion"),
+            }
+            .into());
+        }
+        if flags & !(crate::root_motion::ROOT_STEP_TRANSLATION
+            | crate::root_motion::ROOT_STEP_ROTATION)
+            != 0
+        {
+            return Err(ClipError::InvalidStream {
+                stream: "root motion",
+                reason: format!("key {index} has reserved step bits"),
+            }
+            .into());
+        }
+        keys.push(RootMotionKey::new(time_units, translation, rotation, flags));
+    }
+    let track = RootMotionTrack::from_keys(keys);
+    track.validate(duration_units)?;
+    Ok(Some(track))
 }
 
 fn flags_for_clip(clip: &Clip) -> u16 {
@@ -400,12 +563,6 @@ pub fn decode_anm(bytes: &[u8]) -> Result<Clip, Error> {
         header.spans[SECTION_ADDITIVE_METADATA],
         "additive metadata",
     )?;
-    if !root_motion_section.is_empty() {
-        return Err(ClipError::Format(
-            "root motion section is not supported in this build".to_string(),
-        )
-        .into());
-    }
     if !additive_section.is_empty() {
         return Err(ClipError::Format(
             "additive metadata section is not supported in this build".to_string(),
@@ -440,6 +597,11 @@ pub fn decode_anm(bytes: &[u8]) -> Result<Clip, Error> {
         header.event_count,
         header.duration_units,
     )?;
+    let root_motion_track = decode_root_motion(
+        root_motion_section,
+        header.duration_units,
+        header.root_motion,
+    )?;
     Ok(Clip::from_parts(
         header.name,
         header.rig_hash,
@@ -453,6 +615,7 @@ pub fn decode_anm(bytes: &[u8]) -> Result<Clip, Error> {
         rotation,
         scale,
         events,
+        root_motion_track,
     ))
 }
 
@@ -1342,6 +1505,7 @@ mod tests {
             ClipStream::from_parts(timepoints.clone(), quat_keys(), snapshot_list()),
             ClipStream::from_parts(timepoints, float_keys(Vec3::ONE), snapshot_list()),
             Vec::new(),
+            None,
         )
     }
 

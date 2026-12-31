@@ -10,12 +10,14 @@ pub mod doc;
 pub mod error;
 pub mod events;
 pub mod format;
+pub mod ik;
 pub mod jobs;
 pub mod math;
 pub mod motion;
 pub mod pose;
 pub mod quantization;
 pub mod rig;
+pub mod root_motion;
 pub mod runtime;
 pub mod sampler;
 pub mod skin;
@@ -38,10 +40,14 @@ pub use doc::clip::{
     parse_clip_document,
 };
 pub use controller::{
-    AnimationCommand, AnimationInstance, ClipHandle, DEFAULT_MAX_INSTANCES, IkGoal, InstanceId,
-    LayerRef, LayerView, MAX_ADDITIVE_LAYERS, MAX_IK_GOALS, MAX_NORMAL_LAYERS, MAX_PENDING_COMMANDS,
+    AnimationCommand, AnimationInstance, ClipHandle, DEFAULT_MAX_INSTANCES, InstanceId, LayerRef,
+    LayerView, MAX_ADDITIVE_LAYERS, MAX_IK_GOALS, MAX_NORMAL_LAYERS, MAX_PENDING_COMMANDS,
     MAX_TOTAL_LAYERS, MaskHandle, Playback, PlaybackAdvance, RigHandle, RootMotionHook,
     quantize_speed,
+};
+pub use ik::{
+    AimIk, AimIkOutput, IkApplyReport, IkConstraint, TwoBoneIk, TwoBoneIkOutput,
+    apply_ik_constraint, solve_aim_ik, solve_two_bone_ik,
 };
 pub use doc::rig::{
     JointDocument, RIG_DOCUMENT_VERSION, RigDocument, format_rig_document, parse_rig_document,
@@ -69,6 +75,10 @@ pub use quantization::{
     F16_MAX_FINITE, FLOAT3_KEY_BYTES, Float3Key, QUAT_KEY_BYTES, QuatKey, decode_f16, encode_f16,
 };
 pub use rig::{MAX_JOINT_NAME_BYTES, MAX_JOINTS, PARENT_NONE, Rig, RigJoint, SOFT_JOINT_LIMIT};
+pub use root_motion::{
+    ROOT_STEP_ROTATION, ROOT_STEP_TRANSLATION, RootMotionDelta, RootMotionKey, RootMotionTrack,
+    clip_root_motion_delta, compose_root_motion,
+};
 pub use runtime::{Runtime, SceneDescriptor, SyncReport};
 pub use sampler::{SamplingCache, sample_reference};
 pub use skin::{SkinMatrix, SkinPalette, SkinVertex, skin_normal, skin_position, skin_tangent};

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{ClipError, Error};
 use crate::quantization::{Float3Key, QuatKey};
 use crate::rig::Rig;
+use crate::root_motion::RootMotionTrack;
 
 pub const TIME_HZ: u32 = 65_536;
 pub const MAX_TIMEPOINTS: usize = 65_535;
@@ -146,7 +147,7 @@ impl<V> ClipStream<V> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Clip {
     name: String,
     rig_hash: u64,
@@ -160,6 +161,7 @@ pub struct Clip {
     rotation: ClipStream<QuatKey>,
     scale: ClipStream<Float3Key>,
     events: Vec<ClipEvent>,
+    root_motion_track: Option<RootMotionTrack>,
 }
 
 impl Clip {
@@ -177,6 +179,7 @@ impl Clip {
         rotation: ClipStream<QuatKey>,
         scale: ClipStream<Float3Key>,
         events: Vec<ClipEvent>,
+        root_motion_track: Option<RootMotionTrack>,
     ) -> Self {
         Self {
             name,
@@ -191,6 +194,7 @@ impl Clip {
             rotation,
             scale,
             events,
+            root_motion_track,
         }
     }
 
@@ -220,6 +224,10 @@ impl Clip {
 
     pub fn root_motion(&self) -> RootMotionMode {
         self.root_motion
+    }
+
+    pub fn root_motion_track(&self) -> Option<&RootMotionTrack> {
+        self.root_motion_track.as_ref()
     }
 
     pub fn snapshot_stride_units(&self) -> u32 {
@@ -279,7 +287,7 @@ pub enum ClipWarning {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CookedClip {
     pub clip: Clip,
     pub warnings: Vec<ClipWarning>,

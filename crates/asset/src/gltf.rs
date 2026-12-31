@@ -507,6 +507,7 @@ impl<'a> Importer<'a> {
             audio_listener: None,
             particle_emitter: None,
             animator: Some(animator),
+            joint_attachment: None,
             extensions: Default::default(),
             prefab: None,
         });
@@ -579,6 +580,7 @@ impl<'a> Importer<'a> {
             audio_listener: None,
             particle_emitter: None,
             animator: None,
+            joint_attachment: None,
             extensions: Default::default(),
             prefab: None,
         });
@@ -609,6 +611,7 @@ impl<'a> Importer<'a> {
                     audio_listener: None,
                     particle_emitter: None,
                     animator: None,
+                    joint_attachment: None,
                 });
             }
         }

@@ -608,6 +608,7 @@ mod tests {
                 audio_listener: None,
                 particle_emitter: None,
                 animator: None,
+                joint_attachment: None,
             }],
             materials: [(
                 MATERIAL_GUID.to_string(),
@@ -734,6 +735,7 @@ mod tests {
                 audio_listener: None,
                 particle_emitter: None,
                 animator: None,
+                joint_attachment: None,
             }],
             materials: [(
                 MATERIAL_GUID.to_string(),
@@ -817,6 +819,7 @@ mod tests {
                     clip: Some("animation/run.anim.ron".to_string()),
                     ..asset::AnimatorValue::new("animation/hero.rig.ron")
                 }),
+                joint_attachment: None,
             }],
             materials: Default::default(),
             meshes: Default::default(),

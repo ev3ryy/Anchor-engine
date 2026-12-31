@@ -48,6 +48,7 @@ fn plain(id: u32, parent: Option<u32>, name: &str, translation: [f32; 3]) -> Nod
         audio_listener: None,
         particle_emitter: None,
         animator: None,
+        joint_attachment: None,
     }
 }
 
@@ -57,6 +58,40 @@ fn assets_with_material() -> Assets {
         .insert_material("materials/checker.mat", MATERIAL_GUID)
         .unwrap();
     assets
+}
+
+#[test]
+fn joint_attachment_roundtrips_through_scene_document() {
+    let mut assets = Assets::default();
+    assets
+        .insert_material("materials/checker.mat", MATERIAL_GUID)
+        .unwrap();
+    let mut root = plain(1, None, "Hero", [0.0, 0.0, 0.0]);
+    root.joint_attachment = Some(crate::JointAttachmentValue {
+        animator: None,
+        joint: "hand".to_string(),
+        translation: [0.0, 1.0, 0.5],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0, 1.0, 1.0],
+    });
+    let document = Document {
+        guid: SCENE_GUID.to_string(),
+        nodes: vec![root],
+        materials: std::collections::BTreeMap::new(),
+        meshes: std::collections::BTreeMap::new(),
+        sounds: Default::default(),
+        particles: Default::default(),
+        rigs: Default::default(),
+        animations: Default::default(),
+        game_camera: None,
+    };
+    let scene = document_to_scene(&document, &assets).unwrap();
+    let entity = scene.roots().next().unwrap();
+    let attachment = scene.get::<scene::JointAttachment>(entity).unwrap().unwrap();
+    assert_eq!(attachment.joint, "hand");
+    assert_eq!(attachment.translation, scene::Vec3::new(0.0, 1.0, 0.5));
+    let saved = scene_to_document(&scene, SCENE_GUID, &assets).unwrap();
+    assert_eq!(saved.nodes[0].joint_attachment, document.nodes[0].joint_attachment);
 }
 
 #[test]
@@ -375,6 +410,7 @@ fn prefab_override_replaces_nested_translation() {
                 audio_listener: None,
                 particle_emitter: None,
                 animator: None,
+                joint_attachment: None,
             },
         ],
         materials: std::collections::BTreeMap::new(),

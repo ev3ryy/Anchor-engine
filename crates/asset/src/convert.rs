@@ -1,14 +1,15 @@
 use scene::{
     Animator, AnimatorLoop, AnimatorRootMotion, AssetId, AudioBus, AudioListener, AudioSource,
-    Camera, Character, Collider, ColliderShape, CollisionLayer, Environment, Light, MeshRenderer,
-    Model, MotionType, Name, ParticleEmitter, RigidBody, Scene, Script,
+    Camera, Character, Collider, ColliderShape, CollisionLayer, Environment, JointAttachment,
+    Light, MeshRenderer, Model, MotionType, Name, ParticleEmitter, RigidBody, Scene, Script,
 };
 
 use crate::document::{
     AnimatorLoopValue, AnimatorRootMotionValue, AnimatorValue, AudioBusValue, AudioListenerValue,
     AudioSourceValue, CameraValue, CharacterValue, ColliderShapeValue, ColliderValue,
-    CollisionLayerValue, Document, EnvironmentValue, LightKind, LightValue, MeshValue,
-    MotionTypeValue, Node, ParticleEmitterValue, PrimitiveValue, RigidBodyValue, ScriptValue,
+    CollisionLayerValue, Document, EnvironmentValue, JointAttachmentValue, LightKind, LightValue,
+    MeshValue, MotionTypeValue, Node, ParticleEmitterValue, PrimitiveValue, RigidBodyValue,
+    ScriptValue,
 };
 use crate::resolve::{self, from_transform};
 use crate::{Assets, Error};
@@ -127,6 +128,55 @@ pub fn document_to_scene_with_report(
     let mut node_entities = std::collections::HashMap::with_capacity(resolved.len());
     for (index, node) in resolved.iter().enumerate() {
         node_entities.insert(node.id, spawned[index]);
+    }
+    for (index, node) in resolved.iter().enumerate() {
+        let Some(attachment) = &node.joint_attachment else {
+            continue;
+        };
+        let animator = match attachment.animator {
+            Some(saved) => match node_entities.get(&saved).copied() {
+                Some(entity) => Some(entity),
+                None => {
+                    warnings.push(scene::values::ExtensionWarning {
+                        component: "joint_attachment".to_string(),
+                        field: Some("animator".to_string()),
+                        reason: "entity not found",
+                    });
+                    None
+                }
+            },
+            None => None,
+        };
+        let rotation = scene::Quat::from_xyzw(
+            attachment.rotation[0],
+            attachment.rotation[1],
+            attachment.rotation[2],
+            attachment.rotation[3],
+        );
+        if !rotation.is_normalized()
+            || attachment.translation.iter().any(|value| !value.is_finite())
+            || attachment.scale.iter().any(|value| !value.is_finite())
+            || attachment.joint.is_empty()
+        {
+            warnings.push(scene::values::ExtensionWarning {
+                component: "joint_attachment".to_string(),
+                field: Some("transform".to_string()),
+                reason: "invalid value",
+            });
+            continue;
+        }
+        scene
+            .insert(
+                spawned[index],
+                JointAttachment {
+                    animator,
+                    joint: attachment.joint.clone(),
+                    translation: scene::Vec3::from_array(attachment.translation),
+                    rotation,
+                    scale: scene::Vec3::from_array(attachment.scale),
+                },
+            )
+            .expect("fresh entity");
     }
     scene::with_registry(|registry| {
         for (index, node) in resolved.iter().enumerate() {
@@ -382,6 +432,16 @@ fn scene_to_document_inner(
                     },
                 }
             });
+        let joint_attachment = scene
+            .get::<JointAttachment>(entity)
+            .expect("live entity")
+            .map(|attachment| JointAttachmentValue {
+                animator: attachment.animator.and_then(|target| ids.get(&target).copied()),
+                joint: attachment.joint.clone(),
+                translation: attachment.translation.to_array(),
+                rotation: attachment.rotation.to_array(),
+                scale: attachment.scale.to_array(),
+            });
         let extensions = scene::values::read_extensions(
             scene,
             entity,
@@ -408,6 +468,7 @@ fn scene_to_document_inner(
             audio_listener,
             particle_emitter,
             animator,
+            joint_attachment,
             extensions,
             prefab: None,
         });

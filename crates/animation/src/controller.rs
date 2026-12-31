@@ -6,9 +6,12 @@ use crate::blend::{BlendContext, JointMask, WeightedLayer};
 use crate::clip::{Clip, Looping};
 use crate::error::{Error, RuntimeError};
 use crate::events::{AnimationEvent, EventScratch, MAX_EVENTS_PER_TICK};
+use crate::ik::{IkConstraint, apply_ik_constraint};
 use crate::math::{Mat4, Quat, Transform, Vec3};
+use crate::motion::MotionBlending;
 use crate::pose::{Pose, PosePair};
 use crate::rig::Rig;
+use crate::root_motion::{RootMotionDelta, clip_root_motion_delta};
 use crate::sampler::SamplingCache;
 
 pub const MAX_NORMAL_LAYERS: usize = 4;
@@ -44,24 +47,16 @@ pub enum LayerRef {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct IkGoal {
-    pub joint: u16,
-    pub target: Vec3,
-    pub pole: Vec3,
-    pub weight: f32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RootMotionHook {
     pub enabled: bool,
-    pub delta: Transform,
+    pub delta: RootMotionDelta,
 }
 
 impl Default for RootMotionHook {
     fn default() -> Self {
         Self {
             enabled: false,
-            delta: Transform::IDENTITY,
+            delta: RootMotionDelta::IDENTITY,
         }
     }
 }
@@ -111,7 +106,7 @@ pub enum AnimationCommand {
     },
     SetIkGoal {
         instance: InstanceId,
-        goal: IkGoal,
+        goal: IkConstraint,
     },
     ClearIkGoal {
         instance: InstanceId,
@@ -520,7 +515,7 @@ pub struct AnimationInstance {
     events: [AnimationEvent; MAX_EVENTS_PER_TICK],
     event_count: u16,
     events_dropped: u64,
-    ik_goals: [Option<IkGoal>; MAX_IK_GOALS],
+    ik_goals: [Option<IkConstraint>; MAX_IK_GOALS],
     root_motion: RootMotionHook,
 }
 
@@ -596,17 +591,15 @@ impl AnimationInstance {
         if self.stopped {
             return true;
         }
-        let mut any = false;
         for layer in &self.normal_layers {
             if !layer.active || layer.clip.is_none() {
                 continue;
             }
-            any = true;
             if !layer.playback.finished() {
                 return false;
             }
         }
-        !any
+        true
     }
 
     pub fn events(&self) -> &[AnimationEvent] {
@@ -627,12 +620,27 @@ impl AnimationInstance {
         self.stopped
     }
 
-    pub fn ik_goals(&self) -> &[Option<IkGoal>] {
+    pub fn ik_goals(&self) -> &[Option<IkConstraint>; MAX_IK_GOALS] {
+        &self.ik_goals
+    }
+
+    pub fn ik_constraints(&self) -> &[Option<IkConstraint>; MAX_IK_GOALS] {
         &self.ik_goals
     }
 
     pub fn root_motion(&self) -> RootMotionHook {
         self.root_motion
+    }
+
+    pub fn root_motion_delta(&self) -> RootMotionDelta {
+        self.root_motion.delta
+    }
+
+    pub(crate) fn set_root_motion_enabled(&mut self, enabled: bool) {
+        self.root_motion.enabled = enabled;
+        if !enabled {
+            self.root_motion.delta = RootMotionDelta::IDENTITY;
+        }
     }
 
     pub fn normal_layer(&self, slot: usize) -> Option<LayerView<'_>> {
@@ -686,6 +694,7 @@ impl AnimationInstance {
     pub(crate) fn clear_all(&mut self) {
         self.clear_layers();
         self.ik_goals = [None; MAX_IK_GOALS];
+        self.root_motion.delta = RootMotionDelta::IDENTITY;
         self.event_count = 0;
         self.stopped = true;
     }
@@ -754,6 +763,8 @@ impl AnimationInstance {
 
     pub(crate) fn stop(&mut self) {
         self.clear_layers();
+        self.ik_goals = [None; MAX_IK_GOALS];
+        self.root_motion.delta = RootMotionDelta::IDENTITY;
         self.paused = false;
         self.stopped = true;
     }
@@ -862,43 +873,47 @@ impl AnimationInstance {
         Ok(())
     }
 
-    pub(crate) fn set_ik_goal(&mut self, goal: IkGoal) -> Result<(), RuntimeError> {
-        if !goal.target.is_finite() || !goal.pole.is_finite() || !goal.weight.is_finite() {
+    pub(crate) fn set_ik_goal(&mut self, goal: IkConstraint) -> Result<(), RuntimeError> {
+        if !goal.is_finite() {
             return Err(RuntimeError::NonFinite("ik goal".to_string()));
         }
-        if (goal.joint as usize) >= self.joint_count() {
-            return Err(RuntimeError::InvalidInput(format!(
-                "ik joint {} is outside joint_count {}",
-                goal.joint,
-                self.joint_count()
-            )));
-        }
-        let mut clamped = goal;
-        clamped.weight = clamped.weight.clamp(0.0, 1.0);
+        let clamped = goal.clamped();
+        clamped.validate(&self.rig)?;
+        let key = clamped.joint();
+        let mut count = 0usize;
         for existing in &mut self.ik_goals {
             if let Some(current) = existing {
-                if current.joint == clamped.joint {
+                if current.joint() == key {
                     *current = clamped;
                     return Ok(());
                 }
+                count += 1;
             }
         }
-        let free = self
-            .ik_goals
-            .iter()
-            .position(|slot| slot.is_none())
-            .ok_or(RuntimeError::TooManyIkGoals)?;
-        self.ik_goals[free] = Some(clamped);
+        if count >= MAX_IK_GOALS {
+            return Err(RuntimeError::TooManyIkGoals);
+        }
+        if let Some(slot) = self.ik_goals.get_mut(count) {
+            *slot = Some(clamped);
+        }
         Ok(())
     }
 
     pub(crate) fn clear_ik_goal(&mut self, joint: u16) {
-        for slot in &mut self.ik_goals {
-            if let Some(current) = slot {
-                if current.joint == joint {
-                    *slot = None;
+        let mut write = 0usize;
+        for read in 0..MAX_IK_GOALS {
+            let item = self.ik_goals[read].take();
+            if let Some(constraint) = item {
+                if constraint.joint() != joint {
+                    if let Some(slot) = self.ik_goals.get_mut(write) {
+                        *slot = Some(constraint);
+                        write += 1;
+                    }
                 }
             }
+        }
+        for slot in self.ik_goals.iter_mut().skip(write) {
+            *slot = None;
         }
     }
 
@@ -919,6 +934,7 @@ impl AnimationInstance {
         scratch: &mut EventScratch,
     ) -> Result<(), Error> {
         self.event_count = 0;
+        self.root_motion.delta = RootMotionDelta::IDENTITY;
         if self.paused {
             self.pair.prev.copy_from(&self.pair.curr);
             return Ok(());
@@ -949,6 +965,8 @@ impl AnimationInstance {
             }
         }
 
+        let root_motion_enabled = self.root_motion.enabled;
+        let mut root_blending = MotionBlending::new();
         let mut lengths = [0u16; MAX_TOTAL_LAYERS];
         let mut totals = [0u64; MAX_TOTAL_LAYERS];
         for slot in 0..MAX_NORMAL_LAYERS {
@@ -972,6 +990,15 @@ impl AnimationInstance {
             layer
                 .sampling
                 .sample_into(clip, advance.phase_units, &mut layer.pose)?;
+            if root_motion_enabled && layer.weight > 0.0 {
+                let delta = clip_root_motion_delta(
+                    clip,
+                    layer.playback.looping(),
+                    advance.old_position,
+                    advance.new_position,
+                );
+                let _ = root_blending.add_layer(delta.to_transform(), layer.weight);
+            }
         }
         for slot in 0..MAX_ADDITIVE_LAYERS {
             let layer = &mut self.additive_layers[slot];
@@ -999,6 +1026,9 @@ impl AnimationInstance {
             &mut self.event_count,
             &mut self.events_dropped,
         );
+        if root_motion_enabled {
+            self.root_motion.delta = RootMotionDelta::from_transform(root_blending.finish());
+        }
 
         self.pair.copy_curr_to_prev();
         self.blend_current(masks)
@@ -1012,6 +1042,7 @@ impl AnimationInstance {
             pair,
             rig,
             models,
+            ik_goals,
             ..
         } = self;
         let dummy = WeightedLayer::new(&normal_layers[0].pose, 0.0);
@@ -1049,6 +1080,9 @@ impl AnimationInstance {
         }
         blend.run(&weighted[..count], &mut pair.curr)?;
         crate::pose::local_to_model(rig, &pair.curr, Mat4::IDENTITY, models)?;
+        for constraint in ik_goals.iter().flatten() {
+            apply_ik_constraint(rig, &mut pair.curr, models, constraint)?;
+        }
         Ok(())
     }
 
@@ -1139,7 +1173,7 @@ impl AnimationInstance {
         hash.write_bool(self.paused);
         hash.write_bool(self.stopped);
         hash.write_bool(self.root_motion.enabled);
-        hash.write_transform(self.root_motion.delta);
+        hash.write_transform(self.root_motion.delta.to_transform());
         for layer in self.normal_layers.iter().chain(self.additive_layers.iter()) {
             hash.write_bool(layer.active);
             hash.write_u32(layer.clip_handle.0);
@@ -1172,10 +1206,7 @@ impl AnimationInstance {
             match goal {
                 Some(goal) => {
                     hash.write_bool(true);
-                    hash.write_u16(goal.joint);
-                    hash.write_vec3(goal.target);
-                    hash.write_vec3(goal.pole);
-                    hash.write_f32(goal.weight);
+                    hash_ik_constraint(hash, goal);
                 }
                 None => hash.write_bool(false),
             }
@@ -1200,6 +1231,34 @@ impl AnimationInstance {
                 hash.write_transform(prev_block.lane(lane));
                 hash.write_transform(curr_block.lane(lane));
             }
+        }
+    }
+}
+
+fn hash_ik_constraint(hash: &mut Fnv1a64, constraint: IkConstraint) {
+    match constraint {
+        IkConstraint::TwoBone(two_bone) => {
+            hash.write_u8(1);
+            hash.write_u16(two_bone.start);
+            hash.write_u16(two_bone.mid);
+            hash.write_u16(two_bone.end);
+            hash.write_vec3(two_bone.target);
+            hash.write_vec3(two_bone.pole);
+            hash.write_vec3(two_bone.mid_axis);
+            hash.write_f32(two_bone.soften);
+            hash.write_f32(two_bone.twist);
+            hash.write_f32(two_bone.weight);
+        }
+        IkConstraint::Aim(aim) => {
+            hash.write_u8(2);
+            hash.write_u16(aim.joint);
+            hash.write_vec3(aim.forward);
+            hash.write_vec3(aim.offset);
+            hash.write_vec3(aim.target);
+            hash.write_vec3(aim.up);
+            hash.write_vec3(aim.pole);
+            hash.write_f32(aim.twist);
+            hash.write_f32(aim.weight);
         }
     }
 }

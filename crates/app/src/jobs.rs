@@ -2869,6 +2869,7 @@ mod tests {
                 audio_listener: None,
                 particle_emitter: None,
                 animator: None,
+                joint_attachment: None,
             }],
             materials: [(GUID_A.to_string(), "materials/wood.mat.ron".to_string())]
                 .into_iter()

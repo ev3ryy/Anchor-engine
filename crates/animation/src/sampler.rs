@@ -1146,6 +1146,7 @@ mod tests {
                 Vec::new(),
             ),
             clip.events().to_vec(),
+            clip.root_motion_track().cloned(),
         )
     }
 

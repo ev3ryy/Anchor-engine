@@ -2,6 +2,7 @@ mod animation;
 mod particles;
 mod project;
 mod resources;
+mod root_motion;
 mod schedule;
 
 #[cfg(test)]
@@ -21,10 +22,14 @@ pub use ::particles::{
     ContactReason, CpuInstance, DeathReason, InstanceParams, ParticleCommand,
     ParticleCommandBuffer, ParticleEvent, ParticleEventKind,
 };
+pub use ::animation::RootMotionDelta;
 pub use animation::{AnimationFrame, AnimationSync, AnimationTick, TickAnimationEvent};
 pub use particles::{ParticleRuntime, ParticleTick};
 pub use project::{Context, DebugLine, Empty, Project, ProjectHook};
 pub use resources::{Resources, Rng};
+pub use root_motion::{
+    RootMotionApplied, apply_root_motion, character_root_motion_velocity,
+};
 pub use schedule::{Schedule, SystemContext, TickContext};
 pub use script::resolve_module;
 

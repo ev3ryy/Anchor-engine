@@ -1253,6 +1253,18 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                         self.animation_driver.fraction()
                     };
                     self.animation_runtime.prepare_render(alpha);
+                    if self.playback.state != editor::PlaybackState::Stopped {
+                        let update = animations::update_joint_attachments(
+                            &mut self.scene,
+                            &self.animation_runtime,
+                        );
+                        if update.changed {
+                            self.scene.update();
+                        }
+                        if let Some(warning) = update.warning {
+                            self.game_status.set(warning);
+                        }
+                    }
                 }
                 let playing = self.playback.state != editor::PlaybackState::Stopped;
                 // The project places its game camera from the poses this frame draws, which only

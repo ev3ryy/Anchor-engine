@@ -578,6 +578,7 @@ mod tests {
                 audio_listener: None,
                 particle_emitter: None,
                 animator: None,
+                joint_attachment: None,
             }],
             materials: [(
                 material_guid.to_string(),
@@ -870,6 +871,7 @@ mod tests {
                     clip: Some(clip_guid.to_string()),
                     ..asset::AnimatorValue::new(rig_guid)
                 }),
+                joint_attachment: None,
             }],
             materials: Default::default(),
             meshes: Default::default(),

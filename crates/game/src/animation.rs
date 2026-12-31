@@ -6,10 +6,12 @@
 use std::collections::HashMap;
 
 use animation::{
-    AnimationEvent, ClipHandle, Looping, Pose, RigHandle, Runtime, SceneDescriptor, SyncReport,
-    Transform,
+    AnimationEvent, ClipHandle, Looping, Pose, RigHandle, RootMotionDelta, RootMotionMode,
+    Runtime, SceneDescriptor, SyncReport, Transform,
 };
-use scene::{Animator, AnimatorLoop, AnimatorStatus, AssetId, Entity, TickAccess};
+use scene::{
+    Animator, AnimatorLoop, AnimatorRootMotion, AnimatorStatus, AssetId, Entity, TickAccess,
+};
 
 #[derive(Clone, Copy)]
 struct SyncEntry {
@@ -171,10 +173,15 @@ impl AnimationSync {
             } else {
                 1.0
             };
+            let root_motion = match entry.animator.root_motion {
+                AnimatorRootMotion::None => RootMotionMode::None,
+                AnimatorRootMotion::Extract => RootMotionMode::Extract,
+            };
             let descriptor = SceneDescriptor::new(entry.entity.packed(), Some(rig), clip)
                 .with_playing(entry.animator.playing)
                 .with_looping(entry.animator.looping.map(map_looping))
                 .with_speed(speed)
+                .with_root_motion(root_motion)
                 .with_world(animation::Mat4::from_glam(world));
             self.descriptors.push(descriptor);
         }
@@ -284,6 +291,21 @@ impl<'a> AnimationTick<'a> {
         self.runtime
             .instance_for_entity(entity.packed())
             .map_or(0, |instance| instance.events_dropped())
+    }
+
+    /// Root-motion delta extracted for `entity` during this tick, in the animator's model space.
+    pub fn root_motion(&self, entity: Entity) -> RootMotionDelta {
+        self.runtime
+            .instance_for_entity(entity.packed())
+            .map_or(RootMotionDelta::IDENTITY, |instance| {
+                instance.root_motion_delta()
+            })
+    }
+
+    pub fn root_motion_enabled(&self, entity: Entity) -> bool {
+        self.runtime
+            .instance_for_entity(entity.packed())
+            .is_some_and(|instance| instance.root_motion().enabled)
     }
 
     pub fn events<'b>(
@@ -816,6 +838,160 @@ mod tests {
             ]
         );
         assert!(runtime.instance_id_for_entity(spawner.spawned.unwrap().packed()).is_none());
+    }
+
+    fn root_motion_fixture() -> (Arc<Rig>, Arc<Clip>, AssetId, AssetId) {
+        let (rig, _, rig_id, clip_id) = fixture();
+        let doc = ClipDocument {
+            version: 1,
+            guid: "22222222-2222-4222-8222-222222222222".to_string(),
+            name: "walk".to_string(),
+            rig: "test.rig.ron".to_string(),
+            duration: 0.5,
+            looping: Looping::Loop,
+            root_motion: RootMotionMode::Extract,
+            additive: false,
+            additive_reference: None,
+            bake: BakeDocument::default(),
+            events: Vec::new(),
+            tracks: vec![TrackDocument {
+                joint: "root".to_string(),
+                translation: ChannelDocument {
+                    interpolation: InterpolationDocument::Linear,
+                    keys: vec![
+                        animation::VectorKeyDocument {
+                            time: 0.0,
+                            value: [0.0, 0.0, 0.0],
+                        },
+                        animation::VectorKeyDocument {
+                            time: 0.5,
+                            value: [0.0, 0.0, 1.0],
+                        },
+                    ],
+                },
+                rotation: animation::RotationChannelDocument::default(),
+                scale: animation::VectorChannelDocument::default(),
+            }],
+        };
+        let clip = Arc::new(doc.cook(&rig).unwrap().clip);
+        (rig, clip, rig_id, clip_id)
+    }
+
+    struct RootMotionProbe {
+        anim_entity: Entity,
+        character: Entity,
+        total: animation::RootMotionDelta,
+        root_rest_every_tick: bool,
+        ticks: u64,
+    }
+
+    impl Project for RootMotionProbe {
+        fn tick(&mut self, ctx: &mut TickContext<'_>) {
+            let delta = ctx.animation.root_motion(self.anim_entity);
+            self.total = animation::compose_root_motion(self.total, delta);
+            if let Some(root) = ctx.animation.local_transform(self.anim_entity, 0) {
+                if root.translation != animation::Vec3::ZERO
+                    || (1.0 - root.rotation.w.abs()) > 1e-4
+                {
+                    self.root_rest_every_tick = false;
+                }
+            }
+            crate::apply_root_motion(ctx, self.character, delta);
+            self.ticks += 1;
+        }
+    }
+
+    #[test]
+    fn root_motion_moves_character_once_and_replays() {
+        fn run(ticks_per_frame: u32) -> (u64, animation::RootMotionDelta, f32, bool, u64) {
+            let (rig, clip, rig_id, clip_id) = root_motion_fixture();
+            let mut runtime = Runtime::new();
+            let rig_handle = runtime.register_rig(rig);
+            let clip_handle = runtime.register_clip(clip);
+            let mut sync = AnimationSync::new();
+            sync.register_rig(rig_id, rig_handle);
+            sync.register_clip(clip_id, clip_handle);
+            let mut scene = Scene::new();
+            let anim_entity = scene.spawn();
+            scene
+                .insert(
+                    anim_entity,
+                    Animator {
+                        rig: rig_id,
+                        clip: Some(clip_id),
+                        playing: true,
+                        looping: Some(AnimatorLoop::Loop),
+                        speed: 1.0,
+                        root_motion: AnimatorRootMotion::Extract,
+                    },
+                )
+                .unwrap();
+            let character = scene.spawn();
+            scene.insert(character, scene::Character::default()).unwrap();
+            scene
+                .set_local_position(character, Vec3::new(0.0, 0.0, 0.0))
+                .unwrap();
+            scene.update();
+            let mut physics =
+                physics::Physics::new(&physics::PhysicsSettings::default()).unwrap();
+            physics.sync(&scene);
+            let mut resources = Resources::new();
+            let mut particles = ParticleRuntime::new();
+            let mut probe = RootMotionProbe {
+                anim_entity,
+                character,
+                total: animation::RootMotionDelta::IDENTITY,
+                root_rest_every_tick: true,
+                ticks: 0,
+            };
+            let mut tick = 0u64;
+            while tick < 10 {
+                let step = ticks_per_frame.min((10 - tick) as u32);
+                let dt = step as f32 * physics::TICK_INTERVAL;
+                let mut hook = ProjectHook {
+                    project: &mut probe,
+                    resources: &mut resources,
+                    particles: &mut particles,
+                    animation: &mut runtime,
+                    animation_sync: &mut sync,
+                };
+                let before = physics.tick().0;
+                physics
+                    .advance_with(dt, Some(&mut scene), Some(&mut hook))
+                    .unwrap();
+                physics.write_back_interpolated(&mut scene, physics.interpolation_alpha());
+                scene.update();
+                tick += physics.tick().0 - before;
+            }
+            let z = physics
+                .character_pose(character)
+                .map_or(f32::NAN, |pose| pose.position.z);
+            (
+                runtime.state_hash(),
+                probe.total,
+                z,
+                probe.root_rest_every_tick,
+                probe.ticks,
+            )
+        }
+
+        let one = run(1);
+        let four = run(4);
+        assert_eq!(one.0, four.0, "root motion replay hash differs");
+        assert!(one.3, "root joint pose was not neutral during root motion");
+        assert_eq!(one.4, 10);
+        // 10 ticks * 1024 / 32768 units along +Z = 0.3125.
+        assert!((one.1.translation.z - 0.3125).abs() < 1e-3, "{:?}", one.1.translation);
+        assert!((one.1.translation.x).abs() < 1e-6);
+        assert!((one.1.translation.y).abs() < 1e-6);
+        assert!(
+            (one.2 - one.1.translation.z).abs() < 2e-3,
+            "character moved {} but delta sum was {}",
+            one.2,
+            one.1.translation.z
+        );
+        assert!((four.2 - one.2).abs() < 1e-5);
+        assert!((four.1.translation.z - one.1.translation.z).abs() < 1e-5);
     }
 
     #[test]

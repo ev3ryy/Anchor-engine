@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::clip::{
     Clip, ClipEvent, ClipStream, ClipWarning, CookedClip, MAX_CLIP_NAME_BYTES,
     MAX_DURATION_SECONDS, MAX_DURATION_UNITS, MAX_EVENT_NAME_BYTES, MAX_EVENTS,
-    MAX_KEYS_PER_STREAM, MAX_SNAPSHOT_SECTION_BYTES, MAX_TIMEPOINTS, NEXT_NONE, STEP_BIT, Snapshot,
-    StreamKey, TIME_HZ, TRACK_MASK,
+    MAX_KEYS_PER_STREAM, MAX_SNAPSHOT_SECTION_BYTES, MAX_TIMEPOINTS, NEXT_NONE, RootMotionMode,
+    STEP_BIT, Snapshot, StreamKey, TIME_HZ, TRACK_MASK,
 };
 use crate::det_math::round_ties_even_i64;
 use crate::doc::clip::{
@@ -19,6 +19,9 @@ use crate::math::{Quat, Transform, Vec3};
 use crate::pose::Pose;
 use crate::quantization::{Float3Key, QuatKey};
 use crate::rig::Rig;
+use crate::root_motion::{
+    ROOT_STEP_ROTATION, ROOT_STEP_TRANSLATION, RootMotionKey, RootMotionTrack,
+};
 use crate::sampler::SamplingCache;
 
 pub fn cook_clip_document(document: &ClipDocument, rig: &Rig) -> Result<CookedClip, Error> {
@@ -158,6 +161,17 @@ fn cook_plain_clip(
         }
     }
 
+    let extract_root = document.root_motion == RootMotionMode::Extract;
+    let root_motion_track = if extract_root {
+        Some(build_root_motion_track(
+            document,
+            rig,
+            duration_units,
+            &doc_tracks,
+        )?)
+    } else {
+        None
+    };
     let translation = cook_stream::<TranslationKind>(
         &document.name,
         document.duration,
@@ -167,6 +181,7 @@ fn cook_plain_clip(
         rig,
         &doc_tracks,
         warnings,
+        extract_root,
     )?;
     let rotation = cook_stream::<RotationKind>(
         &document.name,
@@ -177,6 +192,7 @@ fn cook_plain_clip(
         rig,
         &doc_tracks,
         warnings,
+        extract_root,
     )?;
     let scale = cook_stream::<ScaleKind>(
         &document.name,
@@ -187,6 +203,7 @@ fn cook_plain_clip(
         rig,
         &doc_tracks,
         warnings,
+        extract_root,
     )?;
     let events = cook_events(document, duration_units)?;
 
@@ -203,7 +220,122 @@ fn cook_plain_clip(
         rotation,
         scale,
         events,
+        root_motion_track,
     ))
+}
+
+fn build_root_motion_track(
+    document: &ClipDocument,
+    rig: &Rig,
+    duration_units: u32,
+    doc_tracks: &[Option<&TrackDocument>],
+) -> Result<RootMotionTrack, Error> {
+    let translation = collect_doc_entries::<TranslationKind>(
+        &document.name,
+        "translation",
+        document.duration,
+        duration_units,
+        rig,
+        doc_tracks,
+        0,
+    )?;
+    let rotation = collect_doc_entries::<RotationKind>(
+        &document.name,
+        "rotation",
+        document.duration,
+        duration_units,
+        rig,
+        doc_tracks,
+        0,
+    )?;
+    let mut times = BTreeSet::new();
+    for (time, _, _) in &translation {
+        times.insert(*time);
+    }
+    for (time, _, _) in &rotation {
+        times.insert(*time);
+    }
+    if times.len() > MAX_KEYS_PER_STREAM {
+        return Err(ClipError::TooManyKeys(format!(
+            "clip {:?} root motion: {} keys exceeds {MAX_KEYS_PER_STREAM}",
+            document.name,
+            times.len()
+        ))
+        .into());
+    }
+    let mut keys = Vec::with_capacity(times.len());
+    for time in times {
+        let value_t = evaluate_vec(&translation, time);
+        let value_r = evaluate_quat(&rotation, time);
+        let mut flags = 0u8;
+        if step_at(&translation, time) {
+            flags |= ROOT_STEP_TRANSLATION;
+        }
+        if step_at(&rotation, time) {
+            flags |= ROOT_STEP_ROTATION;
+        }
+        keys.push(RootMotionKey::new(time, value_t, value_r, flags));
+    }
+    Ok(RootMotionTrack::from_keys(keys))
+}
+
+fn entries_left<V: Copy>(entries: &[(u32, V, bool)], time: u32) -> Option<usize> {
+    let position = entries.partition_point(|entry| entry.0 <= time);
+    if position == 0 {
+        None
+    } else {
+        Some(position - 1)
+    }
+}
+
+fn evaluate_vec(entries: &[(u32, Vec3, bool)], time: u32) -> Vec3 {
+    let Some(left_index) = entries_left(entries, time) else {
+        return Vec3::ZERO;
+    };
+    let Some(left) = entries.get(left_index).copied() else {
+        return Vec3::ZERO;
+    };
+    let Some(right) = entries.get(left_index + 1).copied() else {
+        return left.1;
+    };
+    if left.0 == time || left.2 {
+        return left.1;
+    }
+    if right.0 <= left.0 {
+        return left.1;
+    }
+    let alpha = ((time - left.0) as f32) / ((right.0 - left.0) as f32);
+    Vec3::lerp(left.1, right.1, alpha)
+}
+
+fn evaluate_quat(entries: &[(u32, Quat, bool)], time: u32) -> Quat {
+    let Some(left_index) = entries_left(entries, time) else {
+        return Quat::IDENTITY;
+    };
+    let Some(left) = entries.get(left_index).copied() else {
+        return Quat::IDENTITY;
+    };
+    let Some(right) = entries.get(left_index + 1).copied() else {
+        return left.1;
+    };
+    if left.0 == time || left.2 {
+        return left.1;
+    }
+    if right.0 <= left.0 {
+        return left.1;
+    }
+    let alpha = ((time - left.0) as f32) / ((right.0 - left.0) as f32);
+    left.1.nlerp(right.1, alpha)
+}
+
+fn step_at<V: Copy>(entries: &[(u32, V, bool)], time: u32) -> bool {
+    let Some(left_index) = entries_left(entries, time) else {
+        return false;
+    };
+    match entries.get(left_index) {
+        Some(entry) => entry.2 && left_index + 1 < entries.len(),
+        None => false,
+    }
 }
 
 fn choose_snapshot_stride(duration_units: u32, joint_count: usize) -> u32 {
@@ -495,6 +627,7 @@ impl CookStream for RotationKind {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cook_stream<K: CookStream>(
     clip_name: &str,
     duration: f32,
@@ -504,80 +637,24 @@ fn cook_stream<K: CookStream>(
     rig: &Rig,
     doc_tracks: &[Option<&TrackDocument>],
     warnings: &mut Vec<ClipWarning>,
+    neutralize_root: bool,
 ) -> Result<ClipStream<K::Key>, Error> {
     let joint_count = rig.joint_count();
     let mut per_track: Vec<Vec<(u32, K::Value, bool)>> = Vec::with_capacity(joint_count);
     for joint in 0..joint_count {
         let joint_name = rig.name_of(joint).unwrap_or("");
-        let mut entries: Vec<(u32, K::Value, bool)> = Vec::new();
-        if let Some(track) = doc_tracks.get(joint).and_then(|slot| *slot) {
-            let channel = K::channel(track);
-            if !channel.keys.is_empty() {
-                let mut merged: Vec<(u32, K::Value)> = Vec::with_capacity(channel.keys.len());
-                let mut previous_time: Option<f32> = None;
-                for (key_index, key) in channel.keys.iter().enumerate() {
-                    let context = format!(
-                        "clip {clip_name:?} joint {joint_name:?} channel {channel_name} key {key_index}"
-                    );
-                    let key_time = K::key_time(key);
-                    if !key_time.is_finite() {
-                        return Err(
-                            ClipError::InvalidKey(format!("{context}: non-finite time")).into()
-                        );
-                    }
-                    if key_time < 0.0 || key_time > duration {
-                        return Err(ClipError::InvalidKey(format!(
-                            "{context}: time {key_time} is outside 0..={duration}"
-                        ))
-                        .into());
-                    }
-                    if let Some(previous) = previous_time
-                        && !(key_time > previous)
-                    {
-                        return Err(ClipError::InvalidKey(format!(
-                            "{context}: time {key_time} is not strictly greater than previous {previous}"
-                        ))
-                        .into());
-                    }
-                    previous_time = Some(key_time);
-                    let units = match time_to_units(key_time, duration_units) {
-                        Some(units) => units,
-                        None => {
-                            return Err(ClipError::InvalidKey(format!(
-                                "{context}: time {key_time} rounds outside 0..={duration_units} units"
-                            ))
-                            .into());
-                        }
-                    };
-                    let value = K::from_doc(key)
-                        .map_err(|reason| ClipError::InvalidKey(format!("{context}: {reason}")))?;
-                    if let Some(last) = merged.last_mut()
-                        && last.0 == units
-                    {
-                        last.1 = value;
-                        continue;
-                    }
-                    merged.push((units, value));
-                }
-                if let Some(first) = merged.first().copied()
-                    && first.0 > 0
-                {
-                    merged.insert(0, (0, first.1));
-                }
-                if let Some(last) = merged.last().copied()
-                    && last.0 < duration_units
-                {
-                    merged.push((duration_units, last.1));
-                }
-                let step_channel = channel.interpolation == InterpolationDocument::Step;
-                let key_count = merged.len();
-                for (index, (units, value)) in merged.into_iter().enumerate() {
-                    entries.push((units, value, step_channel && index + 1 < key_count));
-                }
-            }
-        }
-        if entries.is_empty() {
-            let rest = K::rest(rig, joint);
+        let mut entries = collect_doc_entries::<K>(
+            clip_name,
+            channel_name,
+            duration,
+            duration_units,
+            rig,
+            doc_tracks,
+            joint,
+        )?;
+        if neutralize_root && joint == 0 {
+            let rest = K::rest(rig, 0);
+            entries.clear();
             entries.push((0, rest, false));
             entries.push((duration_units, rest, false));
         }
@@ -606,6 +683,92 @@ fn cook_stream<K: CookStream>(
         per_track,
         K::encode,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_doc_entries<K: CookStream>(
+    clip_name: &str,
+    channel_name: &str,
+    duration: f32,
+    duration_units: u32,
+    rig: &Rig,
+    doc_tracks: &[Option<&TrackDocument>],
+    joint: usize,
+) -> Result<Vec<(u32, K::Value, bool)>, Error> {
+    let joint_name = rig.name_of(joint).unwrap_or("");
+    let mut entries: Vec<(u32, K::Value, bool)> = Vec::new();
+    if let Some(track) = doc_tracks.get(joint).and_then(|slot| *slot) {
+        let channel = K::channel(track);
+        if !channel.keys.is_empty() {
+            let mut merged: Vec<(u32, K::Value)> = Vec::with_capacity(channel.keys.len());
+            let mut previous_time: Option<f32> = None;
+            for (key_index, key) in channel.keys.iter().enumerate() {
+                let context = format!(
+                    "clip {clip_name:?} joint {joint_name:?} channel {channel_name} key {key_index}"
+                );
+                let key_time = K::key_time(key);
+                if !key_time.is_finite() {
+                    return Err(
+                        ClipError::InvalidKey(format!("{context}: non-finite time")).into()
+                    );
+                }
+                if key_time < 0.0 || key_time > duration {
+                    return Err(ClipError::InvalidKey(format!(
+                        "{context}: time {key_time} is outside 0..={duration}"
+                    ))
+                    .into());
+                }
+                if let Some(previous) = previous_time
+                    && !(key_time > previous)
+                {
+                    return Err(ClipError::InvalidKey(format!(
+                        "{context}: time {key_time} is not strictly greater than previous {previous}"
+                    ))
+                    .into());
+                }
+                previous_time = Some(key_time);
+                let units = match time_to_units(key_time, duration_units) {
+                    Some(units) => units,
+                    None => {
+                        return Err(ClipError::InvalidKey(format!(
+                            "{context}: time {key_time} rounds outside 0..={duration_units} units"
+                        ))
+                        .into());
+                    }
+                };
+                let value = K::from_doc(key)
+                    .map_err(|reason| ClipError::InvalidKey(format!("{context}: {reason}")))?;
+                if let Some(last) = merged.last_mut()
+                    && last.0 == units
+                {
+                    last.1 = value;
+                    continue;
+                }
+                merged.push((units, value));
+            }
+            if let Some(first) = merged.first().copied()
+                && first.0 > 0
+            {
+                merged.insert(0, (0, first.1));
+            }
+            if let Some(last) = merged.last().copied()
+                && last.0 < duration_units
+            {
+                merged.push((duration_units, last.1));
+            }
+            let step_channel = channel.interpolation == InterpolationDocument::Step;
+            let key_count = merged.len();
+            for (index, (units, value)) in merged.into_iter().enumerate() {
+                entries.push((units, value, step_channel && index + 1 < key_count));
+            }
+        }
+    }
+    if entries.is_empty() {
+        let rest = K::rest(rig, joint);
+        entries.push((0, rest, false));
+        entries.push((duration_units, rest, false));
+    }
+    Ok(entries)
 }
 
 fn encode_stream_from_values<V: Copy, Key: Copy, F>(
@@ -862,6 +1025,7 @@ fn cook_additive_relative(
         rotation,
         scale,
         target.events().to_vec(),
+        target.root_motion_track().cloned(),
     ))
 }
 

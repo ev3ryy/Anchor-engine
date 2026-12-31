@@ -796,6 +796,7 @@ mod tests {
                 audio_listener: None,
                 particle_emitter: None,
                 animator: None,
+                joint_attachment: None,
             }],
             materials: [(MATERIAL_GUID.to_string(), "missing.mat.ron".to_string())]
                 .into_iter()

@@ -170,11 +170,45 @@ impl fmt::Display for BlendError {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuntimeError {
+    InvalidInput(String),
+    NonFinite(String),
+    QueueFull,
+    TooManyInstances,
+    UnknownInstance,
+    UnknownRig,
+    UnknownClip,
+    UnknownMask,
+    IncompatibleClip,
+    NoLayerSlot,
+    TooManyIkGoals,
+}
+
+impl fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(message) => write!(f, "invalid runtime input: {message}"),
+            Self::NonFinite(field) => write!(f, "non-finite value in {field}"),
+            Self::QueueFull => write!(f, "animation command queue is full"),
+            Self::TooManyInstances => write!(f, "animation instance budget is exhausted"),
+            Self::UnknownInstance => write!(f, "animation instance is stale or unknown"),
+            Self::UnknownRig => write!(f, "unknown animation rig handle"),
+            Self::UnknownClip => write!(f, "unknown animation clip handle"),
+            Self::UnknownMask => write!(f, "unknown animation mask handle"),
+            Self::IncompatibleClip => write!(f, "clip is incompatible with the instance rig"),
+            Self::NoLayerSlot => write!(f, "no free animation layer slot"),
+            Self::TooManyIkGoals => write!(f, "animation IK goal budget is exhausted"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     Math(String),
     Rig(RigError),
     Clip(ClipError),
     Blend(BlendError),
+    Runtime(RuntimeError),
 }
 
 impl fmt::Display for Error {
@@ -184,6 +218,7 @@ impl fmt::Display for Error {
             Self::Rig(error) => write!(f, "rig: {error}"),
             Self::Clip(error) => write!(f, "clip: {error}"),
             Self::Blend(error) => write!(f, "blend: {error}"),
+            Self::Runtime(error) => write!(f, "runtime: {error}"),
         }
     }
 }
@@ -191,6 +226,12 @@ impl fmt::Display for Error {
 impl From<BlendError> for Error {
     fn from(value: BlendError) -> Self {
         Self::Blend(value)
+    }
+}
+
+impl From<RuntimeError> for Error {
+    fn from(value: RuntimeError) -> Self {
+        Self::Runtime(value)
     }
 }
 

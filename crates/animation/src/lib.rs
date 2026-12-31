@@ -3,10 +3,12 @@
 
 pub mod blend;
 pub mod clip;
+pub mod controller;
 pub mod cook;
 pub mod det_math;
 pub mod doc;
 pub mod error;
+pub mod events;
 pub mod format;
 pub mod jobs;
 pub mod math;
@@ -14,6 +16,7 @@ pub mod motion;
 pub mod pose;
 pub mod quantization;
 pub mod rig;
+pub mod runtime;
 pub mod sampler;
 pub mod skin;
 
@@ -34,10 +37,17 @@ pub use doc::clip::{
     TrackDocument, VectorChannelDocument, VectorKeyDocument, format_clip_document,
     parse_clip_document,
 };
+pub use controller::{
+    AnimationCommand, AnimationInstance, ClipHandle, DEFAULT_MAX_INSTANCES, IkGoal, InstanceId,
+    LayerRef, LayerView, MAX_ADDITIVE_LAYERS, MAX_IK_GOALS, MAX_NORMAL_LAYERS, MAX_PENDING_COMMANDS,
+    MAX_TOTAL_LAYERS, MaskHandle, Playback, PlaybackAdvance, RigHandle, RootMotionHook,
+    quantize_speed,
+};
 pub use doc::rig::{
     JointDocument, RIG_DOCUMENT_VERSION, RigDocument, format_rig_document, parse_rig_document,
 };
-pub use error::{BlendError, ClipError, Error, RigError};
+pub use error::{BlendError, ClipError, Error, RigError, RuntimeError};
+pub use events::{AnimationEvent, MAX_EVENTS_PER_TICK};
 pub use format::clip::{
     ANM_ALIGN, ANM_HEADER_SIZE, ANM_MAGIC, ANM_SECTION_COUNT, ANM_VERSION, decode_anm, encode_anm,
 };
@@ -59,5 +69,6 @@ pub use quantization::{
     F16_MAX_FINITE, FLOAT3_KEY_BYTES, Float3Key, QUAT_KEY_BYTES, QuatKey, decode_f16, encode_f16,
 };
 pub use rig::{MAX_JOINT_NAME_BYTES, MAX_JOINTS, PARENT_NONE, Rig, RigJoint, SOFT_JOINT_LIMIT};
+pub use runtime::{Runtime, SceneDescriptor, SyncReport};
 pub use sampler::{SamplingCache, sample_reference};
 pub use skin::{SkinMatrix, SkinPalette, SkinVertex, skin_normal, skin_position, skin_tangent};

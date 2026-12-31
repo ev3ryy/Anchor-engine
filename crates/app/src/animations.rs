@@ -957,4 +957,66 @@ mod tests {
         assert!(sync.clip_handle(clip_id).is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn missing_rig_leaves_the_animator_inert_with_a_status() {
+        let root = std::env::temp_dir().join(format!("anchor-app-anim-rigmiss-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("animation")).unwrap();
+        let rig_id = AssetId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+        let mut table = AnimationTable::default();
+        let mut runtime = animation::Runtime::new();
+        let mut sync = AnimationSync::new();
+        table.scene_changed(
+            [(rig_id, root.join("animation/missing.rig.ron"))].into_iter().collect(),
+            HashMap::new(),
+            &mut runtime,
+            &mut sync,
+        );
+        assert!(table.take_status().is_some());
+        assert!(sync.rig_handle(rig_id).is_none());
+
+        let mut scene = Scene::new();
+        let entity = scene.spawn();
+        scene
+            .insert(
+                entity,
+                scene::Animator {
+                    rig: rig_id,
+                    ..scene::Animator::default()
+                },
+            )
+            .unwrap();
+        scene.update();
+        sync.sync_scene_and_step(0, &scene.tick_access(), None, &mut runtime);
+        assert_eq!(sync.missing_assets().0, 1);
+        assert_eq!(runtime.active_count(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupted_cooked_files_are_reported_and_rebuilt_on_next_ensure() {
+        let root = std::env::temp_dir().join(format!("anchor-app-anim-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("animation")).unwrap();
+        let rig = root.join("animation/hero.rig.ron");
+        let clip = root.join("animation/run.anim.ron");
+        std::fs::write(&rig, RIG).unwrap();
+        std::fs::write(&clip, CLIP).unwrap();
+
+        let cooked_rig = asset::rig::ensure_cooked(&rig).unwrap();
+        std::fs::write(&cooked_rig.rig, b"not a RIG1 file").unwrap();
+        assert!(asset::rig::load_cooked(&cooked_rig.rig).is_err());
+        let recooked_rig = asset::rig::ensure_cooked(&rig).unwrap();
+        assert!(recooked_rig.rebuilt);
+        assert!(asset::rig::load_cooked(&recooked_rig.rig).is_ok());
+
+        let cooked_clip = asset::animation::ensure_cooked(&clip).unwrap();
+        std::fs::write(&cooked_clip.anim, b"not an ANM1 file").unwrap();
+        assert!(asset::animation::load_cooked(&cooked_clip.anim).is_err());
+        let recooked_clip = asset::animation::ensure_cooked(&clip).unwrap();
+        assert!(recooked_clip.rebuilt);
+        assert!(asset::animation::load_cooked(&recooked_clip.anim).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

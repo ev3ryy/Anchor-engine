@@ -7,7 +7,9 @@ use crate::clip::{Clip, Looping};
 use crate::error::{Error, RuntimeError};
 use crate::events::{AnimationEvent, EventScratch, MAX_EVENTS_PER_TICK};
 use crate::ik::{IkConstraint, apply_ik_constraint};
-use crate::math::{Mat4, Quat, Transform, Vec3};
+use crate::math::{
+    Mat4, Quat, Transform, Vec3, lerp_vec3_finite, nlerp_quat_finite,
+};
 use crate::motion::MotionBlending;
 use crate::pose::{Pose, PosePair};
 use crate::rig::Rig;
@@ -236,7 +238,7 @@ fn round_div_64(acc: i64) -> i64 {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PlaybackAdvance {
     pub old_position: i64,
     pub new_position: i64,
@@ -457,6 +459,8 @@ struct Layer {
 
 impl Layer {
     fn new(joint_count: usize) -> Self {
+        let mut sampling = SamplingCache::new();
+        sampling.configure_joint_count(joint_count);
         Self {
             active: false,
             clip: None,
@@ -466,7 +470,7 @@ impl Layer {
             fade: None,
             mask: None,
             tag: 0,
-            sampling: SamplingCache::new(),
+            sampling,
             pose: Pose::new(joint_count),
         }
     }
@@ -603,6 +607,25 @@ impl AnimationInstance {
         &self.render_palette
     }
 
+    /// Heap bytes retained by this instance's pose, cache, blend and palette buffers.
+    pub fn retained_bytes(&self) -> usize {
+        let layer_bytes: usize = self
+            .normal_layers
+            .iter()
+            .chain(self.additive_layers.iter())
+            .map(|layer| layer.pose.retained_bytes() + layer.sampling.retained_bytes())
+            .sum();
+        std::mem::size_of::<Self>()
+            + self.pair.prev.retained_bytes()
+            + self.pair.curr.retained_bytes()
+            + self.render.retained_bytes()
+            + self.models.capacity() * std::mem::size_of::<Mat4>()
+            + self.render_models.capacity() * std::mem::size_of::<Mat4>()
+            + self.render_palette.retained_bytes()
+            + self.blend.retained_bytes()
+            + layer_bytes
+    }
+
     pub fn is_finished(&self) -> bool {
         if self.stopped {
             return true;
@@ -695,6 +718,25 @@ impl AnimationInstance {
         self.additive_layers
             .iter()
             .filter(|layer| layer.active)
+            .count()
+    }
+
+    /// Sum of joints sampled across all active layers on the last tick (for profiling).
+    pub fn sampled_joint_count(&self) -> usize {
+        let layers = self
+            .normal_layers
+            .iter()
+            .chain(self.additive_layers.iter())
+            .filter(|layer| layer.active && layer.clip.is_some())
+            .count();
+        layers.saturating_mul(self.joint_count())
+    }
+
+    /// Number of active normal layers currently cross-fading (for profiling).
+    pub fn active_crossfade_count(&self) -> usize {
+        self.normal_layers
+            .iter()
+            .filter(|layer| layer.active && layer.fade.is_some())
             .count()
     }
 
@@ -997,65 +1039,96 @@ impl AnimationInstance {
 
         let root_motion_enabled = self.root_motion.enabled;
         let mut root_blending = MotionBlending::new();
-        let mut lengths = [0u16; MAX_TOTAL_LAYERS];
-        let mut totals = [0u64; MAX_TOTAL_LAYERS];
-        for slot in 0..MAX_NORMAL_LAYERS {
-            let layer = &mut self.normal_layers[slot];
-            if !layer.active {
-                continue;
+        let mut advances = [PlaybackAdvance::default(); MAX_TOTAL_LAYERS];
+        {
+            let _sample_span = profile::span!("anim.sample", profile::COLOR_ANIMATION);
+            for slot in 0..MAX_NORMAL_LAYERS {
+                let layer = &mut self.normal_layers[slot];
+                if !layer.active {
+                    continue;
+                }
+                let Some(clip) = layer.clip.as_deref() else {
+                    continue;
+                };
+                let advance = layer.playback.advance_tick();
+                advances[slot] = advance;
+                layer
+                    .sampling
+                    .sample_into(clip, advance.phase_units, &mut layer.pose)?;
+                if root_motion_enabled && layer.weight > 0.0 {
+                    let delta = clip_root_motion_delta(
+                        clip,
+                        layer.playback.looping(),
+                        advance.old_position,
+                        advance.new_position,
+                    );
+                    let _ = root_blending.add_layer(delta.to_transform(), layer.weight);
+                }
             }
-            let Some(clip) = layer.clip.as_deref() else {
-                continue;
-            };
-            let advance = layer.playback.advance_tick();
-            let (generated, total) = scratch.collect_layer(
-                slot as u8,
-                clip,
-                layer.clip_handle,
-                layer.playback.looping(),
-                advance,
-            );
-            lengths[slot] = generated;
-            totals[slot] = total;
-            layer
-                .sampling
-                .sample_into(clip, advance.phase_units, &mut layer.pose)?;
-            if root_motion_enabled && layer.weight > 0.0 {
-                let delta = clip_root_motion_delta(
+            for slot in 0..MAX_ADDITIVE_LAYERS {
+                let layer = &mut self.additive_layers[slot];
+                if !layer.active {
+                    continue;
+                }
+                let Some(clip) = layer.clip.as_deref() else {
+                    continue;
+                };
+                let advance = layer.playback.advance_tick();
+                advances[MAX_NORMAL_LAYERS + slot] = advance;
+                layer
+                    .sampling
+                    .sample_into(clip, advance.phase_units, &mut layer.pose)?;
+            }
+        }
+        {
+            let _events_span = profile::span!("anim.events", profile::COLOR_ANIMATION);
+            let mut lengths = [0u16; MAX_TOTAL_LAYERS];
+            let mut totals = [0u64; MAX_TOTAL_LAYERS];
+            for slot in 0..MAX_NORMAL_LAYERS {
+                let layer = &self.normal_layers[slot];
+                if !layer.active {
+                    continue;
+                }
+                let Some(clip) = layer.clip.as_deref() else {
+                    continue;
+                };
+                let (generated, total) = scratch.collect_layer(
+                    slot as u8,
                     clip,
+                    layer.clip_handle,
                     layer.playback.looping(),
-                    advance.old_position,
-                    advance.new_position,
+                    advances[slot],
                 );
-                let _ = root_blending.add_layer(delta.to_transform(), layer.weight);
+                lengths[slot] = generated;
+                totals[slot] = total;
             }
-        }
-        for slot in 0..MAX_ADDITIVE_LAYERS {
-            let layer = &mut self.additive_layers[slot];
-            if !layer.active {
-                continue;
+            for slot in 0..MAX_ADDITIVE_LAYERS {
+                let layer = &self.additive_layers[slot];
+                if !layer.active {
+                    continue;
+                }
+                let Some(clip) = layer.clip.as_deref() else {
+                    continue;
+                };
+                let code = (MAX_NORMAL_LAYERS + slot) as u8;
+                let (generated, total) = scratch.collect_layer(
+                    code,
+                    clip,
+                    layer.clip_handle,
+                    layer.playback.looping(),
+                    advances[MAX_NORMAL_LAYERS + slot],
+                );
+                lengths[MAX_NORMAL_LAYERS + slot] = generated;
+                totals[MAX_NORMAL_LAYERS + slot] = total;
             }
-            let Some(clip) = layer.clip.as_deref() else {
-                continue;
-            };
-            let advance = layer.playback.advance_tick();
-            let code = (MAX_NORMAL_LAYERS + slot) as u8;
-            let (generated, total) =
-                scratch.collect_layer(code, clip, layer.clip_handle, layer.playback.looping(), advance);
-            lengths[MAX_NORMAL_LAYERS + slot] = generated;
-            totals[MAX_NORMAL_LAYERS + slot] = total;
-            layer
-                .sampling
-                .sample_into(clip, advance.phase_units, &mut layer.pose)?;
+            scratch.merge_into(
+                &lengths,
+                &totals,
+                &mut self.events,
+                &mut self.event_count,
+                &mut self.events_dropped,
+            );
         }
-
-        scratch.merge_into(
-            &lengths,
-            &totals,
-            &mut self.events,
-            &mut self.event_count,
-            &mut self.events_dropped,
-        );
         if root_motion_enabled {
             self.root_motion.delta = RootMotionDelta::from_transform(root_blending.finish());
         }
@@ -1110,8 +1183,11 @@ impl AnimationInstance {
         }
         blend.run(&weighted[..count], &mut pair.curr)?;
         crate::pose::local_to_model(rig, &pair.curr, Mat4::IDENTITY, models)?;
-        for constraint in ik_goals.iter().flatten() {
-            apply_ik_constraint(rig, &mut pair.curr, models, constraint)?;
+        {
+            let _ik_span = profile::span!("anim.ik", profile::COLOR_ANIMATION);
+            for constraint in ik_goals.iter().flatten() {
+                apply_ik_constraint(rig, &mut pair.curr, models, constraint)?;
+            }
         }
         Ok(())
     }
@@ -1172,9 +1248,9 @@ impl AnimationInstance {
                 render_block.set_lane(
                     lane,
                     Transform {
-                        translation: Vec3::lerp(left.translation, right.translation, alpha),
-                        rotation: left.rotation.nlerp(right.rotation, alpha),
-                        scale: Vec3::lerp(left.scale, right.scale, alpha),
+                        translation: lerp_vec3_finite(left.translation, right.translation, alpha),
+                        rotation: nlerp_quat_finite(left.rotation, right.rotation, alpha),
+                        scale: lerp_vec3_finite(left.scale, right.scale, alpha),
                     },
                 );
             }
@@ -1189,9 +1265,12 @@ impl AnimationInstance {
             Mat4::IDENTITY,
             &mut self.render_models,
         );
-        let _ = self
-            .render_palette
-            .compute(&self.rig, &self.render_models);
+        {
+            let _palette_span = profile::span!("anim.palette", profile::COLOR_ANIMATION);
+            let _ = self
+                .render_palette
+                .compute(&self.rig, &self.render_models);
+        }
     }
 
     pub(crate) fn hash_state(&self, hash: &mut Fnv1a64) {

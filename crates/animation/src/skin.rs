@@ -3,7 +3,7 @@
 use bytemuck::{Pod, Zeroable};
 
 use crate::error::{Error, RigError};
-use crate::math::{Mat4, Vec3, normal_matrix_checked};
+use crate::math::{Mat4, Vec3, normal_matrix_checked_finite};
 use crate::rig::Rig;
 
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -83,6 +83,11 @@ impl SkinPalette {
             .is_some_and(|value| (value >> bit) & 1 != 0)
     }
 
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<SkinMatrix>()
+            + self.degenerate.capacity() * std::mem::size_of::<u64>()
+    }
+
     pub fn compute(&mut self, rig: &Rig, model: &[Mat4]) -> Result<(), Error> {
         let joint_count = rig.joint_count();
         if self.entries.len() != joint_count {
@@ -105,14 +110,20 @@ impl SkinPalette {
         self.degenerate_count = 0;
         for joint in 0..joint_count {
             let skin_matrix = match model.get(joint) {
-                Some(model_matrix) => {
-                    model_matrix.mul(rig.inverse_bind(joint).unwrap_or(Mat4::IDENTITY))
+                Some(&model_matrix) => {
+                    let inverse_bind = rig.inverse_bind(joint).unwrap_or(Mat4::IDENTITY);
+                    if model_matrix.is_finite() && inverse_bind.is_finite() {
+                        let raw = model_matrix.mul_raw(inverse_bind);
+                        if raw.is_finite() { raw } else { Mat4::IDENTITY }
+                    } else {
+                        model_matrix.mul(inverse_bind)
+                    }
                 }
                 None => {
                     return Err(RigError::InvalidInput("model buffer is short".to_string()).into());
                 }
             };
-            let normal = match normal_matrix_checked(skin_matrix) {
+            let normal = match normal_matrix_checked_finite(skin_matrix) {
                 Some(normal) => normal,
                 None => {
                     let word = joint / 64;

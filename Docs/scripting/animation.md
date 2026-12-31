@@ -258,7 +258,7 @@ me:set_component("joint_attachment", {
 
 ## Limits
 
-- At most 64 animation commands per script frame. `animation.play`, `animation.crossfade` and `animation.add_layer` raise a Lua error when the queue is full; the other commands are dropped and reported in the status bar.
+- Commands apply on the next fixed 64 Hz animation tick; a command queued while a tick is already running waits for the following tick. At most 64 animation commands per script frame. `animation.play`, `animation.crossfade` and `animation.add_layer` raise a Lua error when the queue is full; the other commands are dropped and reported in the status bar.
 - At most 4 additive layers per entity and 128 live `AnimationLayer` handles.
 - At most 8 distinct IK goals per entity. A ninth goal is rejected by the runtime.
 - Speeds clamp to `-16..16`, additive weights to `-4..4`, IK weights to `0..1`, twist to `-2π..2π`, two-bone softening to `0..1`, and crossfade durations to `0..3600` seconds.

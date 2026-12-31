@@ -147,6 +147,11 @@ impl Pose {
         std::mem::swap(&mut self.blocks, &mut other.blocks);
         std::mem::swap(&mut self.valid, &mut other.valid);
     }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.blocks.capacity() * std::mem::size_of::<Transformx4>()
+            + self.valid.capacity() * std::mem::size_of::<u64>()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -254,6 +259,8 @@ pub fn local_to_model_range(
         ))
         .into());
     }
+    let _span = profile::span!("anim.l2m", profile::COLOR_ANIMATION);
+    let root = root.sanitize();
     let blocks = pose.blocks();
     for index in range {
         let block = match blocks.get(index / 4) {
@@ -262,8 +269,15 @@ pub fn local_to_model_range(
         };
         let local = local_matrix(&block.lane(index % 4));
         let model = match rig.parent(index) {
-            None => root.mul(local),
-            Some(parent) => match out.get(parent) {
+            None => {
+                let raw = root.mul_raw(local);
+                if raw.is_finite() { raw } else { Mat4::IDENTITY }
+            }
+            Some(parent) => match out.get(parent).copied() {
+                Some(parent_model) if parent_model.is_finite() => {
+                    let raw = parent_model.mul_raw(local);
+                    if raw.is_finite() { raw } else { Mat4::IDENTITY }
+                }
                 Some(parent_model) => parent_model.mul(local),
                 None => {
                     return Err(RigError::InvalidInput(format!(

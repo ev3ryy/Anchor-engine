@@ -816,7 +816,7 @@ impl Context {
                     (entry.entity, index)
                 }));
                 lookup.sort_unstable_by_key(|(entity, _)| entity.packed());
-                let mut cursor = 0usize;
+                let mut palette_cursor = skin::SkinPaletteCursor::new();
                 for &draw_index in &self.draw_order {
                     let draw = &draws[draw_index];
                     let mut plan = skin::SkinDraw::static_draw();
@@ -835,16 +835,11 @@ impl Context {
                         if let Some(entry) = entry
                             && entry.palette.len() >= joints
                         {
-                            if cursor
-                                .checked_add(joints)
-                                .is_some_and(|end| end <= skin::SKIN_PALETTE_CAPACITY)
-                            {
-                                let candidate = cursor as u32;
+                            if let Some(candidate) = palette_cursor.allocate(joints) {
                                 if self
                                     .bindless
                                     .write_skin_palette(candidate, &entry.palette[..joints])
                                 {
-                                    cursor += joints;
                                     diagnostics.palette_joints = diagnostics
                                         .palette_joints
                                         .saturating_add(joints as u32);

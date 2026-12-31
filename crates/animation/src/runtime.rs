@@ -552,12 +552,7 @@ impl Runtime {
         self.step_tick_with_plan(tick, 1, false)
     }
 
-    pub fn step_tick_with_plan(
-        &mut self,
-        tick: u64,
-        max_shards: usize,
-        reverse: bool,
-    ) -> Result<(), Error> {
+    fn begin_tick(&mut self, tick: u64) {
         self.current_tick = tick;
         let pending = self.commands.len();
         for _ in 0..pending {
@@ -565,10 +560,9 @@ impl Runtime {
                 self.apply_command(command);
             }
         }
-        let count = self.active_count.min(self.active_order.len());
-        let shard_count = max_shards.max(1).min(count.max(1));
-        let base = count / shard_count;
-        let remainder = count % shard_count;
+    }
+
+    fn step_positions(&mut self, start: usize, end: usize, reverse: bool) -> Result<(), Error> {
         let Self {
             slots,
             masks,
@@ -576,6 +570,72 @@ impl Runtime {
             active_order,
             ..
         } = self;
+        if reverse {
+            for position in (start..end).rev() {
+                let Some(&slot_index) = active_order.get(position) else {
+                    continue;
+                };
+                if let Some(instance) = slots
+                    .get_mut(slot_index as usize)
+                    .and_then(|slot| slot.instance.as_mut())
+                {
+                    instance.step_tick(masks, event_scratch)?;
+                }
+            }
+        } else {
+            for position in start..end {
+                let Some(&slot_index) = active_order.get(position) else {
+                    continue;
+                };
+                if let Some(instance) = slots
+                    .get_mut(slot_index as usize)
+                    .and_then(|slot| slot.instance.as_mut())
+                {
+                    instance.step_tick(masks, event_scratch)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn record_tick_plots(&self) {
+        let count = self.active_count.min(self.active_order.len());
+        let mut joints_sampled = 0usize;
+        let mut crossfades = 0usize;
+        let mut events_emitted = 0usize;
+        for position in 0..count {
+            let Some(&slot_index) = self.active_order.get(position) else {
+                continue;
+            };
+            let Some(instance) = self
+                .slots
+                .get(slot_index as usize)
+                .and_then(|slot| slot.instance.as_ref())
+            else {
+                continue;
+            };
+            joints_sampled = joints_sampled.saturating_add(instance.sampled_joint_count());
+            crossfades = crossfades.saturating_add(instance.active_crossfade_count());
+            events_emitted = events_emitted.saturating_add(instance.events().len());
+        }
+        profile::plot_anim_active(count as f64);
+        profile::plot_anim_joints_sampled(joints_sampled as f64);
+        profile::plot_anim_crossfades(crossfades as f64);
+        profile::plot_anim_events_emitted(events_emitted as f64);
+    }
+
+    pub fn step_tick_with_plan(
+        &mut self,
+        tick: u64,
+        max_shards: usize,
+        reverse: bool,
+    ) -> Result<(), Error> {
+        let _span = profile::span!("anim.tick", profile::COLOR_ANIMATION);
+        self.begin_tick(tick);
+        let count = self.active_count.min(self.active_order.len());
+        let shard_count = max_shards.max(1).min(count.max(1));
+        let base = count / shard_count;
+        let remainder = count % shard_count;
         for shard_step in 0..shard_count {
             let shard = if reverse {
                 shard_count - 1 - shard_step
@@ -584,33 +644,37 @@ impl Runtime {
             };
             let start = shard * base + shard.min(remainder);
             let len = base + usize::from(shard < remainder);
-            let end = start + len;
-            if reverse {
-                for position in (start..end).rev() {
-                    let Some(&slot_index) = active_order.get(position) else {
-                        continue;
-                    };
-                    if let Some(instance) = slots
-                        .get_mut(slot_index as usize)
-                        .and_then(|slot| slot.instance.as_mut())
-                    {
-                        instance.step_tick(masks, event_scratch)?;
-                    }
-                }
-            } else {
-                for position in start..end {
-                    let Some(&slot_index) = active_order.get(position) else {
-                        continue;
-                    };
-                    if let Some(instance) = slots
-                        .get_mut(slot_index as usize)
-                        .and_then(|slot| slot.instance.as_mut())
-                    {
-                        instance.step_tick(masks, event_scratch)?;
-                    }
-                }
-            }
+            self.step_positions(start, start + len, reverse)?;
         }
+        self.record_tick_plots();
+        Ok(())
+    }
+
+    /// Advances the tick with an explicit shard execution order. `shard_order` holds
+    /// shard indices in `0..shard_count`; a permutation steps every instance exactly once,
+    /// and out-of-range indices are ignored. Used by determinism tests and a future job
+    /// system; there are no threads inside the runtime.
+    pub fn step_tick_with_order(
+        &mut self,
+        tick: u64,
+        max_shards: usize,
+        shard_order: &[usize],
+    ) -> Result<(), Error> {
+        let _span = profile::span!("anim.tick", profile::COLOR_ANIMATION);
+        self.begin_tick(tick);
+        let count = self.active_count.min(self.active_order.len());
+        let shard_count = max_shards.max(1).min(count.max(1));
+        let base = count / shard_count;
+        let remainder = count % shard_count;
+        for &shard in shard_order {
+            if shard >= shard_count {
+                continue;
+            }
+            let start = shard * base + shard.min(remainder);
+            let len = base + usize::from(shard < remainder);
+            self.step_positions(start, start + len, false)?;
+        }
+        self.record_tick_plots();
         Ok(())
     }
 
@@ -632,7 +696,9 @@ impl Runtime {
     }
 
     pub fn prepare_render(&mut self, alpha: f32) {
+        let _span = profile::span!("anim.prepare_render", profile::COLOR_ANIMATION);
         let count = self.active_count.min(self.active_order.len());
+        let mut palette_joints = 0usize;
         for position in 0..count {
             let Some(&slot_index) = self.active_order.get(position) else {
                 continue;
@@ -643,8 +709,10 @@ impl Runtime {
                 .and_then(|slot| slot.instance.as_mut())
             {
                 instance.prepare_render(alpha);
+                palette_joints = palette_joints.saturating_add(instance.joint_count());
             }
         }
+        profile::plot_anim_palette_joints(palette_joints as f64);
     }
 
     pub fn state_hash(&self) -> u64 {

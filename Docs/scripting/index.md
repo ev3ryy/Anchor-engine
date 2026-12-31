@@ -100,7 +100,7 @@ The global [`audio`](audio.md) table queues presentation commands the same way. 
 
 The global [`particles`](particles.md) table starts and adjusts visual particle effects. Deterministic particle effects and their collision/death events stay in Rust `Project::tick`; scripts cannot start them or read particle state.
 
-The global [`animation`](animation.md) table queues clip playback, additive layers and IK goals for scene `animator` components. Commands apply on the fixed animation tick; scripts cannot read poses, joint matrices, clip events or playback state.
+The global [`animation`](animation.md) table queues clip playback, additive layers and IK goals for scene `animator` components. Commands apply on the next fixed animation tick; the script frame is capped at 64 animation commands, and scripts cannot read poses, joint matrices, clip events, root motion or playback state.
 
 The global [`ui`](ui.md) table queues HUD primitives, interactive widgets and world-space markers projected with the active game camera. Commands are replayed into the engine UI paint list after the scripts run and drawn after the scene's post process; widgets read the interaction snapshot taken before the scripts. UI is presentation-only: it never enters the fixed tick or replay hash.
 

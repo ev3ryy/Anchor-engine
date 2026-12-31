@@ -13,6 +13,7 @@ pub const COLOR_EDITOR: u32 = 0xAB47BC;
 pub const COLOR_ASSET: u32 = 0xFFEE58;
 pub const COLOR_PHYSICS: u32 = 0x26C6DA;
 pub const COLOR_GAME: u32 = 0xEC407A;
+pub const COLOR_ANIMATION: u32 = 0x5C6BC0;
 pub const COLOR_UI: u32 = 0x26A69A;
 
 #[cfg(feature = "tracy")]
@@ -89,6 +90,20 @@ mod enabled {
         );
         client.plot_config(
             tracy_client::plot_name!("particles.gpu_dropped"),
+            number.clone(),
+        );
+        client.plot_config(tracy_client::plot_name!("anim.active"), number.clone());
+        client.plot_config(
+            tracy_client::plot_name!("anim.joints_sampled"),
+            number.clone(),
+        );
+        client.plot_config(
+            tracy_client::plot_name!("anim.palette_joints"),
+            number.clone(),
+        );
+        client.plot_config(tracy_client::plot_name!("anim.crossfades"), number.clone());
+        client.plot_config(
+            tracy_client::plot_name!("anim.events_emitted"),
             number.clone(),
         );
         client.plot_config(tracy_client::plot_name!("ui.glyphs"), number.clone());
@@ -286,6 +301,26 @@ mod enabled {
         plot(tracy_client::plot_name!("particles.gpu_dropped"), value);
     }
 
+    pub fn plot_anim_active(value: f64) {
+        plot(tracy_client::plot_name!("anim.active"), value);
+    }
+
+    pub fn plot_anim_joints_sampled(value: f64) {
+        plot(tracy_client::plot_name!("anim.joints_sampled"), value);
+    }
+
+    pub fn plot_anim_palette_joints(value: f64) {
+        plot(tracy_client::plot_name!("anim.palette_joints"), value);
+    }
+
+    pub fn plot_anim_crossfades(value: f64) {
+        plot(tracy_client::plot_name!("anim.crossfades"), value);
+    }
+
+    pub fn plot_anim_events_emitted(value: f64) {
+        plot(tracy_client::plot_name!("anim.events_emitted"), value);
+    }
+
     pub fn plot_ui_vertices(value: f64) {
         plot(tracy_client::plot_name!("ui.vertices"), value);
     }
@@ -430,6 +465,16 @@ mod enabled {
     pub fn plot_particles_gpu_live(_value: f64) {}
 
     pub fn plot_particles_gpu_dropped(_value: f64) {}
+
+    pub fn plot_anim_active(_value: f64) {}
+
+    pub fn plot_anim_joints_sampled(_value: f64) {}
+
+    pub fn plot_anim_palette_joints(_value: f64) {}
+
+    pub fn plot_anim_crossfades(_value: f64) {}
+
+    pub fn plot_anim_events_emitted(_value: f64) {}
 
     pub fn plot_ui_vertices(_value: f64) {}
 

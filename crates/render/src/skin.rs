@@ -10,6 +10,34 @@ pub const MAX_SKIN_JOINTS: usize = 32_768;
 pub const SKIN_NONE: u32 = 0xFFFF_FFFF;
 pub const SKIN_PALETTE_CAPACITY: usize = MAX_SKIN_JOINTS;
 
+/// Monotonic allocator for per-frame palette bases. Overflow leaves the cursor untouched so
+/// remaining draws keep the same fallback path (identity skinning, bind bounds).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SkinPaletteCursor {
+    next: usize,
+}
+
+impl SkinPaletteCursor {
+    pub(crate) const fn new() -> Self {
+        Self { next: 0 }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn next(&self) -> usize {
+        self.next
+    }
+
+    pub(crate) fn allocate(&mut self, joints: usize) -> Option<u32> {
+        let end = self.next.checked_add(joints)?;
+        if end > SKIN_PALETTE_CAPACITY {
+            return None;
+        }
+        let base = u32::try_from(self.next).ok()?;
+        self.next = end;
+        Some(base)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SkinBounds {
     pub min: [f32; 3],
@@ -168,6 +196,27 @@ mod tests {
         assert_eq!(SKIN_PALETTE_CAPACITY, MAX_SKIN_JOINTS);
         assert_eq!(MAX_SKIN_JOINTS * std::mem::size_of::<SkinMatrix>(), 4 * 1024 * 1024);
         assert_eq!(super::SKIN_NONE, u32::MAX);
+    }
+
+    #[test]
+    fn palette_cursor_fills_to_capacity_and_rejects_overflow() {
+        let mut cursor = super::SkinPaletteCursor::new();
+        assert_eq!(cursor.allocate(1024), Some(0));
+        assert_eq!(cursor.allocate(1024), Some(1024));
+        for expected in (2048..SKIN_PALETTE_CAPACITY).step_by(1024) {
+            assert_eq!(cursor.allocate(1024), Some(expected as u32));
+        }
+        assert_eq!(cursor.next(), SKIN_PALETTE_CAPACITY);
+        assert_eq!(cursor.allocate(1), None);
+        assert_eq!(cursor.next(), SKIN_PALETTE_CAPACITY);
+        assert_eq!(cursor.allocate(usize::MAX), None);
+        assert_eq!(cursor.next(), SKIN_PALETTE_CAPACITY);
+
+        let mut partial = super::SkinPaletteCursor::new();
+        assert_eq!(partial.allocate(SKIN_PALETTE_CAPACITY - 1), Some(0));
+        assert_eq!(partial.allocate(2), None);
+        assert_eq!(partial.next(), SKIN_PALETTE_CAPACITY - 1);
+        assert_eq!(partial.allocate(1), Some((SKIN_PALETTE_CAPACITY - 1) as u32));
     }
 
     #[test]

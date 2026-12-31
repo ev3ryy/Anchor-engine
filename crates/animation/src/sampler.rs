@@ -5,7 +5,9 @@ use std::ops::Range;
 
 use crate::clip::{Clip, ClipStream, NEXT_NONE};
 use crate::error::{ClipError, Error};
-use crate::math::{Quat, Quatx4, Transform, Vec3, Vec3x4};
+use crate::math::{
+    Quat, Quatx4, Transform, Vec3, Vec3x4, lerp_vec3_finite, nlerp_quat_finite,
+};
 use crate::pose::Pose;
 use crate::quantization::{Float3Key, QuatKey};
 
@@ -29,7 +31,7 @@ impl KeyCodec for Float3Key {
     }
 
     fn interpolate(left: Vec3, right: Vec3, alpha: f32) -> Vec3 {
-        Vec3::lerp(left, right, alpha)
+        lerp_vec3_finite(left, right, alpha)
     }
 
     fn block_lane(block: &Vec3x4, lane: usize) -> Vec3 {
@@ -54,7 +56,7 @@ impl KeyCodec for QuatKey {
     }
 
     fn interpolate(left: Quat, right: Quat, alpha: f32) -> Quat {
-        left.nlerp(right, alpha)
+        nlerp_quat_finite(left, right, alpha)
     }
 
     fn block_lane(block: &Quatx4, lane: usize) -> Quat {
@@ -360,6 +362,19 @@ impl<K: KeyCodec> StreamCache<K> {
         }
     }
 
+    fn retained_bytes(&self) -> usize {
+        self.left.capacity() * std::mem::size_of::<u32>()
+            + self.dirty.capacity() * std::mem::size_of::<u64>()
+            + self.decoded_left.capacity() * std::mem::size_of::<u32>()
+            + self.decoded_right.capacity() * std::mem::size_of::<u32>()
+            + self.left_values.capacity() * std::mem::size_of::<K::Block>()
+            + self.right_values.capacity() * std::mem::size_of::<K::Block>()
+            + self.left_times.capacity() * std::mem::size_of::<[u32; 4]>()
+            + self.right_times.capacity() * std::mem::size_of::<[u32; 4]>()
+            + self.left_step.capacity() * std::mem::size_of::<[bool; 4]>()
+            + self.has_right.capacity() * std::mem::size_of::<[bool; 4]>()
+    }
+
     fn begin_time(
         &mut self,
         stream: &ClipStream<K>,
@@ -652,75 +667,16 @@ impl<K: KeyCodec> StreamCache<K> {
         Ok(())
     }
 
-    fn value_at(
-        &self,
-        block: usize,
-        lane: usize,
-        time: u32,
-        stream_name: &'static str,
-    ) -> Result<K::Value, Error> {
-        let left_block = self.left_values.get(block).ok_or_else(|| {
-            invalid_stream(stream_name, format!("left values block {block} is missing"))
-        })?;
-        let left = K::block_lane(left_block, lane);
-        let left_time = self
-            .left_times
-            .get(block)
-            .and_then(|times| times.get(lane))
-            .copied()
-            .ok_or_else(|| {
-                invalid_stream(
-                    stream_name,
-                    format!("left time block {block} lane {lane} is missing"),
-                )
-            })?;
-        if time == left_time {
-            return Ok(left);
+    fn value_at_fast(&self, block: usize, lane: usize, time: u32) -> K::Value {
+        let left = K::block_lane(&self.left_values[block], lane);
+        let left_time = self.left_times[block][lane];
+        if time == left_time || self.left_step[block][lane] || !self.has_right[block][lane] {
+            return left;
         }
-        let is_step = self
-            .left_step
-            .get(block)
-            .and_then(|flags| flags.get(lane))
-            .copied()
-            .unwrap_or(false);
-        if is_step {
-            return Ok(left);
-        }
-        let has_right = self
-            .has_right
-            .get(block)
-            .and_then(|flags| flags.get(lane))
-            .copied()
-            .unwrap_or(false);
-        if !has_right {
-            return Ok(left);
-        }
-        let right_time = self
-            .right_times
-            .get(block)
-            .and_then(|times| times.get(lane))
-            .copied()
-            .ok_or_else(|| {
-                invalid_stream(
-                    stream_name,
-                    format!("right time block {block} lane {lane} is missing"),
-                )
-            })?;
-        if right_time <= left_time {
-            return Err(invalid_stream(
-                stream_name,
-                format!("key times are not increasing: {left_time} -> {right_time}"),
-            ));
-        }
-        let right_block = self.right_values.get(block).ok_or_else(|| {
-            invalid_stream(
-                stream_name,
-                format!("right values block {block} is missing"),
-            )
-        })?;
-        let right = K::block_lane(right_block, lane);
+        let right_time = self.right_times[block][lane];
+        let right = K::block_lane(&self.right_values[block], lane);
         let alpha = ((time - left_time) as f32) / ((right_time - left_time) as f32);
-        Ok(K::interpolate(left, right, alpha))
+        K::interpolate(left, right, alpha)
     }
 }
 
@@ -803,6 +759,13 @@ impl SamplingCache {
         self.translation.decoded_keys + self.rotation.decoded_keys + self.scale.decoded_keys
     }
 
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.translation.retained_bytes()
+            + self.rotation.retained_bytes()
+            + self.scale.retained_bytes()
+            + self.outputs.capacity() * std::mem::size_of::<Pose>()
+    }
+
     pub fn reset_decode_count(&mut self) {
         self.translation.decoded_keys = 0;
         self.rotation.decoded_keys = 0;
@@ -814,6 +777,11 @@ impl SamplingCache {
         self.rotation.configure(joint_count);
         self.scale.configure(joint_count);
         self.staged = None;
+    }
+
+    /// Pre-sizes the per-stream caches so a layer activated mid-tick never allocates.
+    pub(crate) fn configure_joint_count(&mut self, joint_count: usize) {
+        self.reset_for_clip(joint_count);
     }
 
     pub fn begin_sample(&mut self, clip: &Clip, time: u32) -> Result<(), Error> {
@@ -958,9 +926,9 @@ fn sample_blocks(
             }
         };
         for lane in 0..lane_count {
-            let translation_value = translation.value_at(block, lane, time, "translation")?;
-            let rotation_value = rotation.value_at(block, lane, time, "rotation")?;
-            let scale_value = scale.value_at(block, lane, time, "scale")?;
+            let translation_value = translation.value_at_fast(block, lane, time);
+            let rotation_value = rotation.value_at_fast(block, lane, time);
+            let scale_value = scale.value_at_fast(block, lane, time);
             out_block.set_lane(
                 lane,
                 Transform {

@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use crate::det_math::finite_or;
 use crate::error::{BlendError, Error};
-use crate::math::{Quat, Transform, Transformx4, Vec3};
+use crate::math::{Quat, Transform, Transformx4, Vec3, normalize_quat_or_finite};
 use crate::pose::Pose;
 use crate::rig::Rig;
 
@@ -168,8 +168,6 @@ pub struct BlendContext {
     block_count: usize,
     threshold: f32,
     rest: Vec<Transformx4>,
-    scratch: Pose,
-    weights: Vec<f32>,
     counters: BlendCounters,
 }
 
@@ -181,8 +179,6 @@ impl BlendContext {
             block_count,
             threshold: DEFAULT_WEIGHT_THRESHOLD,
             rest: vec![Transformx4::IDENTITY; block_count],
-            scratch: Pose::new(joint_count),
-            weights: vec![0.0; joint_count],
             counters: BlendCounters::default(),
         }
     }
@@ -251,6 +247,10 @@ impl BlendContext {
 
     pub fn counters(&self) -> BlendCounters {
         self.counters
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.rest.capacity() * std::mem::size_of::<Transformx4>()
     }
 
     pub fn reset_counters(&mut self) {
@@ -339,6 +339,7 @@ impl BlendContext {
         blocks: Range<usize>,
         out: &mut Pose,
     ) -> Result<(), Error> {
+        let _span = profile::span!("anim.blend", profile::COLOR_ANIMATION);
         self.validate(layers, &blocks, out)?;
         self.counters = BlendCounters::default();
 
@@ -348,27 +349,26 @@ impl BlendContext {
             if lane_count == 0 {
                 continue;
             }
-
-            let zero = Transform {
-                translation: Vec3::ZERO,
-                rotation: Quat::ZERO,
-                scale: Vec3::ZERO,
-            };
-            let mut scratch_block = Transformx4::IDENTITY;
-            for lane in 0..lane_count {
-                scratch_block.set_lane(lane, zero);
-                match self.weights.get_mut(base + lane) {
-                    Some(weight) => *weight = 0.0,
-                    None => {
-                        return Err(BlendError::InvalidInput(format!(
-                            "weight slot {} is missing",
-                            base + lane
-                        ))
-                        .into());
+            let rest_block = match self.rest.get(block) {
+                Some(value) => *value,
+                None => {
+                    return Err(BlendError::PoseBlockCount {
+                        pose: self.rest.len(),
+                        expected: self.block_count,
                     }
+                    .into());
                 }
-            }
-
+            };
+            let mut out_block = match out.blocks().get(block) {
+                Some(value) => *value,
+                None => {
+                    return Err(BlendError::PoseBlockCount {
+                        pose: out.block_count(),
+                        expected: self.block_count,
+                    }
+                    .into());
+                }
+            };
             for layer in layers {
                 if layer.additive || !(layer.weight > 0.0) {
                     continue;
@@ -377,6 +377,24 @@ impl BlendContext {
                     self.counters.partial_masks = self.counters.partial_masks.saturating_add(1);
                 }
                 self.counters.normal_passes = self.counters.normal_passes.saturating_add(1);
+            }
+            for layer in layers {
+                if !layer.additive || layer.weight == 0.0 {
+                    continue;
+                }
+                self.counters.additive_passes = self.counters.additive_passes.saturating_add(1);
+            }
+
+            let mut accums = [Transform {
+                translation: Vec3::ZERO,
+                rotation: Quat::ZERO,
+                scale: Vec3::ZERO,
+            }; 4];
+            let mut totals = [0.0f32; 4];
+            for layer in layers {
+                if layer.additive || !(layer.weight > 0.0) {
+                    continue;
+                }
                 let layer_block = match layer.pose.blocks().get(block) {
                     Some(value) => *value,
                     None => {
@@ -397,60 +415,27 @@ impl BlendContext {
                         continue;
                     }
                     let source = layer_block.lane(lane);
-                    let mut accum = scratch_block.lane(lane);
-                    accum.translation = accum.translation.add(source.translation.scale(weight));
-                    let aligned = if accum.rotation.dot(source.rotation) < 0.0 {
-                        source.rotation.neg()
-                    } else {
-                        source.rotation
-                    };
-                    accum.rotation = quat_add(accum.rotation, quat_scale(aligned, weight));
-                    accum.scale = accum.scale.add(source.scale.scale(weight));
-                    scratch_block.set_lane(lane, accum);
-                    match self.weights.get_mut(joint) {
-                        Some(total) => *total += weight,
-                        None => {
-                            return Err(BlendError::InvalidInput(format!(
-                                "weight slot {joint} is missing"
-                            ))
-                            .into());
-                        }
-                    }
+                    let accum = &mut accums[lane];
+                    accum.translation = add_scaled(accum.translation, source.translation, weight);
+                    accum.rotation = quat_accumulate(accum.rotation, source.rotation, weight);
+                    accum.scale = add_scaled(accum.scale, source.scale, weight);
+                    totals[lane] += weight;
                 }
             }
-
             for lane in 0..lane_count {
-                let joint = base + lane;
-                let mut accum = scratch_block.lane(lane);
-                let rest = match self.rest.get(block) {
-                    Some(block_value) => block_value.lane(lane),
-                    None => {
-                        return Err(BlendError::PoseBlockCount {
-                            pose: self.rest.len(),
-                            expected: self.block_count,
-                        }
-                        .into());
-                    }
-                };
-                let mut total_weight = self.weights.get(joint).copied().unwrap_or(0.0);
+                let rest = rest_block.lane(lane);
+                let mut total_weight = totals[lane];
+                let accum = &mut accums[lane];
                 if !(total_weight > 0.0) {
-                    accum = rest;
-                    total_weight = 0.0;
+                    *accum = rest;
                     self.counters.rest_fallbacks = self.counters.rest_fallbacks.saturating_add(1);
                 } else {
                     if total_weight < self.threshold {
                         let rest_weight = self.threshold - total_weight;
-                        accum.translation = accum
-                            .translation
-                            .add(rest.translation.scale(rest_weight));
-                        let aligned = if accum.rotation.dot(rest.rotation) < 0.0 {
-                            rest.rotation.neg()
-                        } else {
-                            rest.rotation
-                        };
-                        accum.rotation =
-                            quat_add(accum.rotation, quat_scale(aligned, rest_weight));
-                        accum.scale = accum.scale.add(rest.scale.scale(rest_weight));
+                        accum.translation =
+                            add_scaled(accum.translation, rest.translation, rest_weight);
+                        accum.rotation = quat_accumulate(accum.rotation, rest.rotation, rest_weight);
+                        accum.scale = add_scaled(accum.scale, rest.scale, rest_weight);
                         total_weight = self.threshold;
                         self.counters.rest_fallbacks =
                             self.counters.rest_fallbacks.saturating_add(1);
@@ -468,20 +453,14 @@ impl BlendContext {
                     accum.rotation = if accum.rotation.length_sq() <= NORMALIZE_EPSILON_SQ {
                         rest.rotation
                     } else {
-                        accum.rotation.normalize_or(rest.rotation)
+                        normalize_quat_or_finite(accum.rotation, rest.rotation)
                     };
                 }
-                scratch_block.set_lane(lane, accum);
-                if let Some(total) = self.weights.get_mut(joint) {
-                    *total = total_weight;
-                }
             }
-
             for layer in layers {
                 if !layer.additive || layer.weight == 0.0 {
                     continue;
                 }
-                self.counters.additive_passes = self.counters.additive_passes.saturating_add(1);
                 let layer_block = match layer.pose.blocks().get(block) {
                     Some(value) => *value,
                     None => {
@@ -502,34 +481,15 @@ impl BlendContext {
                         continue;
                     }
                     let delta = layer_block.lane(lane);
-                    let mut accum = scratch_block.lane(lane);
-                    apply_additive(&mut accum, delta, weight, &mut self.counters);
-                    scratch_block.set_lane(lane, accum);
+                    apply_additive(&mut accums[lane], delta, weight, &mut self.counters);
                 }
+            }
+            for lane in 0..lane_count {
+                out_block.set_lane(lane, accums[lane]);
             }
 
-            match self.scratch.blocks_mut().get_mut(block) {
-                Some(slot) => *slot = scratch_block,
-                None => {
-                    return Err(BlendError::PoseBlockCount {
-                        pose: self.scratch.block_count(),
-                        expected: self.block_count,
-                    }
-                    .into());
-                }
-            }
-            let finished = match self.scratch.blocks().get(block) {
-                Some(value) => *value,
-                None => {
-                    return Err(BlendError::PoseBlockCount {
-                        pose: self.scratch.block_count(),
-                        expected: self.block_count,
-                    }
-                    .into());
-                }
-            };
             match out.blocks_mut().get_mut(block) {
-                Some(slot) => *slot = finished,
+                Some(slot) => *slot = out_block,
                 None => {
                     return Err(BlendError::PoseBlockCount {
                         pose: out.block_count(),
@@ -554,6 +514,75 @@ fn quat_scale(q: Quat, factor: f32) -> Quat {
     Quat::new(q.x * factor, q.y * factor, q.z * factor, q.w * factor).sanitize()
 }
 
+fn add_scaled(acc: Vec3, value: Vec3, weight: f32) -> Vec3 {
+    let scaled = Vec3::new(value.x * weight, value.y * weight, value.z * weight);
+    let out = Vec3::new(acc.x + scaled.x, acc.y + scaled.y, acc.z + scaled.z);
+    if out.is_finite() {
+        out
+    } else {
+        acc.add(value.scale(weight))
+    }
+}
+
+fn sub_scaled(acc: Vec3, value: Vec3, weight: f32) -> Vec3 {
+    let scaled = Vec3::new(value.x * weight, value.y * weight, value.z * weight);
+    let out = Vec3::new(acc.x - scaled.x, acc.y - scaled.y, acc.z - scaled.z);
+    if out.is_finite() {
+        out
+    } else {
+        acc.sub(value.scale(weight))
+    }
+}
+
+fn quat_accumulate(acc: Quat, source: Quat, weight: f32) -> Quat {
+    let dot = ((acc.x * source.x + acc.y * source.y) + acc.z * source.z) + acc.w * source.w;
+    if dot.is_finite() {
+        let aligned = if dot < 0.0 {
+            Quat::new(-source.x, -source.y, -source.z, -source.w)
+        } else {
+            source
+        };
+        let scaled = Quat::new(
+            aligned.x * weight,
+            aligned.y * weight,
+            aligned.z * weight,
+            aligned.w * weight,
+        );
+        let out = Quat::new(
+            acc.x + scaled.x,
+            acc.y + scaled.y,
+            acc.z + scaled.z,
+            acc.w + scaled.w,
+        );
+        if scaled.is_finite() && out.is_finite() {
+            return out;
+        }
+    }
+    let aligned = if acc.dot(source) < 0.0 {
+        source.neg()
+    } else {
+        source
+    };
+    quat_add(acc, quat_scale(aligned, weight))
+}
+
+fn quat_mul_checked(a: Quat, b: Quat) -> Quat {
+    let x = ((a.w * b.x + a.x * b.w) + a.y * b.z) - a.z * b.y;
+    let y = ((a.w * b.y - a.x * b.z) + a.y * b.w) + a.z * b.x;
+    let z = ((a.w * b.z + a.x * b.y) - a.y * b.x) + a.z * b.w;
+    let w = ((a.w * b.w - a.x * b.x) - a.y * b.y) - a.z * b.z;
+    let out = Quat::new(x, y, z, w);
+    if out.is_finite() { out } else { a.mul(b) }
+}
+
+fn quat_norm_checked(q: Quat, fallback: Quat) -> Quat {
+    if q.is_finite() {
+        normalize_quat_or_finite(q, fallback)
+    } else {
+        q.normalize_or(fallback)
+    }
+}
+
 fn scale_lerp_one(delta: f32, alpha: f32) -> f32 {
     finite_or((delta - 1.0) * alpha + 1.0, 1.0)
 }
@@ -561,17 +590,19 @@ fn scale_lerp_one(delta: f32, alpha: f32) -> f32 {
 fn apply_additive(out: &mut Transform, delta: Transform, weight: f32, counters: &mut BlendCounters) {
     let q_delta = delta.rotation.positive_w();
     if weight > 0.0 {
-        out.translation = out.translation.add(delta.translation.scale(weight));
-        let q_rot = Quat::new(
-            q_delta.x * weight,
-            q_delta.y * weight,
-            q_delta.z * weight,
-            (q_delta.w - 1.0) * weight + 1.0,
-        )
-        .normalize_or(Quat::IDENTITY);
-        let product = out.rotation.mul(q_rot);
+        out.translation = add_scaled(out.translation, delta.translation, weight);
+        let q_rot = quat_norm_checked(
+            Quat::new(
+                q_delta.x * weight,
+                q_delta.y * weight,
+                q_delta.z * weight,
+                (q_delta.w - 1.0) * weight + 1.0,
+            ),
+            Quat::IDENTITY,
+        );
+        let product = quat_mul_checked(out.rotation, q_rot);
         out.rotation = if product.length_sq() > NORMALIZE_EPSILON_SQ {
-            product.normalize_or(out.rotation)
+            quat_norm_checked(product, out.rotation)
         } else {
             out.rotation
         };
@@ -602,17 +633,19 @@ fn apply_additive(out: &mut Transform, delta: Transform, weight: f32, counters: 
         }
     } else {
         let amount = -weight;
-        out.translation = out.translation.sub(delta.translation.scale(amount));
-        let q_rot = Quat::new(
-            q_delta.x * amount,
-            q_delta.y * amount,
-            q_delta.z * amount,
-            (q_delta.w - 1.0) * amount + 1.0,
-        )
-        .normalize_or(Quat::IDENTITY);
-        let product = out.rotation.mul(q_rot.conjugate());
+        out.translation = sub_scaled(out.translation, delta.translation, amount);
+        let q_rot = quat_norm_checked(
+            Quat::new(
+                q_delta.x * amount,
+                q_delta.y * amount,
+                q_delta.z * amount,
+                (q_delta.w - 1.0) * amount + 1.0,
+            ),
+            Quat::IDENTITY,
+        );
+        let product = quat_mul_checked(out.rotation, q_rot.conjugate());
         out.rotation = if product.length_sq() > NORMALIZE_EPSILON_SQ {
-            product.normalize_or(out.rotation)
+            quat_norm_checked(product, out.rotation)
         } else {
             out.rotation
         };

@@ -494,19 +494,24 @@ impl Mat4 {
         }
     }
 
-    pub fn mul(self, rhs: Self) -> Self {
-        let a = self.sanitize();
-        let b = rhs.sanitize();
+    pub(crate) fn mul_raw(self, rhs: Self) -> Self {
         let mut cols = [[0.0f32; 4]; 4];
         for col in 0..4 {
             for row in 0..4 {
-                let value = ((a.cols[0][row] * b.cols[col][0] + a.cols[1][row] * b.cols[col][1])
-                    + a.cols[2][row] * b.cols[col][2])
-                    + a.cols[3][row] * b.cols[col][3];
+                let value = ((self.cols[0][row] * rhs.cols[col][0]
+                    + self.cols[1][row] * rhs.cols[col][1])
+                    + self.cols[2][row] * rhs.cols[col][2])
+                    + self.cols[3][row] * rhs.cols[col][3];
                 cols[col][row] = value;
             }
         }
-        Self::from_cols(cols).sanitize()
+        Self::from_cols(cols)
+    }
+
+    pub fn mul(self, rhs: Self) -> Self {
+        let a = self.sanitize();
+        let b = rhs.sanitize();
+        a.mul_raw(b).sanitize()
     }
 
     pub fn transform_point(self, point: Vec3) -> Vec3 {
@@ -629,14 +634,122 @@ pub fn rotation_matrix(q: Quat) -> Mat4 {
     rotation_matrix_unit(q.normalize_or(Quat::IDENTITY)).sanitize()
 }
 
+fn normalize_quat_finite(q: Quat, fallback: Quat) -> Quat {
+    let len_sq = ((q.x * q.x + q.y * q.y) + q.z * q.z) + q.w * q.w;
+    if !len_sq.is_finite() || !(len_sq > NORMALIZE_EPSILON_SQ) {
+        return fallback;
+    }
+    let inv = safe_rsqrt(len_sq);
+    let normalized = Quat::new(q.x * inv, q.y * inv, q.z * inv, q.w * inv);
+    if normalized.is_finite() {
+        normalized
+    } else {
+        fallback
+    }
+}
+
+pub(crate) fn lerp_vec3_finite(from: Vec3, to: Vec3, alpha: f32) -> Vec3 {
+    if !from.is_finite() || !to.is_finite() || !alpha.is_finite() {
+        return Vec3::lerp(from, to, alpha);
+    }
+    let out = Vec3::new(
+        (to.x - from.x) * alpha + from.x,
+        (to.y - from.y) * alpha + from.y,
+        (to.z - from.z) * alpha + from.z,
+    );
+    if out.is_finite() {
+        out
+    } else {
+        Vec3::lerp(from, to, alpha)
+    }
+}
+
+pub(crate) fn nlerp_quat_finite(from: Quat, to: Quat, alpha: f32) -> Quat {
+    if !from.is_finite() || !to.is_finite() || !alpha.is_finite() {
+        return from.nlerp(to, alpha);
+    }
+    let mut b = to;
+    let dot = ((from.x * b.x + from.y * b.y) + from.z * b.z) + from.w * b.w;
+    if !dot.is_finite() {
+        return from.nlerp(to, alpha);
+    }
+    if dot < 0.0 {
+        b = Quat::new(-b.x, -b.y, -b.z, -b.w);
+    }
+    let qx = (b.x - from.x) * alpha + from.x;
+    let qy = (b.y - from.y) * alpha + from.y;
+    let qz = (b.z - from.z) * alpha + from.z;
+    let qw = (b.w - from.w) * alpha + from.w;
+    let len_sq = ((qx * qx + qy * qy) + qz * qz) + qw * qw;
+    if !len_sq.is_finite() || !(len_sq > NORMALIZE_EPSILON_SQ) {
+        return from.nlerp(to, alpha);
+    }
+    let inv = safe_rsqrt(len_sq);
+    let normalized = Quat::new(qx * inv, qy * inv, qz * inv, qw * inv);
+    if normalized.is_finite() {
+        normalized
+    } else {
+        from.nlerp(to, alpha)
+    }
+}
+
+pub(crate) fn normalize_quat_or_finite(q: Quat, fallback: Quat) -> Quat {
+    let len_sq = ((q.x * q.x + q.y * q.y) + q.z * q.z) + q.w * q.w;
+    if len_sq.is_finite() && len_sq > NORMALIZE_EPSILON_SQ {
+        let inv = safe_rsqrt(len_sq);
+        let normalized = Quat::new(q.x * inv, q.y * inv, q.z * inv, q.w * inv);
+        if normalized.is_finite() {
+            return normalized;
+        }
+    }
+    if fallback.is_finite() && fallback.length_sq() > NORMALIZE_EPSILON_SQ {
+        clean_zero_quat(fallback)
+    } else {
+        Quat::IDENTITY
+    }
+}
+
 pub fn local_matrix(transform: &Transform) -> Mat4 {
-    let translation = transform.translation.sanitize();
-    let scale = transform.scale.sanitize();
-    let rotation = rotation_matrix_unit(transform.rotation.normalize_or(Quat::IDENTITY));
-    translation_matrix(translation)
-        .mul(rotation)
-        .mul(scale_matrix(scale))
-        .sanitize()
+    if !transform.is_finite() {
+        let translation = transform.translation.sanitize();
+        let scale = transform.scale.sanitize();
+        let rotation = rotation_matrix_unit(transform.rotation.normalize_or(Quat::IDENTITY));
+        return translation_matrix(translation)
+            .mul(rotation)
+            .mul(scale_matrix(scale))
+            .sanitize();
+    }
+    let translation = transform.translation;
+    let scale = transform.scale;
+    let rotation = rotation_matrix_unit(normalize_quat_finite(
+        transform.rotation,
+        Quat::IDENTITY,
+    ));
+    let sx = scale.x;
+    let sy = scale.y;
+    let sz = scale.z;
+    let out = Mat4::from_cols([
+        [
+            rotation.cols[0][0] * sx,
+            rotation.cols[0][1] * sx,
+            rotation.cols[0][2] * sx,
+            0.0,
+        ],
+        [
+            rotation.cols[1][0] * sy,
+            rotation.cols[1][1] * sy,
+            rotation.cols[1][2] * sy,
+            0.0,
+        ],
+        [
+            rotation.cols[2][0] * sz,
+            rotation.cols[2][1] * sz,
+            rotation.cols[2][2] * sz,
+            0.0,
+        ],
+        [translation.x, translation.y, translation.z, 1.0],
+    ]);
+    if out.is_finite() { out } else { Mat4::IDENTITY }
 }
 
 /// `inverse_transpose_3x3(m)` embedded in a `Mat4` with zero translation and
@@ -654,6 +767,11 @@ pub fn normal_matrix_checked(matrix: Mat4) -> Option<Mat4> {
     if !matrix.is_finite() {
         return None;
     }
+    normal_matrix_checked_finite(matrix)
+}
+
+/// Same as [`normal_matrix_checked`] for a matrix already known to be finite.
+pub(crate) fn normal_matrix_checked_finite(matrix: Mat4) -> Option<Mat4> {
     let m = matrix;
     let a00 = m.cols[0][0];
     let a01 = m.cols[1][0];
@@ -1685,5 +1803,63 @@ mod tests {
         .to_matrix();
         assert_eq!(Mat4::from_glam(m.to_glam()), m);
         assert!(is_finite(q.w));
+    }
+
+    #[test]
+    fn finite_fast_paths_match_public_helpers_bitwise() {
+        let mut state = 0x9E37_79B9u32;
+        let old_local = |transform: &Transform| {
+            translation_matrix(transform.translation)
+                .mul(rotation_matrix_unit(transform.rotation.normalize_or(Quat::IDENTITY)))
+                .mul(scale_matrix(transform.scale))
+                .sanitize()
+        };
+        for _ in 0..200 {
+            let transform = Transform {
+                translation: Vec3::new(
+                    random_f32(&mut state, -10.0, 10.0),
+                    random_f32(&mut state, -10.0, 10.0),
+                    random_f32(&mut state, -10.0, 10.0),
+                ),
+                rotation: random_quat(&mut state),
+                scale: Vec3::new(
+                    random_f32(&mut state, -3.0, 3.0),
+                    random_f32(&mut state, -3.0, 3.0),
+                    random_f32(&mut state, -3.0, 3.0),
+                ),
+            };
+            assert_eq!(
+                mat_bits(local_matrix(&transform)),
+                mat_bits(old_local(&transform)),
+                "{transform:?}"
+            );
+
+            let a = random_quat(&mut state);
+            let b = random_quat(&mut state);
+            let alpha = random_f32(&mut state, 0.0, 1.0);
+            assert_eq!(
+                quat_bits(nlerp_quat_finite(a, b, alpha)),
+                quat_bits(a.nlerp(b, alpha))
+            );
+            let va = Vec3::new(
+                random_f32(&mut state, -5.0, 5.0),
+                random_f32(&mut state, -5.0, 5.0),
+                random_f32(&mut state, -5.0, 5.0),
+            );
+            let vb = Vec3::new(
+                random_f32(&mut state, -5.0, 5.0),
+                random_f32(&mut state, -5.0, 5.0),
+                random_f32(&mut state, -5.0, 5.0),
+            );
+            assert_eq!(
+                vec_bits(lerp_vec3_finite(va, vb, alpha)),
+                vec_bits(Vec3::lerp(va, vb, alpha))
+            );
+            let fallback = random_quat(&mut state);
+            assert_eq!(
+                quat_bits(normalize_quat_or_finite(a, fallback)),
+                quat_bits(a.normalize_or(fallback))
+            );
+        }
     }
 }

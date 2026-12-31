@@ -354,6 +354,8 @@ impl TabViewer for Panels<'_> {
                         | crate::browser::AssetKind::Texture
                         | crate::browser::AssetKind::Hdri
                         | crate::browser::AssetKind::Audio
+                        | crate::browser::AssetKind::Rig
+                        | crate::browser::AssetKind::Animation
                         | crate::browser::AssetKind::Scene => {
                             self.actions.push(EditorAction::Status(
                                 "this asset cannot be dropped into the viewport".to_string(),
@@ -1296,6 +1298,11 @@ fn drop_asset(
         crate::browser::AssetKind::Model => {
             actions.push(EditorAction::Status(
                 "model: import it from the Assets preview or double-click it".to_string(),
+            ));
+        }
+        crate::browser::AssetKind::Rig | crate::browser::AssetKind::Animation => {
+            actions.push(EditorAction::Status(
+                "animation assets are assigned through an entity's Animator inspector".to_string(),
             ));
         }
         crate::browser::AssetKind::Particle => {

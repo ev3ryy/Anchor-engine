@@ -732,6 +732,11 @@ impl Pane {
             AssetKind::Script => self.script_pane(ui, path),
             AssetKind::Audio => self.audio_pane(ui, path, actions, audio_preview),
             AssetKind::Particle => self.particle_pane(ui, path, actions),
+            AssetKind::Rig | AssetKind::Animation => {
+                ui.label(
+                    egui::RichText::new(entry.rel.as_str()).monospace(),
+                );
+            }
         }
     }
 
@@ -1691,7 +1696,9 @@ fn kind_action_label(kind: AssetKind) -> &'static str {
         | AssetKind::Hdri
         | AssetKind::Audio
         | AssetKind::Particle
-        | AssetKind::Mesh => "Reveal",
+        | AssetKind::Mesh
+        | AssetKind::Rig
+        | AssetKind::Animation => "Reveal",
     }
 }
 

@@ -225,6 +225,8 @@ mod tests {
             sounds: Default::default(),
             particles: Default::default(),
             game_camera: None,
+            rigs: Default::default(),
+            animations: Default::default(),
         };
         document
             .materials

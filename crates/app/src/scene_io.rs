@@ -13,6 +13,10 @@ pub struct Loaded {
     pub meshes: BTreeMap<String, String>,
     pub sounds: BTreeMap<String, String>,
     pub particles: BTreeMap<String, String>,
+    #[allow(dead_code)]
+    pub rigs: BTreeMap<String, String>,
+    #[allow(dead_code)]
+    pub animations: BTreeMap<String, String>,
     pub skyboxes: HashMap<AssetId, PathBuf>,
     pub game_camera: Option<scene::Entity>,
     /// Project components the registry could not place; the scene keeps the rest.
@@ -32,6 +36,8 @@ pub fn read(path: &Path) -> Result<Loaded, String> {
     let meshes = document.meshes.clone();
     let sounds = document.sounds.clone();
     let particles = document.particles.clone();
+    let rigs = document.rigs.clone();
+    let animations = document.animations.clone();
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
     let (assets, skyboxes) = scene_assets(&document, directory)?;
     let (scene, game_camera, warnings) = match cooked_scene(path, &document, &assets) {
@@ -55,6 +61,8 @@ pub fn read(path: &Path) -> Result<Loaded, String> {
         meshes,
         sounds,
         particles,
+        rigs,
+        animations,
         skyboxes,
         game_camera,
         warnings,
@@ -96,6 +104,7 @@ pub fn write(
     let mut document = asset::scene_to_document_with_lookup(scene, guid, asset_path, game_camera)
         .map_err(|err| err.to_string())?;
     preserve_unknown(&mut document, previous);
+    preserve_animation_metadata(&mut document, previous);
     let mut outside = false;
     for (id, material_path) in materials {
         if *id == DEFAULT {
@@ -301,6 +310,30 @@ fn preserve_unknown(document: &mut asset::Document, previous: Option<&asset::Doc
     }
 }
 
+/// Keeps animation tables and node animators written by an earlier save while the scene has no
+/// runtime `Animator` component yet (phase 8 owns that component).
+fn preserve_animation_metadata(document: &mut asset::Document, previous: Option<&asset::Document>) {
+    let Some(previous) = previous else {
+        return;
+    };
+    if document.rigs.is_empty() {
+        document.rigs = previous.rigs.clone();
+    }
+    if document.animations.is_empty() {
+        document.animations = previous.animations.clone();
+    }
+    for node in &mut document.nodes {
+        if node.animator.is_some() {
+            continue;
+        }
+        if let Some(prior) = previous.nodes.iter().find(|prior| prior.id == node.id)
+            && let Some(animator) = &prior.animator
+        {
+            node.animator = Some(animator.clone());
+        }
+    }
+}
+
 /// Binds document materials/meshes and cooks every skybox referenced by a stored path.
 fn scene_assets(
     document: &asset::Document,
@@ -333,6 +366,15 @@ fn scene_assets(
             assets
                 .insert_material(stored, guid)
                 .map_err(|err| err.to_string())?;
+        }
+    }
+    for table in [&document.rigs, &document.animations] {
+        for (guid, stored) in table {
+            if AssetId::parse(guid).is_some() {
+                assets
+                    .insert_material(stored, guid)
+                    .map_err(|err| err.to_string())?;
+            }
         }
     }
     let mut skyboxes = HashMap::new();
@@ -529,6 +571,7 @@ mod tests {
                 audio_source: None,
                 audio_listener: None,
                 particle_emitter: None,
+                animator: None,
             }],
             materials: [(
                 material_guid.to_string(),
@@ -540,6 +583,8 @@ mod tests {
             game_camera: None,
             sounds: Default::default(),
             particles: Default::default(),
+            rigs: Default::default(),
+            animations: Default::default(),
         };
         std::fs::write(&scene, asset::format_document(&document).unwrap()).unwrap();
         assert!(!root.join("cooked").exists());
@@ -677,6 +722,84 @@ mod tests {
                 .get::<scene::AudioListener>(speaker)
                 .unwrap()
                 .is_some()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn saving_preserves_imported_animation_tables_and_animators() {
+        let root = std::env::temp_dir().join(format!(
+            "anchor-scene-animation-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("animation")).unwrap();
+        let path = root.join("main.ron");
+        let guid = "11111111-1111-4111-8111-111111111111";
+        let rig_guid = "22222222-2222-4222-8222-222222222222";
+        let clip_guid = "33333333-3333-4333-8333-333333333333";
+        let document = asset::Document {
+            guid: guid.to_string(),
+            nodes: vec![asset::Node {
+                id: 1,
+                parent: None,
+                name: Some("Hero".to_string()),
+                transform: Default::default(),
+                mesh: None,
+                camera: None,
+                light: None,
+                environment: None,
+                collider: None,
+                rigid_body: None,
+                character: None,
+                script: None,
+                extensions: Default::default(),
+                prefab: None,
+                audio_source: None,
+                audio_listener: None,
+                particle_emitter: None,
+                animator: Some(asset::AnimatorValue {
+                    clip: Some(clip_guid.to_string()),
+                    ..asset::AnimatorValue::new(rig_guid)
+                }),
+            }],
+            materials: Default::default(),
+            meshes: Default::default(),
+            sounds: Default::default(),
+            particles: Default::default(),
+            rigs: [(rig_guid.to_string(), "animation/hero.rig.ron".to_string())]
+                .into_iter()
+                .collect(),
+            animations: [(
+                clip_guid.to_string(),
+                "animation/run.anim.ron".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            game_camera: None,
+        };
+        std::fs::write(&path, asset::format_document(&document).unwrap()).unwrap();
+        let loaded = read(&path).expect("scene with animator metadata opens");
+        assert_eq!(loaded.rigs, document.rigs);
+        assert_eq!(loaded.animations, document.animations);
+        write(
+            &loaded.scene,
+            &loaded.guid,
+            &path,
+            &[],
+            &[],
+            &[],
+            &[],
+            &HashMap::new(),
+            None,
+            Some(&loaded.document),
+        )
+        .expect("save");
+        let saved = asset::parse_document(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.rigs, document.rigs);
+        assert_eq!(saved.animations, document.animations);
+        assert_eq!(
+            saved.nodes[0].animator.as_ref().unwrap().rig,
+            rig_guid
         );
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -173,7 +173,12 @@ impl Cache {
         }
         let thumbnailable = !matches!(
             kind,
-            AssetKind::Scene | AssetKind::Script | AssetKind::Model | AssetKind::Particle
+            AssetKind::Scene
+            | AssetKind::Script
+            | AssetKind::Model
+            | AssetKind::Particle
+            | AssetKind::Rig
+            | AssetKind::Animation
         );
         if thumbnailable && !self.handles.contains_key(path) && !self.active.contains(path) {
             if self.pool.is_none() {
@@ -331,7 +336,12 @@ fn render(job: &Job, sphere: &mut Option<scene::MeshData>) -> Result<egui::Color
             raster::render(sphere, 0.7, 0.3, THUMB_SIZE, &shade)
         }
         AssetKind::Audio => audio_thumbnail(&job.key)?,
-        AssetKind::Scene | AssetKind::Script | AssetKind::Model | AssetKind::Particle => {
+        AssetKind::Scene
+        | AssetKind::Script
+        | AssetKind::Model
+        | AssetKind::Particle
+        | AssetKind::Rig
+        | AssetKind::Animation => {
             return Err("no thumbnail".to_string());
         }
     };

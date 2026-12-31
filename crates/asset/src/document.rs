@@ -20,6 +20,12 @@ pub struct Document {
     /// Particle effect guid → path relative to the scene file.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub particles: BTreeMap<String, String>,
+    /// Rig guid → path relative to the scene file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rigs: BTreeMap<String, String>,
+    /// Animation clip guid → path relative to the scene file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub animations: BTreeMap<String, String>,
     /// Node id of the camera the game renders from in play mode. Omitted when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game_camera: Option<u32>,
@@ -55,6 +61,8 @@ pub struct Node {
     pub audio_listener: Option<AudioListenerValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub particle_emitter: Option<ParticleEmitterValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animator: Option<AnimatorValue>,
     /// Project components this node carries: component name → field name → value.
     ///
     /// The editor writes it from the schema; a name the loading process has not registered is
@@ -70,6 +78,64 @@ pub struct ScriptValue {
     /// Module path relative to the scene file. Empty disables the script.
     #[serde(default)]
     pub module: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnimatorLoopValue {
+    #[default]
+    Once,
+    Loop,
+    PingPong,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnimatorRootMotionValue {
+    #[default]
+    None,
+    Extract,
+}
+
+fn is_default_speed(value: &f32) -> bool {
+    *value == 1.0
+}
+
+fn is_none_root_motion(value: &AnimatorRootMotionValue) -> bool {
+    *value == AnimatorRootMotionValue::None
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnimatorValue {
+    /// Rig guid or path; shared by every skinned mesh under this node.
+    pub rig: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip: Option<String>,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub playing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub looping: Option<AnimatorLoopValue>,
+    #[serde(default = "default_one", skip_serializing_if = "is_default_speed")]
+    pub speed: f32,
+    #[serde(
+        default,
+        skip_serializing_if = "is_none_root_motion"
+    )]
+    pub root_motion: AnimatorRootMotionValue,
+}
+
+impl AnimatorValue {
+    pub fn new(rig: impl Into<String>) -> Self {
+        Self {
+            rig: rig.into(),
+            clip: None,
+            playing: true,
+            looping: None,
+            speed: 1.0,
+            root_motion: AnimatorRootMotionValue::None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -495,6 +561,8 @@ pub struct Override {
     pub audio_listener: Option<AudioListenerValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub particle_emitter: Option<ParticleEmitterValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animator: Option<AnimatorValue>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extensions: BTreeMap<String, BTreeMap<String, ron::Value>>,
 }

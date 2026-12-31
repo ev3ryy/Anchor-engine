@@ -18,3 +18,4 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 gltf = { version = "1.4", features = ["import", "names", "extensions", "KHR_texture_transform"] }
 lewton = "0.10"
 particles = { path = "../particles" }
+animation_crate = { package = "animation", path = "../animation" }

@@ -1,3 +1,4 @@
+pub mod animation;
 mod atomic;
 pub mod audio;
 mod convert;
@@ -10,12 +11,19 @@ mod mesh;
 mod pak;
 pub mod particle;
 mod path;
+pub mod rig;
 mod resolve;
 mod texture;
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
+pub use animation::{
+    CookedAnimation, ensure_cooked as ensure_animation_cooked,
+    format_clip as format_animation, load_clip as load_animation,
+    load_cooked as load_animation_cooked, parse_clip as parse_animation,
+    resolve_relative as resolve_animation_path, save_clip as save_animation,
+};
 pub use atomic::{FileOpLock, file_op_lock, lock_file_ops, write_atomic};
 pub use audio::{
     AudioImportSettings, AudioMetadata, AudioWaveform, CookedAudio, MAX_CHANNELS,
@@ -34,10 +42,11 @@ pub use convert::{
 };
 pub use cook::{cook, instantiate_or_recook};
 pub use document::{
-    AudioBusValue, AudioListenerValue, AudioSourceValue, CameraValue, ColliderShapeValue,
-    ColliderValue, CollisionLayerValue, Document, EnvironmentValue, LightKind, LightValue,
-    MeshValue, Node, Override, ParticleEmitterValue, PrefabInstance, PrimitiveValue,
-    RigidBodyValue, ScriptValue, TransformValue,
+    AnimatorLoopValue, AnimatorRootMotionValue, AnimatorValue, AudioBusValue, AudioListenerValue,
+    AudioSourceValue, CameraValue, ColliderShapeValue, ColliderValue, CollisionLayerValue,
+    Document, EnvironmentValue, LightKind, LightValue, MeshValue, Node, Override,
+    ParticleEmitterValue, PrefabInstance, PrimitiveValue, RigidBodyValue, ScriptValue,
+    TransformValue,
 };
 pub use font::{
     CookedFont, CookedFontData, FontImportSettings, FontMetadata, MAX_FONT_BYTES,
@@ -58,6 +67,10 @@ pub use material::{
 pub use mesh::{parse as parse_mesh, read as read_mesh, write as write_mesh};
 pub use pak::{Entry, Kind, Pak, PakFile};
 pub use path::{is_within, lexical_absolute, path_key, relative_to_lexical, unique_name};
+pub use rig::{
+    CookedRig, ensure_cooked as ensure_rig_cooked, format_rig as format_rig_document,
+    load_cooked as load_rig_cooked, load_rig, parse_rig, save_rig,
+};
 use scene::AssetId;
 pub use texture::{
     CookedImage, CookedTexture, ImportSettings, MipFilter, Preview, TextureUsage, ensure_cooked,
@@ -86,6 +99,8 @@ pub enum Error {
     Material(String),
     Mesh(String),
     Particle(String),
+    Rig(String),
+    Animation(String),
     Font(String),
     Import(String),
     Script(String),
@@ -114,6 +129,8 @@ impl std::fmt::Display for Error {
             Self::Material(message) => write!(f, "material: {message}"),
             Self::Mesh(message) => write!(f, "mesh: {message}"),
             Self::Particle(message) => write!(f, "particle: {message}"),
+            Self::Rig(message) => write!(f, "rig: {message}"),
+            Self::Animation(message) => write!(f, "animation: {message}"),
             Self::Font(message) => write!(f, "font: {message}"),
             Self::Import(message) => write!(f, "import: {message}"),
             Self::Script(message) => write!(f, "script: {message}"),

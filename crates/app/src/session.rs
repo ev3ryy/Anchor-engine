@@ -355,7 +355,9 @@ impl<P: game::Project> App<P> {
             | AssetKind::Hdri
             | AssetKind::Audio
             | AssetKind::Particle
-            | AssetKind::Mesh => {}
+            | AssetKind::Mesh
+            | AssetKind::Rig
+            | AssetKind::Animation => {}
         }
     }
 

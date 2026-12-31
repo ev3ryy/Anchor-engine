@@ -238,9 +238,7 @@ fn run(job: Job, progress: &ProgressSlot, wake: &Wake) -> Done {
     match job {
         Job::Recook { generation, path } => {
             let _guard = asset::lock_file_ops();
-            let result = asset::ensure_cooked(&path)
-                .map(|cooked| cooked.id.canonical())
-                .map_err(|err| err.to_string());
+            let result = recook_asset(&path).map_err(|err| err.to_string());
             Done::Recook {
                 generation,
                 path,
@@ -254,11 +252,15 @@ fn run(job: Job, progress: &ProgressSlot, wake: &Wake) -> Done {
         } => {
             let _guard = asset::lock_file_ops();
             match asset::import_model(&source, &folder) {
-                Ok(report) => Done::ImportedGltf {
-                    generation,
-                    scene: report.scene,
-                    result: Ok(report.warnings),
-                },
+                Ok(report) => {
+                    let mut warnings = report.warnings;
+                    cook_imported_animation(&folder, &mut warnings);
+                    Done::ImportedGltf {
+                        generation,
+                        scene: report.scene,
+                        result: Ok(warnings),
+                    }
+                }
                 Err(err) => Done::ImportedGltf {
                     generation,
                     scene: PathBuf::new(),
@@ -376,6 +378,41 @@ fn run(job: Job, progress: &ProgressSlot, wake: &Wake) -> Done {
             generation,
             result: delete_paths(&roots, &paths),
         },
+    }
+}
+
+fn recook_asset(path: &Path) -> Result<String, asset::Error> {
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+    if name.ends_with(".rig.ron") {
+        asset::rig::ensure_cooked(path).map(|cooked| cooked.id.canonical())
+    } else if name.ends_with(".anim.ron") {
+        asset::animation::ensure_cooked(path).map(|cooked| cooked.id.canonical())
+    } else if name.ends_with(".particle.ron") {
+        asset::particle::ensure_cooked(path).map(|cooked| cooked.id.canonical())
+    } else {
+        asset::ensure_cooked(path).map(|cooked| cooked.id.canonical())
+    }
+}
+
+fn cook_imported_animation(folder: &Path, warnings: &mut Vec<String>) {
+    let directory = folder.join("animation");
+    let Ok(entries) = fs::read_dir(&directory) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    for path in paths {
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        let result = if name.ends_with(".rig.ron") {
+            asset::rig::ensure_cooked(&path).map(|_| ())
+        } else if name.ends_with(".anim.ron") {
+            asset::animation::ensure_cooked(&path).map(|_| ())
+        } else {
+            continue;
+        };
+        if let Err(err) = result {
+            warnings.push(format!("{}: {err}", path.display()));
+        }
     }
 }
 
@@ -756,6 +793,7 @@ pub(crate) fn import_files(
                     outcome.copied += 1;
                     outcome.scenes.push(report.scene);
                     outcome.warnings.extend(report.warnings);
+                    cook_imported_animation(&folder, &mut outcome.warnings);
                 }
                 Err(err) => outcome.failed.push(format!("{}: {err}", source.display())),
             },
@@ -891,6 +929,8 @@ pub(crate) fn create_asset(
                 game_camera: None,
                 sounds: Default::default(),
                 particles: Default::default(),
+                rigs: Default::default(),
+                animations: Default::default(),
             };
             let text = asset::format_document(&document).map_err(|err| err.to_string())?;
             asset::write_atomic(&path, text.as_bytes())
@@ -1154,6 +1194,44 @@ pub(crate) fn duplicate_assets(
                 document.guid = asset::new_guid();
                 let text =
                     asset::particle::format_effect(&document).map_err(|err| err.to_string())?;
+                ops.push(DuplicateOp::Particle {
+                    to: to.clone(),
+                    text,
+                });
+                to
+            }
+            AssetKind::Rig => {
+                let stem = name.strip_suffix(".rig.ron").unwrap_or(name);
+                let to = pick_unique(
+                    &directory,
+                    &format!("{stem}-copy"),
+                    ".rig.ron",
+                    &mut reserved,
+                    false,
+                );
+                let mut document = asset::rig::load_rig(&from).map_err(|err| err.to_string())?;
+                document.guid = asset::new_guid();
+                let text = asset::rig::format_rig(&document).map_err(|err| err.to_string())?;
+                ops.push(DuplicateOp::Particle {
+                    to: to.clone(),
+                    text,
+                });
+                to
+            }
+            AssetKind::Animation => {
+                let stem = name.strip_suffix(".anim.ron").unwrap_or(name);
+                let to = pick_unique(
+                    &directory,
+                    &format!("{stem}-copy"),
+                    ".anim.ron",
+                    &mut reserved,
+                    false,
+                );
+                let mut document =
+                    asset::animation::load_clip(&from).map_err(|err| err.to_string())?;
+                document.guid = asset::new_guid();
+                let text =
+                    asset::animation::format_clip(&document).map_err(|err| err.to_string())?;
                 ops.push(DuplicateOp::Particle {
                     to: to.clone(),
                     text,
@@ -2041,6 +2119,8 @@ mod tests {
             game_camera: None,
             sounds: Default::default(),
             particles: Default::default(),
+            rigs: Default::default(),
+            animations: Default::default(),
         };
         std::fs::write(&scene, asset::format_document(&source_doc).unwrap()).unwrap();
         let scene_copy = duplicate_assets(&roots, &[scene.clone()]).unwrap();
@@ -2341,6 +2421,8 @@ mod tests {
             game_camera: None,
             sounds: Default::default(),
             particles: Default::default(),
+            rigs: Default::default(),
+            animations: Default::default(),
         };
         std::fs::write(&scene, asset::format_document(&document).unwrap()).unwrap();
         let before = std::fs::read_to_string(&scene).unwrap();
@@ -2597,6 +2679,7 @@ mod tests {
                 audio_source: None,
                 audio_listener: None,
                 particle_emitter: None,
+                animator: None,
             }],
             materials: [(GUID_A.to_string(), "materials/wood.mat.ron".to_string())]
                 .into_iter()
@@ -2605,6 +2688,8 @@ mod tests {
             game_camera: None,
             sounds: Default::default(),
             particles: Default::default(),
+            rigs: Default::default(),
+            animations: Default::default(),
         };
         let scene_text = asset::format_document(&scene_doc).unwrap();
         // Material in the scene is resolved from the asset root (second root), not the scene folder.

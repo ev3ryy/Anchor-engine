@@ -29,7 +29,7 @@ pub use components::{
 };
 pub use entity::{Entity, Error};
 pub use glam::{Mat2, Mat4, Quat, Vec2, Vec3, Vec4};
-pub use mesh::{Aabb, MeshData, MeshVertex};
+pub use mesh::{Aabb, MeshData, MeshSkin, MeshVertex, SkinVertex};
 pub use prefab::{Prefab, PrefabNode};
 pub use query::{Contact, RayHit};
 pub use scene_macros::Component;

@@ -378,6 +378,7 @@ fn scene_to_document_inner(
             audio_source,
             audio_listener,
             particle_emitter,
+            animator: None,
             extensions,
             prefab: None,
         });
@@ -389,6 +390,8 @@ fn scene_to_document_inner(
         meshes: std::collections::BTreeMap::new(),
         sounds: std::collections::BTreeMap::new(),
         particles: std::collections::BTreeMap::new(),
+        rigs: std::collections::BTreeMap::new(),
+        animations: std::collections::BTreeMap::new(),
         game_camera: game_camera.and_then(|entity| ids.get(&entity).copied()),
     })
 }

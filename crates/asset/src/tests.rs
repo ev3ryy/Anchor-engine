@@ -47,6 +47,7 @@ fn plain(id: u32, parent: Option<u32>, name: &str, translation: [f32; 3]) -> Nod
         audio_source: None,
         audio_listener: None,
         particle_emitter: None,
+        animator: None,
     }
 }
 
@@ -326,6 +327,8 @@ fn prefab_override_replaces_nested_translation() {
                 game_camera: None,
                 sounds: Default::default(),
                 particles: Default::default(),
+                rigs: Default::default(),
+                animations: Default::default(),
             },
         )
         .unwrap();
@@ -365,11 +368,13 @@ fn prefab_override_replaces_nested_translation() {
                         audio_source: None,
                         audio_listener: None,
                         particle_emitter: None,
+                        animator: None,
                     }],
                 }),
                 audio_source: None,
                 audio_listener: None,
                 particle_emitter: None,
+                animator: None,
             },
         ],
         materials: std::collections::BTreeMap::new(),
@@ -377,6 +382,8 @@ fn prefab_override_replaces_nested_translation() {
         game_camera: None,
         sounds: Default::default(),
         particles: Default::default(),
+        rigs: Default::default(),
+        animations: Default::default(),
     };
     let scene = document_to_scene(&document, &assets).unwrap();
     let root = scene.roots().next().unwrap();
@@ -418,6 +425,8 @@ fn prefab_cycle_and_unknown_material_fail() {
         game_camera: None,
         sounds: Default::default(),
         particles: Default::default(),
+        rigs: Default::default(),
+        animations: Default::default(),
     };
     assets.insert_scene("loop.prefab", looping.clone()).unwrap();
     assert!(matches!(
@@ -441,6 +450,8 @@ fn prefab_cycle_and_unknown_material_fail() {
         game_camera: None,
         sounds: Default::default(),
         particles: Default::default(),
+        rigs: Default::default(),
+        animations: Default::default(),
     };
     assert!(matches!(
         document_to_scene(&document, &assets),
@@ -469,6 +480,8 @@ fn cook_is_stable_and_matches_scene_worlds() {
         game_camera: None,
         sounds: Default::default(),
         particles: Default::default(),
+        rigs: Default::default(),
+        animations: Default::default(),
     };
     let first = cook::cook(&document, &assets, Some("demo.scene")).unwrap();
     let second = cook::cook(&document, &assets, Some("demo.scene")).unwrap();
@@ -506,6 +519,8 @@ fn pak_roundtrip_rejects_a_bad_checksum_and_offset() {
         game_camera: None,
         sounds: Default::default(),
         particles: Default::default(),
+        rigs: Default::default(),
+        animations: Default::default(),
     };
     let blob = cook::cook(&document, &assets, None).unwrap();
     let id = AssetId::parse(SCENE_GUID).unwrap();
@@ -560,6 +575,8 @@ fn parent_cycles_are_rejected() {
         game_camera: None,
         sounds: Default::default(),
         particles: Default::default(),
+        rigs: Default::default(),
+        animations: Default::default(),
     };
     assert!(matches!(
         document_to_scene(&mutual, &Assets::default()),
@@ -573,6 +590,8 @@ fn parent_cycles_are_rejected() {
         game_camera: None,
         sounds: Default::default(),
         particles: Default::default(),
+        rigs: Default::default(),
+        animations: Default::default(),
     };
     assert!(matches!(
         document_to_scene(&itself, &Assets::default()),
@@ -597,6 +616,8 @@ fn unnormalized_rotation_is_rejected_before_cooking() {
             game_camera: None,
             sounds: Default::default(),
             particles: Default::default(),
+            rigs: Default::default(),
+            animations: Default::default(),
         };
         let assets = Assets::default();
         assert!(matches!(
@@ -616,6 +637,8 @@ fn unnormalized_rotation_is_rejected_before_cooking() {
         game_camera: None,
         sounds: Default::default(),
         particles: Default::default(),
+        rigs: Default::default(),
+        animations: Default::default(),
     };
     assert!(cook::cook(&identity, &Assets::default(), None).is_ok());
 }
@@ -632,6 +655,8 @@ fn pak_rejects_a_duplicate_guid_and_finds_either_entry() {
             game_camera: None,
             sounds: Default::default(),
             particles: Default::default(),
+            rigs: Default::default(),
+            animations: Default::default(),
         },
         &assets,
         None,
@@ -704,6 +729,8 @@ fn named(left: &str, right: &str) -> Document {
         game_camera: None,
         sounds: Default::default(),
         particles: Default::default(),
+        rigs: Default::default(),
+        animations: Default::default(),
     }
 }
 
@@ -1156,6 +1183,8 @@ fn script_module_outside_the_scene_folder_is_rejected() {
             game_camera: None,
             sounds: Default::default(),
             particles: Default::default(),
+            rigs: Default::default(),
+            animations: Default::default(),
         };
         assert!(
             document_to_scene(&document, &assets).is_err(),
@@ -1212,6 +1241,8 @@ fn phase4_document(extensions: scene::values::Extensions) -> Document {
         game_camera: None,
         sounds: Default::default(),
         particles: Default::default(),
+        rigs: Default::default(),
+        animations: Default::default(),
     }
 }
 

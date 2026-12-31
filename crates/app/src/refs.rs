@@ -36,6 +36,8 @@ pub(crate) fn plan_rewrites(roots: &Roots, changes: &[(PathBuf, PathBuf)]) -> Ve
             rewrite_material(&original, &path, &map)
         } else if name.ends_with(".particle.ron") {
             rewrite_particle(&original, &path, &map)
+        } else if name.ends_with(".anim.ron") {
+            rewrite_animation(&original, &path, &map)
         } else if path.extension().is_some_and(|ext| ext == "ron") {
             rewrite_scene(&original, &path, roots, &map)
         } else {
@@ -181,6 +183,30 @@ fn rewrite_particle(text: &str, path: &Path, map: &ChangeMap) -> Option<String> 
     asset::particle::format_effect(&document).ok()
 }
 
+fn rewrite_animation(text: &str, path: &Path, map: &ChangeMap) -> Option<String> {
+    let mut document = asset::animation::parse_clip(text).ok()?;
+    let old_path = asset::lexical_absolute(path);
+    let old_dir = old_path.parent().unwrap_or_else(|| Path::new("."));
+    let new_path = mapped_path(old_path.clone(), map);
+    let moved = asset::path_key(&old_path) != asset::path_key(&new_path);
+    let new_dir = new_path.parent().unwrap_or_else(|| Path::new("."));
+    if document.rig.starts_with('/') || document.rig.starts_with('\\') {
+        return None;
+    }
+    let old_abs = asset::resolve_stored_in(&document.rig, &[old_dir]);
+    let mapped = map.get(&asset::path_key(&old_abs)).cloned();
+    if !moved && mapped.is_none() {
+        return None;
+    }
+    let target = mapped.unwrap_or(old_abs);
+    let new_rig = asset::relative_to(&target, new_dir);
+    if new_rig == document.rig {
+        return None;
+    }
+    document.rig = new_rig;
+    asset::animation::format_clip(&document).ok()
+}
+
 fn rewrite_sidecar(text: &str, path: &Path, map: &ChangeMap) -> Option<String> {
     let mut settings = asset::parse_import_settings(text).ok()?;
     let name = path.file_name().and_then(|name| name.to_str())?;
@@ -243,6 +269,12 @@ fn rewrite_scene(text: &str, path: &Path, roots: &Roots, map: &ChangeMap) -> Opt
     for value in document.particles.values_mut() {
         changed |= rewrite_scene_field(value, &scene_roots, &new_scene, map, scene_moved);
     }
+    for value in document.rigs.values_mut() {
+        changed |= rewrite_scene_field(value, &scene_roots, &new_scene, map, scene_moved);
+    }
+    for value in document.animations.values_mut() {
+        changed |= rewrite_scene_field(value, &scene_roots, &new_scene, map, scene_moved);
+    }
     for node in &mut document.nodes {
         rewrite_node(
             node,
@@ -290,6 +322,13 @@ fn rewrite_scene(text: &str, path: &Path, roots: &Roots, map: &ChangeMap) -> Opt
                 {
                     changed |= rewrite_path_value(skybox, &[old_dir], &new_scene, map, scene_moved);
                 }
+                if let Some(animator) = replacement.animator.as_mut() {
+                    changed |=
+                        rewrite_path_value(&mut animator.rig, &scene_roots, &new_scene, map, scene_moved);
+                    if let Some(clip) = animator.clip.as_mut() {
+                        changed |= rewrite_path_value(clip, &scene_roots, &new_scene, map, scene_moved);
+                    }
+                }
             }
         }
     }
@@ -335,6 +374,12 @@ fn rewrite_node(
         && let Some(skybox) = environment.skybox.as_mut()
     {
         *changed |= rewrite_path_value(skybox, &[old_dir], new_scene, map, scene_moved);
+    }
+    if let Some(animator) = node.animator.as_mut() {
+        *changed |= rewrite_path_value(&mut animator.rig, scene_roots, new_scene, map, scene_moved);
+        if let Some(clip) = animator.clip.as_mut() {
+            *changed |= rewrite_path_value(clip, scene_roots, new_scene, map, scene_moved);
+        }
     }
 }
 
@@ -562,6 +607,7 @@ mod tests {
                 }),
                 audio_listener: None,
                 particle_emitter: None,
+                animator: None,
             }],
             materials: [(
                 MATERIAL_GUID.to_string(),
@@ -580,6 +626,8 @@ mod tests {
                 .into_iter()
                 .collect(),
             particles: Default::default(),
+            rigs: Default::default(),
+            animations: Default::default(),
         };
         std::fs::write(&old_scene, asset::format_document(&document).unwrap()).unwrap();
         apply(
@@ -685,6 +733,7 @@ mod tests {
                 audio_source: None,
                 audio_listener: None,
                 particle_emitter: None,
+                animator: None,
             }],
             materials: [(
                 MATERIAL_GUID.to_string(),
@@ -696,6 +745,8 @@ mod tests {
             game_camera: None,
             sounds: Default::default(),
             particles: Default::default(),
+            rigs: Default::default(),
+            animations: Default::default(),
         };
         std::fs::write(&scene, asset::format_document(&document).unwrap()).unwrap();
         apply(&roots, &[(material, moved_material.clone())]);
@@ -705,6 +756,103 @@ mod tests {
         assert_eq!(
             rewritten.nodes[0].mesh.as_ref().unwrap().material,
             MATERIAL_GUID
+        );
+        let _ = std::fs::remove_dir_all(&project);
+    }
+    #[test]
+    fn moving_a_rig_or_clip_rewrites_its_sources_and_scene_tables() {
+        let project = root("animation");
+        let roots = roots(&project);
+        let rig_guid = "77777777-7777-4777-8777-777777777777";
+        let clip_guid = "88888888-8888-4888-8888-888888888888";
+        let old_rig = roots.assets.join("animation/hero.rig.ron");
+        let new_rig = roots.assets.join("moved/hero.rig.ron");
+        let old_clip = roots.assets.join("animation/run.anim.ron");
+        let new_clip = roots.assets.join("moved/run.anim.ron");
+        std::fs::create_dir_all(new_rig.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(old_rig.parent().unwrap()).unwrap();
+        let rig_text = format!(
+            r#"(
+                version: 1,
+                guid: "{rig_guid}",
+                name: "hero",
+                joints: [(name: "root", parent: None)],
+            )"#
+        );
+        let clip_text = format!(
+            r#"(
+                version: 1,
+                guid: "{clip_guid}",
+                name: "run",
+                rig: "hero.rig.ron",
+                duration: 1.0,
+                tracks: [],
+            )"#
+        );
+        std::fs::write(&old_rig, &rig_text).unwrap();
+        std::fs::write(&old_clip, &clip_text).unwrap();
+        let scene = roots.project.join("scenes/room.ron");
+        let document = asset::Document {
+            guid: SCENE_GUID.to_string(),
+            nodes: vec![asset::Node {
+                id: 1,
+                parent: None,
+                name: Some("Hero".to_string()),
+                transform: Default::default(),
+                mesh: None,
+                camera: None,
+                light: None,
+                environment: None,
+                collider: None,
+                rigid_body: None,
+                character: None,
+                script: None,
+                extensions: Default::default(),
+                prefab: None,
+                audio_source: None,
+                audio_listener: None,
+                particle_emitter: None,
+                animator: Some(asset::AnimatorValue {
+                    rig: "animation/hero.rig.ron".to_string(),
+                    clip: Some("animation/run.anim.ron".to_string()),
+                    ..asset::AnimatorValue::new("animation/hero.rig.ron")
+                }),
+            }],
+            materials: Default::default(),
+            meshes: Default::default(),
+            sounds: Default::default(),
+            particles: Default::default(),
+            rigs: [(rig_guid.to_string(), "animation/hero.rig.ron".to_string())]
+                .into_iter()
+                .collect(),
+            animations: [(clip_guid.to_string(), "animation/run.anim.ron".to_string())]
+                .into_iter()
+                .collect(),
+            game_camera: None,
+        };
+        std::fs::write(&scene, asset::format_document(&document).unwrap()).unwrap();
+        apply(&roots, &[(old_rig.clone(), new_rig.clone())]);
+        let rewritten_clip = asset::animation::load_clip(&old_clip).unwrap();
+        assert_eq!(rewritten_clip.rig, "../moved/hero.rig.ron");
+        let rewritten_scene =
+            asset::parse_document(&std::fs::read_to_string(&scene).unwrap()).unwrap();
+        assert_eq!(
+            rewritten_scene.rigs.get(rig_guid).map(String::as_str),
+            Some(asset::scene_material_path(&new_rig, &scene).0.as_str())
+        );
+        let animator = rewritten_scene.nodes[0].animator.as_ref().unwrap();
+        assert_eq!(
+            animator.rig,
+            asset::scene_material_path(&new_rig, &scene).0
+        );
+        apply(&roots, &[(old_clip.clone(), new_clip.clone())]);
+        let moved_clip = asset::animation::load_clip(&old_clip).unwrap();
+        assert_eq!(moved_clip.rig, "hero.rig.ron");
+        let rewritten_scene =
+            asset::parse_document(&std::fs::read_to_string(&scene).unwrap()).unwrap();
+        assert_eq!(
+            rewritten_scene.animations.get(clip_guid).map(String::as_str),
+            Some(asset::scene_material_path(&new_clip, &scene).0.as_str())
         );
         let _ = std::fs::remove_dir_all(&project);
     }

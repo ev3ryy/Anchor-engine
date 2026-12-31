@@ -19,6 +19,8 @@ enum Meta {
     Material(Result<asset::Material, String>),
     Scene(Result<asset::Document, String>),
     Particle(Result<AssetId, String>),
+    Rig(Result<AssetId, String>),
+    Animation(Result<AssetId, String>),
 }
 
 struct CachedFile {
@@ -410,6 +412,40 @@ fn parse_file(path: &Path, kind: AssetKind) -> (Option<AssetId>, Meta) {
                 Err(err) => (None, Meta::Particle(Err(err))),
             }
         }
+        AssetKind::Rig => {
+            let parsed = std::fs::read_to_string(path)
+                .map_err(|err| err.to_string())
+                .and_then(|text| {
+                    let document =
+                        asset::rig::parse_rig(&text).map_err(|err| err.to_string())?;
+                    document.validate().map_err(|err| err.to_string())?;
+                    AssetId::parse(&document.guid)
+                        .ok_or_else(|| format!("invalid rig guid: {}", document.guid))
+                });
+            match parsed {
+                Ok(id) => (Some(id), Meta::Rig(Ok(id))),
+                Err(err) => (None, Meta::Rig(Err(err))),
+            }
+        }
+        AssetKind::Animation => {
+            let parsed = std::fs::read_to_string(path)
+                .map_err(|err| err.to_string())
+                .and_then(|text| {
+                    let document =
+                        asset::animation::parse_clip(&text).map_err(|err| err.to_string())?;
+                    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+                    let rig = asset::resolve_stored_in(&document.rig, &[directory]);
+                    if !document.rig.trim().is_empty() && !rig.is_file() {
+                        return Err(format!("rig missing: {}", document.rig));
+                    }
+                    AssetId::parse(&document.guid)
+                        .ok_or_else(|| format!("invalid animation guid: {}", document.guid))
+                });
+            match parsed {
+                Ok(id) => (Some(id), Meta::Animation(Ok(id))),
+                Err(err) => (None, Meta::Animation(Err(err))),
+            }
+        }
         AssetKind::Script => (None, Meta::None),
     }
 }
@@ -507,7 +543,32 @@ fn problem_for(roots: &Roots, path: &Path, kind: AssetKind, cached: &CachedFile)
                         return Some(problem);
                     }
                 }
+                for (label, table) in [("rig", &document.rigs), ("animation", &document.animations)] {
+                    for (key, stored) in table {
+                        if AssetId::parse(key).is_none() {
+                            return Some(format!("invalid {label} guid: {key}"));
+                        }
+                        if let Some(problem) = check_scene_path(stored, &scene_roots, label) {
+                            return Some(problem);
+                        }
+                    }
+                }
                 for node in &document.nodes {
+                    if let Some(animator) = &node.animator {
+                        if AssetId::parse(&animator.rig).is_none()
+                            && let Some(problem) =
+                                check_scene_path(&animator.rig, &scene_roots, "animator rig")
+                        {
+                            return Some(problem);
+                        }
+                        if let Some(clip) = &animator.clip
+                            && AssetId::parse(clip).is_none()
+                            && let Some(problem) =
+                                check_scene_path(clip, &scene_roots, "animator clip")
+                        {
+                            return Some(problem);
+                        }
+                    }
                     if let Some(mesh) = &node.mesh
                         && AssetId::parse(&mesh.material).is_none()
                         && let Some(problem) =
@@ -542,6 +603,16 @@ fn problem_for(roots: &Roots, path: &Path, kind: AssetKind, cached: &CachedFile)
         AssetKind::Particle => match &cached.meta {
             Meta::Particle(Err(err)) => Some(format!("particle: {err}")),
             Meta::Particle(Ok(_)) => None,
+            _ => None,
+        },
+        AssetKind::Rig => match &cached.meta {
+            Meta::Rig(Err(err)) => Some(format!("rig: {err}")),
+            Meta::Rig(Ok(_)) => None,
+            _ => None,
+        },
+        AssetKind::Animation => match &cached.meta {
+            Meta::Animation(Err(err)) => Some(format!("animation: {err}")),
+            Meta::Animation(Ok(_)) => None,
             _ => None,
         },
         AssetKind::Mesh => cached
@@ -701,6 +772,7 @@ mod tests {
                 audio_source: None,
                 audio_listener: None,
                 particle_emitter: None,
+                animator: None,
             }],
             materials: [(MATERIAL_GUID.to_string(), "missing.mat.ron".to_string())]
                 .into_iter()
@@ -709,6 +781,8 @@ mod tests {
             game_camera: None,
             sounds: Default::default(),
             particles: Default::default(),
+            rigs: Default::default(),
+            animations: Default::default(),
         };
         std::fs::write(&scene, asset::format_document(&document).unwrap()).unwrap();
         std::fs::write(roots.assets.join("broken-guid.mesh"), b"mesh").unwrap();

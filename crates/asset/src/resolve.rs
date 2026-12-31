@@ -303,6 +303,8 @@ fn place(
             meshes: std::collections::BTreeMap::new(),
             sounds: std::collections::BTreeMap::new(),
             particles: std::collections::BTreeMap::new(),
+            rigs: std::collections::BTreeMap::new(),
+            animations: std::collections::BTreeMap::new(),
             game_camera: None,
         };
         expand(&nested, assets, parent, stack, output)?;

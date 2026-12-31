@@ -65,6 +65,8 @@ pub enum AssetKind {
     Script,
     Model,
     Particle,
+    Rig,
+    Animation,
 }
 
 impl AssetKind {
@@ -79,6 +81,8 @@ impl AssetKind {
             Self::Script => "L",
             Self::Model => "G",
             Self::Particle => "P",
+            Self::Rig => "R",
+            Self::Animation => "N",
         }
     }
 
@@ -92,6 +96,12 @@ impl AssetKind {
         }
         if name.ends_with(".particle.ron") {
             return Some(Self::Particle);
+        }
+        if name.ends_with(".rig.ron") {
+            return Some(Self::Rig);
+        }
+        if name.ends_with(".anim.ron") {
+            return Some(Self::Animation);
         }
         let extension = path.extension()?.to_str()?.to_ascii_lowercase();
         Some(match extension.as_str() {
@@ -128,10 +138,12 @@ enum KindFilter {
     Script,
     Model,
     Particle,
+    Rig,
+    Animation,
 }
 
 impl KindFilter {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 11] = [
         Self::All,
         Self::Scene,
         Self::Material,
@@ -141,6 +153,8 @@ impl KindFilter {
         Self::Script,
         Self::Model,
         Self::Particle,
+        Self::Rig,
+        Self::Animation,
     ];
 
     fn label(self) -> &'static str {
@@ -154,6 +168,8 @@ impl KindFilter {
             Self::Script => "Scripts",
             Self::Model => "Models",
             Self::Particle => "Particles",
+            Self::Rig => "Rigs",
+            Self::Animation => "Animations",
         }
     }
 
@@ -168,6 +184,8 @@ impl KindFilter {
             Self::Script => kind == AssetKind::Script,
             Self::Model => kind == AssetKind::Model,
             Self::Particle => kind == AssetKind::Particle,
+            Self::Rig => kind == AssetKind::Rig,
+            Self::Animation => kind == AssetKind::Animation,
         }
     }
 }
@@ -227,10 +245,14 @@ pub struct Catalog {
     pub meshes: Vec<Entry>,
     pub audios: Vec<Entry>,
     pub particles: Vec<Entry>,
+    pub rigs: Vec<Entry>,
+    pub animations: Vec<Entry>,
     material_index: HashMap<AssetId, usize>,
     mesh_index: HashMap<AssetId, usize>,
     audio_index: HashMap<AssetId, usize>,
     particle_index: HashMap<AssetId, usize>,
+    rig_index: HashMap<AssetId, usize>,
+    animation_index: HashMap<AssetId, usize>,
     stamps: HashMap<PathBuf, FileStamp>,
 }
 
@@ -257,6 +279,18 @@ impl Catalog {
         self.particle_index
             .get(&id)
             .and_then(|index| self.particles.get(*index))
+    }
+
+    pub fn rig(&self, id: AssetId) -> Option<&Entry> {
+        self.rig_index
+            .get(&id)
+            .and_then(|index| self.rigs.get(*index))
+    }
+
+    pub fn animation(&self, id: AssetId) -> Option<&Entry> {
+        self.animation_index
+            .get(&id)
+            .and_then(|index| self.animations.get(*index))
     }
 
     pub(crate) fn stamp(&self, path: &Path) -> Option<FileStamp> {
@@ -1170,7 +1204,9 @@ impl Browser {
                     | AssetKind::Hdri
                     | AssetKind::Audio
                     | AssetKind::Particle
-                    | AssetKind::Mesh => None,
+                    | AssetKind::Mesh
+                    | AssetKind::Rig
+                    | AssetKind::Animation => None,
                 };
                 if let Some(label) = action
                     && ui.button(label).clicked()
@@ -1281,6 +1317,14 @@ impl Browser {
                 .unwrap_or_else(|| text.clone()),
             AssetKind::Particle => text
                 .strip_suffix(".particle.ron")
+                .map(str::to_string)
+                .unwrap_or_else(|| text.clone()),
+            AssetKind::Rig => text
+                .strip_suffix(".rig.ron")
+                .map(str::to_string)
+                .unwrap_or_else(|| text.clone()),
+            AssetKind::Animation => text
+                .strip_suffix(".anim.ron")
                 .map(str::to_string)
                 .unwrap_or_else(|| text.clone()),
             _ => Path::new(&text)
@@ -1579,6 +1623,8 @@ fn kind_rank(kind: AssetKind) -> u8 {
         AssetKind::Model => 6,
         AssetKind::Audio => 7,
         AssetKind::Particle => 8,
+        AssetKind::Rig => 9,
+        AssetKind::Animation => 10,
     }
 }
 
@@ -1664,7 +1710,9 @@ pub(crate) fn push_asset_action(actions: &mut Vec<EditorAction>, path: &Path, ki
         | AssetKind::Hdri
         | AssetKind::Audio
         | AssetKind::Particle
-        | AssetKind::Mesh => {
+        | AssetKind::Mesh
+        | AssetKind::Rig
+        | AssetKind::Animation => {
             actions.push(EditorAction::Reveal {
                 path: path.to_path_buf(),
             });
@@ -1713,6 +1761,22 @@ fn catalog_of(entries: &[Entry]) -> Catalog {
                 {
                     catalog.particle_index.insert(id, catalog.particles.len());
                     catalog.particles.push(entry.clone());
+                }
+            }
+            AssetKind::Rig => {
+                if let Some(id) = entry.id
+                    && !catalog.rig_index.contains_key(&id)
+                {
+                    catalog.rig_index.insert(id, catalog.rigs.len());
+                    catalog.rigs.push(entry.clone());
+                }
+            }
+            AssetKind::Animation => {
+                if let Some(id) = entry.id
+                    && !catalog.animation_index.contains_key(&id)
+                {
+                    catalog.animation_index.insert(id, catalog.animations.len());
+                    catalog.animations.push(entry.clone());
                 }
             }
             _ => {}

@@ -33,6 +33,8 @@ pub(crate) fn rename_plan(path: &Path, new_stem: &str, kind: AssetKind) -> MoveP
         // `.mat.ron` and `.particle.ron` have two components: the stem is everything before them.
         (_, AssetKind::Material) => parent.join(format!("{new_stem}.mat.ron")),
         (_, AssetKind::Particle) => parent.join(format!("{new_stem}.particle.ron")),
+        (_, AssetKind::Rig) => parent.join(format!("{new_stem}.rig.ron")),
+        (_, AssetKind::Animation) => parent.join(format!("{new_stem}.anim.ron")),
         (Some(extension), _) => parent.join(format!("{new_stem}.{extension}")),
         (None, _) => parent.join(new_stem),
     };
@@ -89,6 +91,26 @@ fn plan_to(path: &Path, to: PathBuf, kind: AssetKind) -> MovePlan {
         let old_cooked = old_parent.join("cooked");
         let new_cooked = new_parent.join("cooked");
         for extension in ["ptcl", "rev"] {
+            let source = old_cooked.join(format!("{}.{extension}", id.canonical()));
+            if source.exists() {
+                follow.push((
+                    source,
+                    new_cooked.join(format!("{}.{extension}", id.canonical())),
+                ));
+            }
+        }
+    } else if matches!(kind, AssetKind::Rig | AssetKind::Animation)
+        && different_folder
+        && let Some(id) = animation_id(path, kind)
+    {
+        let old_cooked = old_parent.join("cooked");
+        let new_cooked = new_parent.join("cooked");
+        let extensions: &[&str] = if kind == AssetKind::Rig {
+            &["rig", "rev"]
+        } else {
+            &["anim", "rev"]
+        };
+        for extension in extensions {
             let source = old_cooked.join(format!("{}.{extension}", id.canonical()));
             if source.exists() {
                 follow.push((
@@ -189,9 +211,31 @@ pub(crate) fn delete_plan(path: &Path, kind: AssetKind) -> Vec<PathBuf> {
                 }
             }
         }
+        AssetKind::Rig | AssetKind::Animation => {
+            if let Some(id) = animation_id(path, kind) {
+                let cooked = path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("cooked");
+                let extension = if kind == AssetKind::Rig { "rig" } else { "anim" };
+                for ext in [extension, "rev"] {
+                    plan.push(cooked.join(format!("{}.{ext}", id.canonical())));
+                }
+            }
+        }
         AssetKind::Material | AssetKind::Mesh | AssetKind::Script | AssetKind::Model => {}
     }
     plan
+}
+
+fn animation_id(path: &Path, kind: AssetKind) -> Option<AssetId> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let guid = if kind == AssetKind::Rig {
+        asset::rig::parse_rig(&text).ok()?.guid
+    } else {
+        asset::animation::parse_clip(&text).ok()?.guid
+    };
+    AssetId::parse(&guid)
 }
 
 /// A fresh material path beside `directory`, never colliding with an existing file.

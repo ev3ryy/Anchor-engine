@@ -242,8 +242,13 @@ impl<S: Simulation, H: ServerHooks<S>> ServerRuntime<S, H> {
     }
 }
 
-/// Standalone real-time driver: pumps network I/O every millisecond and steps exactly one 64 Hz
-/// tick per period, skipping missed ticks instead of bursting.
+/// Ticks the driver may run back to back after a scheduling stall before it resynchronises.
+pub const MAX_CATCHUP_TICKS: u32 = 8;
+
+/// Standalone real-time driver: pumps network I/O every millisecond and steps one 64 Hz tick per
+/// period on an absolute schedule. A late wake-up catches up (up to [`MAX_CATCHUP_TICKS`]) instead
+/// of dropping a tick: a dropped tick permanently costs one input consumption slot and lets a
+/// 64 Hz client overrun the server queue.
 pub fn run<S: Simulation, H: ServerHooks<S>>(
     runtime: &mut ServerRuntime<S, H>,
     max_ticks: Option<u64>,
@@ -255,20 +260,27 @@ pub fn run<S: Simulation, H: ServerHooks<S>>(
     loop {
         let now_ms = started.elapsed().as_millis() as u64;
         runtime.pump(now_ms)?;
-        let now = Instant::now();
-        if now >= next_tick {
-            runtime.step(now_ms)?;
+        let mut stepped = 0u32;
+        while stepped < MAX_CATCHUP_TICKS && Instant::now() >= next_tick {
+            let tick_ms = started.elapsed().as_millis() as u64;
+            runtime.step(tick_ms)?;
             ticks = ticks.saturating_add(1);
+            stepped = stepped.saturating_add(1);
             if max_ticks.is_some_and(|limit| ticks >= limit) {
                 return Ok(());
             }
             next_tick += period;
-            if next_tick <= now {
-                next_tick = now + period;
-            }
+        }
+        let after = Instant::now();
+        if after >= next_tick {
+            // More than MAX_CATCHUP_TICKS behind: the host stalled hard (suspend, breakpoint).
+            // Resynchronise the absolute schedule instead of running an unbounded burst.
+            next_tick = after + period;
         } else {
-            let wait = (next_tick - now).min(Duration::from_millis(1));
-            std::thread::sleep(wait);
+            let wait = (next_tick - after).min(Duration::from_millis(1));
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
         }
     }
 }

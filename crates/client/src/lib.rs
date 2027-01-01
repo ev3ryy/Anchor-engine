@@ -106,7 +106,7 @@ impl ClientConfig {
             max_baseline_ring: 64,
             baseline_request_interval_ms: 100,
             loader: Box::new(NoopLoader),
-            commands_per_packet: 6,
+            commands_per_packet: 16,
             max_input_catchup: 4,
             interpolation: InterpolationConfig::default(),
         }
@@ -178,6 +178,7 @@ pub struct ClientMetrics {
     pub prediction_hard_resets: u64,
     pub max_correction_distance: f32,
     pub missed_commands: u64,
+    pub pending_commands: usize,
     pub rtt_ms: u32,
     pub interp_delay_ticks: u32,
     pub interp_delay_ms: f32,
@@ -390,7 +391,9 @@ impl Client {
     }
 
     pub fn estimated_server_tick(&self, now_ms: u64) -> f64 {
-        self.interpolation.estimated_server_tick(now_ms)
+        // A snapshot arrives one one-way delay after the tick it was captured at.
+        let one_way_ms = f64::from(self.metrics.rtt_ms) * 0.5;
+        self.interpolation.estimated_server_tick(now_ms) + one_way_ms / TICK_INTERVAL_MS
     }
 
     pub fn render_tick(&self, now_ms: u64) -> f64 {
@@ -417,12 +420,20 @@ impl Client {
 
     pub fn reset_input_clock(&mut self, now_ms: u64) {
         self.input_clock = InputClock::new(now_ms, self.max_input_catchup);
-        self.input_clock.sync_phase(now_ms, self.estimated_server_tick(now_ms));
+        self.input_clock
+            .align(now_ms, self.estimated_server_tick(now_ms));
     }
 
-    /// Number of 64 Hz command ticks due at `now_ms`, capped and never catching up in a burst.
+    /// Number of command deadlines due by `now_ms`, capped and never catching up in a burst.
     pub fn take_input_steps(&mut self, now_ms: u64) -> u32 {
-        let steps = self.input_clock.take_steps(now_ms);
+        self.take_input_steps_until(now_ms, 0)
+    }
+
+    /// Like [`Self::take_input_steps`], but also generates commands whose deadline falls within
+    /// the next `horizon_ms` (the caller's frame interval). This keeps a high refresh rate from
+    /// delivering commands after the server tick boundary they belong to.
+    pub fn take_input_steps_until(&mut self, now_ms: u64, horizon_ms: u64) -> u32 {
+        let steps = self.input_clock.take_steps_until(now_ms, horizon_ms);
         if steps > 0 {
             self.input_clock
                 .sync_phase(now_ms, self.estimated_server_tick(now_ms));
@@ -447,6 +458,7 @@ impl Client {
         if let Some(sink) = self.prediction.as_mut() {
             predicted = Some(sink.predict(seq, &command));
             self.metrics.predicted_ticks += 1;
+            self.metrics.pending_commands = sink.pending();
         }
         if let Some(state) = predicted {
             self.prediction_state = state;
@@ -510,6 +522,7 @@ impl Client {
         if let Some(sink) = self.prediction.as_mut() {
             sink.reset();
             self.prediction_state = sink.current_state();
+            self.metrics.pending_commands = sink.pending();
         }
     }
 
@@ -878,6 +891,8 @@ impl Client {
             if let Some(state) = outcome.state {
                 self.prediction_state = Some(state);
             }
+            self.metrics.pending_commands =
+                self.prediction.as_ref().map_or(0, |sink| sink.pending());
             self.apply_prediction_state();
         }
         self.interpolation

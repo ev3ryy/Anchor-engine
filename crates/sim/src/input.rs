@@ -19,9 +19,9 @@ pub const BUTTON_RELOAD: u32 = 1 << 6;
 
 /// Commands repeated in every input packet. Losing one packet is healed by the next one carrying
 /// the same sequences, so input never goes over the reliable channel.
-pub const MAX_COMMANDS_PER_PACKET: usize = 8;
+pub const MAX_COMMANDS_PER_PACKET: usize = 24;
 /// Server-side default for how many commands ahead of the expected sequence are kept.
-pub const DEFAULT_MAX_INPUT_PENDING: usize = 16;
+pub const DEFAULT_MAX_INPUT_PENDING: usize = 8;
 /// Server-side default for how far ahead of the expected sequence a packet may place commands.
 pub const DEFAULT_MAX_INPUT_AHEAD: u32 = 64;
 /// Server-side default for empty ticks tolerated before a missing sequence is skipped forever.
@@ -205,6 +205,7 @@ pub struct InputQueue {
     pub stale: u64,
     pub dropped_far: u64,
     pub dropped_full: u64,
+    pub evicted: u64,
     pub skipped: u64,
     pub empty_ticks: u64,
 }
@@ -231,6 +232,7 @@ impl InputQueue {
             stale: 0,
             dropped_far: 0,
             dropped_full: 0,
+            evicted: 0,
             skipped: 0,
             empty_ticks: 0,
         }
@@ -273,8 +275,18 @@ impl InputQueue {
             return InputAccept::Duplicate;
         }
         if self.pending.len() >= self.max_pending {
+            // Keep the buffer bounded by dropping the stalest command, not the freshest one:
+            // rejecting new input at capacity leaves old queued commands to rot and grows latency.
             self.dropped_full += 1;
-            return InputAccept::QueueFull;
+            if let Some(oldest) = self.pending.keys().next().copied() {
+                self.pending.remove(&oldest);
+                self.evicted += 1;
+                if oldest == self.next_seq {
+                    self.next_seq = self.next_seq.saturating_add(1);
+                    self.skipped += 1;
+                    self.wait_ticks = 0;
+                }
+            }
         }
         command.sanitize(u8::MAX);
         self.pending.insert(seq, command);
@@ -496,11 +508,16 @@ mod tests {
     }
 
     #[test]
-    fn queue_bounds_ahead_and_pending() {
+    fn queue_bounds_ahead_and_evicts_the_oldest_at_capacity() {
         let mut queue = InputQueue::with_limits(2, 4, 2);
         assert_eq!(queue.accept(cmd(100, 1)), InputAccept::TooFarAhead);
         assert_eq!(queue.accept(cmd(1, 1)), InputAccept::Accepted);
         assert_eq!(queue.accept(cmd(2, 1)), InputAccept::Accepted);
-        assert_eq!(queue.accept(cmd(3, 1)), InputAccept::QueueFull);
+        assert_eq!(queue.accept(cmd(3, 1)), InputAccept::Accepted);
+        assert_eq!(queue.pending_len(), 2);
+        assert_eq!(queue.evicted, 1);
+        assert_eq!(queue.skipped, 1);
+        assert_eq!(queue.poll(1).unwrap().seq, 2);
+        assert_eq!(queue.poll(2).unwrap().seq, 3);
     }
 }

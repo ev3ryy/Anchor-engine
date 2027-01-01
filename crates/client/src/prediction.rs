@@ -69,6 +69,10 @@ pub trait PredictionSink {
         authoritative_motion: Option<OwnerMotion>,
     ) -> PredictionOutcome;
     fn current_state(&self) -> Option<EntityState>;
+    /// Commands predicted but not yet confirmed by a snapshot.
+    fn pending(&self) -> usize {
+        0
+    }
 }
 
 /// Prediction owner backed by a headless [`SimWorld`] and the project's [`Simulation`].
@@ -358,6 +362,10 @@ impl<S: Simulation> PredictionSink for PredictionWorld<S> {
 
     fn current_state(&self) -> Option<EntityState> {
         self.current.clone()
+    }
+
+    fn pending(&self) -> usize {
+        self.pending.len()
     }
 }
 

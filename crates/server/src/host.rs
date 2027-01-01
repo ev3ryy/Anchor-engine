@@ -99,6 +99,7 @@ pub struct ReplicationMetrics {
     pub input_commands_received: u64,
     pub input_commands_applied: u64,
     pub input_commands_dropped: u64,
+    pub input_commands_evicted: u64,
     pub input_malformed: u64,
     pub input_missing_skipped: u64,
     pub input_empty_ticks: u64,
@@ -696,6 +697,11 @@ impl ReplicationServer {
             .values()
             .map(|client| client.input.skipped)
             .sum();
+        self.metrics.input_commands_evicted = self
+            .clients
+            .values()
+            .map(|client| client.input.evicted)
+            .sum();
 
         let input = world
             .resources_mut()
@@ -748,6 +754,13 @@ impl ReplicationServer {
             client.input.skipped,
             client.input.empty_ticks,
         ))
+    }
+
+    /// Commands currently buffered for a connection, i.e. the input jitter buffer depth.
+    pub fn input_queue_len(&self, connection: ConnectionId) -> Option<usize> {
+        self.clients
+            .get(&connection.0)
+            .map(|client| client.input.pending_len())
     }
 
     fn send_prepare_world(&mut self, connection: ConnectionId, now_ms: u64) {

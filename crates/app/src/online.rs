@@ -239,6 +239,10 @@ impl OnlineSession {
         now_ms: u64,
         input: Option<&input::Input>,
     ) -> Result<(), OnlineError> {
+        // Translate the next render frame into a command deadline horizon: a command due before
+        // the next frame must be generated and sent now, or a high refresh rate would deliver it
+        // after the server tick it belongs to.
+        let horizon_ms = now_ms.saturating_sub(self.last_now_ms).min(64);
         self.last_now_ms = now_ms;
         if !self.connected {
             self.client.connect(self.server, None::<ServerPin>, now_ms)?;
@@ -258,7 +262,7 @@ impl OnlineSession {
                 .interpolation_delay_ticks()
                 .min(u32::from(u8::MAX)) as u8;
             self.sampler.set_interp_delay(delay);
-            let steps = self.client.take_input_steps(now_ms);
+            let steps = self.client.take_input_steps_until(now_ms, horizon_ms);
             for _ in 0..steps {
                 let estimated = self.client.render_tick(now_ms).max(0.0);
                 let tick = estimated.floor() as u32;

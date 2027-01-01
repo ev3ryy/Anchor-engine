@@ -9,6 +9,7 @@ tracy = ["profile/tracy", "app/tracy", "audio/tracy", "particles/tracy", "animat
 [dependencies]
 animation = { path = "../animation" }
 app = { path = "../app" }
+asset = { path = "../asset" }
 audio = { path = "../audio" }
 client = { path = "../client" }
 game = { path = "../game" }

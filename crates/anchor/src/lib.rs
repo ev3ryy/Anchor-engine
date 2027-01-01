@@ -6,6 +6,7 @@
 
 pub use animation;
 pub use app;
+pub use asset;
 pub use audio;
 pub use client;
 pub use game;

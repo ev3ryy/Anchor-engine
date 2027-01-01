@@ -887,6 +887,7 @@ impl<P: game::Project> App<P> {
         self.scene.extract_into(&mut self.extract, |asset| {
             Some(refs.get(&asset).copied().unwrap_or(default_material))
         });
+        let skybox_texture = self.skybox_texture_index();
         let skin_entries = animations::build_skin_frame_with_preview(
             &self.scene,
             &self.meshes,
@@ -929,7 +930,7 @@ impl<P: game::Project> App<P> {
                 &[],
                 &self.extract.lights,
                 self.extract.environment,
-                u32::MAX,
+                skybox_texture,
                 &self.particle_frame,
                 target,
                 scene_ui,

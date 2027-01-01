@@ -4,6 +4,7 @@
 //! presentation crates never enter its dependency graph.
 
 mod host;
+mod lag;
 
 use std::fmt;
 

@@ -5,8 +5,10 @@
 //! `scene`, `physics`, the headless parts of `animation`/`particles` and `profile`.
 
 mod animation;
+mod combat;
 mod hash;
 mod input;
+mod lag;
 mod movement;
 mod net;
 mod particles;
@@ -20,6 +22,10 @@ pub use animation::{
     AnimationCommand, AnimationFrame, AnimationIkGoal, AnimationSync, AnimationTick,
     TickAnimationEvent,
 };
+pub use combat::{
+    ActionClock, BlockReason, HitResult, HitShape, Hitbox, HitscanRequest, LagCompMode,
+    ShotOutcome,
+};
 pub use hash::{StateHasher, scene_hash, state_hash};
 pub use input::{
     BUTTON_CROUCH, BUTTON_FIRE, BUTTON_INTERACT, BUTTON_JUMP, BUTTON_RELOAD, BUTTON_SPRINT,
@@ -27,6 +33,7 @@ pub use input::{
     InputAccept, InputError, InputPacket, InputQueue, MAX_COMMANDS_PER_PACKET, UserCmd, ViewTime,
     encode_input_packet,
 };
+pub use lag::{LagConfig, LagHistory, LagMetrics};
 pub use movement::{
     MovementConfig, MovementInput, MovementSimulation, movement_system,
 };

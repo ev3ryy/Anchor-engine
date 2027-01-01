@@ -136,6 +136,11 @@ impl OnlineSession {
             self.sampler.observe(input);
         }
         if self.client.has_world() {
+            let delay = self
+                .client
+                .interpolation_delay_ticks()
+                .min(u32::from(u8::MAX)) as u8;
+            self.sampler.set_interp_delay(delay);
             let steps = self.client.take_input_steps(now_ms);
             for _ in 0..steps {
                 let estimated = self.client.render_tick(now_ms).max(0.0);

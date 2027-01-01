@@ -73,6 +73,11 @@ impl MovementInput {
     pub fn len(&self) -> usize {
         self.commands.len()
     }
+
+    /// Commands in ascending `NetId` order; deterministic iteration for action systems.
+    pub fn iter(&self) -> impl Iterator<Item = (NetId, UserCmd)> + '_ {
+        self.commands.iter().map(|(id, command)| (*id, *command))
+    }
 }
 
 fn command_velocity(

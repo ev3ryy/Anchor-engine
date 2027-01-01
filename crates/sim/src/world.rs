@@ -10,8 +10,8 @@ use physics::{BodyCommand, Physics, PhysicsSettings, Tick, TickHook};
 use scene::{CommandBuffer, Entity, Scene, TickAccess};
 
 use crate::{
-    AnimationSync, AnimationTick, Epoch, NetId, NetState, ParticleRuntime, Resources, Schedule,
-    Simulation,
+    ActionClock, AnimationSync, AnimationTick, Epoch, LagConfig, LagHistory, NetId, NetState,
+    ParticleRuntime, Resources, Schedule, Simulation,
 };
 
 #[derive(Debug)]
@@ -60,6 +60,7 @@ impl<S: Simulation> SimWorld<S> {
         let schedule = simulation.build_schedule();
         let mut resources = Resources::new();
         resources.insert(NetState::new());
+        resources.insert(LagHistory::default());
         Ok(Self {
             scene: Scene::new(),
             physics: Physics::new(settings)?,
@@ -85,6 +86,7 @@ impl<S: Simulation> SimWorld<S> {
         let schedule = simulation.build_schedule();
         let mut resources = Resources::new();
         resources.insert(NetState::new());
+        resources.insert(LagHistory::default());
         Ok(Self {
             scene,
             physics,
@@ -116,6 +118,11 @@ impl<S: Simulation> SimWorld<S> {
 
     fn step_mode(&mut self, predicted: bool) -> Result<Tick, Error> {
         let tick = self.physics.tick();
+        if !predicted {
+            if let Some(history) = self.resources.get_mut::<LagHistory>() {
+                history.begin_tick(tick.0);
+            }
+        }
         let Self {
             scene,
             physics,
@@ -137,6 +144,11 @@ impl<S: Simulation> SimWorld<S> {
         physics.step_with(scene, &mut hook)?;
         physics.write_back(scene);
         scene.update();
+        if !predicted {
+            if let Some(history) = self.resources.get_mut::<LagHistory>() {
+                history.commit_tick(tick.0);
+            }
+        }
         Ok(tick)
     }
 
@@ -223,11 +235,32 @@ impl<S: Simulation> SimWorld<S> {
         self.resources.get::<NetState>()?.entity(id)
     }
 
-    /// Advances the world epoch; all previous `NetId`s stop resolving.
+    /// Advances the world epoch; all previous `NetId`s stop resolving and lag history clears.
     pub fn next_epoch(&mut self) -> Epoch {
+        if let Some(history) = self.resources.get_mut::<LagHistory>() {
+            history.clear();
+        }
+        if let Some(clock) = self.resources.get_mut::<ActionClock>() {
+            clock.clear();
+        }
         self.resources
             .get_or_insert_with(NetState::new)
             .next_epoch()
+    }
+
+    /// Configures the world's lag-compensation ring. Called by the server host from its config.
+    pub fn configure_lag(&mut self, config: LagConfig) {
+        self.resources
+            .get_or_insert_with(LagHistory::default)
+            .set_config(config);
+    }
+
+    pub fn lag_history(&self) -> Option<&LagHistory> {
+        self.resources.get::<LagHistory>()
+    }
+
+    pub fn lag_history_mut(&mut self) -> Option<&mut LagHistory> {
+        self.resources.get_mut::<LagHistory>()
     }
 
     /// Deterministic hash over scene, physics, tick, epoch and deterministic subsystems.

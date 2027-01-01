@@ -17,10 +17,12 @@ use replication::{
 };
 use scene::Scene;
 use sim::{
-    InputAccept, InputPacket, InputQueue, MovementInput, NetState, SimWorld, Simulation, UserCmd,
+    InputAccept, InputPacket, InputQueue, LagMetrics, MovementInput, NetState, SimWorld,
+    Simulation, UserCmd, ViewTime,
 };
 
 use crate::Error;
+use crate::lag::{ViewTimeState, clamp_command_view_time, clamp_view_time, lag_config};
 
 const MAX_BASELINE_CHUNK: usize = replication::protocol::MAX_BASELINE_CHUNK;
 
@@ -37,7 +39,16 @@ pub struct ReplicationConfig {
     pub max_input_pending: usize,
     pub max_input_ahead: u32,
     pub missing_input_wait_ticks: u32,
+    pub min_interp_delay_ticks: u8,
     pub max_interp_delay_ticks: u8,
+    pub max_rewind_ms: u32,
+    pub cover_guard: bool,
+    pub max_ping_ms: u32,
+    pub view_time_tolerance_ticks: u32,
+    pub lag_history_extra_ticks: u32,
+    pub max_lag_targets: usize,
+    pub max_hitboxes_per_target: usize,
+    pub max_lag_occluders: usize,
 }
 
 impl Default for ReplicationConfig {
@@ -53,7 +64,16 @@ impl Default for ReplicationConfig {
             max_input_pending: sim::DEFAULT_MAX_INPUT_PENDING,
             max_input_ahead: sim::DEFAULT_MAX_INPUT_AHEAD,
             missing_input_wait_ticks: sim::DEFAULT_MISSING_WAIT_TICKS,
+            min_interp_delay_ticks: 1,
             max_interp_delay_ticks: 16,
+            max_rewind_ms: 200,
+            cover_guard: true,
+            max_ping_ms: 250,
+            view_time_tolerance_ticks: 2,
+            lag_history_extra_ticks: 64,
+            max_lag_targets: 256,
+            max_hitboxes_per_target: 8,
+            max_lag_occluders: 128,
         }
     }
 }
@@ -82,6 +102,13 @@ pub struct ReplicationMetrics {
     pub input_malformed: u64,
     pub input_missing_skipped: u64,
     pub input_empty_ticks: u64,
+    pub view_time_clamped: u64,
+    pub lag_shots: u64,
+    pub lag_hits: u64,
+    pub lag_blocked_static: u64,
+    pub lag_blocked_occluder: u64,
+    pub cover_guard_rejections: u64,
+    pub lag_max_rewind_ticks: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,13 +127,21 @@ enum ClientPhase {
     },
 }
 
+#[derive(Clone)]
+struct SentSnapshot {
+    state: WorldState,
+    tick: u64,
+}
+
 struct ClientReplica {
     owner: Option<NetId>,
     phase: ClientPhase,
     next_snapshot_id: u32,
     confirmed_baseline_id: u32,
     confirmed_state: WorldState,
-    sent_states: BTreeMap<u32, WorldState>,
+    confirmed_tick: Option<u64>,
+    delivery_interval_ticks: u32,
+    sent_states: BTreeMap<u32, SentSnapshot>,
     state_order: VecDeque<u32>,
     bucket: TokenBucket,
     pending_ack: bool,
@@ -139,6 +174,8 @@ impl ClientReplica {
             next_snapshot_id: 1,
             confirmed_baseline_id: 0,
             confirmed_state: WorldState::new(),
+            confirmed_tick: None,
+            delivery_interval_ticks: 1,
             sent_states: BTreeMap::new(),
             state_order: VecDeque::new(),
             bucket,
@@ -162,6 +199,8 @@ impl ClientReplica {
         };
         self.confirmed_baseline_id = 0;
         self.confirmed_state = WorldState::new();
+        self.confirmed_tick = None;
+        self.delivery_interval_ticks = 1;
         self.sent_states.clear();
         self.state_order.clear();
         self.pending_ack = false;
@@ -171,8 +210,8 @@ impl ClientReplica {
         self.last_cmd_tick = 0;
     }
 
-    fn store_state(&mut self, id: u32, state: WorldState, max_ring: usize) {
-        self.sent_states.insert(id, state);
+    fn store_state(&mut self, id: u32, state: WorldState, tick: u64, max_ring: usize) {
+        self.sent_states.insert(id, SentSnapshot { state, tick });
         self.state_order.push_back(id);
         let max_ring = max_ring.max(1);
         while self.state_order.len() > max_ring {
@@ -227,6 +266,11 @@ impl ReplicationServer {
         if config.replication.max_baseline_ring == 0 {
             return Err(Error::Replication(replication::Error::Protocol(
                 "zero baseline ring",
+            )));
+        }
+        if config.replication.min_interp_delay_ticks > config.replication.max_interp_delay_ticks {
+            return Err(Error::Replication(replication::Error::Protocol(
+                "invalid interpolation delay range",
             )));
         }
         let schema = config.schema.resolve()?;
@@ -380,7 +424,20 @@ impl ReplicationServer {
                 );
             }
         }
-        self.publish_frame(world.scene(), entities, tick, now_ms)
+        let result = self.publish_frame(world.scene(), entities, tick, now_ms);
+        if let Some(history) = world.lag_history() {
+            self.sync_lag_metrics(history.metrics());
+        }
+        result
+    }
+
+    fn sync_lag_metrics(&mut self, lag: LagMetrics) {
+        self.metrics.lag_shots = lag.shots;
+        self.metrics.lag_hits = lag.hits;
+        self.metrics.lag_blocked_static = lag.blocked_static;
+        self.metrics.lag_blocked_occluder = lag.blocked_occluder;
+        self.metrics.cover_guard_rejections = lag.cover_guard_rejections;
+        self.metrics.lag_max_rewind_ticks = lag.max_rewind_used_ticks;
     }
 
     pub fn publish_frame(
@@ -544,6 +601,7 @@ impl ReplicationServer {
     /// At most one command per client and tick is applied; a client with no command gets an empty
     /// command and consumes no sequence. The returned order is by owner `NetId`.
     pub fn apply_inputs<S: Simulation>(&mut self, world: &mut SimWorld<S>, tick: u64) {
+        world.configure_lag(lag_config(&self.config));
         let tick32 = tick.min(u64::from(u32::MAX)) as u32;
         let mut owners: Vec<(NetId, ConnectionId)> = self
             .clients
@@ -558,10 +616,16 @@ impl ReplicationServer {
 
         let mut selected: Vec<(sim::NetId, UserCmd)> = Vec::with_capacity(owners.len());
         let mut seen = BTreeSet::new();
+        let mut view_time_clamped = 0u64;
         for (owner, connection) in owners {
             if !seen.insert(owner) {
                 continue;
             }
+            let srtt_ms = self
+                .net
+                .metrics_for(connection)
+                .map(|metrics| metrics.srtt_ms)
+                .unwrap_or(0);
             let Some(client) = self.clients.get_mut(&connection.0) else {
                 continue;
             };
@@ -569,7 +633,17 @@ impl ReplicationServer {
             client.last_cmd_seq = client.input.last_cmd_seq();
             client.last_cmd_tick = client.input.last_cmd_tick();
             match command {
-                Some(command) => {
+                Some(mut command) => {
+                    let state = ViewTimeState {
+                        now_tick: tick,
+                        last_delivered_tick: client.confirmed_tick,
+                        delivery_interval_ticks: client.delivery_interval_ticks,
+                        srtt_ms,
+                        claimed_interp_delay: command.interp_delay,
+                    };
+                    if clamp_command_view_time(&mut command, &state, &self.config) {
+                        view_time_clamped += 1;
+                    }
                     self.metrics.input_commands_applied += 1;
                     selected.push((sim::NetId(owner.0), command));
                 }
@@ -579,6 +653,7 @@ impl ReplicationServer {
                 }
             }
         }
+        self.metrics.view_time_clamped += view_time_clamped;
         self.metrics.input_missing_skipped = self
             .clients
             .values()
@@ -592,6 +667,31 @@ impl ReplicationServer {
         for (owner, command) in selected {
             input.set(owner, command);
         }
+    }
+
+    /// Server-approved view time for an untrusted request, using the connection's confirmed
+    /// snapshot and current smoothed RTT. Exposed for diagnostics and lag-compensation tests.
+    pub fn validate_view_time(
+        &self,
+        connection: ConnectionId,
+        view_time: ViewTime,
+        interp_delay: u8,
+        now_tick: u64,
+    ) -> Option<ViewTime> {
+        let client = self.clients.get(&connection.0)?;
+        let srtt_ms = self
+            .net
+            .metrics_for(connection)
+            .map(|metrics| metrics.srtt_ms)
+            .unwrap_or(0);
+        let state = ViewTimeState {
+            now_tick,
+            last_delivered_tick: client.confirmed_tick,
+            delivery_interval_ticks: client.delivery_interval_ticks,
+            srtt_ms,
+            claimed_interp_delay: interp_delay,
+        };
+        Some(clamp_view_time(&state, view_time, &self.config))
     }
 
     /// Last command sequence and server tick executed for a connection, as sent in snapshots.
@@ -679,11 +779,13 @@ impl ReplicationServer {
                 if !matches {
                     return;
                 }
-                let Some(state) = client.sent_states.get(&baseline_id).cloned() else {
+                let Some(sent) = client.sent_states.get(&baseline_id).cloned() else {
                     return;
                 };
-                client.confirmed_state = state;
+                client.confirmed_state = sent.state;
                 client.confirmed_baseline_id = baseline_id;
+                client.confirmed_tick = Some(sent.tick);
+                client.delivery_interval_ticks = 1;
                 client.phase = ClientPhase::Live { epoch };
                 client.pending_ack = false;
                 client.last_progress_ms = now_ms;
@@ -705,11 +807,18 @@ impl ReplicationServer {
                 if snapshot_id <= client.confirmed_baseline_id {
                     return;
                 }
-                let Some(state) = client.sent_states.get(&snapshot_id).cloned() else {
+                let Some(sent) = client.sent_states.get(&snapshot_id).cloned() else {
                     return;
                 };
-                client.confirmed_state = state;
+                if let Some(previous) = client.confirmed_tick {
+                    if sent.tick > previous {
+                        client.delivery_interval_ticks =
+                            (sent.tick - previous).clamp(1, u64::from(u32::MAX)) as u32;
+                    }
+                }
+                client.confirmed_state = sent.state;
                 client.confirmed_baseline_id = snapshot_id;
+                client.confirmed_tick = Some(sent.tick);
                 client.pending_ack = false;
                 client.last_progress_ms = now_ms;
                 self.metrics.acks_received += 1;
@@ -794,7 +903,7 @@ impl ReplicationServer {
             client.pending_ack = false;
             client.last_progress_ms = now_ms;
             client.deferred_since.clear();
-            client.store_state(id, state.clone(), self.config.max_baseline_ring);
+            client.store_state(id, state.clone(), tick, self.config.max_baseline_ring);
             id
         };
         let baseline = Baseline {
@@ -1007,7 +1116,12 @@ impl ReplicationServer {
             return Ok(());
         };
         client.next_snapshot_id = candidate_id.wrapping_add(1).max(1);
-        client.store_state(candidate_id, resulting_state, self.config.max_baseline_ring);
+        client.store_state(
+            candidate_id,
+            resulting_state,
+            tick,
+            self.config.max_baseline_ring,
+        );
         if !client.pending_ack {
             client.pending_ack = true;
             client.last_progress_ms = now_ms;

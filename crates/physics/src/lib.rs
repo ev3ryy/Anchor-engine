@@ -824,10 +824,24 @@ impl Physics {
         })
     }
 
-    /// Linear velocity of the character attached to `entity`, as last commanded.
+    /// Linear velocity of the character attached to `entity`, with the components blocked by
+    /// walls and ceilings removed during the last update.
     pub fn character_velocity(&self, entity: Entity) -> Option<Vec3> {
         let slot = *self.character_lookup.get(&entity)? as usize;
         self.characters.get(slot).map(|entry| entry.state.velocity)
+    }
+
+    /// Surface normal of the ground under a supported character, in world space.
+    pub fn character_ground_normal(&self, entity: Entity) -> Option<Vec3> {
+        let slot = *self.character_lookup.get(&entity)? as usize;
+        let entry = self.characters.get(slot)?;
+        if !entry.state.on_ground {
+            return None;
+        }
+        self.world
+            .character(entry.id)
+            .ok()
+            .map(|character| shape::scene_vec3(character.ground_normal()))
     }
 
     /// Deterministic world matrix of `entity` from physics' own state at the start of a tick.

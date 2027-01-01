@@ -118,11 +118,57 @@ pub(crate) fn update(
         &oxijolt::ExtendedUpdateSettings::default(),
         &oxijolt::QueryFilter::new(),
     )?;
-    let character = world.character(entry.id)?;
-    entry.state.position = shape::scene_rvec3(character.position());
-    entry.state.velocity = velocity;
-    entry.state.on_ground = character.ground_state() == oxijolt::GroundState::OnGround;
+    let position = {
+        let character = world.character(entry.id)?;
+        entry.state.position = shape::scene_rvec3(character.position());
+        entry.state.on_ground = character.ground_state() == oxijolt::GroundState::OnGround;
+        entry.state.position
+    };
+    // Jolt resolves displacement against contacts but keeps the requested velocity. Store the
+    // velocity that actually got through walls and ceilings, so the next tick and snapshots see
+    // the same physical state the capsule has. Walkable slopes and stairs are excluded by the
+    // horizontal progress test: Jolt's stair walk can finish its forward step after touching a
+    // riser, and that contact must not cancel the speed.
+    let contacts = world.character(entry.id)?.active_contacts();
+    entry.state.velocity =
+        resolved_velocity(velocity, entry.previous, position, &contacts, TICK_INTERVAL);
     Ok(())
+}
+
+fn resolved_velocity(
+    velocity: Vec3,
+    previous: Vec3,
+    position: Vec3,
+    contacts: &[oxijolt::CharacterContact],
+    dt: f32,
+) -> Vec3 {
+    let mut resolved = velocity;
+    let horizontal = Vec3::new(velocity.x, 0.0, velocity.z);
+    let intended = horizontal * dt;
+    let intended_len = intended.length();
+    let achieved = Vec3::new(position.x - previous.x, 0.0, position.z - previous.z);
+    let blocked_horizontally =
+        intended_len > 1.0e-6 && achieved.dot(intended) / (intended_len * intended_len) < 0.99;
+
+    for contact in contacts {
+        if !contact.had_collision || contact.was_discarded || contact.is_sensor {
+            continue;
+        }
+        let normal = shape::scene_vec3(contact.contact_normal);
+        let horizontal_normal = Vec3::new(normal.x, 0.0, normal.z);
+        let against_wall = blocked_horizontally
+            && horizontal_normal.length_squared() > 1.0e-6
+            && horizontal.dot(horizontal_normal) < 0.0;
+        let against_ceiling = normal.y < -0.5 && resolved.y > 0.0;
+        if !against_wall && !against_ceiling {
+            continue;
+        }
+        let into = resolved.dot(normal);
+        if into < 0.0 {
+            resolved -= normal * into;
+        }
+    }
+    resolved
 }
 
 /// Feet for a frame drawn between ticks: `alpha` of the way from the last tick to this one.

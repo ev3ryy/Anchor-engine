@@ -21,6 +21,10 @@ pub struct Loaded {
     pub warnings: Vec<scene::values::ExtensionWarning>,
     /// The parsed document, kept so a save can carry a component name this build does not know.
     pub document: asset::Document,
+    /// Prefab instances expanded while loading the document, for the editor.
+    pub prefab_bindings: Vec<asset::PrefabBinding>,
+    /// `(document node id, entity)` for nodes declared directly by the document.
+    pub node_entities: Vec<(u32, scene::Entity)>,
 }
 
 pub fn read(path: &Path) -> Result<Loaded, String> {
@@ -30,19 +34,42 @@ pub fn read(path: &Path) -> Result<Loaded, String> {
         return Err(format!("asset guid: {}", document.guid));
     }
     let guid = document.guid.clone();
-    let materials = document.materials.clone();
-    let meshes = document.meshes.clone();
-    let sounds = document.sounds.clone();
-    let particles = document.particles.clone();
-    let rigs = document.rigs.clone();
-    let animations = document.animations.clone();
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
-    let (assets, skyboxes) = scene_assets(&document, directory)?;
-    let (scene, game_camera, warnings) = match cooked_scene(path, &document, &assets) {
+    let bundle = asset::load_bundle(&document, directory).map_err(|err| err.to_string())?;
+    let mut materials = document.materials.clone();
+    let mut meshes = document.meshes.clone();
+    let mut sounds = document.sounds.clone();
+    let mut particles = document.particles.clone();
+    let mut rigs = document.rigs.clone();
+    let mut animations = document.animations.clone();
+    merge_relative(&mut materials, &bundle.materials, directory);
+    merge_relative(&mut meshes, &bundle.meshes, directory);
+    merge_relative(&mut sounds, &bundle.sounds, directory);
+    merge_relative(&mut particles, &bundle.particles, directory);
+    merge_relative(&mut rigs, &bundle.rigs, directory);
+    merge_relative(&mut animations, &bundle.animations, directory);
+    let (assets, skyboxes) = scene_assets(&document, bundle, directory)?;
+    // A prefab instance is expanded from its document on every load: a cooked scene is flat and
+    // carries no node provenance for the editor. Prefab-free scenes keep the cooked fast path.
+    let has_prefab = document.nodes.iter().any(|node| node.prefab.is_some());
+    let mut prefab_bindings = Vec::new();
+    let mut node_entities = Vec::new();
+    let (scene, game_camera, warnings) = match if has_prefab {
+        None
+    } else {
+        cooked_scene(path, &document, &assets)
+    } {
         Some(cooked) => cooked,
         None => {
-            let loaded = asset::document_to_scene_with_report(&document, &assets)
-                .map_err(|err| err.to_string())?;
+            let loaded = asset::document_to_scene_in(
+                &document,
+                &assets,
+                path.file_name().and_then(|name| name.to_str()),
+                Some(directory),
+            )
+            .map_err(|err| err.to_string())?;
+            prefab_bindings = loaded.prefab_bindings;
+            node_entities = loaded.node_entities;
             (loaded.scene, loaded.game_camera, loaded.warnings)
         }
     };
@@ -65,7 +92,23 @@ pub fn read(path: &Path) -> Result<Loaded, String> {
         game_camera,
         warnings,
         document,
+        prefab_bindings,
+        node_entities,
     })
+}
+
+fn merge_relative(
+    target: &mut BTreeMap<String, String>,
+    source: &BTreeMap<String, String>,
+    directory: &Path,
+) {
+    for (guid, stored) in source {
+        if target.contains_key(guid) {
+            continue;
+        }
+        let relative = asset::relative_to(Path::new(stored), directory);
+        target.insert(guid.clone(), relative);
+    }
 }
 
 /// Writes `scene` as a document, recording the external references it actually uses.
@@ -85,6 +128,7 @@ pub fn write(
     skyboxes: &HashMap<AssetId, PathBuf>,
     game_camera: Option<scene::Entity>,
     previous: Option<&asset::Document>,
+    prefabs: &[editor::PrefabInstanceRecord],
 ) -> Result<Option<String>, String> {
     let lookups: Vec<(AssetId, PathBuf)> = materials
         .iter()
@@ -103,8 +147,12 @@ pub fn write(
             .map(|(_, path)| path)?;
         Some(asset::scene_material_path(source, path).0)
     };
-    let mut document = asset::scene_to_document_with_lookup(scene, guid, asset_path, game_camera)
-        .map_err(|err| err.to_string())?;
+    let (mut document, entity_ids) =
+        asset::scene_to_document_with_lookup_and_entities(scene, guid, &asset_path, game_camera)
+            .map_err(|err| err.to_string())?;
+    let (canonical, _) =
+        asset::scene_to_document_with_lookup_and_entities(scene, guid, |_| None, None)
+            .map_err(|err| err.to_string())?;
     preserve_unknown(&mut document, previous);
     preserve_animation_metadata(&mut document, previous);
     let mut outside = false;
@@ -175,6 +223,14 @@ pub fn write(
             environment.skybox = Some(stored);
         }
     }
+    apply_prefab_instances(
+        &mut document,
+        &canonical,
+        &entity_ids,
+        scene,
+        path,
+        prefabs,
+    )?;
     let text = asset::format_document(&document).map_err(|err| err.to_string())?;
     asset::write_atomic(path, text.as_bytes()).map_err(|err| err.to_string())?;
     // An imported mesh is not cookable, so the blob is skipped rather than failing the save. A
@@ -189,6 +245,380 @@ pub fn write(
     Ok(outside.then(|| {
         "an asset is outside the scene folder and was saved with an absolute path".to_string()
     }))
+}
+
+/// Writes a `.prefab.ron` document from the edited prefab scene, keeping existing source node ids.
+#[allow(clippy::too_many_arguments)]
+pub fn write_prefab(
+    scene: &scene::Scene,
+    guid: &str,
+    path: &Path,
+    node_ids: &HashMap<scene::Entity, u32>,
+    materials: &[(AssetId, PathBuf)],
+    meshes: &[(AssetId, PathBuf)],
+    sounds: &[(AssetId, PathBuf)],
+    particles: &[(AssetId, PathBuf)],
+    rigs: &[(AssetId, PathBuf)],
+    animations: &[(AssetId, PathBuf)],
+    skyboxes: &HashMap<AssetId, PathBuf>,
+) -> Result<Option<String>, String> {
+    let lookups: Vec<(AssetId, PathBuf)> = materials
+        .iter()
+        .chain(meshes)
+        .chain(sounds)
+        .chain(particles)
+        .chain(rigs)
+        .chain(animations)
+        .cloned()
+        .chain(skyboxes.iter().map(|(id, path)| (*id, path.clone())))
+        .collect();
+    let asset_path = |id: AssetId| -> Option<String> {
+        let source = lookups
+            .iter()
+            .find(|(candidate, _)| *candidate == id)
+            .map(|(_, path)| path)?;
+        Some(asset::scene_material_path(source, path).0)
+    };
+    let (mut document, entity_ids) =
+        asset::scene_to_document_with_lookup_and_entities(scene, guid, asset_path, None)
+            .map_err(|err| err.to_string())?;
+    let mut next_id = node_ids
+        .values()
+        .copied()
+        .chain(document.nodes.iter().map(|node| node.id))
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let by_id: HashMap<u32, scene::Entity> =
+        entity_ids.iter().map(|(entity, id)| (*id, *entity)).collect();
+    let mut remap = HashMap::new();
+    for node in &mut document.nodes {
+        let entity = by_id[&node.id];
+        let new_id = match node_ids.get(&entity) {
+            Some(id) => *id,
+            None => {
+                let id = next_id;
+                next_id += 1;
+                id
+            }
+        };
+        remap.insert(node.id, new_id);
+        node.id = new_id;
+    }
+    for node in &mut document.nodes {
+        node.parent = node.parent.and_then(|parent| remap.get(&parent).copied());
+    }
+    let mut outside = false;
+    for (id, material_path) in materials {
+        if *id == DEFAULT {
+            continue;
+        }
+        let (stored, is_outside) = asset::scene_material_path(material_path, path);
+        let referenced = document.nodes.iter().any(|node| {
+            node.mesh.as_ref().is_some_and(|mesh| {
+                mesh.material == stored
+                    || mesh.material == id.canonical()
+                    || mesh.material == asset::scene_material_path(material_path, path).0
+            })
+        });
+        if !referenced {
+            continue;
+        }
+        outside |= is_outside;
+        document.materials.insert(id.canonical(), stored);
+    }
+    for (id, mesh_path) in meshes {
+        let (stored, is_outside) = asset::scene_material_path(mesh_path, path);
+        let referenced = document.nodes.iter().any(|node| {
+            node.mesh
+                .as_ref()
+                .is_some_and(|mesh| mesh.source.as_deref() == Some(id.canonical().as_str()))
+        });
+        if !referenced {
+            continue;
+        }
+        outside |= is_outside;
+        document.meshes.insert(id.canonical(), stored);
+    }
+    for (id, sound_path) in sounds {
+        let (stored, is_outside) = asset::scene_material_path(sound_path, path);
+        let referenced = document.nodes.iter().any(|node| {
+            node.audio_source
+                .as_ref()
+                .is_some_and(|source| {
+                    source.clip.as_deref() == Some(id.canonical().as_str())
+                        || source.clip.as_deref() == Some(stored.as_str())
+                })
+        });
+        if !referenced {
+            continue;
+        }
+        outside |= is_outside;
+        document.sounds.insert(id.canonical(), stored);
+    }
+    for (id, particle_path) in particles {
+        let (stored, is_outside) = asset::scene_material_path(particle_path, path);
+        let referenced = document.nodes.iter().any(|node| {
+            node.particle_emitter.as_ref().is_some_and(|emitter| {
+                emitter.effect.as_deref() == Some(id.canonical().as_str())
+                    || emitter.effect.as_deref() == Some(stored.as_str())
+            })
+        });
+        if !referenced {
+            continue;
+        }
+        outside |= is_outside;
+        document.particles.insert(id.canonical(), stored);
+    }
+    if document
+        .nodes
+        .iter()
+        .filter(|node| node.parent.is_none())
+        .count()
+        != 1
+    {
+        return Err("prefab must have exactly one root entity".to_string());
+    }
+    asset::validate_prefab(&document).map_err(|err| err.to_string())?;
+    let text = asset::format_document(&document).map_err(|err| err.to_string())?;
+    asset::write_atomic(path, text.as_bytes()).map_err(|err| err.to_string())?;
+    Ok(outside.then(|| {
+        "an asset is outside the prefab folder and was saved with an absolute path".to_string()
+    }))
+}
+
+fn collect_descendants(scene: &scene::Scene, entity: scene::Entity, out: &mut Vec<scene::Entity>) {
+    if let Ok(children) = scene.children(entity) {
+        for child in children {
+            out.push(child);
+            collect_descendants(scene, child, out);
+        }
+    }
+}
+
+fn transform_arrays(value: &asset::TransformValue) -> (scene::Vec3, scene::Quat, scene::Vec3) {
+    (
+        scene::Vec3::from_array(value.translation),
+        scene::Quat::from_xyzw(
+            value.rotation[0],
+            value.rotation[1],
+            value.rotation[2],
+            value.rotation[3],
+        ),
+        scene::Vec3::from_array(value.scale),
+    )
+}
+
+fn transform_value(t: scene::Vec3, r: scene::Quat, s: scene::Vec3) -> asset::TransformValue {
+    asset::TransformValue {
+        translation: t.to_array(),
+        rotation: r.to_array(),
+        scale: s.to_array(),
+    }
+}
+
+fn split_placement(live: &asset::TransformValue, local: &asset::TransformValue) -> asset::TransformValue {
+    let (lt, lr, ls) = transform_arrays(live);
+    let (st, sr, ss) = transform_arrays(local);
+    let sr_inv = sr.inverse();
+    let pose_scale = scene::Vec3::new(
+        if ss.x.abs() > 1.0e-8 { ls.x / ss.x } else { ls.x },
+        if ss.y.abs() > 1.0e-8 { ls.y / ss.y } else { ls.y },
+        if ss.z.abs() > 1.0e-8 { ls.z / ss.z } else { ls.z },
+    );
+    let pose_rotation = lr * sr_inv;
+    let pose_translation = lt - pose_rotation * (pose_scale * st);
+    transform_value(pose_translation, pose_rotation, pose_scale)
+}
+
+fn component_override(
+    source: &asset::Node,
+    live: &asset::Node,
+    id: u32,
+    include_transform: bool,
+    include_name: bool,
+) -> Option<asset::Override> {
+    let mut replacement = asset::Override {
+        id,
+        transform: None,
+        name: None,
+        mesh: None,
+        camera: None,
+        light: None,
+        environment: None,
+        collider: None,
+        rigid_body: None,
+        character: None,
+        script: None,
+        audio_source: None,
+        audio_listener: None,
+        particle_emitter: None,
+        animator: None,
+        joint_attachment: None,
+        extensions: Default::default(),
+    };
+    let mut changed = false;
+    if include_transform && live.transform != source.transform {
+        replacement.transform = Some(live.transform.clone());
+        changed = true;
+    }
+    if include_name && live.name != source.name {
+        replacement.name = live.name.clone();
+        changed = true;
+    }
+    if live.mesh != source.mesh {
+        replacement.mesh = live.mesh.clone();
+        changed = true;
+    }
+    if live.camera != source.camera {
+        replacement.camera = live.camera.clone();
+        changed = true;
+    }
+    if live.light != source.light {
+        replacement.light = live.light.clone();
+        changed = true;
+    }
+    if live.environment != source.environment {
+        replacement.environment = live.environment.clone();
+        changed = true;
+    }
+    if live.collider != source.collider {
+        replacement.collider = live.collider;
+        changed = true;
+    }
+    if live.rigid_body != source.rigid_body {
+        replacement.rigid_body = live.rigid_body;
+        changed = true;
+    }
+    if live.character != source.character {
+        replacement.character = live.character;
+        changed = true;
+    }
+    if live.script != source.script {
+        replacement.script = live.script.clone();
+        changed = true;
+    }
+    if live.audio_source != source.audio_source {
+        replacement.audio_source = live.audio_source.clone();
+        changed = true;
+    }
+    if live.audio_listener != source.audio_listener {
+        replacement.audio_listener = live.audio_listener.clone();
+        changed = true;
+    }
+    if live.particle_emitter != source.particle_emitter {
+        replacement.particle_emitter = live.particle_emitter.clone();
+        changed = true;
+    }
+    if live.animator != source.animator {
+        replacement.animator = live.animator.clone();
+        changed = true;
+    }
+    if live.joint_attachment != source.joint_attachment {
+        replacement.joint_attachment = live.joint_attachment.clone();
+        changed = true;
+    }
+    if live.extensions != source.extensions {
+        replacement.extensions = live.extensions.clone();
+        changed = true;
+    }
+    changed.then_some(replacement)
+}
+
+fn apply_prefab_instances(
+    document: &mut asset::Document,
+    canonical: &asset::Document,
+    entity_ids: &HashMap<scene::Entity, u32>,
+    scene: &scene::Scene,
+    path: &Path,
+    prefabs: &[editor::PrefabInstanceRecord],
+) -> Result<(), String> {
+    if prefabs.is_empty() {
+        return Ok(());
+    }
+    let mut excluded = std::collections::HashSet::new();
+    for record in prefabs {
+        let Some(&root_id) = entity_ids.get(&record.root) else {
+            continue;
+        };
+        let (source_document, _) = asset::load_prefab_document(&record.source_path)
+            .map_err(|err| format!("prefab {}: {err}", record.source_path.display()))?;
+        let mut source_nodes = source_document.nodes.clone();
+        asset::canonicalize_nodes(&mut source_nodes, &source_document);
+        let Some(source_root) = source_nodes.iter().find(|node| node.parent.is_none()) else {
+            return Err(format!("prefab {}: no root", record.source_path.display()));
+        };
+        let Some(live_root) = canonical.nodes.iter().find(|node| node.id == root_id) else {
+            continue;
+        };
+        let mut overrides = Vec::new();
+        for (source_id, entity) in &record.nodes {
+            let Some(live_id) = entity_ids.get(entity) else {
+                continue;
+            };
+            let Some(source_node) = source_nodes.iter().find(|node| node.id == *source_id) else {
+                continue;
+            };
+            let Some(live_node) = canonical.nodes.iter().find(|node| node.id == *live_id) else {
+                continue;
+            };
+            let is_root = *entity == record.root;
+            if let Some(replacement) = component_override(
+                source_node,
+                live_node,
+                *source_id,
+                !is_root,
+                !is_root,
+            ) {
+                overrides.push(replacement);
+            }
+        }
+        let source_name = source_root.name.as_deref();
+        let live_name = live_root.name.as_deref();
+        let name_override = (live_name != source_name).then(|| live_name.map(str::to_string)).flatten();
+        let placement = split_placement(&live_root.transform, &source_root.transform);
+        let stored_source = asset::scene_material_path(&record.source_path, path).0;
+        if let Some(node) = document.nodes.iter_mut().find(|node| node.id == root_id) {
+            node.transform = placement;
+            node.name = name_override;
+            node.mesh = None;
+            node.camera = None;
+            node.light = None;
+            node.environment = None;
+            node.collider = None;
+            node.rigid_body = None;
+            node.character = None;
+            node.script = None;
+            node.audio_source = None;
+            node.audio_listener = None;
+            node.particle_emitter = None;
+            node.animator = None;
+            node.joint_attachment = None;
+            node.extensions.clear();
+            node.prefab = Some(asset::PrefabInstance {
+                source: stored_source,
+                overrides,
+            });
+        }
+        let mut descendants = Vec::new();
+        collect_descendants(scene, record.root, &mut descendants);
+        for entity in descendants {
+            if let Some(id) = entity_ids.get(&entity) {
+                excluded.insert(*id);
+            }
+        }
+    }
+    if excluded.is_empty() {
+        return Ok(());
+    }
+    document.nodes.retain(|node| !excluded.contains(&node.id));
+    if document
+        .game_camera
+        .is_some_and(|id| excluded.contains(&id))
+    {
+        document.game_camera = None;
+    }
+    Ok(())
 }
 
 fn has_imported_mesh(scene: &scene::Scene) -> bool {
@@ -339,48 +769,26 @@ fn preserve_animation_metadata(document: &mut asset::Document, previous: Option<
 /// Binds document materials/meshes and cooks every skybox referenced by a stored path.
 fn scene_assets(
     document: &asset::Document,
+    bundle: asset::Bundle,
     directory: &Path,
 ) -> Result<(asset::Assets, HashMap<AssetId, PathBuf>), String> {
-    let mut assets = asset::Assets::default();
-    for (guid, stored) in &document.materials {
-        if AssetId::parse(guid).is_some() {
-            assets
-                .insert_material(stored, guid)
-                .map_err(|err| err.to_string())?;
-        }
-    }
-    for (guid, stored) in &document.meshes {
-        if AssetId::parse(guid).is_some() {
-            assets
-                .insert_material(stored, guid)
-                .map_err(|err| err.to_string())?;
-        }
-    }
-    for (guid, stored) in &document.sounds {
-        if AssetId::parse(guid).is_some() {
-            assets
-                .insert_material(stored, guid)
-                .map_err(|err| err.to_string())?;
-        }
-    }
-    for (guid, stored) in &document.particles {
-        if AssetId::parse(guid).is_some() {
-            assets
-                .insert_material(stored, guid)
-                .map_err(|err| err.to_string())?;
-        }
-    }
-    for table in [&document.rigs, &document.animations] {
-        for (guid, stored) in table {
-            if AssetId::parse(guid).is_some() {
-                assets
-                    .insert_material(stored, guid)
-                    .map_err(|err| err.to_string())?;
-            }
-        }
-    }
+    let asset::Bundle { mut assets, documents, .. } = bundle;
     let mut skyboxes = HashMap::new();
-    for node in &document.nodes {
+    let mut all_nodes: Vec<(&asset::Node, PathBuf)> = document
+        .nodes
+        .iter()
+        .map(|node| (node, directory.to_path_buf()))
+        .collect();
+    for (key, source) in &documents {
+        let owner = PathBuf::from(key)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| directory.to_path_buf());
+        for node in &source.nodes {
+            all_nodes.push((node, owner.clone()));
+        }
+    }
+    for (node, owner) in all_nodes {
         let Some(reference) = node
             .environment
             .as_ref()
@@ -391,7 +799,7 @@ fn scene_assets(
         if AssetId::parse(&reference).is_some() {
             continue;
         }
-        let absolute = asset::resolve_stored(&reference, directory);
+        let absolute = asset::resolve_stored(&reference, &owner);
         let cooked = asset::ensure_cooked(&absolute).map_err(|err| err.to_string())?;
         assets
             .insert_material(&reference, &cooked.id.canonical())
@@ -450,6 +858,7 @@ mod tests {
             &HashMap::new(),
             None,
             None,
+            &[],
         )
         .expect("the save must succeed");
         assert!(
@@ -500,6 +909,7 @@ mod tests {
             &HashMap::new(),
             None,
             None,
+            &[],
         )
         .unwrap();
 
@@ -649,6 +1059,7 @@ mod tests {
             &HashMap::new(),
             None,
             None,
+            &[],
         )
         .expect("save scene");
 
@@ -711,6 +1122,7 @@ mod tests {
             &HashMap::new(),
             None,
             None,
+            &[],
         )
         .expect("save scene");
 
@@ -801,6 +1213,7 @@ mod tests {
             &HashMap::new(),
             None,
             None,
+            &[],
         )
         .expect("save scene");
         let saved = asset::parse_document(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -905,6 +1318,7 @@ mod tests {
             &HashMap::new(),
             None,
             Some(&loaded.document),
+            &[],
         )
         .expect("save");
         let saved = asset::parse_document(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -916,4 +1330,190 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn prefab_instances_expand_and_roundtrip_with_overrides() {
+        let root = std::env::temp_dir().join(format!("anchor-prefab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("prefabs")).unwrap();
+        let prefab_path = root.join("prefabs/crate.prefab.ron");
+        let prefab_text = r#"(
+    guid: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    nodes: [
+        (
+            id: 1,
+            name: Some("Crate"),
+            transform: (translation: (1.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))
+        ),
+        (
+            id: 2,
+            parent: Some(1),
+            name: Some("Lid"),
+            transform: (translation: (0.0, 1.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))
+        )
+    ]
+)"#;
+        std::fs::write(&prefab_path, prefab_text).unwrap();
+        let scene_path = root.join("main.ron");
+        let scene_text = r#"(
+    guid: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    nodes: [
+        (
+            id: 1,
+            transform: (translation: (5.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+            prefab: Some((source: "prefabs/crate.prefab.ron"))
+        )
+    ]
+)"#;
+        std::fs::write(&scene_path, scene_text).unwrap();
+        let loaded = read(&scene_path).expect("prefab scene loads");
+        assert_eq!(loaded.prefab_bindings.len(), 1);
+        let binding = loaded.prefab_bindings[0].clone();
+        let crate_entity = binding.root;
+        assert_eq!(
+            loaded.scene.get::<scene::Name>(crate_entity).unwrap().unwrap().as_str(),
+            "Crate"
+        );
+        assert_eq!(
+            loaded.scene.local(crate_entity).unwrap().translation,
+            scene::Vec3::new(6.0, 0.0, 0.0)
+        );
+        let lid_entity = binding
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == 2)
+            .map(|(_, entity)| *entity)
+            .unwrap();
+        assert_eq!(
+            loaded.scene.local(lid_entity).unwrap().translation,
+            scene::Vec3::new(0.0, 1.0, 0.0)
+        );
+
+        let mut scene = loaded.scene;
+        scene.set_local_position(crate_entity, scene::Vec3::new(7.0, 0.0, 0.0)).unwrap();
+        scene.set_local_position(lid_entity, scene::Vec3::new(0.0, 2.0, 0.0)).unwrap();
+        scene.update();
+        let records = [editor::PrefabInstanceRecord {
+            root: crate_entity,
+            source_path: binding.source_path.clone(),
+            nodes: binding.nodes.clone(),
+        }];
+        write(
+            &scene,
+            &loaded.guid,
+            &scene_path,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &HashMap::new(),
+            None,
+            Some(&loaded.document),
+            &records,
+        )
+        .expect("save prefab scene");
+        let saved = asset::parse_document(&std::fs::read_to_string(&scene_path).unwrap()).unwrap();
+        assert_eq!(saved.nodes.len(), 1);
+        let node = &saved.nodes[0];
+        let prefab = node.prefab.as_ref().expect("prefab kept on save");
+        assert_eq!(prefab.source, "prefabs/crate.prefab.ron");
+        assert_eq!(node.transform.translation, [6.0, 0.0, 0.0]);
+        assert_eq!(prefab.overrides.len(), 1);
+        assert_eq!(prefab.overrides[0].id, 2);
+        assert_eq!(
+            prefab.overrides[0].transform.as_ref().unwrap().translation,
+            [0.0, 2.0, 0.0]
+        );
+        let reloaded = read(&scene_path).expect("saved prefab scene reloads");
+        assert_eq!(
+            reloaded.scene.local(reloaded.prefab_bindings[0].root).unwrap().translation,
+            scene::Vec3::new(7.0, 0.0, 0.0)
+        );
+        let reloaded_lid = reloaded.prefab_bindings[0]
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == 2)
+            .map(|(_, entity)| *entity)
+            .unwrap();
+        assert_eq!(
+            reloaded.scene.local(reloaded_lid).unwrap().translation,
+            scene::Vec3::new(0.0, 2.0, 0.0)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prefab_save_keeps_source_node_ids() {
+        let root = std::env::temp_dir().join(format!("anchor-prefab-ids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("crate.prefab.ron");
+        std::fs::write(
+            &path,
+            r#"(
+    guid: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    nodes: [
+        (
+            id: 5,
+            name: Some("Crate"),
+            transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))
+        ),
+        (
+            id: 9,
+            parent: Some(5),
+            name: Some("Lid"),
+            transform: (translation: (0.0, 1.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))
+        )
+    ]
+)"#,
+        )
+        .unwrap();
+        let loaded = read(&path).expect("prefab opens as a document");
+        let node_ids: HashMap<scene::Entity, u32> = loaded
+            .node_entities
+            .iter()
+            .map(|(id, entity)| (*entity, *id))
+            .collect();
+        let mut scene = loaded.scene;
+        let root_entity = loaded
+            .node_entities
+            .iter()
+            .find(|(id, _)| *id == 5)
+            .map(|(_, entity)| *entity)
+            .unwrap();
+        scene.insert(root_entity, scene::Name::new("Renamed")).unwrap();
+        let added = scene.spawn();
+        scene.insert(added, scene::Name::new("Extra")).unwrap();
+        scene.set_parent(added, Some(root_entity)).unwrap();
+        scene.update();
+        write_prefab(
+            &scene,
+            &loaded.guid,
+            &path,
+            &node_ids,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &HashMap::new(),
+        )
+        .expect("save prefab");
+        let saved = asset::parse_document(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut ids: Vec<u32> = saved.nodes.iter().map(|node| node.id).collect();
+        ids.sort();
+        assert!(ids.contains(&5));
+        assert!(ids.contains(&9));
+        assert!(ids.iter().any(|id| *id > 9), "{ids:?}");
+        let root_node = saved.nodes.iter().find(|node| node.id == 5).unwrap();
+        assert_eq!(root_node.name.as_deref(), Some("Renamed"));
+        let lid = saved.nodes.iter().find(|node| node.id == 9).unwrap();
+        assert_eq!(lid.parent, Some(5));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
+
+

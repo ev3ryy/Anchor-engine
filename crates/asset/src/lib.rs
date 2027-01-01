@@ -11,6 +11,7 @@ mod mesh;
 mod pak;
 pub mod particle;
 mod path;
+pub mod prefab;
 pub mod rig;
 mod resolve;
 mod texture;
@@ -37,8 +38,15 @@ pub use audio::{
     write_import_settings as write_audio_import_settings,
 };
 pub use convert::{
-    Loaded, document_to_scene, document_to_scene_with_camera, document_to_scene_with_report,
-    scene_to_document, scene_to_document_with_camera, scene_to_document_with_lookup,
+    InstantiatedPrefab, Loaded, PrefabBinding, document_to_scene, document_to_scene_in,
+    document_to_scene_with_camera, document_to_scene_with_report, instantiate_prefab_in,
+    scene_subtree_to_document_with_lookup, scene_to_document,
+    scene_to_document_with_camera, scene_to_document_with_lookup,
+    scene_to_document_with_lookup_and_entities,
+};
+pub use prefab::{
+    Bundle, canonicalize_nodes, compile_prefab, compile_prefab_file, load_bundle,
+    load_prefab_document, validate_prefab,
 };
 pub use cook::{cook, instantiate_or_recook};
 pub use document::{
@@ -236,3 +244,4 @@ pub fn open_pak(path: &Path) -> Result<PakFile, Error> {
 
 #[cfg(test)]
 mod tests;
+

@@ -22,6 +22,7 @@ pub use audio::{AudioCommand, MAX_AUDIO_COMMANDS, MAX_LIVE_SOUNDS, SoundId};
 pub use bridge::{BridgeCall, BridgeValue, GameApi};
 pub use command::{
     CharacterDescriptor, ColliderDescriptor, Command, LightDescriptor, LightKind, MeshDescriptor,
+    PrefabSpawnDescriptor,
     RigidBodyDescriptor, SpawnDescriptor, Target, component_id,
 };
 pub use host::{DEFAULT_ROOT, Error, Frame, GLOBAL_MODULE, Instance, SandboxConfig, ScriptHost};

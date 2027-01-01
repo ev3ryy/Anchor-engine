@@ -837,6 +837,7 @@ pub(crate) fn create_asset(
     match kind {
         AssetKind::Material
         | AssetKind::Scene
+        | AssetKind::Prefab
         | AssetKind::Particle
         | AssetKind::Rig
         | AssetKind::Animation => {}
@@ -857,6 +858,7 @@ pub(crate) fn create_asset(
         let scenes = asset::lexical_absolute(&roots.project.join("scenes"));
         let default_root = match kind {
             AssetKind::Material
+            | AssetKind::Prefab
             | AssetKind::Particle
             | AssetKind::Rig
             | AssetKind::Animation => folder == assets,
@@ -880,6 +882,7 @@ pub(crate) fn create_asset(
         AssetKind::Animation => ("new_animation", ".anim.ron"),
         AssetKind::Script => ("new_script", ".luau"),
         AssetKind::Scene => ("new_scene", ".ron"),
+        AssetKind::Prefab => ("new_prefab", ".prefab.ron"),
         _ => return Err("this asset kind cannot be created from the browser".to_string()),
     };
     let mut reserved = HashSet::new();
@@ -967,6 +970,42 @@ pub(crate) fn create_asset(
             let document = asset::Document {
                 guid: asset::new_guid(),
                 nodes: Vec::new(),
+                materials: Default::default(),
+                meshes: Default::default(),
+                game_camera: None,
+                sounds: Default::default(),
+                particles: Default::default(),
+                rigs: Default::default(),
+                animations: Default::default(),
+            };
+            let text = asset::format_document(&document).map_err(|err| err.to_string())?;
+            asset::write_atomic(&path, text.as_bytes())
+                .map_err(|err| format!("{}: {err}", path.display()))?;
+        }
+        AssetKind::Prefab => {
+            let document = asset::Document {
+                guid: asset::new_guid(),
+                nodes: vec![asset::Node {
+                    id: 1,
+                    parent: None,
+                    name: Some("Root".to_string()),
+                    transform: Default::default(),
+                    mesh: None,
+                    camera: None,
+                    light: None,
+                    environment: None,
+                    collider: None,
+                    rigid_body: None,
+                    character: None,
+                    script: None,
+                    audio_source: None,
+                    audio_listener: None,
+                    particle_emitter: None,
+                    animator: None,
+                    joint_attachment: None,
+                    extensions: Default::default(),
+                    prefab: None,
+                }],
                 materials: Default::default(),
                 meshes: Default::default(),
                 game_camera: None,
@@ -1337,12 +1376,17 @@ pub(crate) fn duplicate_assets(
                 });
                 to
             }
-            AssetKind::Scene => {
-                let stem = name.strip_suffix(".ron").unwrap_or(name);
+            AssetKind::Scene | AssetKind::Prefab => {
+                let suffix = if kind == AssetKind::Prefab {
+                    ".prefab.ron"
+                } else {
+                    ".ron"
+                };
+                let stem = name.strip_suffix(suffix).unwrap_or(name);
                 let to = pick_unique(
                     &directory,
                     &format!("{stem}-copy"),
-                    ".ron",
+                    suffix,
                     &mut reserved,
                     false,
                 );

@@ -85,6 +85,13 @@ export type SpawnDescriptor = {
     character: CharacterDescriptor?,
 }
 
+export type PrefabSpawnDescriptor = {
+    parent: Entity?,
+    position: vector?,
+    rotation: { number }?,
+    scale: vector?,
+}
+
 export type MeshInfo = {
     primitive: Primitive?,
     mesh: string?,
@@ -186,6 +193,7 @@ export type World = {
     animation_events: (self: World, handle: Entity) -> { string },
     contacts: (self: World) -> { Contact },
     spawn: (self: World, descriptor: SpawnDescriptor?) -> Entity,
+    spawn_prefab: (self: World, source: string, descriptor: PrefabSpawnDescriptor?) -> Entity,
     debug_line: (self: World, a: vector, b: vector, color: vector?) -> (),
     key_down: (self: World, name: Key) -> boolean,
     key_pressed: (self: World, name: Key) -> boolean,

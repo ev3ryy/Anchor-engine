@@ -300,6 +300,8 @@ pub struct Game {
     particles: ParticleRuntime,
     /// Scene camera the app renders from this frame, exposed to scripts as `world:active_camera`.
     active_camera: Option<Entity>,
+    /// Runtime prefab templates by project-relative or asset-relative path, filled by the app.
+    prefabs: HashMap<String, scene::Prefab>,
 }
 
 impl Game {
@@ -331,7 +333,13 @@ impl Game {
             tick: 0,
             particles: ParticleRuntime::new(),
             active_camera: None,
+            prefabs: HashMap::new(),
         })
+    }
+
+    /// Replaces the prefab templates scripts may spawn through `world:spawn_prefab`.
+    pub fn set_prefabs(&mut self, prefabs: HashMap<String, scene::Prefab>) {
+        self.prefabs = prefabs;
     }
 
     pub fn apply_settings(&mut self, settings: &GameSettings) -> Result<(), Error> {
@@ -431,6 +439,7 @@ impl Game {
         let mut host = ScriptHost::with_bridge(&root, &self.settings.sandbox(), api)?;
         host.set_animation_catalog(self.animation_catalog.clone());
         host.set_particle_catalog(self.particles.deterministic_catalog());
+        host.set_prefab_catalog(self.prefabs.keys().cloned().collect());
         host.reset_tokens();
         let frame = Frame {
             dt: 0.0,
@@ -490,6 +499,7 @@ impl Game {
             &mut lines,
             &mut self.body_commands,
             &mut self.status,
+            &self.prefabs,
             &host,
         );
         self.host = Some(host);
@@ -757,6 +767,7 @@ impl Game {
                 &mut self.debug_lines,
                 &mut self.body_commands,
                 &mut self.status,
+                &self.prefabs,
                 host,
             );
         }
@@ -929,6 +940,7 @@ fn apply(
     lines: &mut Vec<(scene::Vec3, scene::Vec3, [f32; 4])>,
     body_commands: &mut Vec<physics::BodyCommand>,
     status: &mut Option<String>,
+    prefabs: &HashMap<String, scene::Prefab>,
     host: &script::ScriptHost,
 ) {
     let mut structural = false;
@@ -947,7 +959,7 @@ fn apply(
                 }
             }
             other => {
-                if apply_structural(other, resolved, scene, status, host) {
+                if apply_structural(other, resolved, scene, status, prefabs, host) {
                     structural = true;
                 }
             }
@@ -1001,6 +1013,7 @@ fn apply_structural(
     resolved: &mut Vec<(u64, Entity)>,
     scene: &mut Scene,
     status: &mut Option<String>,
+    prefabs: &HashMap<String, scene::Prefab>,
     host: &script::ScriptHost,
 ) -> bool {
     match command {
@@ -1021,6 +1034,43 @@ fn apply_structural(
             resolved.retain(|(existing, _)| *existing != token);
             resolved.push((token, entity));
             host.resolve_token(token, entity);
+            true
+        }
+        Command::SpawnPrefab {
+            token,
+            source,
+            descriptor,
+        } => {
+            let Some(prefab) = prefabs.get(&source) else {
+                note(status, &format!("script: unknown prefab: {source}"));
+                return false;
+            };
+            let (parent, unresolved) = match descriptor.parent {
+                Some(target) => match resolve(target, resolved) {
+                    Some(parent) => (Some(parent), false),
+                    None => (None, true),
+                },
+                None => (None, false),
+            };
+            if unresolved {
+                note(
+                    status,
+                    "script: prefab parent did not resolve; the instance became a root",
+                );
+            }
+            let pose = scene::Transform {
+                translation: descriptor.position,
+                rotation: descriptor.rotation,
+                scale: descriptor.scale,
+            };
+            let entities = prefab.instantiate(scene, parent, pose);
+            let Some(root) = entities.first().copied() else {
+                note(status, "script: prefab has no entities");
+                return false;
+            };
+            resolved.retain(|(existing, _)| *existing != token);
+            resolved.push((token, root));
+            host.resolve_token(token, root);
             true
         }
         Command::Despawn { target } => match resolve(target, resolved) {

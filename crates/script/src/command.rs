@@ -30,6 +30,15 @@ pub struct SpawnDescriptor {
     pub character: Option<CharacterDescriptor>,
 }
 
+/// Where and under what parent a script spawns a prefab template.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PrefabSpawnDescriptor {
+    pub parent: Option<Target>,
+    pub position: Vec3,
+    pub rotation: Quat,
+    pub scale: Vec3,
+}
+
 /// Every field is a partial override: `None` keeps the component's current value (or its default
 /// when the component is being added). That is what makes `h:set_character({ walk_speed = 8 })`
 /// mean "change the speed, keep everything else".
@@ -109,6 +118,11 @@ pub enum Command {
     Spawn {
         token: u64,
         descriptor: SpawnDescriptor,
+    },
+    SpawnPrefab {
+        token: u64,
+        source: String,
+        descriptor: PrefabSpawnDescriptor,
     },
     SetPosition {
         target: Target,

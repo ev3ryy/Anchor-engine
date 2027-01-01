@@ -860,6 +860,62 @@ return M
 /// A handle returned by `world:spawn` is a token until the command applies. From the next frame
 /// on, scripts must be able to read it and compare it with handles from `world:find`.
 #[test]
+fn a_prefab_spawn_resolves_its_root_handle_on_the_next_frame() {
+    let (folder, mut scene, _) = temp_scene(
+        "prefab-spawn",
+        r#"
+local M = { crate = nil, frame = 0 }
+function M.start(world, self)
+    self.crate = world:spawn_prefab("props/crate.prefab.ron", {
+        position = vector.create(3, 0, 0),
+    })
+end
+function M.update(world, self, dt)
+    self.frame += 1
+    if self.frame == 1 then
+        return
+    end
+    local found = world:find("Crate")
+    if self.crate ~= found then
+        error("prefab handle is not equal to the found root")
+    end
+    local p = world:position(self.crate)
+    if math.abs(p.x - 3.0) > 0.001 then
+        error("prefab root has the wrong position")
+    end
+end
+return M
+"#,
+    );
+    let mut game = Game::new(&settings()).unwrap();
+    game.set_script_root(&folder.join(script::DEFAULT_ROOT));
+    let mut prefab = scene::Prefab::new();
+    prefab.add(scene::PrefabNode::new().with(scene::Name::new("Crate")));
+    let mut prefabs = std::collections::HashMap::new();
+    prefabs.insert("props/crate.prefab.ron".to_string(), prefab);
+    game.set_prefabs(prefabs);
+    game.set_playing(true);
+    for _ in 0..2 {
+        game.update(
+            &mut scene,
+            None,
+            &input::Input::default(),
+            Capture::default(),
+            1.0 / 64.0,
+        )
+        .unwrap();
+    }
+    let status = game.take_status();
+    assert!(status.is_none(), "{status:?}");
+    let crate_entity = scene.find_named("Crate").expect("prefab root spawned");
+    assert_eq!(
+        scene.local(crate_entity).unwrap().translation,
+        Vec3::new(3.0, 0.0, 0.0)
+    );
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
 fn a_spawn_handle_resolves_on_the_next_frame() {
     let (folder, mut scene, _) = temp_scene(
         "spawn-handle",
@@ -2386,3 +2442,4 @@ fn game_settings_ui_scale_is_clamped_and_serialized() {
     tune.ui_scale = 1.5;
     assert_eq!(tune.effective_ui_scale(), 1.5);
 }
+

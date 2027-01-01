@@ -804,7 +804,7 @@ impl Pane {
             ),
             AssetKind::Mesh => self.mesh_pane(ui, path),
             AssetKind::Model => self.model_pane(ui, path, entry.stamp.len),
-            AssetKind::Scene => self.scene_pane(ui, path),
+            AssetKind::Scene | AssetKind::Prefab => self.scene_pane(ui, path),
             AssetKind::Script => self.script_pane(ui, path),
             AssetKind::Audio => self.audio_pane(ui, path, actions, audio_preview),
             AssetKind::Particle => self.particle_pane(ui, path, actions),
@@ -2011,6 +2011,7 @@ pub(crate) fn usage_name(usage: asset::TextureUsage) -> &'static str {
 fn kind_action_label(kind: AssetKind) -> &'static str {
     match kind {
         AssetKind::Scene => "Open scene",
+        AssetKind::Prefab => "Open prefab",
         AssetKind::Script => "Open in editor",
         AssetKind::Model => "Import model…",
         AssetKind::Material
@@ -2201,3 +2202,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+

@@ -588,6 +588,8 @@ pub struct Override {
     pub particle_emitter: Option<ParticleEmitterValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animator: Option<AnimatorValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint_attachment: Option<JointAttachmentValue>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extensions: BTreeMap<String, BTreeMap<String, ron::Value>>,
 }
@@ -599,3 +601,4 @@ pub fn parse(text: &str) -> Result<Document, ron::error::SpannedError> {
 pub fn format(document: &Document) -> Result<String, ron::Error> {
     ron::ser::to_string_pretty(document, ron::ser::PrettyConfig::default())
 }
+

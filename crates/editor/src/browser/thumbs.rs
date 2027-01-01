@@ -337,6 +337,7 @@ fn render(job: &Job, sphere: &mut Option<scene::MeshData>) -> Result<egui::Color
         }
         AssetKind::Audio => audio_thumbnail(&job.key)?,
         AssetKind::Scene
+        | AssetKind::Prefab
         | AssetKind::Script
         | AssetKind::Model
         | AssetKind::Particle
@@ -501,3 +502,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+

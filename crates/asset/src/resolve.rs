@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use scene::{
     Animator, AnimatorLoop, AnimatorRootMotion, AssetId, AudioBus, AudioListener, AudioSource,
@@ -12,6 +13,8 @@ use crate::document::{
     Document, JointAttachmentValue, MotionTypeValue, Node, Override, ParticleEmitterValue,
     RigidBodyValue, TransformValue,
 };
+use crate::path::{lexical_absolute, path_key};
+use crate::prefab;
 use crate::{Assets, Error};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +27,8 @@ pub struct ResolvedMesh {
 pub struct ResolvedNode {
     /// Node id from the document, kept so references like [`crate::Document::game_camera`] resolve.
     pub id: u32,
+    /// Whether the node is declared directly by the document passed to [`resolve_in`].
+    pub root_node: bool,
     pub parent: Option<u32>,
     pub name: Option<String>,
     pub transform: Transform,
@@ -45,21 +50,90 @@ pub struct ResolvedNode {
     pub extensions: scene::values::Extensions,
 }
 
+/// One expanded prefab instance of the document passed to [`resolve_in`], with the entities its
+/// own source nodes map to (expansion order index, converted to scene entities by `convert`).
+#[derive(Clone, Debug)]
+pub struct ResolvedInstance {
+    pub source: String,
+    pub source_path: PathBuf,
+    /// Expansion index of the instance root node.
+    pub root_index: usize,
+    /// `(source document node id, expansion index)` for nodes declared directly by the prefab.
+    pub nodes: Vec<(u32, usize)>,
+}
+
+pub struct Resolution {
+    pub nodes: Vec<ResolvedNode>,
+    pub instances: Vec<ResolvedInstance>,
+    pub dependencies: Vec<PathBuf>,
+}
+
+struct Context<'a> {
+    assets: &'a Assets,
+    base_dir: Option<&'a Path>,
+    dependencies: Vec<PathBuf>,
+    instances: Vec<ResolvedInstance>,
+}
+
+struct BindingBuild {
+    source: String,
+    source_path: PathBuf,
+    root_index: Option<usize>,
+    nodes: Vec<(u32, usize)>,
+}
+
 pub fn resolve(
     document: &Document,
     assets: &Assets,
     path: Option<&str>,
 ) -> Result<Vec<ResolvedNode>, Error> {
+    Ok(resolve_in(document, assets, path, None)?.nodes)
+}
+
+pub fn resolve_in(
+    document: &Document,
+    assets: &Assets,
+    path: Option<&str>,
+    base_dir: Option<&Path>,
+) -> Result<Resolution, Error> {
+    let base = base_dir.unwrap_or_else(|| Path::new("."));
+    let mut ctx = Context {
+        assets,
+        base_dir,
+        dependencies: Vec::new(),
+        instances: Vec::new(),
+    };
     let mut stack = Vec::new();
     if let Some(path) = path {
-        stack.push(path.to_string());
+        let key = match base_dir {
+            Some(dir) => path_key(&lexical_absolute(&dir.join(path))),
+            None => path.to_string(),
+        };
+        stack.push(key);
     }
     let mut expanded = Vec::new();
-    expand(document, assets, None, &mut stack, &mut expanded)?;
+    expand(
+        document,
+        &mut ctx,
+        None,
+        &mut stack,
+        &mut expanded,
+        true,
+        None,
+        false,
+        base,
+    )?;
+    let Context {
+        assets,
+        dependencies,
+        instances,
+        ..
+    } = ctx;
     let mut resolved = Vec::with_capacity(expanded.len());
     for node in expanded {
         resolved.push(ResolvedNode {
             id: node.id,
+            root_node: node.root_node,
             parent: node.parent,
             name: node.name,
             transform: to_transform(node.id, &node.transform)?,
@@ -164,11 +238,16 @@ pub fn resolve(
             extensions: node.extensions,
         });
     }
-    Ok(resolved)
+    Ok(Resolution {
+        nodes: resolved,
+        instances,
+        dependencies,
+    })
 }
 
 struct Expanded {
     id: u32,
+    root_node: bool,
     parent: Option<u32>,
     name: Option<String>,
     transform: TransformValue,
@@ -260,45 +339,112 @@ fn mesh_model(assets: &Assets, mesh: &crate::document::MeshValue) -> Result<Mode
 
 fn expand(
     document: &Document,
-    assets: &Assets,
+    ctx: &mut Context,
     attach: Option<u32>,
     stack: &mut Vec<String>,
     output: &mut Vec<Expanded>,
+    root_document: bool,
+    mut binding: Option<&mut BindingBuild>,
+    direct: bool,
+    base_dir: &Path,
 ) -> Result<(), Error> {
     check_links(&document.nodes)?;
     for index in root_indexes(&document.nodes) {
-        place(&document.nodes, index, attach, assets, stack, output)?;
+        place(
+            &document.nodes,
+            index,
+            attach,
+            ctx,
+            stack,
+            output,
+            root_document,
+            binding.as_deref_mut(),
+            direct,
+            base_dir,
+        )?;
     }
     Ok(())
 }
 
+fn find_source<'a>(
+    ctx: &'a Context,
+    base_dir: &Path,
+    reference: &str,
+) -> Option<(&'a Document, PathBuf, PathBuf, String)> {
+    let absolute = lexical_absolute(&base_dir.join(reference));
+    let key = path_key(&absolute);
+    if let Some(document) = ctx.assets.scene(&key) {
+        let directory = absolute
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| base_dir.to_path_buf());
+        return Some((document, absolute, directory, key));
+    }
+    ctx.assets.scene(reference).map(|document| {
+        let directory = match ctx.base_dir {
+            Some(_) => absolute
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| base_dir.to_path_buf()),
+            None => base_dir.to_path_buf(),
+        };
+        (document, absolute, directory, reference.to_string())
+    })
+}
+
+fn compose(pose: Transform, local: Transform) -> Transform {
+    Transform {
+        translation: pose.translation + pose.rotation * (pose.scale * local.translation),
+        rotation: pose.rotation * local.rotation,
+        scale: pose.scale * local.scale,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn place(
     nodes: &[Node],
     index: usize,
     parent: Option<u32>,
-    assets: &Assets,
+    ctx: &mut Context,
     stack: &mut Vec<String>,
     output: &mut Vec<Expanded>,
+    root_document: bool,
+    mut binding: Option<&mut BindingBuild>,
+    direct: bool,
+    base_dir: &Path,
 ) -> Result<(), Error> {
     let node = &nodes[index];
     if let Some(prefab) = &node.prefab {
         if nodes.iter().any(|other| other.parent == Some(node.id)) {
             return Err(Error::PrefabChildren(node.id));
         }
-        if stack.iter().any(|path| path == &prefab.source) {
+        let (source, source_abs, source_dir, source_key) =
+            find_source(ctx, base_dir, &prefab.source).ok_or_else(|| {
+                Error::UnknownAsset(prefab.source.clone())
+            })?;
+        let source = source.clone();
+        if stack.iter().any(|path| path == &source_key) {
             return Err(Error::Cycle(prefab.source.clone()));
         }
-        let source = assets
-            .scene(&prefab.source)
-            .ok_or_else(|| Error::UnknownAsset(prefab.source.clone()))?;
+        if ctx.base_dir.is_some()
+            && !ctx
+                .dependencies
+                .iter()
+                .any(|path| path_key(path) == path_key(&source_abs))
+        {
+            ctx.dependencies.push(source_abs.clone());
+        }
         let mut inner = source.nodes.clone();
+        prefab::canonicalize_nodes(&mut inner, &source);
         check_links(&inner)?;
         let roots = root_indexes(&inner);
         if roots.len() != 1 {
             return Err(Error::PrefabRoot(prefab.source.clone()));
         }
         let root = &mut inner[roots[0]];
-        root.transform = node.transform.clone();
+        let pose = to_transform(node.id, &node.transform)?;
+        let local = to_transform(root.id, &root.transform)?;
+        root.transform = from_transform(compose(pose, local));
         if node.name.is_some() {
             root.name.clone_from(&node.name);
         }
@@ -344,7 +490,7 @@ fn place(
         for replacement in &prefab.overrides {
             apply_override(&mut inner, replacement)?;
         }
-        stack.push(prefab.source.clone());
+        stack.push(source_key);
         let nested = Document {
             guid: source.guid.clone(),
             nodes: inner,
@@ -356,13 +502,53 @@ fn place(
             animations: std::collections::BTreeMap::new(),
             game_camera: None,
         };
-        expand(&nested, assets, parent, stack, output)?;
+        if root_document {
+            let mut build = BindingBuild {
+                source: prefab.source.clone(),
+                source_path: source_abs,
+                root_index: None,
+                nodes: Vec::new(),
+            };
+            expand(
+                &nested,
+                ctx,
+                parent,
+                stack,
+                output,
+                false,
+                Some(&mut build),
+                true,
+                &source_dir,
+            )?;
+            let root_index = build
+                .root_index
+                .ok_or_else(|| Error::PrefabRoot(prefab.source.clone()))?;
+            ctx.instances.push(ResolvedInstance {
+                source: build.source,
+                source_path: build.source_path,
+                root_index,
+                nodes: build.nodes,
+            });
+        } else {
+            expand(
+                &nested,
+                ctx,
+                parent,
+                stack,
+                output,
+                false,
+                None,
+                false,
+                &source_dir,
+            )?;
+        }
         stack.pop();
         return Ok(());
     }
-    let index_in_output = output.len() as u32;
+    let index_in_output = output.len();
     output.push(Expanded {
         id: node.id,
+        root_node: root_document,
         parent,
         name: node.name.clone(),
         transform: node.transform.clone(),
@@ -381,17 +567,33 @@ fn place(
         joint_attachment: node.joint_attachment.clone(),
         extensions: node.extensions.clone(),
     });
+    if direct && let Some(build) = binding.as_deref_mut() {
+        build.nodes.push((node.id, index_in_output));
+        if node.parent.is_none() {
+            build.root_index = Some(index_in_output);
+        }
+    }
     for child in nodes
         .iter()
         .enumerate()
         .filter(|(_, child)| child.parent == Some(node.id))
         .map(|(index, _)| index)
     {
-        place(nodes, child, Some(index_in_output), assets, stack, output)?;
+        place(
+            nodes,
+            child,
+            Some(index_in_output as u32),
+            ctx,
+            stack,
+            output,
+            root_document,
+            binding.as_deref_mut(),
+            direct,
+            base_dir,
+        )?;
     }
     Ok(())
 }
-
 fn apply_override(nodes: &mut [Node], replacement: &Override) -> Result<(), Error> {
     let node = nodes
         .iter_mut()
@@ -439,7 +641,17 @@ fn apply_override(nodes: &mut [Node], replacement: &Override) -> Result<(), Erro
     if let Some(animator) = &replacement.animator {
         node.animator = Some(animator.clone());
     }
+    if let Some(attachment) = &replacement.joint_attachment {
+        node.joint_attachment = Some(attachment.clone());
+    }
+    for (name, fields) in &replacement.extensions {
+        node.extensions.insert(name.clone(), fields.clone());
+    }
     Ok(())
+}
+
+pub(crate) fn check_links_public(nodes: &[Node]) -> Result<(), Error> {
+    check_links(nodes)
 }
 
 fn from_audio_bus(bus: AudioBusValue) -> AudioBus {
@@ -598,3 +810,7 @@ pub fn from_transform(value: Transform) -> TransformValue {
         scale: value.scale.to_array(),
     }
 }
+
+
+
+

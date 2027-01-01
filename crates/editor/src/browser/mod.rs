@@ -57,6 +57,7 @@ impl FileStamp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AssetKind {
     Scene,
+    Prefab,
     Material,
     Mesh,
     Texture,
@@ -73,6 +74,7 @@ impl AssetKind {
     pub(crate) fn glyph(self) -> &'static str {
         match self {
             Self::Scene => "S",
+            Self::Prefab => "PF",
             Self::Material => "M",
             Self::Mesh => "3D",
             Self::Texture => "T",
@@ -90,6 +92,9 @@ impl AssetKind {
         let name = path.file_name()?.to_str()?;
         if name.ends_with(".import.ron") {
             return None;
+        }
+        if name.ends_with(".prefab.ron") {
+            return Some(Self::Prefab);
         }
         if name.ends_with(".mat.ron") {
             return Some(Self::Material);
@@ -131,6 +136,7 @@ enum KindFilter {
     #[default]
     All,
     Scene,
+    Prefab,
     Material,
     Mesh,
     Image,
@@ -143,9 +149,10 @@ enum KindFilter {
 }
 
 impl KindFilter {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::All,
         Self::Scene,
+        Self::Prefab,
         Self::Material,
         Self::Mesh,
         Self::Image,
@@ -161,6 +168,7 @@ impl KindFilter {
         match self {
             Self::All => "All",
             Self::Scene => "Scenes",
+            Self::Prefab => "Prefabs",
             Self::Material => "Materials",
             Self::Mesh => "Meshes",
             Self::Image => "Images",
@@ -177,6 +185,7 @@ impl KindFilter {
         match self {
             Self::All => true,
             Self::Scene => kind == AssetKind::Scene,
+            Self::Prefab => kind == AssetKind::Prefab,
             Self::Material => kind == AssetKind::Material,
             Self::Mesh => kind == AssetKind::Mesh,
             Self::Image => matches!(kind, AssetKind::Texture | AssetKind::Hdri),
@@ -342,6 +351,7 @@ pub(crate) struct Browser {
     sort_ascending: bool,
     problems_only: bool,
     visible_indices: Vec<usize>,
+    visible_dirs: Vec<String>,
     visible_dirty: bool,
     tree_hovered: bool,
     hovered_dir: Option<String>,
@@ -376,6 +386,7 @@ impl Default for Browser {
             sort_ascending: true,
             problems_only: false,
             visible_indices: Vec::new(),
+            visible_dirs: Vec::new(),
             visible_dirty: true,
             tree_hovered: false,
             hovered_dir: None,
@@ -701,6 +712,10 @@ impl Browser {
                     self.new_asset(&roots, AssetKind::Scene);
                     ui.close();
                 }
+                if ui.button("New Prefab").clicked() {
+                    self.new_asset(&roots, AssetKind::Prefab);
+                    ui.close();
+                }
             });
             let response = ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter"));
             if response.changed() {
@@ -812,8 +827,10 @@ impl Browser {
             });
         let tile_width = TILE + 18.0;
         let columns = ((ui.available_width() - 8.0) / tile_width).floor().max(1.0) as usize;
-        let rows = self.visible_indices.len().div_ceil(columns);
+        let dirs = std::mem::take(&mut self.visible_dirs);
         let indices = std::mem::take(&mut self.visible_indices);
+        let total = dirs.len() + indices.len();
+        let rows = total.div_ceil(columns);
         let visible_paths: Vec<PathBuf> = indices
             .iter()
             .filter_map(|&index| self.entries.get(index).map(|entry| entry.path.clone()))
@@ -828,7 +845,12 @@ impl Browser {
                         for row in row_range {
                             ui.horizontal(|ui| {
                                 for column in 0..columns {
-                                    if let Some(&index) = indices.get(row * columns + column) {
+                                    let cell = row * columns + column;
+                                    if let Some(dir) = dirs.get(cell) {
+                                        self.folder_tile(ui, dir);
+                                    } else if let Some(&index) =
+                                        indices.get(cell.saturating_sub(dirs.len()))
+                                    {
                                         self.tile(ui, index, &visible_paths);
                                     }
                                 }
@@ -845,6 +867,7 @@ impl Browser {
                 }
                 self.shortcuts(ui, &visible_paths, columns, assets_hovering);
             });
+        self.visible_dirs = dirs;
         self.visible_indices = indices;
         self.os_drop(ui, &roots, hovering_of(ui));
         self.confirm(ui);
@@ -859,6 +882,7 @@ impl Browser {
         self.dirs.clear();
         self.catalog = Catalog::default();
         self.visible_indices.clear();
+        self.visible_dirs.clear();
         self.visible_dirty = true;
         self.problems_only = false;
         self.selected.clear();
@@ -916,6 +940,7 @@ impl Browser {
         }
         self.visible_dirty = false;
         self.visible_indices.clear();
+        self.visible_dirs.clear();
         let filter = self.filter.trim().to_lowercase();
         let folder = self.folder.as_deref();
         for (index, entry) in self.entries.iter().enumerate() {
@@ -929,6 +954,20 @@ impl Browser {
             self.sort_key,
             self.sort_ascending,
         );
+        if filter.is_empty() && self.kind_filter == KindFilter::All && !self.problems_only {
+            let parent = folder.unwrap_or("");
+            self.visible_dirs.extend(
+                self.dirs
+                    .iter()
+                    .filter(|dir| parent_of(dir) == parent)
+                    .cloned(),
+            );
+            self.visible_dirs
+                .sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+            if !self.sort_ascending {
+                self.visible_dirs.reverse();
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1131,6 +1170,49 @@ impl Browser {
         AssetDrag { path, kind, paths }
     }
 
+    fn folder_tile(&mut self, ui: &mut egui::Ui, dir: &str) {
+        let label = file_label(Path::new(dir));
+        let mut open = false;
+        ui.push_id(("asset-folder", dir), |ui| {
+            let inner = ui.vertical(|ui| {
+                ui.set_width(TILE);
+                ui.set_min_height(ROW_HEIGHT);
+                folder_placeholder(ui);
+                ui.add(
+                    egui::Label::new(RichText::new(label).size(11.0))
+                        .truncate(),
+                );
+            });
+            let id = egui::Id::new(("folder-tile", dir));
+            let response = ui
+                .interact(inner.response.rect, id, egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(dir);
+            if response.clicked() {
+                open = true;
+            }
+            if response.secondary_clicked() {
+                open = false;
+            }
+            if let Some(payload) = response.dnd_release_payload::<AssetDrag>()
+                && let Some(roots) = self.roots.clone()
+            {
+                self.drop_assets_on_folder(
+                    &roots,
+                    Some(dir),
+                    drag_paths(payload.as_ref()),
+                );
+            }
+        });
+        if open {
+            self.tile_clicked = true;
+            self.folder = Some(dir.to_string());
+            self.selected.clear();
+            self.anchor = None;
+            self.visible_dirty = true;
+        }
+    }
+
     fn tile(&mut self, ui: &mut egui::Ui, index: usize, visible_paths: &[PathBuf]) {
         let Some(entry) = self.entries.get(index).cloned() else {
             return;
@@ -1224,6 +1306,7 @@ impl Browser {
                 };
                 let action = match primary.kind {
                     AssetKind::Scene => Some("Open scene"),
+                    AssetKind::Prefab => Some("Open prefab"),
                     AssetKind::Script => Some("Open in editor"),
                     AssetKind::Model => Some("Import model…"),
                     AssetKind::Material
@@ -1354,6 +1437,10 @@ impl Browser {
                 .strip_suffix(".anim.ron")
                 .map(str::to_string)
                 .unwrap_or_else(|| text.clone()),
+            AssetKind::Prefab => text
+                .strip_suffix(".prefab.ron")
+                .map(str::to_string)
+                .unwrap_or_else(|| text.clone()),
             _ => Path::new(&text)
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().to_string())
@@ -1380,9 +1467,11 @@ impl Browser {
     fn new_asset(&mut self, roots: &Roots, kind: AssetKind) {
         let current = self.current_folder_path(roots);
         let folder = match kind {
-            AssetKind::Material | AssetKind::Particle | AssetKind::Rig | AssetKind::Animation => {
-                current.unwrap_or_else(|| roots.assets.clone())
-            }
+            AssetKind::Material
+            | AssetKind::Particle
+            | AssetKind::Rig
+            | AssetKind::Animation
+            | AssetKind::Prefab => current.unwrap_or_else(|| roots.assets.clone()),
             AssetKind::Script => current
                 .filter(|folder| asset::is_within(folder, &roots.scripts))
                 .unwrap_or_else(|| roots.scripts.clone()),
@@ -1599,6 +1688,23 @@ fn paint_drag_preview(ctx: &egui::Context, tile_id: egui::Id, pointer: egui::Pos
     );
 }
 
+fn folder_placeholder(ui: &mut egui::Ui) -> egui::Response {
+    let size = egui::Vec2::splat(THUMB);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter();
+    let tab = egui::Rect::from_min_size(
+        rect.left_top() + egui::vec2(10.0, 13.0),
+        egui::vec2(22.0, 11.0),
+    );
+    painter.rect_filled(tab, 3.0, Color32::from_rgb(214, 166, 72));
+    let body = egui::Rect::from_min_size(
+        rect.left_top() + egui::vec2(6.0, 20.0),
+        egui::vec2(52.0, 38.0),
+    );
+    painter.rect_filled(body, 4.0, Color32::from_rgb(238, 192, 96));
+    response
+}
+
 fn placeholder(
     ui: &mut egui::Ui,
     size: egui::Vec2,
@@ -1642,6 +1748,7 @@ fn hidden_file(name: &str) -> bool {
 fn kind_rank(kind: AssetKind) -> u8 {
     match kind {
         AssetKind::Scene => 0,
+        AssetKind::Prefab => 0,
         AssetKind::Material => 1,
         AssetKind::Mesh => 2,
         AssetKind::Texture => 3,
@@ -1744,7 +1851,7 @@ pub(crate) fn push_asset_action(actions: &mut Vec<EditorAction>, path: &Path, ki
                 path: path.to_path_buf(),
             });
         }
-        AssetKind::Scene | AssetKind::Script | AssetKind::Model => {
+        AssetKind::Scene | AssetKind::Prefab | AssetKind::Script | AssetKind::Model => {
             actions.push(EditorAction::OpenAsset {
                 path: path.to_path_buf(),
                 kind,
@@ -1929,6 +2036,36 @@ mod tests {
         assert_eq!(browser.visible().len(), 0);
         browser.filter = "wood".to_string();
         assert_eq!(browser.visible().len(), 1);
+    }
+
+    #[test]
+    fn folder_tiles_list_direct_subfolders_beside_assets() {
+        let mut browser = browser(vec![
+            entry("assets/root.png"),
+            entry("assets/textures/wood.png"),
+        ]);
+        browser.dirs = vec![
+            "assets".to_string(),
+            "assets/empty".to_string(),
+            "assets/textures".to_string(),
+            "assets/textures/sub".to_string(),
+            "scenes".to_string(),
+        ];
+        browser.visible_dirty = true;
+        browser.ensure_visible();
+        assert_eq!(
+            browser.visible_dirs,
+            vec!["assets".to_string(), "scenes".to_string()]
+        );
+        browser.folder = Some("assets/textures".to_string());
+        browser.visible_dirty = true;
+        browser.ensure_visible();
+        assert_eq!(browser.visible_dirs, vec!["assets/textures/sub".to_string()]);
+        assert_eq!(browser.visible_indices.len(), 1);
+        browser.filter = "wood".to_string();
+        browser.visible_dirty = true;
+        browser.ensure_visible();
+        assert!(browser.visible_dirs.is_empty());
     }
 
     #[test]
@@ -2401,3 +2538,5 @@ mod render_tests {
         }
     }
 }
+
+

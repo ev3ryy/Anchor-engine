@@ -101,6 +101,7 @@ pub struct ScriptHost {
     /// table, so a handle kept across frames reads the entity instead of raising forever.
     resolved: Rc<RefCell<HashMap<u64, Entity>>>,
     audio: Rc<crate::audio::AudioShared>,
+    prefabs: Rc<RefCell<HashSet<String>>>,
     animation: Rc<crate::animation::AnimationShared>,
     particles: Rc<crate::particles::ParticleShared>,
     ui: Rc<crate::ui::UiShared>,
@@ -157,6 +158,7 @@ impl ScriptHost {
         let queue_seed = Rc::new(RefCell::new(Vec::new()));
         let resolved_seed = Rc::new(RefCell::new(HashMap::new()));
         let audio = crate::audio::AudioShared::new();
+        let prefabs = Rc::new(RefCell::new(HashSet::new()));
         let animation = crate::animation::AnimationShared::new();
         let particles = crate::particles::ParticleShared::new();
         let ui = crate::ui::UiShared::new();
@@ -207,6 +209,7 @@ impl ScriptHost {
             tokens: Rc::new(Cell::new(0)),
             resolved: resolved_seed,
             audio,
+            prefabs,
             animation,
             particles,
             ui,
@@ -255,6 +258,13 @@ impl ScriptHost {
     /// Whether the audio command queue dropped commands since the last call.
     pub fn take_audio_overflow(&self) -> bool {
         self.audio.take_overflow()
+    }
+
+    /// Shares the project's prefab source names so `world:spawn_prefab` rejects unknown paths.
+    pub fn set_prefab_catalog(&self, names: Vec<String>) {
+        let mut catalog = self.prefabs.borrow_mut();
+        catalog.clear();
+        catalog.extend(names);
     }
 
     /// Shares the deterministic effect catalog with scripts so `particles.play` can reject a
@@ -550,10 +560,11 @@ impl ScriptHost {
         let tokens = Rc::clone(&self.tokens);
         let resolved = Rc::clone(&self.resolved);
         let audio = Rc::clone(&self.audio);
+        let prefabs = Rc::clone(&self.prefabs);
         let host = &*self;
         lua.scope(|scope| {
             let world = api::install(
-                scope, scene, queries, &queue, &tokens, &resolved, &audio, frame,
+                scope, scene, queries, &queue, &tokens, &resolved, &audio, &prefabs, frame,
             )?;
             run(host, &world)
         })

@@ -366,7 +366,7 @@ fn parse_file(path: &Path, kind: AssetKind) -> (Option<AssetId>, Meta) {
             }
             Err(err) => (None, Meta::Material(Err(err.to_string()))),
         },
-        AssetKind::Scene => {
+        AssetKind::Scene | AssetKind::Prefab => {
             let parsed = std::fs::read_to_string(path)
                 .map_err(|err| err.to_string())
                 .and_then(|text| asset::parse_document(&text).map_err(|err| err.to_string()));
@@ -540,11 +540,16 @@ fn problem_for(roots: &Roots, path: &Path, kind: AssetKind, cached: &CachedFile)
             }
             _ => None,
         },
-        AssetKind::Scene => match &cached.meta {
+        AssetKind::Scene | AssetKind::Prefab => match &cached.meta {
             Meta::Scene(Err(err)) => Some(err.clone()),
             Meta::Scene(Ok(document)) => {
                 if cached.id.is_none() {
                     return Some(format!("invalid scene guid: {}", document.guid));
+                }
+                if kind == AssetKind::Prefab
+                    && let Err(err) = asset::validate_prefab(document)
+                {
+                    return Some(err.to_string());
                 }
                 let scene = asset::lexical_absolute(path);
                 let scene_dir = scene.parent().unwrap_or_else(|| Path::new("."));
@@ -1000,3 +1005,5 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+

@@ -11,20 +11,38 @@ impl<P: game::Project> App<P> {
             return;
         };
         let _guard = asset::lock_file_ops();
-        match scene_io::write(
-            &self.scene,
-            &self.scene_guid,
-            &path,
-            &self.materials.files(),
-            &self.meshes.files(),
-            &self.sounds.files(),
-            &self.particles.files(),
-            &self.animations.rig_files(),
-            &self.animations.animation_files(),
-            &self.skyboxes,
-            self.view.game,
-            self.loaded_document.as_ref(),
-        ) {
+        let result = if self.prefab_editing {
+            scene_io::write_prefab(
+                &self.scene,
+                &self.scene_guid,
+                &path,
+                &self.prefab_node_ids,
+                &self.materials.files(),
+                &self.meshes.files(),
+                &self.sounds.files(),
+                &self.particles.files(),
+                &self.animations.rig_files(),
+                &self.animations.animation_files(),
+                &self.skyboxes,
+            )
+        } else {
+            scene_io::write(
+                &self.scene,
+                &self.scene_guid,
+                &path,
+                &self.materials.files(),
+                &self.meshes.files(),
+                &self.sounds.files(),
+                &self.particles.files(),
+                &self.animations.rig_files(),
+                &self.animations.animation_files(),
+                &self.skyboxes,
+                self.view.game,
+                self.loaded_document.as_ref(),
+                self.prefabs.records(),
+            )
+        };
+        match result {
             Ok(warning) => {
                 self.file_status.set(match warning {
                     Some(warning) => format!("Saved {} ({warning})", path.display()),
@@ -37,6 +55,86 @@ impl<P: game::Project> App<P> {
                 self.file_status.set(format!("Save failed: {err}"));
             }
         }
+    }
+
+    pub(crate) fn create_prefab_from_selection(&mut self, entity: scene::Entity) {
+        if self.scene.local(entity).is_err() {
+            return;
+        }
+        let folder = match self.workspace.as_ref() {
+            Some(session) => session.assets.clone(),
+            None => self
+                .scene_path
+                .as_ref()
+                .and_then(|path| path.parent().map(Path::to_path_buf))
+                .unwrap_or_else(|| PathBuf::from(".")),
+        };
+        if let Err(err) = std::fs::create_dir_all(&folder) {
+            self.file_status
+                .set(format!("prefab folder {}: {err}", folder.display()));
+            return;
+        }
+        let mut reserved = std::collections::HashSet::new();
+        let path = asset::unique_name(&folder, "new_prefab", ".prefab.ron", &mut reserved);
+        let guid = asset::new_guid();
+        let built = asset::scene_subtree_to_document_with_lookup(
+            &self.scene,
+            entity,
+            &guid,
+            |_| None,
+        );
+        let (mut document, mapping) = match built {
+            Ok(value) => value,
+            Err(err) => {
+                self.file_status.set(format!("Prefab failed: {err}"));
+                return;
+            }
+        };
+        if let Some(root) = document.nodes.iter_mut().find(|node| node.parent.is_none()) {
+            root.transform = Default::default();
+        }
+        let fill = |table: &mut std::collections::BTreeMap<String, String>,
+                    files: &[(scene::AssetId, PathBuf)]| {
+            for (id, file) in files {
+                let stored = asset::scene_material_path(file, &path).0;
+                table.insert(id.canonical(), stored);
+            }
+        };
+        let materials = self.materials.files();
+        let meshes = self.meshes.files();
+        let sounds = self.sounds.files();
+        let particles = self.particles.files();
+        let rigs = self.animations.rig_files();
+        let animations = self.animations.animation_files();
+        fill(&mut document.materials, &materials);
+        fill(&mut document.meshes, &meshes);
+        fill(&mut document.sounds, &sounds);
+        fill(&mut document.particles, &particles);
+        fill(&mut document.rigs, &rigs);
+        fill(&mut document.animations, &animations);
+        if let Err(err) = asset::validate_prefab(&document) {
+            self.file_status.set(format!("Prefab failed: {err}"));
+            return;
+        }
+        let text = match asset::format_document(&document) {
+            Ok(text) => text,
+            Err(err) => {
+                self.file_status.set(format!("Prefab failed: {err}"));
+                return;
+            }
+        };
+        if let Err(err) = asset::write_atomic(&path, text.as_bytes()) {
+            self.file_status.set(format!("Prefab failed: {err}"));
+            return;
+        }
+        let absolute = asset::lexical_absolute(&path);
+        self.prefabs.insert(editor::PrefabInstanceRecord {
+            root: entity,
+            source_path: absolute,
+            nodes: mapping,
+        });
+        self.file_status
+            .set(format!("Created prefab {}", path.display()));
     }
 
     pub(crate) fn import_model(&mut self) {
@@ -114,6 +212,23 @@ impl<P: game::Project> App<P> {
                     self.recook_textures(&loaded.materials)
                 };
                 self.skyboxes = loaded.skyboxes;
+                self.prefabs.clear();
+                for binding in &loaded.prefab_bindings {
+                    self.prefabs.insert(editor::PrefabInstanceRecord {
+                        root: binding.root,
+                        source_path: binding.source_path.clone(),
+                        nodes: binding.nodes.clone(),
+                    });
+                }
+                self.prefab_editing = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".prefab.ron"));
+                self.prefab_node_ids = loaded
+                    .node_entities
+                    .iter()
+                    .map(|(id, entity)| (*entity, *id))
+                    .collect();
                 self.scene = loaded.scene;
                 self.scene_guid = loaded.guid;
                 self.scene_path = Some(path.clone());
@@ -396,7 +511,7 @@ impl<P: game::Project> App<P> {
     pub(crate) fn open_asset(&mut self, path: PathBuf, kind: editor::browser::AssetKind) {
         use editor::browser::AssetKind;
         match kind {
-            AssetKind::Scene => self.open_scene_at(path),
+            AssetKind::Scene | AssetKind::Prefab => self.open_scene_at(path),
             AssetKind::Model => self.import_gltf(&path),
             AssetKind::Script => {
                 if let Err(err) = editor::shell::open(&path) {

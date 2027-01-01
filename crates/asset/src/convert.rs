@@ -11,6 +11,9 @@ use crate::document::{
     MeshValue, MotionTypeValue, Node, ParticleEmitterValue, PrimitiveValue, RigidBodyValue,
     ScriptValue,
 };
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
 use crate::resolve::{self, from_transform};
 use crate::{Assets, Error};
 
@@ -34,34 +37,167 @@ pub fn document_to_scene_with_camera(
 ///
 /// A component name no registry entry has keeps its value in the `.ron`; the loader reports it
 /// rather than failing, so a scene written by another build still opens.
+/// One prefab instance expanded into the loaded scene.
+#[derive(Clone, Debug)]
+pub struct PrefabBinding {
+    pub source: String,
+    pub source_path: PathBuf,
+    pub root: scene::Entity,
+    /// `(source prefab document node id, expanded entity)` for nodes declared directly by it.
+    pub nodes: Vec<(u32, scene::Entity)>,
+}
+
 pub struct Loaded {
     pub scene: Scene,
     pub game_camera: Option<scene::Entity>,
     pub warnings: Vec<scene::values::ExtensionWarning>,
+    pub prefab_bindings: Vec<PrefabBinding>,
+    pub dependencies: Vec<PathBuf>,
+    /// `(document node id, entity)` for nodes declared directly by the loaded document.
+    pub node_entities: Vec<(u32, scene::Entity)>,
 }
 
 pub fn document_to_scene_with_report(
     document: &Document,
     assets: &Assets,
 ) -> Result<Loaded, Error> {
-    let resolved = resolve::resolve(document, assets, None)?;
+    document_to_scene_in(document, assets, None, None)
+}
+
+/// Loads a document against prefab sources indexed under absolute paths relative to `base_dir`.
+pub fn document_to_scene_in(
+    document: &Document,
+    assets: &Assets,
+    path: Option<&str>,
+    base_dir: Option<&Path>,
+) -> Result<Loaded, Error> {
+    let resolution = resolve::resolve_in(document, assets, path, base_dir)?;
+    let resolved = resolution.nodes;
     let mut scene = Scene::new();
+    let (spawned, warnings, _) =
+        spawn_resolved(&resolved, &mut scene, None, scene::Transform::default());
+    let game_camera = document
+        .game_camera
+        .and_then(|id| resolved.iter().position(|node| node.id == id))
+        .and_then(|index| spawned.get(index).copied());
+    let prefab_bindings = resolution
+        .instances
+        .into_iter()
+        .filter_map(|instance| {
+            let root = *spawned.get(instance.root_index)?;
+            let nodes = instance
+                .nodes
+                .into_iter()
+                .filter_map(|(id, index)| spawned.get(index).map(|entity| (id, *entity)))
+                .collect();
+            Some(PrefabBinding {
+                source: instance.source,
+                source_path: instance.source_path,
+                root,
+                nodes,
+            })
+        })
+        .collect();
+    let node_entities = resolved
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| node.root_node)
+        .filter_map(|(index, node)| spawned.get(index).map(|entity| (node.id, *entity)))
+        .collect();
+    Ok(Loaded {
+        scene,
+        game_camera,
+        warnings,
+        prefab_bindings,
+        dependencies: resolution.dependencies,
+        node_entities,
+    })
+}
+
+/// Spawns a prefab document into an existing scene under `anchor` at `pose`.
+pub struct InstantiatedPrefab {
+    pub root: scene::Entity,
+    pub nodes: Vec<(u32, scene::Entity)>,
+    pub entities: Vec<scene::Entity>,
+    pub warnings: Vec<scene::values::ExtensionWarning>,
+}
+
+pub fn instantiate_prefab_in(
+    scene: &mut Scene,
+    document: &Document,
+    assets: &Assets,
+    path: Option<&str>,
+    base_dir: Option<&Path>,
+    anchor: Option<scene::Entity>,
+    pose: scene::Transform,
+) -> Result<InstantiatedPrefab, Error> {
+    let resolution = resolve::resolve_in(document, assets, path, base_dir)?;
+    let resolved = resolution.nodes;
+    let root = resolved
+        .iter()
+        .position(|node| node.parent.is_none())
+        .ok_or_else(|| Error::PrefabRoot(document.guid.clone()))?;
+    let (spawned, warnings, _) = spawn_resolved(&resolved, scene, anchor, pose);
+    let nodes = resolved
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| node.root_node)
+        .filter_map(|(index, node)| spawned.get(index).map(|entity| (node.id, *entity)))
+        .collect();
+    let root = *spawned
+        .get(root)
+        .ok_or_else(|| Error::PrefabRoot(document.guid.clone()))?;
+    Ok(InstantiatedPrefab {
+        root,
+        nodes,
+        entities: spawned,
+        warnings,
+    })
+}
+
+fn compose_pose(pose: scene::Transform, local: scene::Transform) -> scene::Transform {
+    scene::Transform {
+        translation: pose.translation
+            + pose.rotation * (pose.scale * local.translation),
+        rotation: pose.rotation * local.rotation,
+        scale: pose.scale * local.scale,
+    }
+}
+
+fn spawn_resolved(
+    resolved: &[resolve::ResolvedNode],
+    scene: &mut Scene,
+    anchor: Option<scene::Entity>,
+    pose: scene::Transform,
+) -> (
+    Vec<scene::Entity>,
+    Vec<scene::values::ExtensionWarning>,
+    HashMap<u32, scene::Entity>,
+) {
     let mut spawned = Vec::with_capacity(resolved.len());
-    for node in &resolved {
+    for node in resolved {
         let entity = match node.parent {
             Some(parent) => scene
                 .spawn_child(spawned[parent as usize])
                 .expect("parent is live"),
-            None => scene.spawn(),
+            None => match anchor {
+                Some(anchor) => scene.spawn_child(anchor).unwrap_or_else(|_| scene.spawn()),
+                None => scene.spawn(),
+            },
+        };
+        let local = if node.parent.is_none() {
+            compose_pose(pose, node.transform)
+        } else {
+            node.transform
         };
         scene
-            .set_local_position(entity, node.transform.translation)
+            .set_local_position(entity, local.translation)
             .expect("fresh entity");
         scene
-            .set_local_rotation(entity, node.transform.rotation)
+            .set_local_rotation(entity, local.rotation)
             .expect("fresh entity");
         scene
-            .set_local_scale(entity, node.transform.scale)
+            .set_local_scale(entity, local.scale)
             .expect("fresh entity");
         if let Some(name) = &node.name {
             scene
@@ -114,18 +250,15 @@ pub fn document_to_scene_with_report(
             scene.insert(entity, audio_listener).expect("fresh entity");
         }
         if let Some(particle_emitter) = node.particle_emitter {
-            scene
-                .insert(entity, particle_emitter)
-                .expect("fresh entity");
+            scene.insert(entity, particle_emitter).expect("fresh entity");
         }
         if let Some(animator) = node.animator {
             scene.insert(entity, animator).expect("fresh entity");
         }
         spawned.push(entity);
     }
-    // Project components after every node exists: an entity-valued field names another node.
     let mut warnings = Vec::new();
-    let mut node_entities = std::collections::HashMap::with_capacity(resolved.len());
+    let mut node_entities = HashMap::with_capacity(resolved.len());
     for (index, node) in resolved.iter().enumerate() {
         node_entities.insert(node.id, spawned[index]);
     }
@@ -184,7 +317,7 @@ pub fn document_to_scene_with_report(
                 continue;
             }
             warnings.extend(scene::values::apply_extensions(
-                &mut scene,
+                scene,
                 spawned[index],
                 &node.extensions,
                 registry,
@@ -193,15 +326,64 @@ pub fn document_to_scene_with_report(
         }
     });
     scene.update();
-    let game_camera = document
-        .game_camera
-        .and_then(|id| resolved.iter().position(|node| node.id == id))
-        .and_then(|index| spawned.get(index).copied());
-    Ok(Loaded {
-        scene,
-        game_camera,
-        warnings,
-    })
+    (spawned, warnings, node_entities)
+}
+
+/// Serializes the subtree rooted at `root` as a standalone document with fresh sequential ids.
+pub fn scene_subtree_to_document_with_lookup(
+    scene: &Scene,
+    root: scene::Entity,
+    guid: &str,
+    asset_path: impl Fn(scene::AssetId) -> Option<String>,
+) -> Result<(Document, Vec<(u32, scene::Entity)>), Error> {
+    let (full, ids) = scene_to_document_inner(scene, guid, asset_path, None)?;
+    let mut subtree = Vec::new();
+    fn walk(scene: &Scene, entity: scene::Entity, out: &mut Vec<scene::Entity>) {
+        out.push(entity);
+        for child in scene.children(entity).expect("live entity") {
+            walk(scene, child, out);
+        }
+    }
+    walk(scene, root, &mut subtree);
+    let by_id: HashMap<u32, scene::Entity> = ids.iter().map(|(entity, id)| (*id, *entity)).collect();
+    let mut remap = HashMap::new();
+    let mut mapping = Vec::new();
+    for (index, entity) in subtree.iter().enumerate() {
+        let old = ids[entity];
+        let new = (index as u32) + 1;
+        remap.insert(old, new);
+        mapping.push((new, *entity));
+    }
+    let mut nodes = Vec::new();
+    for node in full.nodes {
+        if !remap.contains_key(&node.id) {
+            continue;
+        }
+        let entity = by_id[&node.id];
+        if !subtree.contains(&entity) {
+            continue;
+        }
+        let mut node = node;
+        node.id = remap[&node.id];
+        node.parent = node.parent.and_then(|parent| remap.get(&parent).copied());
+        node.prefab = None;
+        nodes.push(node);
+    }
+    nodes.sort_by_key(|node| node.id);
+    Ok((
+        Document {
+            guid: guid.to_string(),
+            nodes,
+            materials: Default::default(),
+            meshes: Default::default(),
+            sounds: Default::default(),
+            particles: Default::default(),
+            rigs: Default::default(),
+            animations: Default::default(),
+            game_camera: None,
+        },
+        mapping,
+    ))
 }
 
 pub fn scene_to_document(scene: &Scene, guid: &str, assets: &Assets) -> Result<Document, Error> {
@@ -218,6 +400,16 @@ pub fn scene_to_document_with_lookup(
     asset_path: impl Fn(scene::AssetId) -> Option<String>,
     game_camera: Option<scene::Entity>,
 ) -> Result<Document, Error> {
+    scene_to_document_inner(scene, guid, asset_path, game_camera).map(|(document, _)| document)
+}
+
+/// Same as [`scene_to_document_with_lookup`], also returning the node id each live entity got.
+pub fn scene_to_document_with_lookup_and_entities(
+    scene: &Scene,
+    guid: &str,
+    asset_path: impl Fn(scene::AssetId) -> Option<String>,
+    game_camera: Option<scene::Entity>,
+) -> Result<(Document, HashMap<scene::Entity, u32>), Error> {
     scene_to_document_inner(scene, guid, asset_path, game_camera)
 }
 
@@ -228,6 +420,7 @@ pub fn scene_to_document_with_camera(
     game_camera: Option<scene::Entity>,
 ) -> Result<Document, Error> {
     scene_to_document_inner(scene, guid, |id| assets.path(id), game_camera)
+        .map(|(document, _)| document)
 }
 
 fn scene_to_document_inner(
@@ -235,7 +428,7 @@ fn scene_to_document_inner(
     guid: &str,
     asset_path: impl Fn(scene::AssetId) -> Option<String>,
     game_camera: Option<scene::Entity>,
-) -> Result<Document, Error> {
+) -> Result<(Document, HashMap<scene::Entity, u32>), Error> {
     let guid = AssetId::parse(guid).ok_or_else(|| Error::Guid(guid.to_string()))?;
     let mut order = Vec::new();
     fn walk(scene: &Scene, entity: scene::Entity, order: &mut Vec<scene::Entity>) {
@@ -485,7 +678,7 @@ fn scene_to_document_inner(
             animations.insert(id.canonical(), path);
         }
     }
-    Ok(Document {
+    let document = Document {
         guid: guid.canonical(),
         nodes,
         materials: std::collections::BTreeMap::new(),
@@ -495,7 +688,8 @@ fn scene_to_document_inner(
         rigs,
         animations,
         game_camera: game_camera.and_then(|entity| ids.get(&entity).copied()),
-    })
+    };
+    Ok((document, ids))
 }
 
 fn from_audio_bus(bus: AudioBus) -> AudioBusValue {
@@ -580,3 +774,5 @@ fn default_inner() -> f32 {
 fn default_outer() -> f32 {
     0.81915206
 }
+
+

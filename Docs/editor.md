@@ -12,6 +12,10 @@ The editor is a dock of panels over one scene. `editor.ron` beside `project.ron`
 | Console | `print` output from scripts |
 | Timeline | Clip preview, scrub bar and event markers for the selected entity's `Animator` |
 
+## Prefabs
+
+`.prefab.ron` assets are listed with the **Prefabs** filter. Drag one onto the Hierarchy to attach an instance under that entity, or onto the Viewport to spawn it two metres in front of the eye. **Create prefab** in an entity's Hierarchy context menu writes the entity subtree as a new prefab in the project's assets folder and binds the existing subtree to it as an instance; **Unpack prefab** removes the binding and keeps the entities. Editing a prefab instance and saving the scene writes overrides against the prefab nodes; changing the prefab updates all instances on their next load. Opening a prefab asset edits it as a single-root document and Save keeps its existing node ids.
+
 ## Hierarchy
 
 Click selects an entity; Ctrl/Cmd-click toggles it, Shift-click selects the visible range, Delete removes the selection and Ctrl+D duplicates it. F2 renames the primary selection inline; Enter commits and Escape cancels. The right-click menu has **Rename**, **Child**, **Unparent** and **Delete**.
@@ -22,7 +26,7 @@ Drag a row onto another row's middle to reparent it as a child, or onto the top 
 
 The Assets tab indexes the project folder (`project.ron`), its `assets` folder and its `scripts` folder. It never descends into `target`, `src`, `.git` or a `cooked` folder, and it does not list `project.ron`, `Cargo.toml`, `Cargo.lock`, `editor.ron` or `engine.ron`.
 
-The index rebuilds when the filesystem changes, at most once every 200 ms after the last event. **Refresh** rebuilds it immediately. Empty folders inside the project, assets and scripts roots are listed in the tree so new assets can be created in or moved into them.
+The index rebuilds when the filesystem changes, at most once every 200 ms after the last event. **Refresh** rebuilds it immediately. Empty folders inside the project, assets and scripts roots are listed in the tree so new assets can be created in or moved into them. Direct subfolders of the open folder are also shown as folder tiles at the start of the asset grid when no text filter, kind filter or problem filter is active; clicking a folder tile opens it.
 
 ## Creating and duplicating
 
@@ -37,6 +41,7 @@ The **+** menu in the Assets header creates assets:
 | New Animation | selected folder, or `assets` | `new_animation.anim.ron` with a fresh guid, pointing at the project's first rig (a rig is created beside it when the project has none) |
 | New Script | selected folder when it is inside the scripts folder, otherwise the scripts folder | `new_script.luau` with a `--!strict` template |
 | New Scene | selected folder, otherwise `<project>/scenes` | `new_scene.ron` with a fresh guid and no nodes |
+| New Prefab | selected folder, otherwise `assets` | `new_prefab.prefab.ron` with a fresh guid and one `Root` node |
 
 Colliding names get a numeric suffix; existing files are never overwritten. The right-click menu's **Duplicate** copies the selected asset beside itself as `<stem>-copy[.suffix]`: materials, textures, audio and scenes get fresh guids, texture and audio import sidecars are rewritten with their settings kept, and cooked output is not copied. Duplicating a `.gltf` with external buffers or images is rejected with a status message. Scripts can only be duplicated inside the scripts folder.
 
@@ -44,7 +49,8 @@ Colliding names get a numeric suffix; existing files are never overwritten. The 
 
 | Extension | Kind | Preview |
 |---|---|---|
-| `*.ron` except `*.mat.ron` and `*.import.ron` | Scene | Guid, node, material and mesh counts, first 32 node names |
+| `*.ron` except `*.mat.ron`, `*.prefab.ron` and `*.import.ron` | Scene | Guid, node, material and mesh counts, first 32 node names |
+| `*.prefab.ron` | Prefab | Guid, node count and first 32 node names |
 | `*.import.ron` | Texture or audio import sidecar | Not listed as an asset |
 | `*.mat.ron` | Material | A shaded sphere with the material's albedo |
 | `*.particle.ron` | Particle effect | Effect editor and CPU-visual live preview |
@@ -61,7 +67,7 @@ The preview header shows the file's relative path, GUID when it has one, and siz
 
 ## Filters and sorting
 
-The header has a substring filter, a kind filter, a sort key, a sort direction button and a **Problems** toggle. Kind choices are **All**, **Scenes**, **Materials**, **Meshes**, **Images** (textures and HDRIs), **Audio**, **Scripts**, **Models**, **Particles**, **Rigs** and **Animations**. Rig and animation tiles show their metadata in the tooltip and preview header: name, joint count, duration and event count. The sort key is **Name**, **Kind** or **Modified**, ascending or descending. Missing modification times sort last in either direction; ties break by relative path so the order is deterministic.
+The header has a substring filter, a kind filter, a sort key, a sort direction button and a **Problems** toggle. Kind choices are **All**, **Scenes**, **Prefabs**, **Materials**, **Meshes**, **Images** (textures and HDRIs), **Audio**, **Scripts**, **Models**, **Particles**, **Rigs** and **Animations**. Rig and animation tiles show their metadata in the tooltip and preview header: name, joint count, duration and event count. The sort key is **Name**, **Kind** or **Modified**, ascending or descending. Missing modification times sort last in either direction; ties break by relative path so the order is deterministic.
 
 The text filter matches the relative path case-insensitively. A folder lists its direct assets when the text filter is empty and searches all descendants when it is not. The footer shows the visible asset count and, when any visible asset has a problem, the visible problem count; the header shows the project-wide problem count. Arrow-key navigation and Shift ranges follow the visible, filtered and sorted order.
 
@@ -74,7 +80,7 @@ Each indexed asset is checked against the current files, without waiting for the
 | Texture, HDRI | The import sidecar parses and has a valid GUID; ORM `ao`, `roughness` and `metallic` files exist relative to the texture folder. A missing sidecar is valid. |
 | Audio | The import sidecar parses and has a valid GUID. A missing sidecar gets a fresh GUID and is written when the asset is indexed. |
 | Material | The file parses, has a valid GUID, and every `albedo`, `normal`, `orm` path resolves to an existing file relative to the material file. |
-| Scene | The file parses, has a valid GUID, material and mesh table keys are valid GUIDs, their paths and node material/mesh/skybox paths exist, and every non-empty script module resolves inside the scripts folder. Canonical GUID references are not treated as paths. |
+| Scene, Prefab | The file parses, has a valid GUID, material and mesh table keys are valid GUIDs, their paths and node material/mesh/skybox paths exist, and every non-empty script module resolves inside the scripts folder. A prefab has exactly one root. Canonical GUID references are not treated as paths. |
 | Mesh | The file name is a valid GUID. |
 | Rig | The file parses, validates, and has a valid GUID. |
 | Animation | The file parses, has a valid GUID, its rig path resolves to a valid rig, and the clip cooks against that rig. |
@@ -87,6 +93,7 @@ Double-click or press Enter to run the asset's action. The preview pane header h
 | Kind | Action |
 |---|---|
 | Scene | **Open scene**: loaded in the Viewport |
+| Prefab | **Open prefab**: loaded in the Viewport as a single-root document; Save keeps its node ids |
 | Script | **Open in editor**: opened in the operating system's default `.luau` application |
 | Model | **Import model…**: imported into the file's folder; the generated scene is opened |
 | Material, texture, HDRI, audio, mesh, rig, animation | **Reveal**: selected in the operating system's file manager; the asset is shown in the preview pane and there is no separate Open action |

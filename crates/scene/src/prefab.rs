@@ -1,7 +1,8 @@
 //! Reusable entity templates.
 //!
-//! Not scriptable: a prefab holds typed [`Component`] values that Lua cannot build or keep as a
-//! value, and the Lua spawn path is `world:spawn` plus `Entity:set_component`.
+//! Not scriptable as a value: a prefab holds typed [`Component`] values that Lua cannot build or
+//! keep. Lua spawns authored `.prefab.ron` assets with `world:spawn_prefab`, which the app
+//! compiles into this template.
 
 use crate::commands::ComponentValue;
 use crate::{Component, Entity, Quat, Scene, Transform, Vec3};

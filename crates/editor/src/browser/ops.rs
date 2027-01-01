@@ -35,6 +35,7 @@ pub(crate) fn rename_plan(path: &Path, new_stem: &str, kind: AssetKind) -> MoveP
         (_, AssetKind::Particle) => parent.join(format!("{new_stem}.particle.ron")),
         (_, AssetKind::Rig) => parent.join(format!("{new_stem}.rig.ron")),
         (_, AssetKind::Animation) => parent.join(format!("{new_stem}.anim.ron")),
+        (_, AssetKind::Prefab) => parent.join(format!("{new_stem}.prefab.ron")),
         (Some(extension), _) => parent.join(format!("{new_stem}.{extension}")),
         (None, _) => parent.join(new_stem),
     };
@@ -223,7 +224,7 @@ pub(crate) fn delete_plan(path: &Path, kind: AssetKind) -> Vec<PathBuf> {
                 }
             }
         }
-        AssetKind::Material | AssetKind::Mesh | AssetKind::Script | AssetKind::Model => {}
+        AssetKind::Material | AssetKind::Mesh | AssetKind::Script | AssetKind::Model | AssetKind::Prefab => {}
     }
     plan
 }
@@ -572,3 +573,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+

@@ -341,7 +341,7 @@ Nodes spawn in list order and `instantiate` returns the entities in that order. 
 
 Instantiating allocates the returned entity list, and `spawn_prefab` clones the template into the buffer; a tick that spawns is a structural tick and allocates, like any `Spawn` it queues.
 
-Prefabs are Rust-only: Lua spawns through `world:spawn` and `Entity:set_component`.
+Prefab assets are `.prefab.ron` scene documents with one root. A scene instance is a node with `prefab: Some((source, overrides))`; loading expands the subtree, composing the instance transform with the prefab root transform and applying whole-node overrides. The editor edits these instances in place and writes them back on Save. Lua spawns them with `world:spawn_prefab(source, descriptor)`; the project's prefabs are compiled to `scene::Prefab` templates when Play starts. Project components in a prefab document remain available on load but are not compiled into the runtime template.
 
 ## Components
 

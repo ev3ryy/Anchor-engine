@@ -6,6 +6,7 @@ mod gizmo;
 mod history;
 mod panels;
 mod pick;
+pub mod prefab;
 mod scene_texture;
 mod selection;
 mod settings;
@@ -18,6 +19,7 @@ pub use engine_settings::{
 };
 pub use animation_preview::AnimationPreviewData;
 pub use pick::MeshLookup;
+pub use prefab::{PrefabInstanceRecord, PrefabInstances};
 pub use settings::{EditorSettings, SettingsError, load_settings, save_settings};
 
 use selection::Selection;
@@ -63,6 +65,8 @@ pub struct FrameView<'a> {
     pub particle_budget: ParticleBudgetView,
     /// Runtime status and diagnostics per entity with an `Animator`.
     pub animator_statuses: &'a [AnimatorStatusView],
+    /// Prefab instance bindings of the edited scene.
+    pub prefabs: &'a mut PrefabInstances,
     /// A recooked rig/animation is waiting for the next Play/Stop cycle.
     pub animation_restart_required: bool,
 }
@@ -187,6 +191,9 @@ pub enum EditorAction {
     },
     Reveal {
         path: std::path::PathBuf,
+    },
+    CreatePrefab {
+        entity: scene::Entity,
     },
 }
 
@@ -437,6 +444,7 @@ impl Editor {
             *material_usage.entry(mesh.material).or_insert(0) += 1;
         }
         let mut browser = std::mem::take(&mut self.browser);
+        let mut prefabs = std::mem::take(view.prefabs);
         if let Some(roots) = view.roots {
             self.roots = Some(roots.clone());
         }
@@ -604,6 +612,7 @@ impl Editor {
                 animator_statuses: view.animator_statuses,
                 animation_restart_required: view.animation_restart_required,
                 animation_preview: &mut animation_preview,
+            prefabs: &mut prefabs,
             };
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
@@ -620,6 +629,7 @@ impl Editor {
         self.gizmo = gizmo;
         self.browser = browser;
         self.animation_preview = animation_preview;
+        *view.prefabs = prefabs;
         // Apply timeline clip/scrub changes made during this frame, then advance the preview.
         self.animation_preview.sync_from_scene(
             view.scene,

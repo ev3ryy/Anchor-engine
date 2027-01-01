@@ -1406,6 +1406,70 @@ return M
 }
 
 #[test]
+fn spawn_prefab_queues_a_prefab_spawn_from_lua() {
+    let root = temp_root("spawn-prefab");
+    write(
+        &root,
+        "probe.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    world:spawn_prefab("props/crate.prefab.ron", {
+        position = vector.create(1, 2, 3),
+        scale = vector.create(2, 2, 2),
+        parent = me,
+    })
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut host = host(&root);
+    host.set_prefab_catalog(vec!["props/crate.prefab.ron".to_string()]);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "probe.luau", frame(0.0))
+        .unwrap();
+    host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+        .unwrap();
+    let commands = drain(&host);
+    let Command::SpawnPrefab {
+        source, descriptor, ..
+    } = &commands[0]
+    else {
+        panic!("expected SpawnPrefab, got {:?}", commands[0]);
+    };
+    assert_eq!(source, "props/crate.prefab.ron");
+    assert_eq!(descriptor.position, Vec3::new(1.0, 2.0, 3.0));
+    assert_eq!(descriptor.scale, Vec3::splat(2.0));
+    assert_eq!(descriptor.parent, Some(crate::Target::Entity(entity)));
+}
+
+#[test]
+fn spawn_prefab_rejects_an_unknown_source() {
+    let root = temp_root("spawn-prefab-unknown");
+    write(
+        &root,
+        "probe.luau",
+        r#"
+local M = {}
+function M.update(world, self, dt, me)
+    world:spawn_prefab("props/missing.prefab.ron")
+end
+return M
+"#,
+    );
+    let (scene, entity) = named_scene("Root");
+    let mut host = host(&root);
+    let instance = host
+        .start_instance(&scene, &no_query(), entity, "probe.luau", frame(0.0))
+        .unwrap();
+    assert!(
+        host.update_instance(&instance, &scene, &no_query(), frame(0.0))
+            .is_err()
+    );
+}
+
+#[test]
 fn set_mesh_rejects_a_descriptor_with_both_primitive_and_mesh() {
     let root = temp_root("mesh-both");
     write(

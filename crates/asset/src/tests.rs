@@ -404,6 +404,7 @@ fn prefab_override_replaces_nested_translation() {
                         audio_listener: None,
                         particle_emitter: None,
                         animator: None,
+                        joint_attachment: None,
                     }],
                 }),
                 audio_source: None,
@@ -1567,3 +1568,4 @@ fn fresh_thumbnail_never_cooks_or_writes() {
     assert_eq!(bytes.len(), 128 * 128 * 4);
     let _ = std::fs::remove_dir_all(&root);
 }
+

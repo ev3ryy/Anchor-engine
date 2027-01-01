@@ -19,7 +19,7 @@ mod workspace;
 
 use std::collections::HashMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use camera::Viewer;
 use playback::Playback;
@@ -172,6 +172,12 @@ pub struct App<P: game::Project> {
     /// The document the scene was last loaded from, for carrying unknown component text through
     /// a save.
     loaded_document: Option<asset::Document>,
+    /// Prefab instance bindings of the open scene or prefab document.
+    prefabs: editor::PrefabInstances,
+    /// Whether the open document is a `.prefab.ron` prefab asset instead of a scene.
+    prefab_editing: bool,
+    /// Stable source node ids of the prefab document being edited.
+    prefab_node_ids: HashMap<scene::Entity, u32>,
     scene_guid: String,
     /// Session and document notices: opened, saved, asset failures.
     file_status: Notice,
@@ -378,6 +384,9 @@ impl<P: game::Project> App<P> {
                 editor::EditorAction::OpenAsset { path, kind } => {
                     self.open_asset(path, kind);
                 }
+                editor::EditorAction::CreatePrefab { entity } => {
+                    self.create_prefab_from_selection(entity);
+                }
                 editor::EditorAction::RecookTexture { path } => {
                     self.recook_texture(&path);
                 }
@@ -512,6 +521,25 @@ impl<P: game::Project> App<P> {
         }
     }
 
+    fn refresh_prefab_library(&mut self) {
+        let Some(session) = self.workspace.as_ref() else {
+            return;
+        };
+        let roots = prefab_scan_roots(session);
+        let mut prefabs = HashMap::new();
+        for (key, path) in scan_prefab_files(&roots.0, &roots.1) {
+            match asset::compile_prefab_file(&path) {
+                Ok(template) => {
+                    prefabs.insert(key, template);
+                }
+                Err(err) => {
+                    eprintln!("prefab {}: {err}", path.display());
+                }
+            }
+        }
+        self.game.set_prefabs(prefabs);
+    }
+
     /// Enters, pauses or stops the simulation.
     ///
     /// Play drops the undo history: Stop restores the snapshot taken at Play, so steps recorded
@@ -600,6 +628,7 @@ impl<P: game::Project> App<P> {
         if entering {
             let camera = self.view.active_game(&self.scene);
             self.game.set_active_camera(camera);
+            self.refresh_prefab_library();
             let api = self.project.bridge();
             if let Err(err) = self
                 .game
@@ -1102,6 +1131,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                                 particle_budget,
                                 animator_statuses: &animator_statuses,
                                 animation_restart_required: self.animation_restart_required,
+                                prefabs: &mut self.prefabs,
                             },
                         )
                     } else {
@@ -1940,6 +1970,9 @@ pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), RunError>
         looking: false,
         scene_path: None,
         loaded_document: None,
+        prefabs: editor::PrefabInstances::default(),
+        prefab_editing: false,
+        prefab_node_ids: HashMap::new(),
         scene_guid: asset::new_guid(),
         file_status: Notice::default(),
         game_status: Notice::default(),
@@ -1964,6 +1997,61 @@ pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), RunError>
         ime_allowed: false,
     })
     .map_err(RunError::EventLoop)
+}
+
+fn prefab_scan_roots(session: &workspace::Session) -> (PathBuf, PathBuf) {
+    let project = session
+        .project_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| session.assets.clone());
+    (project, session.assets.clone())
+}
+
+fn scan_prefab_files(project: &Path, assets: &Path) -> Vec<(String, PathBuf)> {
+    fn walk(directory: &Path, project: &Path, assets: &Path, out: &mut Vec<(String, PathBuf)>) {
+        let Ok(listing) = std::fs::read_dir(directory) else {
+            return;
+        };
+        let mut children: Vec<PathBuf> = listing.flatten().map(|entry| entry.path()).collect();
+        children.sort();
+        for path in children {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if meta.is_dir() {
+                if matches!(
+                    name.as_str(),
+                    "target" | "src" | "cooked" | ".git" | ".idea" | ".vscode" | "node_modules"
+                ) || name.starts_with('.')
+                {
+                    continue;
+                }
+                walk(&path, project, assets, out);
+            } else if meta.is_file() && name.ends_with(".prefab.ron") {
+                if let Ok(relative) = path.strip_prefix(project) {
+                    let key = relative.to_string_lossy().replace('\\', "/");
+                    out.push((key, path.clone()));
+                }
+                if let Ok(relative) = path.strip_prefix(assets) {
+                    let key = relative.to_string_lossy().replace('\\', "/");
+                    if out.last().is_none_or(|(existing, _)| existing != &key) {
+                        out.push((key, path.clone()));
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(project, project, assets, &mut out);
+    out
 }
 
 fn map_ui_cursor_icon(icon: ui::CursorIcon) -> window::winit::window::CursorIcon {
@@ -2078,3 +2166,4 @@ fn sync_materials_of<P: game::Project>(app: &mut App<P>) {
         app.file_status.set(status);
     }
 }
+

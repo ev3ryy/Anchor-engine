@@ -831,6 +831,27 @@ local crate = world:spawn({
 crate:set_position(vector.create(0, 4, 0))
 ```
 
+## world.spawn_prefab
+
+**Signature**
+
+```lua
+world:spawn_prefab(source: string, descriptor: PrefabSpawnDescriptor?): Entity
+```
+
+Creates an instance of an authored `.prefab.ron` asset and returns a handle to its root entity. `source` is the file path relative to the project root or the assets folder, for example `"props/crate.prefab.ron"`. An unknown path raises an error before anything is queued.
+
+The prefab's subtree spawns with the root; descendants are reached through `world:children`. Edits to the returned root and its descendants apply to this instance only. The pose composes with the prefab root's local transform. Spawns apply after the scripts have run, like `world:spawn`: writes through the handle work in the same frame and reads start on the next frame.
+
+**Example**
+
+```lua
+local crate = world:spawn_prefab("props/crate.prefab.ron", {
+    position = vector.create(0, 2, 0),
+    parent = world:find("Crates"),
+})
+```
+
 ## world.debug_line
 
 **Signature**

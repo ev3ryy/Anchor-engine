@@ -59,6 +59,7 @@ pub(crate) struct Panels<'a> {
     pub animator_statuses: &'a [crate::AnimatorStatusView],
     pub animation_restart_required: bool,
     pub animation_preview: &'a mut crate::animation_preview::AnimationPreview,
+    pub prefabs: &'a mut crate::prefab::PrefabInstances,
 }
 
 #[derive(Clone)]
@@ -80,6 +81,8 @@ enum HierarchyAction {
         entity: scene::Entity,
         asset: crate::browser::AssetDrag,
     },
+    CreatePrefab(scene::Entity),
+    UnpackPrefab(scene::Entity),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,6 +279,7 @@ impl TabViewer for Panels<'_> {
                     self.roots.as_ref(),
                     action,
                     self.actions,
+                    self.prefabs,
                 );
             }
             Tab::Assets => {
@@ -384,6 +388,16 @@ impl TabViewer for Panels<'_> {
                             self.history,
                             self.materials,
                             self.camera,
+                            &asset,
+                            self.actions,
+                        ),
+                        crate::browser::AssetKind::Prefab => spawn_prefab_at(
+                            self.world,
+                            self.selection,
+                            self.history,
+                            self.materials,
+                            self.camera,
+                            self.prefabs,
                             &asset,
                             self.actions,
                         ),
@@ -798,6 +812,14 @@ fn hierarchy_row(
                     action = Some(HierarchyAction::CreateChild(entity));
                     ui.close();
                 }
+                if ui.button("Create prefab").clicked() {
+                    action = Some(HierarchyAction::CreatePrefab(entity));
+                    ui.close();
+                }
+                if ui.button("Unpack prefab").clicked() {
+                    action = Some(HierarchyAction::UnpackPrefab(entity));
+                    ui.close();
+                }
                 if world.parent(entity).ok().flatten().is_some() && ui.button("Unparent").clicked()
                 {
                     action = Some(HierarchyAction::Move {
@@ -1032,6 +1054,27 @@ fn spawn_mesh_at(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn spawn_prefab_at(
+    world: &mut scene::Scene,
+    selection: &mut Selection,
+    history: &mut History,
+    materials: &[MaterialBinding],
+    camera: &render::Camera,
+    prefabs: &mut crate::prefab::PrefabInstances,
+    asset: &crate::browser::AssetDrag,
+    actions: &mut Vec<EditorAction>,
+) {
+    let position = camera.position() + camera.forward() * 2.0;
+    let mut pose = scene::Transform::default();
+    pose.translation = position;
+    history.record(world, selection, materials, None);
+    match crate::prefab::spawn_prefab_file(prefabs, world, &asset.path, None, pose) {
+        Ok(root) => selection.select_only(root),
+        Err(err) => actions.push(EditorAction::Status(err)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_particle_at(
     world: &mut scene::Scene,
     selection: &mut Selection,
@@ -1120,10 +1163,37 @@ fn apply_hierarchy(
     roots: Option<&crate::browser::Roots>,
     action: Option<HierarchyAction>,
     actions: &mut Vec<EditorAction>,
+    prefabs: &mut crate::prefab::PrefabInstances,
 ) {
     let Some(action) = action else {
         return;
     };
+    let inside = |entity: scene::Entity| prefabs.containing(entity).cloned();
+    let blocked = match &action {
+        HierarchyAction::Delete => selection
+            .entities()
+            .iter()
+            .any(|entity| inside(*entity).is_some_and(|record| record.root != *entity)),
+        HierarchyAction::Duplicate => selection
+            .entities()
+            .iter()
+            .any(|entity| inside(*entity).is_some()),
+        HierarchyAction::Move { entity, .. } => {
+            inside(*entity).is_some_and(|record| record.root != *entity)
+        }
+        HierarchyAction::CreateChild(parent) => inside(*parent).is_some(),
+        HierarchyAction::CreatePrefab(entity) => inside(*entity).is_some(),
+        HierarchyAction::DropAsset { entity, asset } => {
+            asset.kind == crate::browser::AssetKind::Prefab && inside(*entity).is_some()
+        }
+        _ => false,
+    };
+    if blocked {
+        actions.push(EditorAction::Status(
+            "edit the prefab or unpack the instance before changing its structure".to_string(),
+        ));
+        return;
+    }
     if !matches!(action, HierarchyAction::DropAsset { .. }) {
         history.record(world, selection, materials, None);
     }
@@ -1166,8 +1236,14 @@ fn apply_hierarchy(
         }
         HierarchyAction::DropAsset { entity, asset } => {
             drop_asset(
-                world, history, selection, materials, roots, entity, &asset, actions,
+                world, history, selection, materials, roots, entity, &asset, actions, prefabs,
             );
+        }
+        HierarchyAction::CreatePrefab(entity) => {
+            actions.push(EditorAction::CreatePrefab { entity });
+        }
+        HierarchyAction::UnpackPrefab(entity) => {
+            prefabs.remove(entity);
         }
     }
 }
@@ -1232,6 +1308,7 @@ fn drop_asset(
     entity: scene::Entity,
     asset: &crate::browser::AssetDrag,
     actions: &mut Vec<EditorAction>,
+    prefabs: &mut crate::prefab::PrefabInstances,
 ) {
     match asset.kind {
         crate::browser::AssetKind::Material => {
@@ -1338,6 +1415,18 @@ fn drop_asset(
             actions.push(EditorAction::Status(
                 "texture: assign it to a material map row in the Inspector".to_string(),
             ));
+        }
+        crate::browser::AssetKind::Prefab => {
+            history.record(world, selection, materials, None);
+            if let Err(err) = crate::prefab::spawn_prefab_file(
+                prefabs,
+                world,
+                &asset.path,
+                Some(entity),
+                scene::Transform::default(),
+            ) {
+                actions.push(EditorAction::Status(err));
+            }
         }
         crate::browser::AssetKind::Scene => {
             actions.push(EditorAction::Status(
@@ -5174,6 +5263,7 @@ mod tests {
             entity,
             &asset,
             &mut actions,
+            &mut crate::prefab::PrefabInstances::default(),
         );
         assert!(actions.is_empty());
         let script = world
@@ -5227,6 +5317,7 @@ mod tests {
             entity,
             &asset,
             &mut actions,
+            &mut crate::prefab::PrefabInstances::default(),
         );
         let expected = scene::AssetId::parse(guid).unwrap();
         let source = world
@@ -5257,6 +5348,7 @@ mod tests {
             entity,
             &asset,
             &mut actions,
+            &mut crate::prefab::PrefabInstances::default(),
         );
         let source = world.get::<scene::AudioSource>(entity).unwrap().unwrap();
         assert_eq!(source.clip, Some(expected));
@@ -5298,6 +5390,7 @@ mod tests {
             entity,
             &asset,
             &mut actions,
+            &mut crate::prefab::PrefabInstances::default(),
         );
         let settings = asset::read_audio_import_settings(&path)
             .unwrap()
@@ -5323,6 +5416,7 @@ mod tests {
             entity,
             &asset,
             &mut overwritten_actions,
+            &mut crate::prefab::PrefabInstances::default(),
         );
         let settings_again = asset::read_audio_import_settings(&path).unwrap().unwrap();
         assert_eq!(settings_again.guid, settings.guid);
@@ -5362,6 +5456,7 @@ mod tests {
             entity,
             &asset,
             &mut actions,
+            &mut crate::prefab::PrefabInstances::default(),
         );
         assert!(world.get::<scene::Script>(entity).unwrap().is_none());
         assert!(actions.iter().any(|action| matches!(
@@ -5561,6 +5656,7 @@ mod tests {
             entity,
             &clip_asset,
             &mut actions,
+            &mut crate::prefab::PrefabInstances::default(),
         );
         let animator = world.get::<scene::Animator>(entity).unwrap().unwrap();
         assert_eq!(animator.rig, rig_id);
@@ -5580,6 +5676,7 @@ mod tests {
             entity,
             &rig_asset,
             &mut actions,
+            &mut crate::prefab::PrefabInstances::default(),
         );
         let animator = world.get::<scene::Animator>(entity).unwrap().unwrap();
         assert_eq!(animator.rig, rig_id);
@@ -5603,3 +5700,5 @@ mod tests {
         assert_eq!(world.parent(a).unwrap(), Some(parent));
     }
 }
+
+

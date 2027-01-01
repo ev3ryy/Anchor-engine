@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
@@ -13,7 +13,7 @@ use scene::{
 
 use crate::command::{
     CharacterDescriptor, ColliderDescriptor, LightDescriptor, LightKind, MeshDescriptor,
-    RigidBodyDescriptor, SpawnDescriptor, Target,
+    PrefabSpawnDescriptor, RigidBodyDescriptor, SpawnDescriptor, Target,
 };
 use crate::host::{Error, Frame};
 
@@ -298,6 +298,7 @@ struct WorldView<'a> {
     tokens: Rc<Cell<u64>>,
     resolved: Rc<RefCell<HashMap<u64, Entity>>>,
     audio: Rc<crate::audio::AudioShared>,
+    prefabs: Rc<RefCell<HashSet<String>>>,
     frame: Frame,
 }
 
@@ -813,6 +814,40 @@ impl UserData for WorldView<'_> {
             lua.create_userdata(handle)
         });
 
+        methods.add_method(
+            "spawn_prefab",
+            |lua, world, (source, descriptor): (String, Option<Table>)| {
+                if !world.prefabs.borrow().contains(&source) {
+                    return Err(mlua::Error::runtime(format!(
+                        "world: unknown prefab: {source}"
+                    )));
+                }
+                let descriptor = match descriptor {
+                    Some(table) => read_prefab_spawn(&table)?,
+                    None => PrefabSpawnDescriptor {
+                        scale: Vec3::ONE,
+                        rotation: Quat::IDENTITY,
+                        ..Default::default()
+                    },
+                };
+                let handle = world.spawn_handle();
+                let Target::Token(token) = handle.target else {
+                    return Err(mlua::Error::runtime(
+                        "world: spawn_prefab handle was not a token",
+                    ));
+                };
+                world
+                    .queue
+                    .borrow_mut()
+                    .push(crate::Command::SpawnPrefab {
+                        token,
+                        source,
+                        descriptor,
+                    });
+                lua.create_userdata(handle)
+            },
+        );
+
         methods.add_method("key_down", |_, world, name: String| {
             world
                 .frame
@@ -930,6 +965,7 @@ pub(crate) fn install<'s, 'e: 's>(
     tokens: &Rc<Cell<u64>>,
     resolved: &Rc<RefCell<HashMap<u64, Entity>>>,
     audio: &Rc<crate::audio::AudioShared>,
+    prefabs: &Rc<RefCell<HashSet<String>>>,
     frame: Frame,
 ) -> mlua::Result<AnyUserData> {
     scope.create_userdata(WorldView {
@@ -939,6 +975,7 @@ pub(crate) fn install<'s, 'e: 's>(
         tokens: Rc::clone(tokens),
         resolved: Rc::clone(resolved),
         audio: Rc::clone(audio),
+        prefabs: Rc::clone(prefabs),
         frame,
     })
 }
@@ -1270,6 +1307,23 @@ fn write_shape(table: &Table, shape: ColliderShape) -> mlua::Result<()> {
         }
     }
     Ok(())
+}
+
+fn read_prefab_spawn(table: &Table) -> mlua::Result<PrefabSpawnDescriptor> {
+    let parent = match table.get::<Option<AnyUserData>>("parent")? {
+        Some(handle) => Some(handle.borrow::<EntityRef>()?.target),
+        None => None,
+    };
+    Ok(PrefabSpawnDescriptor {
+        parent,
+        position: table
+            .get::<Option<Vector>>("position")?
+            .map_or(Vec3::ZERO, to_vec3),
+        rotation: read_rotation(table)?.unwrap_or(Quat::IDENTITY),
+        scale: table
+            .get::<Option<Vector>>("scale")?
+            .map_or(Vec3::ONE, to_vec3),
+    })
 }
 
 fn read_spawn(table: &Table) -> mlua::Result<SpawnDescriptor> {

@@ -56,9 +56,18 @@ impl Physics {
         let layers = [
             oxijolt::ObjectLayer::new(0),
             oxijolt::ObjectLayer::new(1),
+            oxijolt::ObjectLayer::new(2),
             STATIC_PROP_LAYER,
         ];
-        let filter = oxijolt::QueryFilter::new().object_layers(&layers);
+        let mut filter = oxijolt::QueryFilter::new().object_layers(&layers);
+        if let Some(body) = self
+            .world
+            .character(entry.id)
+            .ok()
+            .and_then(|character| character.inner_body())
+        {
+            filter = filter.exclude_body(body);
+        }
         self.world
             .collide_shape(&query, &filter)
             .is_ok_and(|hits| hits.iter().all(|hit| hit.penetration_depth <= 0.02))

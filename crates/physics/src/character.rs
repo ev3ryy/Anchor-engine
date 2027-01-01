@@ -187,14 +187,21 @@ pub(crate) fn resize(
         oxijolt::Shape::new_capsule(height * 0.5 - entry.tuning.radius, entry.tuning.radius)?;
     let old_height = entry.tuning.height;
     let mut character = world.character_mut(entry.id)?;
+    let old_offset = shape::vec3(Vec3::new(0.0, old_height * 0.5, 0.0));
     character.set_shape_offset(shape::vec3(Vec3::new(0.0, height * 0.5, 0.0)))?;
     // Character contacts keep a small padding, so touching the floor is not a penetration.
     // Blocks that truly overlap by more than this tolerance still reject the growth.
-    let fits = character.set_shape(&shape, 0.02, &oxijolt::QueryFilter::new())?;
+    let fits = match character.set_shape(&shape, 0.02, &oxijolt::QueryFilter::new()) {
+        Ok(fits) => fits,
+        Err(err) => {
+            let _ = character.set_shape_offset(old_offset);
+            return Err(err.into());
+        }
+    };
     if fits {
         entry.tuning.height = height;
     } else {
-        character.set_shape_offset(shape::vec3(Vec3::new(0.0, old_height * 0.5, 0.0)))?;
+        character.set_shape_offset(old_offset)?;
     }
     Ok(fits)
 }

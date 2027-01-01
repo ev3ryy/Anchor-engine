@@ -176,19 +176,23 @@ dependencies = [
  "animation",
  "asset",
  "audio",
+ "client",
  "editor",
  "game",
  "input",
+ "net",
  "particles",
  "physics",
  "profile",
  "rayon",
  "render",
+ "replication",
  "rfd",
  "ron",
  "scene",
  "script",
  "serde",
+ "sim",
  "ui",
  "window",
 ]
@@ -756,10 +760,12 @@ dependencies = [
 name = "client"
 version = "0.1.0"
 dependencies = [
+ "input",
  "net",
  "profile",
  "replication",
  "scene",
+ "sim",
 ]
 
 [[package]]

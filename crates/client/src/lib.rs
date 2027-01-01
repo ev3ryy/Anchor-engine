@@ -1,7 +1,13 @@
-//! Headless client session: net transport, replicated mirror world and snapshot application.
+//! Headless client session: net transport, replicated mirror world, input, prediction and
+//! interpolation.
 //!
 //! The mirror owns only networked entities; the application keeps its own presentation entities
-//! in the same scene. Local prediction and input arrive in later stages.
+//! in the same scene. The local player is predicted by the shared simulation and reconciled
+//! against authoritative snapshots; remote entities are interpolated on a timeline.
+
+pub mod input;
+pub mod interpolation;
+pub mod prediction;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
@@ -13,14 +19,21 @@ use net::{
 };
 use replication::events::decode_event_batch;
 use replication::protocol::{
-    ACK_LANE, BASELINE_LANE, CONTROL_LANE, ControlMessage, MAX_BASELINE_BYTES, RELIABLE_EVENT_LANE,
-    SNAPSHOT_LANE, WorldDescriptor,
+    ACK_LANE, BASELINE_LANE, CONTROL_LANE, ControlMessage, INPUT_LANE, MAX_BASELINE_BYTES,
+    RELIABLE_EVENT_LANE, SNAPSHOT_LANE, WorldDescriptor,
 };
 use replication::{
     ArchetypeId, Baseline, EntityState, Epoch, NetId, NetSchema, ReplicatedEvent,
-    ReplicationLimits, ResolvedSchema, Snapshot, WorldState, write_entity,
+    ReplicationLimits, ResolvedSchema, Snapshot, TransformState, WorldState, write_entity,
 };
 use scene::{Entity, Scene};
+use sim::{UserCmd, encode_input_packet};
+
+pub use input::{CommandSampler, InputClock, TICK_INTERVAL_MS};
+pub use interpolation::{Interpolation, InterpolationConfig, TICK_MS};
+pub use prediction::{
+    PredictionConfig, PredictionOutcome, PredictionSink, PredictionWorld, states_close,
+};
 
 #[derive(Debug)]
 pub enum Error {
@@ -78,6 +91,10 @@ pub struct ClientConfig {
     pub max_baseline_ring: usize,
     pub baseline_request_interval_ms: u64,
     pub loader: Box<dyn WorldLoader>,
+    /// How many recent commands every input packet repeats (clamped to the protocol maximum).
+    pub commands_per_packet: usize,
+    pub max_input_catchup: u32,
+    pub interpolation: InterpolationConfig,
 }
 
 impl ClientConfig {
@@ -89,6 +106,9 @@ impl ClientConfig {
             max_baseline_ring: 64,
             baseline_request_interval_ms: 100,
             loader: Box::new(NoopLoader),
+            commands_per_packet: 6,
+            max_input_catchup: 4,
+            interpolation: InterpolationConfig::default(),
         }
     }
 
@@ -150,6 +170,18 @@ pub struct ClientMetrics {
     pub protocol_errors: u64,
     pub loader_errors: u64,
     pub late_events: u64,
+    pub commands_sent: u64,
+    pub input_packets_sent: u64,
+    pub input_bytes_sent: u64,
+    pub predicted_ticks: u64,
+    pub prediction_corrections: u64,
+    pub prediction_hard_resets: u64,
+    pub max_correction_distance: f32,
+    pub missed_commands: u64,
+    pub rtt_ms: u32,
+    pub interp_delay_ticks: u32,
+    pub interp_delay_ms: f32,
+    pub timeline_samples: usize,
 }
 
 struct ChunkAssembly {
@@ -188,6 +220,17 @@ pub struct Client {
     last_disconnect: Option<DisconnectReason>,
     last_baseline_request_ms: Option<u64>,
     metrics: ClientMetrics,
+    commands_per_packet: usize,
+    max_input_catchup: u32,
+    input_seq: u32,
+    recent_commands: VecDeque<UserCmd>,
+    input_packet_scratch: Vec<u8>,
+    last_confirmed_cmd: u32,
+    input_clock: InputClock,
+    interpolation: Interpolation,
+    owner_id: Option<NetId>,
+    prediction: Option<Box<dyn PredictionSink>>,
+    prediction_state: Option<EntityState>,
 }
 
 impl Client {
@@ -197,6 +240,10 @@ impl Client {
         }
         let schema = config.schema.resolve()?;
         let transport = net::Client::new(config.net)?;
+        let commands_per_packet = config
+            .commands_per_packet
+            .clamp(1, sim::MAX_COMMANDS_PER_PACKET);
+        let max_input_catchup = config.max_input_catchup.max(1);
         Ok(Self {
             transport,
             schema,
@@ -223,6 +270,17 @@ impl Client {
             last_disconnect: None,
             last_baseline_request_ms: None,
             metrics: ClientMetrics::default(),
+            commands_per_packet,
+            max_input_catchup,
+            input_seq: 0,
+            recent_commands: VecDeque::new(),
+            input_packet_scratch: Vec::with_capacity(256),
+            last_confirmed_cmd: 0,
+            input_clock: InputClock::new(0, max_input_catchup),
+            interpolation: Interpolation::new(config.interpolation),
+            owner_id: None,
+            prediction: None,
+            prediction_state: None,
         })
     }
 
@@ -302,6 +360,159 @@ impl Client {
         self.events.drain(..).collect()
     }
 
+    /// Installs the shared-simulation predictor used for the local owner. Must be called before
+    /// the first command is sent for prediction to cover it.
+    pub fn attach_prediction(&mut self, mut sink: Box<dyn PredictionSink>) {
+        sink.configure(&self.schema);
+        let state = sink.current_state();
+        self.prediction = Some(sink);
+        self.prediction_state = state;
+    }
+
+    pub fn prediction_state(&self) -> Option<&EntityState> {
+        self.prediction_state.as_ref()
+    }
+
+    pub fn owner_net_id(&self) -> Option<NetId> {
+        self.owner_id.or_else(|| self.owner_state.as_ref().map(|(id, _)| *id))
+    }
+
+    pub fn interpolation(&self) -> &Interpolation {
+        &self.interpolation
+    }
+
+    pub fn timeline_samples(&self) -> usize {
+        self.interpolation.samples()
+    }
+
+    pub fn interpolation_delay_ticks(&self) -> u32 {
+        self.interpolation.delay_ticks()
+    }
+
+    pub fn estimated_server_tick(&self, now_ms: u64) -> f64 {
+        self.interpolation.estimated_server_tick(now_ms)
+    }
+
+    pub fn render_tick(&self, now_ms: u64) -> f64 {
+        self.interpolation.render_tick(now_ms)
+    }
+
+    /// Remote transforms at `estimated_server_tick - interp_delay`, local owner excluded.
+    pub fn sample_interpolated(&self, now_ms: u64) -> Vec<(NetId, TransformState)> {
+        self.interpolation.sample(now_ms, self.owner_net_id())
+    }
+
+    pub fn sample_interpolated_at(
+        &self,
+        tick: f64,
+        exclude_owner: bool,
+    ) -> Vec<(NetId, TransformState)> {
+        let exclude = if exclude_owner { self.owner_net_id() } else { None };
+        self.interpolation.sample_at_tick(tick, exclude)
+    }
+
+    pub fn input_clock_mut(&mut self) -> &mut InputClock {
+        &mut self.input_clock
+    }
+
+    pub fn reset_input_clock(&mut self, now_ms: u64) {
+        self.input_clock = InputClock::new(now_ms, self.max_input_catchup);
+        self.input_clock.sync_phase(now_ms, self.estimated_server_tick(now_ms));
+    }
+
+    /// Number of 64 Hz command ticks due at `now_ms`, capped and never catching up in a burst.
+    pub fn take_input_steps(&mut self, now_ms: u64) -> u32 {
+        let steps = self.input_clock.take_steps(now_ms);
+        if steps > 0 {
+            self.input_clock
+                .sync_phase(now_ms, self.estimated_server_tick(now_ms));
+        }
+        steps
+    }
+
+    /// Assigns the next session sequence, predicts the command locally, repeats the recent
+    /// command window and sends it on the unreliable input lane.
+    pub fn send_command(&mut self, mut command: UserCmd, now_ms: u64) -> Result<u32, Error> {
+        let Some(epoch) = self.epoch else {
+            return Err(Error::NotConnected);
+        };
+        let seq = self.input_seq.wrapping_add(1).max(1);
+        self.input_seq = seq;
+        command.seq = seq;
+        self.recent_commands.push_back(command);
+        while self.recent_commands.len() > self.commands_per_packet {
+            self.recent_commands.pop_front();
+        }
+        let mut predicted = None;
+        if let Some(sink) = self.prediction.as_mut() {
+            predicted = Some(sink.predict(seq, &command));
+            self.metrics.predicted_ticks += 1;
+        }
+        if let Some(state) = predicted {
+            self.prediction_state = state;
+            self.apply_prediction_state();
+        }
+        self.send_recent_input(epoch, now_ms)?;
+        Ok(seq)
+    }
+
+    /// Repeats the latest command window without allocating a new sequence. Loss is healed by the
+    /// next command packet carrying the same `seq` values; this is for explicit resends.
+    pub fn resend_recent_input(&mut self, now_ms: u64) -> Result<(), Error> {
+        let Some(epoch) = self.epoch else {
+            return Err(Error::NotConnected);
+        };
+        self.send_recent_input(epoch, now_ms)
+    }
+
+    fn send_recent_input(&mut self, epoch: Epoch, now_ms: u64) -> Result<(), Error> {
+        if self.recent_commands.is_empty() {
+            return Ok(());
+        }
+        let mut commands = [UserCmd::default(); sim::MAX_COMMANDS_PER_PACKET];
+        let count = self.recent_commands.len().min(commands.len());
+        for (slot, command) in commands.iter_mut().zip(self.recent_commands.iter()) {
+            *slot = *command;
+        }
+        encode_input_packet(epoch.0, &commands[..count], &mut self.input_packet_scratch);
+        self.transport.send_latest(
+            INPUT_LANE,
+            Priority::High,
+            &self.input_packet_scratch,
+            now_ms,
+        )?;
+        self.metrics.input_packets_sent += 1;
+        self.metrics.input_bytes_sent += self.input_packet_scratch.len() as u64;
+        self.metrics.commands_sent = self.metrics.commands_sent.max(self.input_seq as u64);
+        Ok(())
+    }
+
+    fn apply_prediction_state(&mut self) {
+        let Some(state) = self.prediction_state.clone() else {
+            return;
+        };
+        let Some(id) = self.owner_net_id() else {
+            return;
+        };
+        let Some(entity) = self.net_to_entity.get(&id).copied() else {
+            return;
+        };
+        if write_entity(&mut self.scene, entity, &self.schema, &state).is_ok() {
+            self.scene.update();
+        }
+    }
+
+    fn reset_prediction(&mut self) {
+        self.input_seq = 0;
+        self.last_confirmed_cmd = 0;
+        self.recent_commands.clear();
+        self.prediction_state = None;
+        if let Some(sink) = self.prediction.as_mut() {
+            sink.reset();
+            self.prediction_state = sink.current_state();
+        }
+    }
+
     pub fn connect(
         &mut self,
         server: SocketAddr,
@@ -321,12 +532,23 @@ impl Client {
     pub fn handle_packet(&mut self, bytes: &[u8], now_ms: u64) -> Result<(), Error> {
         self.transport.handle_packet(bytes, now_ms)?;
         self.drain_transport(now_ms);
+        self.refresh_metrics();
         Ok(())
     }
 
     pub fn update(&mut self, now_ms: u64) {
         self.transport.update(now_ms);
         self.drain_transport(now_ms);
+        self.refresh_metrics();
+    }
+
+    fn refresh_metrics(&mut self) {
+        if let Some(metrics) = self.transport.metrics() {
+            self.metrics.rtt_ms = metrics.srtt_ms;
+        }
+        self.metrics.interp_delay_ticks = self.interpolation.delay_ticks();
+        self.metrics.interp_delay_ms = self.interpolation.delay_ms();
+        self.metrics.timeline_samples = self.interpolation.samples();
     }
 
     pub fn poll_transmit(&mut self, now_ms: u64) -> Option<Vec<u8>> {
@@ -452,10 +674,15 @@ impl Client {
         self.applied_id = 0;
         self.applied_tick = 0;
         self.owner_state = None;
+        self.owner_id = None;
+        self.prediction_state = None;
         self.chunk = None;
         self.events.clear();
         self.seen_events.clear();
         self.seen_order.clear();
+        self.interpolation.clear();
+        self.input_clock = InputClock::new(now_ms, self.max_input_catchup);
+        self.reset_prediction();
         self.epoch = Some(descriptor.epoch);
         self.world = Some(descriptor.clone());
         let message = ControlMessage::WorldReady {
@@ -617,6 +844,44 @@ impl Client {
         }
         self.scene.update();
         let previous_tick = self.applied_tick;
+        if let Some((owner, _)) = &snapshot.owner_state {
+            self.owner_id = Some(*owner);
+        }
+        if snapshot.last_cmd_seq > self.last_confirmed_cmd.saturating_add(1) {
+            self.metrics.missed_commands += u64::from(
+                snapshot.last_cmd_seq - self.last_confirmed_cmd.saturating_add(1),
+            );
+        }
+        if snapshot.last_cmd_seq > self.last_confirmed_cmd {
+            self.last_confirmed_cmd = snapshot.last_cmd_seq;
+        }
+        let outcome = match self.prediction.as_mut() {
+            Some(sink) => Some(sink.reconcile(
+                snapshot.last_cmd_seq,
+                snapshot.last_cmd_tick,
+                snapshot.tick,
+                snapshot.owner_state.as_ref().map(|(_, state)| state),
+                snapshot.owner_motion,
+            )),
+            None => None,
+        };
+        if let Some(outcome) = outcome {
+            if outcome.corrected {
+                self.metrics.prediction_corrections += 1;
+            }
+            if outcome.hard_reset {
+                self.metrics.prediction_hard_resets += 1;
+            }
+            if outcome.correction_distance > self.metrics.max_correction_distance {
+                self.metrics.max_correction_distance = outcome.correction_distance;
+            }
+            if let Some(state) = outcome.state {
+                self.prediction_state = Some(state);
+            }
+            self.apply_prediction_state();
+        }
+        self.interpolation
+            .push(snapshot.tick, now_ms, new_state.clone());
         self.states.insert(snapshot.snapshot_id, new_state);
         self.state_order.push_back(snapshot.snapshot_id);
         while self.state_order.len() > self.max_baseline_ring {
@@ -631,6 +896,9 @@ impl Client {
             self.accept_event(event.clone(), previous_tick);
         }
         self.metrics.snapshots_applied += 1;
+        self.metrics.interp_delay_ticks = self.interpolation.delay_ticks();
+        self.metrics.interp_delay_ms = self.interpolation.delay_ms();
+        self.metrics.timeline_samples = self.interpolation.samples();
         let message = ControlMessage::ClientAck {
             epoch,
             snapshot_id: snapshot.snapshot_id,
@@ -724,9 +992,12 @@ impl Client {
         self.applied_id = 0;
         self.applied_tick = 0;
         self.owner_state = None;
+        self.owner_id = None;
         self.chunk = None;
         self.events.clear();
         self.seen_events.clear();
         self.seen_order.clear();
+        self.interpolation.clear();
+        self.reset_prediction();
     }
 }

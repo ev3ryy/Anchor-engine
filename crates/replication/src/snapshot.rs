@@ -5,8 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::Error;
 use crate::bits::{BitReader, BitWriter};
 use crate::events::ReplicatedEvent;
-use crate::schema::{ArchetypeId, Epoch, NetComponentId, NetId, NetValue, ResolvedSchema};
+use crate::schema::{
+    ArchetypeId, Epoch, NetComponentId, NetId, NetValue, Quantizer, ResolvedSchema,
+};
 use crate::state::{ComponentState, EntityState, TransformState, WorldState};
+
+const MOTION_QUANTIZER: Quantizer = Quantizer::Vec3Quantized {
+    min: scene::Vec3::splat(-64.0),
+    max: scene::Vec3::splat(64.0),
+    bits: 16,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct ReplicationLimits {
@@ -77,6 +85,13 @@ impl Change {
     }
 }
 
+/// Predicted movement state of the owner at the snapshot tick: linear velocity and grounding.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OwnerMotion {
+    pub linear_velocity: scene::Vec3,
+    pub on_ground: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
     pub epoch: Epoch,
@@ -86,6 +101,7 @@ pub struct Snapshot {
     pub last_cmd_seq: u32,
     pub last_cmd_tick: u32,
     pub owner_state: Option<(NetId, EntityState)>,
+    pub owner_motion: Option<OwnerMotion>,
     pub removed: Vec<NetId>,
     pub changes: Vec<Change>,
     pub events: Vec<ReplicatedEvent>,
@@ -282,6 +298,17 @@ impl Snapshot {
                 w.write_bit(true);
                 w.write_u32(owner.0)?;
                 encode_entity_state(&mut w, schema, limits, state)?;
+                match &self.owner_motion {
+                    Some(motion) => {
+                        w.write_bit(true);
+                        MOTION_QUANTIZER.encode(
+                            &NetValue::Vec3(motion.linear_velocity),
+                            &mut w,
+                        )?;
+                        w.write_bit(motion.on_ground);
+                    }
+                    None => w.write_bit(false),
+                }
             }
             None => w.write_bit(false),
         }
@@ -406,12 +433,24 @@ impl Snapshot {
         let baseline_id = r.read_u32()?;
         let last_cmd_seq = r.read_u32()?;
         let last_cmd_tick = r.read_u32()?;
-        let owner_state = if r.read_bit()? {
+        let (owner_state, owner_motion) = if r.read_bit()? {
             let owner = NetId(r.read_u32()?);
             let state = decode_entity_state(&mut r, schema, limits)?;
-            Some((owner, state))
+            let motion = if r.read_bit()? {
+                let velocity = match MOTION_QUANTIZER.decode(&mut r)? {
+                    NetValue::Vec3(value) => value,
+                    _ => return Err(Error::Protocol("bad owner motion velocity")),
+                };
+                Some(OwnerMotion {
+                    linear_velocity: velocity,
+                    on_ground: r.read_bit()?,
+                })
+            } else {
+                None
+            };
+            (Some((owner, state)), motion)
         } else {
-            None
+            (None, None)
         };
         let removed_count = check_count(
             u64::from(r.read_u16()?),
@@ -549,6 +588,7 @@ impl Snapshot {
             last_cmd_seq,
             last_cmd_tick,
             owner_state,
+            owner_motion,
             removed,
             changes,
             events,

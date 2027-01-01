@@ -14,16 +14,16 @@ use std::fmt;
 pub use events::ReplicatedEvent;
 pub use interest::{AllVisible, Interest};
 pub use protocol::{
-    ACK_LANE, BASELINE_LANE, CONTROL_LANE, ControlMessage, RELIABLE_EVENT_LANE, SNAPSHOT_LANE,
-    WorldDescriptor,
+    ACK_LANE, BASELINE_LANE, CONTROL_LANE, ControlMessage, INPUT_LANE, RELIABLE_EVENT_LANE,
+    SNAPSHOT_LANE, WorldDescriptor,
 };
 pub use schema::{
     ArchetypeId, DeltaMode, Epoch, NetComponentDef, NetComponentId, NetFieldDef, NetId, NetSchema,
     NetValue, OwnerMode, Quantizer, ResolvedSchema,
 };
 pub use snapshot::{
-    Baseline, Change, ComponentDelta, ComponentFull, EntityDelta, EntitySpawn, ReplicationLimits,
-    Snapshot,
+    Baseline, Change, ComponentDelta, ComponentFull, EntityDelta, EntitySpawn, OwnerMotion,
+    ReplicationLimits, Snapshot,
 };
 pub use state::{ComponentState, EntityState, TransformState, WorldState, write_entity};
 

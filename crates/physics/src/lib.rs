@@ -768,6 +768,49 @@ impl Physics {
         self.characters.get(slot).map(CharacterEntry::pose)
     }
 
+    /// Moves a character to an authoritative state without advancing the world, restoring its
+    /// velocity and grounding for the next predicted step. Used by client prediction replay.
+    /// Not scriptable: client prediction internal, never called from gameplay Lua.
+    pub fn set_character_state(
+        &mut self,
+        entity: Entity,
+        position: scene::Vec3,
+        velocity: scene::Vec3,
+        on_ground: bool,
+    ) -> bool {
+        if !position.is_finite() || !velocity.is_finite() {
+            return false;
+        }
+        let Some(slot) = self.character_lookup.get(&entity).copied() else {
+            return false;
+        };
+        let Some(entry) = self.characters.get_mut(slot as usize) else {
+            return false;
+        };
+        let id = entry.id;
+        let Ok(mut character) = self.world.character_mut(id) else {
+            return false;
+        };
+        if character.set_position(shape::rvec3(position)).is_err() {
+            return false;
+        }
+        drop(character);
+        let _ = self
+            .world
+            .refresh_character_contacts(id, &oxijolt::QueryFilter::new());
+        entry.state.position = position;
+        entry.state.velocity = velocity;
+        entry.state.on_ground = on_ground;
+        entry.previous = position;
+        let pose = body::Pose {
+            translation: position,
+            rotation: scene::Quat::IDENTITY,
+        };
+        entry.last_pose = pose;
+        entry.written = pose;
+        true
+    }
+
     /// [`Self::character_pose`] with the feet blended toward the previous tick by `alpha`.
     ///
     /// A camera placed on the capsule uses this so it moves with the frame and not in 64 Hz steps;

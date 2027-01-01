@@ -11,6 +11,8 @@ pub const RELIABLE_EVENT_LANE: u8 = 2;
 
 pub const SNAPSHOT_LANE: u8 = 10;
 pub const ACK_LANE: u8 = 11;
+/// Client-to-server unreliable command packets, never retransmitted.
+pub const INPUT_LANE: u8 = 12;
 
 pub const MAX_BASELINE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_BASELINE_CHUNK: usize = 16 * 1024;

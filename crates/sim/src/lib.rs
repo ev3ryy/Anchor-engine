@@ -6,6 +6,8 @@
 
 mod animation;
 mod hash;
+mod input;
+mod movement;
 mod net;
 mod particles;
 mod resources;
@@ -19,6 +21,15 @@ pub use animation::{
     TickAnimationEvent,
 };
 pub use hash::{StateHasher, scene_hash, state_hash};
+pub use input::{
+    BUTTON_CROUCH, BUTTON_FIRE, BUTTON_INTERACT, BUTTON_JUMP, BUTTON_RELOAD, BUTTON_SPRINT,
+    BUTTON_USE, DEFAULT_MAX_INPUT_AHEAD, DEFAULT_MAX_INPUT_PENDING, DEFAULT_MISSING_WAIT_TICKS,
+    InputAccept, InputError, InputPacket, InputQueue, MAX_COMMANDS_PER_PACKET, UserCmd, ViewTime,
+    encode_input_packet,
+};
+pub use movement::{
+    MovementConfig, MovementInput, MovementSimulation, movement_system,
+};
 pub use net::{Epoch, NetId, NetIds, NetState};
 pub use particles::{ParticleRuntime, ParticleTick};
 pub use resources::{Resources, Rng};

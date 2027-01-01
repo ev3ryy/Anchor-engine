@@ -3,8 +3,8 @@ use replication::events::{decode_event_batch, encode_event_batch};
 use replication::{
     ArchetypeId, Baseline, Change, ComponentDelta, ComponentFull, ComponentState, DeltaMode,
     EntityDelta, EntitySpawn, EntityState, Epoch, NetComponentDef, NetComponentId, NetId,
-    NetSchema, NetValue, OwnerMode, Quantizer, ReplicatedEvent, ReplicationLimits, Snapshot,
-    TransformState, WorldState,
+    NetSchema, NetValue, OwnerMode, OwnerMotion, Quantizer, ReplicatedEvent, ReplicationLimits,
+    Snapshot, TransformState, WorldState,
 };
 use scene::{Quat, Vec3};
 
@@ -245,6 +245,10 @@ fn baseline_snapshot_roundtrip_and_delta_apply() {
         last_cmd_seq: 0,
         last_cmd_tick: 0,
         owner_state: Some((NetId(1), entity1.clone())),
+        owner_motion: Some(OwnerMotion {
+            linear_velocity: Vec3::new(-64.0, 64.0, -64.0),
+            on_ground: true,
+        }),
         removed: vec![],
         changes: vec![
             Change::Spawn(EntitySpawn {
@@ -298,6 +302,7 @@ fn baseline_snapshot_roundtrip_and_delta_apply() {
         last_cmd_seq: 0,
         last_cmd_tick: 0,
         owner_state: None,
+        owner_motion: None,
         removed: vec![NetId(2)],
         changes: vec![],
         events: vec![],
@@ -315,6 +320,7 @@ fn baseline_snapshot_roundtrip_and_delta_apply() {
         last_cmd_seq: 0,
         last_cmd_tick: 0,
         owner_state: None,
+        owner_motion: None,
         removed: vec![],
         changes: vec![Change::Update(EntityDelta {
             id: NetId(1),
@@ -393,6 +399,7 @@ fn snapshot_and_baseline_reject_malformed_and_truncated_data() {
         last_cmd_seq: 0,
         last_cmd_tick: 0,
         owner_state: None,
+        owner_motion: None,
         removed: vec![],
         changes: vec![Change::Update(EntityDelta {
             id: NetId(99),
@@ -412,6 +419,7 @@ fn snapshot_and_baseline_reject_malformed_and_truncated_data() {
         last_cmd_seq: 0,
         last_cmd_tick: 0,
         owner_state: None,
+        owner_motion: None,
         removed: vec![],
         changes: vec![Change::Update(EntityDelta {
             id: NetId(1),
@@ -435,6 +443,7 @@ fn snapshot_and_baseline_reject_malformed_and_truncated_data() {
         last_cmd_seq: 0,
         last_cmd_tick: 0,
         owner_state: None,
+        owner_motion: None,
         removed: vec![],
         changes: vec![Change::Update(EntityDelta {
             id: NetId(1),

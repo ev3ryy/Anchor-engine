@@ -15,24 +15,29 @@ tracy = [
     "audio/tracy",
     "particles/tracy",
     "animation/tracy",
+    "client/tracy",
 ]
 
 [dependencies]
 animation = { path = "../animation" }
 asset = { path = "../asset" }
 audio = { path = "../audio" }
+client = { path = "../client" }
 profile = { path = "../profile" }
 editor = { path = "../editor" }
 game = { path = "../game" }
 input = { path = "../input" }
+net = { path = "../net" }
 particles = { path = "../particles" }
 physics = { path = "../physics" }
 rayon = "1.10"
 render = { path = "../render" }
+replication = { path = "../replication" }
 rfd = "0.15"
 ron = "0.10"
 scene = { path = "../scene" }
 script = { path = "../script" }
+sim = { path = "../sim" }
 serde = { version = "1", features = ["derive"] }
 ui = { path = "../ui" }
 window = { path = "../window" }

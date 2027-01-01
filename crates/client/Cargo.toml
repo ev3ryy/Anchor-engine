@@ -4,10 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-tracy = ["profile/tracy", "net/tracy", "replication/tracy", "scene/tracy"]
+tracy = ["profile/tracy", "net/tracy", "replication/tracy", "scene/tracy", "sim/tracy"]
 
 [dependencies]
+input = { path = "../input" }
 net = { path = "../net" }
 replication = { path = "../replication" }
 scene = { path = "../scene" }
+sim = { path = "../sim" }
 profile = { path = "../profile" }

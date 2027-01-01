@@ -9,6 +9,7 @@ mod meshes;
 mod particles;
 mod playback;
 mod refs;
+pub mod online;
 pub mod scaffold;
 mod scene_io;
 mod server;

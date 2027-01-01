@@ -8,15 +8,17 @@ use net::congestion::TokenBucket;
 use net::{Channel, ConnectionId, Priority, ServerEvent};
 use replication::events::encode_event_batch;
 use replication::protocol::{
-    ACK_LANE, BASELINE_LANE, CONTROL_LANE, RELIABLE_EVENT_LANE, SNAPSHOT_LANE,
+    ACK_LANE, BASELINE_LANE, CONTROL_LANE, INPUT_LANE, RELIABLE_EVENT_LANE, SNAPSHOT_LANE,
 };
 use replication::{
     ArchetypeId, Baseline, Change, ComponentDelta, ComponentFull, ControlMessage, EntityDelta,
-    EntitySpawn, Epoch, Interest, NetId, NetSchema, ReplicatedEvent, ReplicationLimits,
-    ResolvedSchema, Snapshot, WorldDescriptor, WorldState,
+    EntitySpawn, Epoch, Interest, NetId, NetSchema, OwnerMotion, ReplicatedEvent,
+    ReplicationLimits, ResolvedSchema, Snapshot, WorldDescriptor, WorldState,
 };
 use scene::Scene;
-use sim::{NetState, SimWorld, Simulation};
+use sim::{
+    InputAccept, InputPacket, InputQueue, MovementInput, NetState, SimWorld, Simulation, UserCmd,
+};
 
 use crate::Error;
 
@@ -32,6 +34,10 @@ pub struct ReplicationConfig {
     pub baseline_retry_ms: u64,
     pub max_baseline_ring: usize,
     pub tick_hz: u16,
+    pub max_input_pending: usize,
+    pub max_input_ahead: u32,
+    pub missing_input_wait_ticks: u32,
+    pub max_interp_delay_ticks: u8,
 }
 
 impl Default for ReplicationConfig {
@@ -44,6 +50,10 @@ impl Default for ReplicationConfig {
             baseline_retry_ms: 1_000,
             max_baseline_ring: 128,
             tick_hz: 64,
+            max_input_pending: sim::DEFAULT_MAX_INPUT_PENDING,
+            max_input_ahead: sim::DEFAULT_MAX_INPUT_AHEAD,
+            missing_input_wait_ticks: sim::DEFAULT_MISSING_WAIT_TICKS,
+            max_interp_delay_ticks: 16,
         }
     }
 }
@@ -65,6 +75,13 @@ pub struct ReplicationMetrics {
     pub changes_sent: u64,
     pub events_sent: u64,
     pub snapshot_bytes_sent: u64,
+    pub input_packets_received: u64,
+    pub input_commands_received: u64,
+    pub input_commands_applied: u64,
+    pub input_commands_dropped: u64,
+    pub input_malformed: u64,
+    pub input_missing_skipped: u64,
+    pub input_empty_ticks: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +112,9 @@ struct ClientReplica {
     pending_ack: bool,
     last_progress_ms: u64,
     deferred_since: BTreeMap<NetId, u64>,
+    input: InputQueue,
+    last_cmd_seq: u32,
+    last_cmd_tick: u32,
 }
 
 impl ClientReplica {
@@ -125,6 +145,13 @@ impl ClientReplica {
             pending_ack: false,
             last_progress_ms: now_ms,
             deferred_since: BTreeMap::new(),
+            input: InputQueue::with_limits(
+                config.max_input_pending,
+                config.max_input_ahead,
+                config.missing_input_wait_ticks,
+            ),
+            last_cmd_seq: 0,
+            last_cmd_tick: 0,
         }
     }
 
@@ -139,6 +166,9 @@ impl ClientReplica {
         self.state_order.clear();
         self.pending_ack = false;
         self.deferred_since.clear();
+        self.input.reset();
+        self.last_cmd_seq = 0;
+        self.last_cmd_tick = 0;
     }
 
     fn store_state(&mut self, id: u32, state: WorldState, max_ring: usize) {
@@ -168,6 +198,7 @@ pub struct ReplicationServer {
     clients: BTreeMap<u32, ClientReplica>,
     pending_owners: BTreeMap<u32, Option<NetId>>,
     last_frame: Option<(u64, WorldState)>,
+    owner_motions: BTreeMap<NetId, OwnerMotion>,
     pending_events: Vec<(bool, ReplicatedEvent)>,
     next_event_id: u32,
     metrics: ReplicationMetrics,
@@ -211,6 +242,7 @@ impl ReplicationServer {
             clients: BTreeMap::new(),
             pending_owners: BTreeMap::new(),
             last_frame: None,
+            owner_motions: BTreeMap::new(),
             pending_events: Vec::new(),
             next_event_id: 1,
             metrics: ReplicationMetrics::default(),
@@ -252,6 +284,7 @@ impl ReplicationServer {
     pub fn set_world(&mut self, descriptor: WorldDescriptor, now_ms: u64) {
         self.world = descriptor;
         self.last_frame = None;
+        self.owner_motions.clear();
         self.pending_events.clear();
         self.next_event_id = 1;
         let ids: Vec<u32> = self.clients.keys().copied().collect();
@@ -332,6 +365,21 @@ impl ReplicationServer {
                     .collect()
             })
             .unwrap_or_default();
+        self.owner_motions.clear();
+        for (id, entity, _) in &entities {
+            if let (Some(velocity), Some(on_ground)) = (
+                world.physics().character_velocity(*entity),
+                world.physics().character_on_ground(*entity),
+            ) {
+                self.owner_motions.insert(
+                    *id,
+                    OwnerMotion {
+                        linear_velocity: velocity,
+                        on_ground,
+                    },
+                );
+            }
+        }
         self.publish_frame(world.scene(), entities, tick, now_ms)
     }
 
@@ -457,10 +505,112 @@ impl ReplicationServer {
                             self.handle_control(connection, message, now_ms);
                         }
                     }
+                    Channel::Unreliable(INPUT_LANE) => {
+                        self.handle_input(connection, &data);
+                    }
                     _ => {}
                 },
             }
         }
+    }
+
+    fn handle_input(&mut self, connection: ConnectionId, data: &[u8]) {
+        let packet = match InputPacket::decode(data) {
+            Ok(packet) => packet,
+            Err(_) => {
+                self.metrics.input_malformed += 1;
+                return;
+            }
+        };
+        if packet.epoch != self.world.epoch.0 {
+            return;
+        }
+        let max_interp = self.config.max_interp_delay_ticks;
+        let Some(client) = self.clients.get_mut(&connection.0) else {
+            return;
+        };
+        self.metrics.input_packets_received += 1;
+        self.metrics.input_commands_received += packet.commands.len() as u64;
+        for mut command in packet.commands {
+            command.sanitize(max_interp);
+            match client.input.accept(command) {
+                InputAccept::Accepted => {}
+                _ => self.metrics.input_commands_dropped += 1,
+            }
+        }
+    }
+
+    /// Drains each live client's reorder queue for `tick` into the world's [`MovementInput`].
+    /// At most one command per client and tick is applied; a client with no command gets an empty
+    /// command and consumes no sequence. The returned order is by owner `NetId`.
+    pub fn apply_inputs<S: Simulation>(&mut self, world: &mut SimWorld<S>, tick: u64) {
+        let tick32 = tick.min(u64::from(u32::MAX)) as u32;
+        let mut owners: Vec<(NetId, ConnectionId)> = self
+            .clients
+            .iter()
+            .filter_map(|(id, client)| {
+                matches!(client.phase, ClientPhase::Live { .. })
+                    .then_some(client.owner.map(|owner| (owner, ConnectionId(*id))))
+                    .flatten()
+            })
+            .collect();
+        owners.sort_by_key(|(owner, connection)| (*owner, connection.0));
+
+        let mut selected: Vec<(sim::NetId, UserCmd)> = Vec::with_capacity(owners.len());
+        let mut seen = BTreeSet::new();
+        for (owner, connection) in owners {
+            if !seen.insert(owner) {
+                continue;
+            }
+            let Some(client) = self.clients.get_mut(&connection.0) else {
+                continue;
+            };
+            let command = client.input.poll(tick32);
+            client.last_cmd_seq = client.input.last_cmd_seq();
+            client.last_cmd_tick = client.input.last_cmd_tick();
+            match command {
+                Some(command) => {
+                    self.metrics.input_commands_applied += 1;
+                    selected.push((sim::NetId(owner.0), command));
+                }
+                None => {
+                    self.metrics.input_empty_ticks += 1;
+                    selected.push((sim::NetId(owner.0), UserCmd::default()));
+                }
+            }
+        }
+        self.metrics.input_missing_skipped = self
+            .clients
+            .values()
+            .map(|client| client.input.skipped)
+            .sum();
+
+        let input = world
+            .resources_mut()
+            .get_or_insert_with(MovementInput::new);
+        input.clear();
+        for (owner, command) in selected {
+            input.set(owner, command);
+        }
+    }
+
+    /// Last command sequence and server tick executed for a connection, as sent in snapshots.
+    pub fn last_command(&self, connection: ConnectionId) -> Option<(u32, u32)> {
+        self.clients
+            .get(&connection.0)
+            .map(|client| (client.last_cmd_seq, client.last_cmd_tick))
+    }
+
+    /// Input counters for one connection: accepted, duplicates, stale, skipped, empty ticks.
+    pub fn input_metrics(&self, connection: ConnectionId) -> Option<(u64, u64, u64, u64, u64)> {
+        let client = self.clients.get(&connection.0)?;
+        Some((
+            client.input.accepted,
+            client.input.duplicates,
+            client.input.stale,
+            client.input.skipped,
+            client.input.empty_ticks,
+        ))
     }
 
     fn send_prepare_world(&mut self, connection: ConnectionId, now_ms: u64) {
@@ -749,19 +899,23 @@ impl ReplicationServer {
         prioritized.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.net_id().cmp(&b.1.net_id())));
 
         let owner_state = owner.and_then(|id| filtered.get(id).map(|entity| (id, entity.clone())));
+        let owner_motion = owner.and_then(|id| self.owner_motions.get(&id).copied());
         let candidate_id = client.next_snapshot_id.max(1);
         let baseline_id = client.confirmed_baseline_id;
         let epoch = self.world.epoch;
         let limits = self.config.limits;
 
+        let last_cmd_seq = client.last_cmd_seq;
+        let last_cmd_tick = client.last_cmd_tick;
         let make_snapshot = |changes: Vec<Change>, events: Vec<ReplicatedEvent>| Snapshot {
             epoch,
             snapshot_id: candidate_id,
             tick,
             baseline_id,
-            last_cmd_seq: 0,
-            last_cmd_tick: 0,
+            last_cmd_seq,
+            last_cmd_tick,
             owner_state: owner_state.clone(),
+            owner_motion: owner_motion,
             removed: removed.clone(),
             changes,
             events,

@@ -868,6 +868,9 @@ impl Client {
         if snapshot.last_cmd_seq > self.last_confirmed_cmd {
             self.last_confirmed_cmd = snapshot.last_cmd_seq;
         }
+        if let Some(sink) = self.prediction.as_mut() {
+            sink.apply_world(&new_state, &self.schema);
+        }
         let outcome = match self.prediction.as_mut() {
             Some(sink) => Some(sink.reconcile(
                 snapshot.last_cmd_seq,

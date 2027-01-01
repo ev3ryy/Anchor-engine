@@ -74,6 +74,11 @@ pub trait OnlineSetup: 'static {
     fn net_config(&self) -> NetConfig;
     fn schema(&self) -> NetSchema;
 
+    /// Registers the project's scene components before the local start scene is loaded. Without
+    /// this hook project component extensions in `.ron` are unknown while the render scene is
+    /// parsed and never reach the mirror scene.
+    fn register_components(&self, _registry: &mut scene::Registry) {}
+
     /// Registers client archetypes and adds local static scene content (map geometry, lights).
     fn configure_client(&mut self, client: &mut Client);
 

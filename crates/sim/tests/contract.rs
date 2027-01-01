@@ -39,6 +39,27 @@ fn net_ids_belong_to_one_epoch_and_are_never_reused_within_it() {
     assert!(state.next_epoch() > Epoch::ZERO);
 }
 
+#[test]
+fn reserved_network_ids_do_not_shift_dynamic_player_ids() {
+    let mut world = SimWorld::new(Empty, &settings()).unwrap();
+    let authored = world.scene_mut().spawn();
+    let authored_id = NetId(0x8000_0001);
+    assert!(world.insert_reserved_net_id(authored_id, authored));
+    assert_eq!(world.net_id(authored), Some(authored_id));
+
+    let player = world.scene_mut().spawn();
+    assert_eq!(world.assign_net_id(player), Some(NetId(1)));
+    let second = world.scene_mut().spawn();
+    assert_eq!(world.assign_net_id(second), Some(NetId(2)));
+
+    // Inserting a low reserved id ahead of the cursor makes the dynamic allocator skip it.
+    let reserved_low = world.scene_mut().spawn();
+    assert!(world.insert_reserved_net_id(NetId(3), reserved_low));
+    let third = world.scene_mut().spawn();
+    assert_eq!(world.assign_net_id(third), Some(NetId(4)));
+    assert_eq!(world.entity_of(NetId(3)), Some(reserved_low));
+}
+
 #[derive(Default)]
 struct Log(Vec<&'static str>);
 

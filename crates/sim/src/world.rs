@@ -227,6 +227,13 @@ impl<S: Simulation> SimWorld<S> {
             .is_some_and(|state| state.insert(id, entity))
     }
 
+    /// Assigns a pre-authored network id without moving the dynamic allocator cursor.
+    pub fn insert_reserved_net_id(&mut self, id: NetId, entity: Entity) -> bool {
+        self.resources
+            .get_mut::<NetState>()
+            .is_some_and(|state| state.insert_reserved(id, entity))
+    }
+
     pub fn net_id(&self, entity: Entity) -> Option<NetId> {
         self.resources.get::<NetState>()?.net_id(entity)
     }

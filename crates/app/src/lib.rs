@@ -2176,6 +2176,7 @@ pub fn run_online<S: online::OnlineSetup>(setup: S, mut launch: Launch) -> Resul
     })?;
     let descriptor = workspace::load(&project_file).map_err(RunError::Online)?;
     let scene_path = workspace::start_scene_path(&project_file, &descriptor.start_scene);
+    scene::with_registry_mut(|registry| setup.register_components(registry));
     let read_scene = |path: &Path| -> Result<scene_io::Loaded, RunError> {
         let _guard = asset::lock_file_ops();
         scene_io::read(path).map_err(RunError::Online)

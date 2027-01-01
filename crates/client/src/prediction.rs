@@ -59,6 +59,10 @@ pub struct PredictionOutcome {
 pub trait PredictionSink {
     fn configure(&mut self, schema: &ResolvedSchema);
     fn reset(&mut self);
+    /// The full replicated world state of the snapshot being applied, delivered before
+    /// reconciliation and replay. Projects mirror server-authoritative obstacles (doors, moving
+    /// platforms) into their prediction world here; the default keeps owner-only prediction.
+    fn apply_world(&mut self, _world: &WorldState, _schema: &ResolvedSchema) {}
     fn predict(&mut self, seq: u32, command: &UserCmd) -> Option<EntityState>;
     fn reconcile(
         &mut self,

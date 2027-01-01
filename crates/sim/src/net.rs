@@ -55,13 +55,18 @@ impl NetIds {
         if let Some(id) = self.by_entity.get(&entity) {
             return Some(*id);
         }
-        let raw = self.next;
-        let next = raw.checked_add(1)?;
-        let id = NetId(raw);
-        self.next = next;
-        self.by_net.insert(id, entity);
-        self.by_entity.insert(entity, id);
-        Some(id)
+        loop {
+            let raw = self.next;
+            let next = raw.checked_add(1)?;
+            let id = NetId(raw);
+            self.next = next;
+            if self.by_net.contains_key(&id) {
+                continue;
+            }
+            self.by_net.insert(id, entity);
+            self.by_entity.insert(entity, id);
+            return Some(id);
+        }
     }
 
     /// Restores a specific id, e.g. when a pre-authored entity enters the world. Refuses an id
@@ -76,6 +81,22 @@ impl NetIds {
             self.next = id.0.saturating_add(1);
         }
         true
+    }
+
+    /// Inserts a pre-authored id without moving the dynamic allocator cursor. Dynamic entities
+    /// keep the low ids and players created later cannot shift; `assign` skips occupied ids.
+    pub fn insert_reserved(&mut self, id: NetId, entity: Entity) -> bool {
+        if id.0 == 0 || self.by_net.contains_key(&id) || self.by_entity.contains_key(&entity) {
+            return false;
+        }
+        self.by_net.insert(id, entity);
+        self.by_entity.insert(entity, id);
+        true
+    }
+
+    /// Next dynamic id the allocator will try, diagnostic for tests.
+    pub fn dynamic_next(&self) -> u32 {
+        self.next
     }
 
     pub fn entity(&self, id: NetId) -> Option<Entity> {
@@ -147,6 +168,10 @@ impl NetState {
 
     pub fn insert(&mut self, id: NetId, entity: Entity) -> bool {
         self.ids.insert(id, entity)
+    }
+
+    pub fn insert_reserved(&mut self, id: NetId, entity: Entity) -> bool {
+        self.ids.insert_reserved(id, entity)
     }
 
     pub fn entity(&self, id: NetId) -> Option<Entity> {

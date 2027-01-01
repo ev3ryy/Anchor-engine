@@ -4,21 +4,25 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-tracy = ["profile/tracy", "app/tracy", "audio/tracy", "particles/tracy", "animation/tracy", "sim/tracy", "physics/tracy", "scene/tracy"]
+tracy = ["profile/tracy", "app/tracy", "audio/tracy", "particles/tracy", "animation/tracy", "sim/tracy", "physics/tracy", "scene/tracy", "client/tracy", "net/tracy", "replication/tracy", "server/tracy"]
 
 [dependencies]
 animation = { path = "../animation" }
 app = { path = "../app" }
 audio = { path = "../audio" }
+client = { path = "../client" }
 game = { path = "../game" }
 input = { path = "../input" }
+net = { path = "../net" }
 physics = { path = "../physics" }
 particles = { path = "../particles" }
 profile = { path = "../profile" }
 render = { path = "../render" }
+replication = { path = "../replication" }
 scene = { path = "../scene" }
 scene_macros = { path = "../scene_macros" }
 script = { path = "../script" }
+server = { path = "../server" }
 sim = { path = "../sim" }
 ui = { path = "../ui" }
 window = { path = "../window" }

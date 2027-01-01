@@ -38,7 +38,14 @@ impl UdpEndpoint {
                 buffer.truncate(len);
                 Ok(Some((from, buffer)))
             }
-            Err(err) if err.kind() == ErrorKind::WouldBlock => Ok(None),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused
+                ) =>
+            {
+                Ok(None)
+            }
             Err(err) => Err(Error::Io(err)),
         }
     }

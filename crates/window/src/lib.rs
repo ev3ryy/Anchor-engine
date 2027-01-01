@@ -33,6 +33,10 @@ pub fn set_cursor_icon(window: &Window, icon: CursorIcon) {
     window.set_cursor(icon);
 }
 
+pub fn set_title(window: &Window, title: &str) {
+    window.set_title(title);
+}
+
 pub fn set_ime_allowed(window: &Window, allowed: bool) {
     window.set_ime_allowed(allowed);
 }

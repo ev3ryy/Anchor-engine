@@ -190,6 +190,27 @@ impl CommandSampler {
             BUTTON_USE,
         );
         bind(input.key(input::Key::E), input.key_pressed(input::Key::E), BUTTON_INTERACT);
+        if input.key_pressed(input::Key::R) {
+            pressed |= sim::BUTTON_RELOAD;
+        }
+        if input.key_pressed(input::Key::Digit1) {
+            pressed |= 1 << 8;
+        }
+        if input.key_pressed(input::Key::Digit2) {
+            pressed |= 1 << 9;
+        }
+        if input.key_pressed(input::Key::Digit3) {
+            pressed |= 1 << 10;
+        }
+        if input.key_pressed(input::Key::Q) {
+            pressed |= 1 << 11;
+        }
+        let scroll = input.scroll()[1];
+        if scroll > 0.5 {
+            pressed |= 1 << 12;
+        } else if scroll < -0.5 {
+            pressed |= 1 << 13;
+        }
         self.held = held;
         self.pressed_latch |= pressed;
     }

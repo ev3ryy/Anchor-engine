@@ -11,12 +11,12 @@ mod playback;
 mod refs;
 pub mod online;
 pub mod scaffold;
-mod scene_io;
+pub mod scene_io;
 mod server;
 mod session;
 mod sounds;
 mod ui_events;
-mod workspace;
+pub mod workspace;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -72,6 +72,8 @@ pub struct Launch {
     pub mode: Mode,
     /// Optional finite tick budget for `--server`, used by smoke tests.
     pub ticks: Option<u64>,
+    /// `--connect <ip>:<port>` for the app's online client mode.
+    pub connect: Option<std::net::SocketAddr>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -101,6 +103,11 @@ impl Launch {
                         .and_then(|value| value.to_str().and_then(|text| text.parse().ok()));
                 }
                 Some("--project") => launch.project = args.next().map(PathBuf::from),
+                Some("--connect") => {
+                    launch.connect = args
+                        .next()
+                        .and_then(|value| value.to_str().and_then(|text| text.parse().ok()));
+                }
                 Some(text) if text.starts_with('-') => {}
                 _ => launch.project = Some(PathBuf::from(arg)),
             }
@@ -113,6 +120,7 @@ impl Launch {
 pub enum RunError {
     EventLoop(window::winit::error::EventLoopError),
     Server(server::ServerError),
+    Online(String),
 }
 
 impl fmt::Display for RunError {
@@ -120,6 +128,7 @@ impl fmt::Display for RunError {
         match self {
             Self::EventLoop(err) => write!(formatter, "app: {err}"),
             Self::Server(err) => write!(formatter, "{err}"),
+            Self::Online(message) => write!(formatter, "app online: {message}"),
         }
     }
 }
@@ -210,6 +219,10 @@ pub struct App<P: game::Project> {
     cursor_grabbed: bool,
     cursor_escape_released: bool,
     ime_allowed: bool,
+    online: Option<online::OnlineRuntime>,
+    online_title: String,
+    online_init: Option<Box<online::OnlineInit>>,
+    online_sound_next: u32,
 }
 
 impl<P: game::Project> App<P> {
@@ -721,6 +734,235 @@ impl<P: game::Project> App<P> {
         })
     }
 
+    fn online_frame(&mut self, event_loop: &ActiveEventLoop, dt: f32) {
+        if self.input.key_pressed(input::Key::Escape) {
+            self.cursor_escape_released = true;
+            self.grab_cursor(false);
+        }
+        let window_scale = self
+            .window
+            .as_ref()
+            .map(|window| window.scale_factor() as f32)
+            .unwrap_or(1.0);
+        self.ui_events.set_scale(window_scale);
+        self.ui_events.tick_time();
+        self.hud.set_asset_roots(self.particle_search_roots());
+        let window_size = self
+            .window
+            .as_ref()
+            .map(|window| window.inner_size())
+            .unwrap_or_default();
+        let ppp = window_scale.max(f32::MIN_POSITIVE);
+        if window_size.width > 0 && window_size.height > 0 {
+            let mut hud_input = self.ui_events.input().clone();
+            hud_input.apply_view([0.0, 0.0], ppp);
+            self.hud
+                .begin_frame(&hud_input, [window_size.width, window_size.height], ppp);
+        }
+        self.ui_events.end_frame();
+        let now_ms = self.online.as_ref().map_or(0, |rt| rt.now_ms());
+        let pump = {
+            let Some(rt) = self.online.as_mut() else {
+                return;
+            };
+            rt.pump(now_ms, &self.input)
+        };
+        if let Err(err) = pump {
+            eprintln!("online: {err}");
+        }
+        let title = self.online.as_ref().and_then(|rt| rt.title());
+        if let Some(title) = title
+            && title != self.online_title
+        {
+            if let Some(window) = self.window.as_ref() {
+                window::set_title(window, &title);
+            }
+            self.online_title = title;
+        }
+        if self.hud.frame_active() {
+            if let Some(rt) = self.online.as_mut() {
+                let mut ui = self.hud.ui();
+                rt.draw_hud(&mut ui);
+            }
+            let _ = self.hud.finish_frame(None);
+        }
+        self.poll_jobs();
+        let sound_requests = self
+            .online
+            .as_mut()
+            .map(|rt| rt.take_sounds())
+            .unwrap_or_default();
+        {
+            let Some(rt) = self.online.as_mut() else {
+                return;
+            };
+            std::mem::swap(&mut self.scene, rt.session_mut().scene_mut());
+            rt.apply_camera(&mut self.view.free, now_ms);
+        }
+        self.scene.update();
+        let game_seed = self.game.settings().seed;
+        self.particles.sync(
+            &self.scene,
+            &mut self.game,
+            self.render.as_mut(),
+            true,
+            game_seed,
+        );
+        let animation_commands = self
+            .online
+            .as_mut()
+            .map(|rt| rt.take_animation_commands())
+            .unwrap_or_default();
+        if !animation_commands.is_empty() {
+            self.animation_sync.queue_commands(animation_commands);
+        }
+        step_animation_fallback(self, dt);
+        if let Some(err) = self.animation_sync.take_error() {
+            self.game_status.set(format!("Animation: {err}"));
+        }
+        let alpha = self.animation_driver.fraction();
+        self.animation_runtime.prepare_render(alpha);
+        let attachment = animations::update_joint_attachments(&mut self.scene, &self.animation_runtime);
+        if attachment.changed {
+            self.scene.update();
+        }
+        if let Some(warning) = attachment.warning {
+            self.game_status.set(warning);
+        }
+        let audio_commands: Vec<script::AudioCommand> = sound_requests
+            .into_iter()
+            .map(|request| {
+                let index = self.online_sound_next;
+                self.online_sound_next = self.online_sound_next.wrapping_add(1).max(1);
+                script::AudioCommand::Play {
+                    sound: script::SoundId::new(index, 1),
+                    clip: request.clip,
+                    bus: scene::AudioBus::Sfx,
+                    volume: request.volume,
+                    pitch: request.pitch,
+                    looping: false,
+                    spatial: request.spatial,
+                    position: request.position,
+                    parent: None,
+                    min_distance: request.min_distance,
+                    max_distance: request.max_distance,
+                    priority: 1,
+                }
+            })
+            .collect();
+        self.sounds.sync(
+            editor::PlaybackState::Playing,
+            &self.scene,
+            None,
+            &self.jobs,
+            self.session_generation,
+            dt,
+            &audio_commands,
+            |_| None,
+        );
+        self.sounds.audio_mut().pump();
+        self.sounds.handle_events();
+        let _ = self.sounds.take_finished_sounds();
+        let _ = self.sounds.take_status();
+        self.sync_materials();
+        self.sync_meshes();
+        let default_material = self.default_material;
+        let mut refs = HashMap::new();
+        refs.insert(DEFAULT, default_material);
+        for (id, slot) in &self.gpu {
+            if self
+                .materials
+                .get(*id)
+                .is_some_and(|entry| entry.error.is_none())
+            {
+                refs.insert(
+                    *id,
+                    scene::MaterialRef {
+                        index: slot.id.index,
+                        generation: slot.id.generation,
+                    },
+                );
+            }
+        }
+        self.scene.extract_into(&mut self.extract, |asset| {
+            Some(refs.get(&asset).copied().unwrap_or(default_material))
+        });
+        let skin_entries = animations::build_skin_frame_with_preview(
+            &self.scene,
+            &self.meshes,
+            &self.animation_runtime,
+            &self.extract.draws,
+            None,
+        );
+        self.particles.build_frame_into(
+            &mut self.particle_frame,
+            &self.scene,
+            self.game.particles_mut(),
+            alpha,
+            false,
+            dt,
+        );
+        {
+            let Some(rt) = self.online.as_mut() else {
+                return;
+            };
+            std::mem::swap(&mut self.scene, rt.session_mut().scene_mut());
+        }
+        let scene_ui = if self.hud.frame_active() {
+            let out = self.hud.output();
+            Some(render::UiFrame {
+                paint: &out.paint,
+                textures: &out.textures,
+                externals: self.hud.externals(),
+                clear_color: None,
+            })
+        } else {
+            None
+        };
+        let skin = render::SkinFrame::new(&skin_entries);
+        let target = render::RenderTarget::Swapchain;
+        let draw = match self.render.as_mut() {
+            Some(render) => render.draw(
+                &self.view.free,
+                &self.extract.draws,
+                &skin,
+                &[],
+                &self.extract.lights,
+                self.extract.environment,
+                u32::MAX,
+                &self.particle_frame,
+                target,
+                scene_ui,
+                None,
+                |_| Ok(()),
+                |_| Ok(()),
+            ),
+            None => return,
+        };
+        match draw {
+            Ok(render::DrawStatus::Ok) => {}
+            Ok(render::DrawStatus::OutOfDate) => {
+                let size = self
+                    .window
+                    .as_ref()
+                    .map(|window| window.inner_size())
+                    .unwrap_or_default();
+                if self.resize_surface(size.width, size.height).is_err() {
+                    event_loop.exit();
+                }
+            }
+            Err(err) => {
+                eprintln!("online draw: {err}");
+                event_loop.exit();
+            }
+        }
+        self.input.end_frame();
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
+        }
+        profile::frame_mark();
+    }
+
     fn sync_materials(&mut self) {
         sync_materials_of(self);
     }
@@ -881,6 +1123,12 @@ impl<P: game::Project> ApplicationHandler for App<P> {
         self.editor = editor;
         self.render = Some(render);
         self.window = Some(window);
+        if self.online.is_some() {
+            self.init_online_assets();
+            self.playback.state = editor::PlaybackState::Playing;
+            self.grab_cursor(true);
+            return;
+        }
         self.init_project();
         if let Some(path) = self.pending_workspace.take() {
             self.open_project_at(path);
@@ -936,6 +1184,10 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                     .unwrap_or(0.0)
                     .min(0.1);
                 self.last_frame = Some(now);
+                if self.online.is_some() {
+                    self.online_frame(event_loop, dt);
+                    return;
+                }
                 let window_scale = self
                     .window
                     .as_ref()
@@ -1862,6 +2114,10 @@ impl<P: game::Project> ApplicationHandler for App<P> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.online.is_some() {
+            event_loop.set_control_flow(ControlFlow::Poll);
+            return;
+        }
         // The loop sleeps in `Wait`; a notice or UI repaint deadline that expires while idle
         // still needs one wake-up frame, so wait until the earliest deadline instead of keeping
         // a redraw queued every frame.
@@ -1898,6 +2154,59 @@ impl<P: game::Project> ApplicationHandler for App<P> {
 }
 
 pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), RunError> {
+    run_impl(project, launch, None, None)
+}
+
+/// Runs the windowed client in online mode: the project setup creates the network client,
+/// archetypes, local map, prediction world and camera; the app renders the client mirror scene.
+pub fn run_online<S: online::OnlineSetup>(setup: S, mut launch: Launch) -> Result<(), RunError> {
+    let server = launch
+        .connect
+        .ok_or_else(|| RunError::Online("--connect <ip>:<port> is required".to_string()))?;
+    let project_arg = launch
+        .project
+        .clone()
+        .ok_or_else(|| RunError::Online("--project <path> is required".to_string()))?;
+    let project_file = workspace::locate(&project_arg).ok_or_else(|| {
+        RunError::Online(format!(
+            "{} is not a project file or folder with project.ron",
+            project_arg.display()
+        ))
+    })?;
+    let descriptor = workspace::load(&project_file).map_err(RunError::Online)?;
+    let scene_path = workspace::start_scene_path(&project_file, &descriptor.start_scene);
+    let read_scene = |path: &Path| -> Result<scene_io::Loaded, RunError> {
+        let _guard = asset::lock_file_ops();
+        scene_io::read(path).map_err(RunError::Online)
+    };
+    let local_scene = read_scene(&scene_path)?.scene;
+    let loaded = read_scene(&scene_path)?;
+    let session = workspace::Session {
+        project_path: project_file.clone(),
+        editor_path: workspace::editor_path(&project_file, &descriptor.editor),
+        engine_path: workspace::engine_path(&project_file, &descriptor.engine),
+        scripts: workspace::resolve_path(&project_file, &descriptor.scripts),
+        assets: workspace::resolve_path(&project_file, &descriptor.assets),
+        persist_editor: false,
+        persist_engine: false,
+    };
+    launch.mode = Mode::Game;
+    let runtime = online::OnlineRuntime::new_with_scene(server, Box::new(setup), Some(local_scene))
+        .map_err(|err| RunError::Online(err.to_string()))?;
+    let init = Box::new(online::OnlineInit {
+        session,
+        loaded,
+        scene_path,
+    });
+    run_impl(game::Empty, launch, Some(runtime), Some(init))
+}
+
+fn run_impl<P: game::Project>(
+    project: P,
+    launch: Launch,
+    online: Option<online::OnlineRuntime>,
+    online_init: Option<Box<online::OnlineInit>>,
+) -> Result<(), RunError> {
     let _ = rayon::ThreadPoolBuilder::new()
         .thread_name(|index| format!("rayon-{index}"))
         .start_handler(|_| {
@@ -1905,7 +2214,7 @@ pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), RunError>
             profile::set_thread_name(&name);
         })
         .build_global();
-    if launch.mode == Mode::Server {
+    if launch.mode == Mode::Server && online.is_none() {
         return server::run(project, launch).map_err(RunError::Server);
     }
     let pending_workspace = launch.project.clone();
@@ -1932,7 +2241,7 @@ pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), RunError>
     let settings = project.settings();
     let game = game::Game::new(&settings).expect("game host init");
     let animations = animations::AnimationTable::with_catalog(game.animation_catalog());
-    event_loop.run_app(&mut App {
+    let mut app = Box::new(App {
         project,
         editor: None,
         render: None,
@@ -1996,8 +2305,12 @@ pub fn run<P: game::Project>(project: P, launch: Launch) -> Result<(), RunError>
         cursor_grabbed: false,
         cursor_escape_released: false,
         ime_allowed: false,
-    })
-    .map_err(RunError::EventLoop)
+        online,
+        online_title: String::new(),
+        online_init,
+        online_sound_next: 1,
+    });
+    event_loop.run_app(app.as_mut()).map_err(RunError::EventLoop)
 }
 
 fn prefab_scan_roots(session: &workspace::Session) -> (PathBuf, PathBuf) {

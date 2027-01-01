@@ -6,6 +6,56 @@ use window::winit::window::Window;
 use crate::{App, materials, scene_io, workspace};
 
 impl<P: game::Project> App<P> {
+    pub(crate) fn init_online_assets(&mut self) {
+        let Some(init) = self.online_init.take() else {
+            return;
+        };
+        let crate::online::OnlineInit {
+            session,
+            loaded,
+            scene_path,
+        } = *init;
+        if let Ok(settings) = editor::load_engine_settings(&session.engine_path) {
+            self.sounds.apply_settings(&settings.audio);
+        }
+        self.workspace = Some(session);
+        let directory = scene_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let wanted_materials = self.wanted_materials(&loaded, &directory);
+        let wanted_meshes = self.wanted_meshes(&loaded, &directory);
+        let wanted_particles = self.wanted_particles(&loaded, &directory);
+        let wanted_sounds = self.wanted_sounds(&loaded, &directory);
+        let wanted_rigs = self.wanted_rigs(&loaded, &directory);
+        let wanted_animations = self.wanted_animations(&loaded, &directory);
+        self.drop_unused_assets(&wanted_materials, &wanted_meshes);
+        self.load_materials(&wanted_materials);
+        self.load_meshes(&wanted_meshes);
+        self.particles.set_search_roots(self.particle_search_roots());
+        self.particles
+            .scene_changed(wanted_particles, self.render.as_mut());
+        self.sounds.scene_changed(wanted_sounds);
+        self.game.reset_particles();
+        self.game.particles_mut().clear_effects();
+        self.particles.clear_instances(self.render.as_mut());
+        self.animation_runtime.reset();
+        self.animation_sync.clear();
+        self.animation_driver.reset();
+        self.animations.scene_changed(
+            wanted_rigs,
+            wanted_animations,
+            &mut self.animation_runtime,
+            &mut self.animation_sync,
+        );
+        if let Some(status) = self.animations.take_status() {
+            eprintln!("online animation: {status}");
+        }
+        self.skyboxes = loaded.skyboxes;
+        self.scene_guid = loaded.guid;
+        self.scene_path = Some(scene_path);
+    }
+
     pub(crate) fn save_scene(&mut self, save_as: bool) {
         let Some(path) = self.pick_save_path(save_as) else {
             return;

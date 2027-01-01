@@ -5,13 +5,20 @@
 
 mod host;
 mod lag;
+pub mod runtime;
 
 use std::fmt;
 
 use physics::{PhysicsSettings, Tick};
 use sim::{ServerGame, SimWorld, Simulation, TickBoundary};
 
-pub use host::{ReplicationConfig, ReplicationHostConfig, ReplicationMetrics, ReplicationServer};
+pub use host::{
+    ConnectionEvent, ReplicationConfig, ReplicationHostConfig, ReplicationMetrics,
+    ReplicationServer,
+};
+pub use runtime::{
+    ServerHooks, ServerRuntime, ServerRuntimeConfig, TICK_HZ, TICK_INTERVAL_MS, TICK_NANOS,
+};
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {

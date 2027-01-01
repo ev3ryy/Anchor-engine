@@ -111,6 +111,20 @@ pub struct ReplicationMetrics {
     pub lag_max_rewind_ticks: u32,
 }
 
+/// Session lifecycle visible to the server runtime. Emitted in connection order; the runtime
+/// turns these into project player entities and owner bindings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectionEvent {
+    Connected {
+        connection: ConnectionId,
+        peer: SocketAddr,
+    },
+    Disconnected {
+        connection: ConnectionId,
+        reason: net::DisconnectReason,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClientPhase {
     Loading {
@@ -239,6 +253,7 @@ pub struct ReplicationServer {
     last_frame: Option<(u64, WorldState)>,
     owner_motions: BTreeMap<NetId, OwnerMotion>,
     pending_events: Vec<(bool, ReplicatedEvent)>,
+    connection_events: VecDeque<ConnectionEvent>,
     next_event_id: u32,
     metrics: ReplicationMetrics,
 }
@@ -288,6 +303,7 @@ impl ReplicationServer {
             last_frame: None,
             owner_motions: BTreeMap::new(),
             pending_events: Vec::new(),
+            connection_events: VecDeque::new(),
             next_event_id: 1,
             metrics: ReplicationMetrics::default(),
         })
@@ -307,6 +323,11 @@ impl ReplicationServer {
 
     pub fn connection_count(&self) -> usize {
         self.clients.len()
+    }
+
+    /// Next session lifecycle event, oldest first.
+    pub fn pop_connection_event(&mut self) -> Option<ConnectionEvent> {
+        self.connection_events.pop_front()
     }
 
     pub fn confirmed_baseline(&self, connection: ConnectionId) -> Option<u32> {
@@ -538,7 +559,11 @@ impl ReplicationServer {
         }
         for event in events {
             match event {
-                ServerEvent::Connected { connection, .. } => {
+                ServerEvent::Connected {
+                    peer,
+                    connection,
+                    ..
+                } => {
                     let mut client = ClientReplica::new(now_ms, &self.config);
                     client.reset_for_world(self.world.epoch);
                     if let Some(owner) = self.pending_owners.remove(&connection.0) {
@@ -546,10 +571,22 @@ impl ReplicationServer {
                     }
                     self.clients.insert(connection.0, client);
                     self.send_prepare_world(connection, now_ms);
+                    self.connection_events.push_back(ConnectionEvent::Connected {
+                        connection,
+                        peer,
+                    });
                 }
-                ServerEvent::Disconnected { connection, .. } => {
+                ServerEvent::Disconnected {
+                    connection,
+                    reason,
+                    ..
+                } => {
                     self.clients.remove(&connection.0);
                     self.pending_owners.remove(&connection.0);
+                    self.connection_events.push_back(ConnectionEvent::Disconnected {
+                        connection,
+                        reason,
+                    });
                 }
                 ServerEvent::Message {
                     connection,

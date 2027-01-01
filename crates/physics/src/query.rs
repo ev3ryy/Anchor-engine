@@ -29,6 +29,41 @@ fn finite(value: Vec3) -> bool {
 }
 
 impl Physics {
+    /// Whether a character could grow to `height` and still stand at its current feet position.
+    ///
+    /// Only world and prop geometry blocks growth; other characters are ignored, as they are by
+    /// Jolt's own character shape fitting. The character keeps its current radius.
+    pub fn character_height_fits(&self, entity: Entity, height: f32) -> bool {
+        let Some(slot) = self.character_lookup.get(&entity).copied() else {
+            return false;
+        };
+        let Some(entry) = self.characters.get(slot as usize) else {
+            return false;
+        };
+        let radius = entry.tuning.radius;
+        if !height.is_finite() || height <= radius * 2.0 || height > 16.0 {
+            return false;
+        }
+        let Ok(shape) = oxijolt::Shape::new_capsule(height * 0.5 - radius, radius) else {
+            return false;
+        };
+        let center = entry.state.position + Vec3::Y * (height * 0.5);
+        let query = oxijolt::CollideShape::new(
+            &shape,
+            shape::rvec3(center),
+            shape::quat(scene::Quat::IDENTITY),
+        );
+        let layers = [
+            oxijolt::ObjectLayer::new(0),
+            oxijolt::ObjectLayer::new(1),
+            STATIC_PROP_LAYER,
+        ];
+        let filter = oxijolt::QueryFilter::new().object_layers(&layers);
+        self.world
+            .collide_shape(&query, &filter)
+            .is_ok_and(|hits| hits.iter().all(|hit| hit.penetration_depth <= 0.02))
+    }
+
     /// The closest body `origin + direction * max_distance` meets, among bodies on `layer` (every
     /// layer when `None`).
     ///

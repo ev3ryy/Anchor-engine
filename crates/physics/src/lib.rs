@@ -547,6 +547,21 @@ impl Physics {
     /// queued. The commands are not consumed here; [`Self::step`] drains the queue afterwards.
     fn update_characters(&mut self) -> Result<(), Error> {
         for entry in self.characters.iter_mut() {
+            let height = self
+                .body_commands
+                .iter()
+                .rev()
+                .find_map(|command| match command {
+                    BodyCommand::CharacterHeight { entity, height }
+                        if *entity == entry.entity =>
+                    {
+                        Some(*height)
+                    }
+                    _ => None,
+                });
+            if let Some(height) = height {
+                let _ = character::resize(&mut self.world, entry, height)?;
+            }
             let velocity = self
                 .body_commands
                 .iter()
@@ -589,7 +604,8 @@ impl Physics {
                 BodyCommand::SetLinearVelocity { entity, velocity } => {
                     (entity, Kind::LinearVelocity(velocity))
                 }
-                BodyCommand::CharacterVelocity { .. } => continue,
+                BodyCommand::CharacterVelocity { .. }
+                | BodyCommand::CharacterHeight { .. } => continue,
             };
             let Some(slot) = self.lookup.get(&entity).copied() else {
                 continue;
@@ -829,6 +845,12 @@ impl Physics {
     pub fn character_velocity(&self, entity: Entity) -> Option<Vec3> {
         let slot = *self.character_lookup.get(&entity)? as usize;
         self.characters.get(slot).map(|entry| entry.state.velocity)
+    }
+
+    /// Current capsule height of a character, in metres.
+    pub fn character_height(&self, entity: Entity) -> Option<f32> {
+        let slot = *self.character_lookup.get(&entity)? as usize;
+        self.characters.get(slot).map(|entry| entry.tuning.height)
     }
 
     /// Surface normal of the ground under a supported character, in world space.

@@ -171,6 +171,34 @@ fn resolved_velocity(
     resolved
 }
 
+/// Attempts to change a capsule's height around its fixed feet. Returns whether the new shape fit.
+pub(crate) fn resize(
+    world: &mut oxijolt::PhysicsWorld,
+    entry: &mut CharacterEntry,
+    height: f32,
+) -> Result<bool, Error> {
+    if !height.is_finite() || height <= entry.tuning.radius * 2.0 || height > 16.0 {
+        return Ok(false);
+    }
+    if (height - entry.tuning.height).abs() <= 1.0e-5 {
+        return Ok(true);
+    }
+    let shape =
+        oxijolt::Shape::new_capsule(height * 0.5 - entry.tuning.radius, entry.tuning.radius)?;
+    let old_height = entry.tuning.height;
+    let mut character = world.character_mut(entry.id)?;
+    character.set_shape_offset(shape::vec3(Vec3::new(0.0, height * 0.5, 0.0)))?;
+    // Character contacts keep a small padding, so touching the floor is not a penetration.
+    // Blocks that truly overlap by more than this tolerance still reject the growth.
+    let fits = character.set_shape(&shape, 0.02, &oxijolt::QueryFilter::new())?;
+    if fits {
+        entry.tuning.height = height;
+    } else {
+        character.set_shape_offset(shape::vec3(Vec3::new(0.0, old_height * 0.5, 0.0)))?;
+    }
+    Ok(fits)
+}
+
 /// Feet for a frame drawn between ticks: `alpha` of the way from the last tick to this one.
 pub(crate) fn blended_position(entry: &CharacterEntry, alpha: f32) -> Vec3 {
     entry.previous.lerp(entry.state.position, alpha)

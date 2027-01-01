@@ -24,4 +24,7 @@ pub enum BodyCommand {
     /// capsule by exactly this velocity; it adds no gravity and no input of its own. A character
     /// with no command this tick is given zero velocity, so it stays where it is.
     CharacterVelocity { entity: Entity, velocity: Vec3 },
+    /// Resizes a character's capsule while keeping its feet at the current position. Growth that
+    /// would overlap the world is rejected and the old height stays.
+    CharacterHeight { entity: Entity, height: f32 },
 }

@@ -405,6 +405,7 @@ fn upload(
         )
     });
 
+    let pinned = document.pinned;
     let albedo = load_map(
         table,
         render,
@@ -412,6 +413,7 @@ fn upload(
         &document.albedo,
         render::TextureClass::Color,
         albedo_dirty,
+        pinned,
         existing.as_ref().map(|(_, map, _, _)| map),
     );
     let normal = load_map(
@@ -421,6 +423,7 @@ fn upload(
         &document.normal,
         render::TextureClass::Normal,
         normal_dirty,
+        pinned,
         existing.as_ref().map(|(_, _, map, _)| map),
     );
     let orm = load_map(
@@ -430,6 +433,7 @@ fn upload(
         &document.orm,
         render::TextureClass::Orm,
         orm_dirty,
+        pinned,
         existing.as_ref().map(|(_, _, _, map)| map),
     );
 
@@ -465,6 +469,14 @@ fn upload(
         release_replaced(render, previous_normal.asset, normal.asset);
         release_replaced(render, previous_orm.asset, orm.asset);
     }
+    let policy = if document.pinned {
+        render::TexturePolicy::Pinned
+    } else {
+        render::TexturePolicy::Streamed
+    };
+    for asset in [albedo.asset, normal.asset, orm.asset].into_iter().flatten() {
+        let _ = render.set_texture_policy(asset, policy);
+    }
     gpu.insert(
         id,
         GpuSlot {
@@ -487,6 +499,7 @@ fn upload(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_map(
     table: &mut MaterialTable,
     render: &mut render::Context,
@@ -494,9 +507,10 @@ fn load_map(
     relative_path: &Option<String>,
     class: render::TextureClass,
     dirty: bool,
+    pinned: bool,
     existing: Option<&MapRef>,
 ) -> MapRef {
-    match resolve_map(render, mat_path, relative_path, class, dirty, existing) {
+    match resolve_map(render, mat_path, relative_path, class, dirty, pinned, existing) {
         Ok((texture, asset, warning)) => {
             if let Some(warning) = warning {
                 table.note(warning);
@@ -519,12 +533,14 @@ fn load_map(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_map(
     render: &mut render::Context,
     mat_path: &Path,
     relative_path: &Option<String>,
     class: render::TextureClass,
     dirty: bool,
+    pinned: bool,
     existing: Option<&MapRef>,
 ) -> Result<(render::TextureId, Option<AssetId>, Option<String>), String> {
     let Some(relative) = relative_path else {
@@ -554,8 +570,13 @@ fn resolve_map(
         }
         return Ok((map.texture, Some(cooked.id), None));
     }
+    let policy = if pinned {
+        render::TexturePolicy::Pinned
+    } else {
+        render::TexturePolicy::Streamed
+    };
     let texture = render
-        .request_texture(cooked.id, class, &cooked.ktx2)
+        .request_texture(cooked.id, class, &cooked.ktx2, policy)
         .map_err(|err| err.to_string())?;
     Ok((texture, Some(cooked.id), None))
 }

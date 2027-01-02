@@ -63,6 +63,7 @@ pub struct FrameView<'a> {
     /// Per-entity resolved backend and reserved slice slots for the inspector.
     pub particle_instances: &'a [(scene::Entity, Option<particles::Backend>, u32)],
     pub particle_budget: ParticleBudgetView,
+    pub texture_stats: render::TextureStats,
     /// Runtime status and diagnostics per entity with an `Animator`.
     pub animator_statuses: &'a [AnimatorStatusView],
     /// Prefab instance bindings of the edited scene.
@@ -609,6 +610,7 @@ impl Editor {
                 particle_statuses: view.particle_statuses,
                 particle_instances: view.particle_instances,
                 particle_budget: view.particle_budget,
+                texture_stats: view.texture_stats,
                 animator_statuses: view.animator_statuses,
                 animation_restart_required: view.animation_restart_required,
                 animation_preview: &mut animation_preview,

@@ -54,6 +54,9 @@ pub struct Material {
     pub normal: Option<String>,
     #[serde(default)]
     pub orm: Option<String>,
+    /// Keeps every map of this material at full resolution regardless of screen density.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 impl Material {
@@ -68,6 +71,7 @@ impl Material {
             alpha_cutoff: 0.0,
             normal: None,
             orm: None,
+            pinned: false,
         }
     }
 }

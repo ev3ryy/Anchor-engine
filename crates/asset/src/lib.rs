@@ -83,7 +83,8 @@ use scene::AssetId;
 pub use texture::{
     CookedImage, CookedTexture, ImportSettings, MipFilter, Preview, TextureUsage, ensure_cooked,
     format_import_settings, fresh_thumbnail, import_path as texture_import_path, load_ktx2,
-    parse_import_settings, parse_ktx2, prepare_color_texture, prepare_hdri, prepare_texture,
+    load_ktx2_levels, ktx2_header, parse_import_settings, parse_ktx2, prepare_color_texture,
+    prepare_hdri, prepare_texture,
     preview as texture_preview, read_import_settings, thumbnail, write_import_settings,
 };
 

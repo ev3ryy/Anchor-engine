@@ -106,6 +106,11 @@ impl TonemapMode {
 pub struct RenderSettings {
     #[serde(default)]
     pub vsync: bool,
+    #[serde(default = "default_texture_streaming")]
+    pub texture_streaming: bool,
+    /// Hard cap for resident texture images in MiB. `0` derives the budget from available VRAM.
+    #[serde(default)]
+    pub texture_budget_mb: u32,
     #[serde(default)]
     pub msaa: MsaaSamples,
     #[serde(default)]
@@ -128,11 +133,17 @@ pub struct RenderSettings {
     pub grain_intensity: f32,
 }
 
+fn default_texture_streaming() -> bool {
+    true
+}
+
 impl Default for RenderSettings {
     fn default() -> Self {
         Self {
             // Matches the previous MAILBOX-preferring present mode (uncapped).
             vsync: false,
+            texture_streaming: true,
+            texture_budget_mb: 0,
             msaa: MsaaSamples::Off,
             fxaa_enabled: false,
             exposure: 1.0,

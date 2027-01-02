@@ -242,7 +242,12 @@ impl HudImages {
                     entry.state = ImageState::Missing;
                     return ui::TextureId::MISSING;
                 };
-                match render.request_texture(asset, render::TextureClass::Color, &ktx2) {
+                match render.request_texture(
+                    asset,
+                    render::TextureClass::Color,
+                    &ktx2,
+                    render::TexturePolicy::Pinned,
+                ) {
                     Ok(texture) => {
                         entry.render_texture = Some(texture);
                         entry.state = ImageState::Requested;

@@ -276,6 +276,74 @@ pub fn load_ktx2(path: &Path) -> Result<CookedImage, Error> {
     parse_ktx2(&bytes)
 }
 
+pub fn ktx2_header(path: &Path) -> Result<ktx2::Header, Error> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path).map_err(|err| Error::Texture(err.to_string()))?;
+    let mut head = [0u8; 80];
+    file.read_exact(&mut head)
+        .map_err(|err| Error::Texture(err.to_string()))?;
+    let prefix = ktx2::prefix_len(&head)?;
+    let mut buffer = vec![0u8; prefix];
+    buffer[..80].copy_from_slice(&head);
+    file.seek(SeekFrom::Start(80))
+        .map_err(|err| Error::Texture(err.to_string()))?;
+    file.read_exact(&mut buffer[80..])
+        .map_err(|err| Error::Texture(err.to_string()))?;
+    ktx2::parse_header(&buffer)
+}
+
+/// Reads only the mip levels `[from_level ..]` into a packed buffer whose first level is
+/// relabelled level 0 of the returned image metadata.
+pub fn load_ktx2_levels(path: &Path, from_level: u32) -> Result<CookedImage, Error> {
+    use std::io::{Read, Seek, SeekFrom};
+    let header = ktx2_header(path)?;
+    if from_level >= header.levels {
+        return Err(Error::Texture("ktx2 level is out of range".into()));
+    }
+    let mut file = fs::File::open(path).map_err(|err| Error::Texture(err.to_string()))?;
+    let mut head = [0u8; 80];
+    file.read_exact(&mut head)
+        .map_err(|err| Error::Texture(err.to_string()))?;
+    let prefix = ktx2::prefix_len(&head)?;
+    let mut buffer = vec![0u8; prefix];
+    buffer[..80].copy_from_slice(&head);
+    file.seek(SeekFrom::Start(80))
+        .map_err(|err| Error::Texture(err.to_string()))?;
+    file.read_exact(&mut buffer[80..])
+        .map_err(|err| Error::Texture(err.to_string()))?;
+    let entries = ktx2::level_entries(&buffer)?;
+    let mut payload = Vec::new();
+    let mut levels = Vec::new();
+    for (index, entry) in entries.iter().enumerate().skip(from_level as usize) {
+        let (width, height) =
+            ktx2::level_extent_at(header.width, header.height, index as u32);
+        let expected = ktx2::level_byte_count(header.format, width, height)?;
+        if entry.length != expected as u64 {
+            return Err(Error::Texture("ktx2 level has the wrong size".into()));
+        }
+        let offset = payload.len();
+        let end = payload.len() + entry.length as usize;
+        payload.resize(end, 0);
+        file.seek(SeekFrom::Start(entry.offset))
+            .map_err(|err| Error::Texture(err.to_string()))?;
+        file.read_exact(&mut payload[offset..end])
+            .map_err(|err| Error::Texture(err.to_string()))?;
+        levels.push(ktx2::Level {
+            width,
+            height,
+            offset,
+            bytes: entry.length as usize,
+        });
+    }
+    Ok(CookedImage {
+        format: header.format,
+        width: header.width,
+        height: header.height,
+        bytes: payload,
+        levels,
+    })
+}
+
 fn read_settings(source: &Path) -> Result<ImportSettings, Error> {
     let sidecar = import_path(source);
     let text = fs::read_to_string(&sidecar).map_err(|err| Error::Texture(err.to_string()))?;
@@ -528,12 +596,34 @@ mod tests {
 
     use scene::AssetId;
 
-    use super::{ensure_cooked, thumbnail};
+    use super::{ensure_cooked, ktx2_header, load_ktx2_levels, thumbnail};
     use crate::pak::{self, Kind};
     use crate::texture::bcn::encode_bc7;
     use crate::texture::ktx2::{self, read};
 
     const GUID: &str = "00112233-4455-6677-8899-aabbccddeeff";
+
+    #[test]
+    fn header_and_tail_only_touch_requested_levels() {
+        let root = std::env::temp_dir().join(format!("engine-ktx-tail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let levels = vec![vec![1u8; 64], vec![2u8; 16], vec![3u8; 16], vec![4u8; 16]];
+        let file = ktx2::write(ktx2::BC7_SRGB, 8, 8, &levels).unwrap();
+        let path = root.join("tail.ktx2");
+        fs::write(&path, &file).unwrap();
+        let header = ktx2_header(&path).expect("header");
+        assert_eq!(header.format, ktx2::BC7_SRGB);
+        assert_eq!((header.width, header.height, header.levels), (8, 8, 4));
+        let tail = load_ktx2_levels(&path, 2).expect("tail");
+        assert_eq!(tail.levels.len(), 2);
+        assert_eq!((tail.levels[0].width, tail.levels[0].height), (2, 2));
+        assert_eq!((tail.levels[1].width, tail.levels[1].height), (1, 1));
+        assert_eq!(tail.bytes.len(), 32);
+        assert_eq!(&tail.bytes[..16], &levels[2][..]);
+        assert_eq!(&tail.bytes[16..], &levels[3][..]);
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn cook_writes_ktx2_thumb_and_skips_a_fresh_file() {

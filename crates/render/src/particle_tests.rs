@@ -914,7 +914,8 @@ fn run_checks(window: &Window) -> Result<(), String> {
 fn combined_hardware_checks(window: &Window) -> Result<(), String> {
     run_checks(window)?;
     skinned_checks(window)?;
-    crate::ui_tests::checks(window)
+    crate::ui_tests::checks(window)?;
+    crate::streaming_tests::checks(window)
 }
 
 #[test]

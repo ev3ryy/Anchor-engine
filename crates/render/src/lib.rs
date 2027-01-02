@@ -21,6 +21,9 @@ mod queue;
 mod settings;
 mod shader;
 mod skin;
+mod streaming;
+#[cfg(test)]
+mod streaming_tests;
 mod surface;
 mod swapchain;
 mod sync;
@@ -40,10 +43,12 @@ pub use skin::{
     MAX_SKIN_JOINTS, SKIN_NONE, SKIN_PALETTE_CAPACITY, SkinBounds, SkinDiagnostics, SkinEntry,
     SkinFrame, skin_bounds,
 };
+pub use streaming::TextureStats;
 pub use texture::{
     ImageLevel, PlannedCopy, SamplerId, TextureClass, TextureFormat, TextureId, level_extent,
     mip_count, plan_copies,
 };
+pub use texture_cache::TexturePolicy;
 pub use ui::{UiExternal, UiFrame, UiStats};
 
 pub use ash;
@@ -251,6 +256,12 @@ pub struct Context {
     current_msaa: vk::SampleCountFlags,
     grain_time: f32,
     particle_supported: bool,
+    streaming: streaming::Streaming,
+    frame_index: u64,
+    demands: Vec<(u32, u32)>,
+    visible_textures: Vec<u32>,
+    view_signature: Option<u64>,
+    demand_probe: bool,
     gpu: tracy_gpu::GpuProfiler,
     device: device::DeviceBundle,
     surface: surface::SurfaceBundle,
@@ -389,6 +400,10 @@ impl Context {
             &commands,
             device.graphics.handle,
         );
+        let streaming = streaming::Streaming::new(
+            settings.texture_streaming,
+            settings.texture_budget_mb,
+        );
         Ok(Self {
             shaders,
             ui,
@@ -416,6 +431,12 @@ impl Context {
             current_msaa: vk::SampleCountFlags::TYPE_1,
             grain_time: 0.0,
             particle_supported,
+            streaming,
+            frame_index: 0,
+            demands: Vec::new(),
+            visible_textures: Vec::new(),
+            view_signature: None,
+            demand_probe: false,
             gpu,
             device,
             surface,
@@ -427,6 +448,13 @@ impl Context {
         let vsync_changed = self.settings.vsync != settings.vsync;
         let msaa = effective_msaa(settings.msaa, self.sample_support).as_vk();
         let msaa_changed = self.current_msaa != msaa;
+        let streaming_changed = self.settings.texture_streaming != settings.texture_streaming
+            || self.settings.texture_budget_mb != settings.texture_budget_mb;
+        if streaming_changed {
+            self.streaming
+                .configure(settings.texture_streaming, settings.texture_budget_mb);
+            self.view_signature = None;
+        }
         self.settings = settings;
         if msaa_changed {
             unsafe { self.device.device.device_wait_idle() }?;
@@ -538,9 +566,37 @@ impl Context {
         id: scene::AssetId,
         class: TextureClass,
         path: impl AsRef<std::path::Path>,
+        policy: TexturePolicy,
     ) -> Result<TextureId, Error> {
+        let policy = if self.settings.texture_streaming {
+            policy
+        } else {
+            TexturePolicy::Pinned
+        };
         self.textures
-            .request(&mut self.bindless, id, class, path.as_ref())
+            .request(&mut self.bindless, id, class, path.as_ref(), policy)
+    }
+
+    pub fn set_texture_policy(
+        &mut self,
+        id: scene::AssetId,
+        policy: TexturePolicy,
+    ) -> Result<(), Error> {
+        let policy = if self.settings.texture_streaming {
+            policy
+        } else {
+            TexturePolicy::Pinned
+        };
+        self.textures.set_policy(&mut self.bindless, id, policy)
+    }
+
+    pub fn texture_stats(&self) -> TextureStats {
+        self.streaming.stats(
+            self.bindless.texture_bytes(),
+            self.textures.pinned_bytes(),
+            self.textures.resident_count(),
+            self.textures.pending_loads(),
+        )
     }
 
     pub fn release_texture(&mut self, id: scene::AssetId) -> Result<(), Error> {
@@ -570,7 +626,7 @@ impl Context {
     }
 
     pub fn streaming(&self) -> bool {
-        self.textures.busy() || self.meshes.streaming()
+        self.textures.busy() || self.meshes.streaming() || self.demand_probe
     }
 
     pub fn queue_mesh(&mut self, id: scene::AssetId, mesh: &scene::MeshData) {
@@ -663,10 +719,14 @@ impl Context {
             self.wait_frame()?;
         }
         self.gpu.collect(&self.device.device)?;
+        self.frame_index = self.frame_index.wrapping_add(1);
         {
             let _span = profile::span!("streaming", profile::COLOR_RENDER);
             self.bindless.retire_submitted_staging();
             self.meshes.retire();
+            self.textures.begin_frame();
+            self.bindless.take_texture_demands(&mut self.demands);
+            self.textures.apply_demands(&self.demands, self.frame_index);
             self.textures.pump(&mut self.bindless)?;
         }
         {
@@ -802,7 +862,14 @@ impl Context {
         };
         {
             let _span = profile::span!("streaming", profile::COLOR_RENDER);
-            self.poll_textures()?;
+            if self.frame_index % 30 == 1 {
+                let (limit, heap) = self.device.memory_limit(&self.instance.instance);
+                self.streaming.set_limits(limit, heap);
+            }
+            self.streaming
+                .refresh(gpu_mem::device_bytes(), self.bindless.texture_bytes());
+            self.textures
+                .poll(&mut self.bindless, &self.streaming, self.frame_index)?;
         }
 
         let mut skin_draws = std::mem::take(&mut self.skin_draws);
@@ -935,6 +1002,41 @@ impl Context {
             );
         } else {
             draw_list.clear();
+        }
+        {
+            let _span = profile::span!("streaming", profile::COLOR_RENDER);
+            self.visible_textures.clear();
+            for batch in &draw_list.batches {
+                let Some((textures, type_id)) = self.bindless.material_textures(batch.material_index)
+                else {
+                    continue;
+                };
+                let count = if type_id == material::TYPE_PBR { 3 } else { 1 };
+                for slot in textures.iter().take(count) {
+                    self.visible_textures.push(*slot);
+                }
+            }
+            self.visible_textures.sort_unstable();
+            self.visible_textures.dedup();
+            self.textures
+                .note_visible(&mut self.bindless, &self.visible_textures, self.frame_index)?;
+            self.textures.update_streaming(
+                &mut self.bindless,
+                &mut self.streaming,
+                self.frame_index,
+            )?;
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            for value in camera.view_proj(frame_extent).to_cols_array() {
+                value.to_bits().hash(&mut hasher);
+            }
+            frame_extent.width.hash(&mut hasher);
+            frame_extent.height.hash(&mut hasher);
+            self.visible_textures.hash(&mut hasher);
+            draw_list.batches.len().hash(&mut hasher);
+            let signature = hasher.finish();
+            self.demand_probe = self.view_signature != Some(signature);
+            self.view_signature = Some(signature);
         }
         let (meshes, descriptor_set, material_buffers, cutout) = {
             let _span = profile::span!("instances", profile::COLOR_RENDER);
@@ -1314,10 +1416,6 @@ impl Context {
             self.current_msaa,
         )?;
         Ok(())
-    }
-
-    fn poll_textures(&mut self) -> Result<(), Error> {
-        self.textures.poll(&mut self.bindless)
     }
 
     fn wait_frame(&self) -> Result<(), Error> {

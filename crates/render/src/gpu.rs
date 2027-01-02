@@ -79,6 +79,7 @@ pub struct GpuImage {
     memory: vk::DeviceMemory,
     image: vk::Image,
     pub view: vk::ImageView,
+    bytes: vk::DeviceSize,
 }
 
 impl Drop for GpuImage {
@@ -257,11 +258,16 @@ impl GpuImage {
             memory,
             image,
             view,
+            bytes: requirements.size,
         })
     }
 
     pub fn image(&self) -> vk::Image {
         self.image
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
     }
 }
 

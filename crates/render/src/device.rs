@@ -9,6 +9,29 @@ pub struct DeviceBundle {
     pub texture_capacity: u32,
     /// `1.0` when the device has no sampler anisotropy. Otherwise at most 8.
     pub anisotropy: f32,
+    pub memory_budget: bool,
+    pub memory_heap: u32,
+    pub memory_heap_size: u64,
+}
+
+impl DeviceBundle {
+    /// Returns `(driver_limit, heap_size)` for the device-local heap. `driver_limit` is the
+    /// driver's per-process budget when `VK_EXT_memory_budget` is available, otherwise the heap.
+    pub fn memory_limit(&self, instance: &Instance) -> (u64, u64) {
+        let limit = if self.memory_budget {
+            let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            let mut properties =
+                vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+            unsafe {
+                instance.get_physical_device_memory_properties2(self.physical_device, &mut properties);
+            }
+            let budget = budget.heap_budget[self.memory_heap as usize];
+            if budget > 0 { budget } else { self.memory_heap_size }
+        } else {
+            self.memory_heap_size
+        };
+        (limit, self.memory_heap_size)
+    }
 }
 
 impl Drop for DeviceBundle {
@@ -49,10 +72,18 @@ pub fn create(
         .dynamic_rendering(true)
         .shader_demote_to_helper_invocation(true);
     let mut maintenance5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
-    let extension_names = [
+    let memory_budget = has_extension(
+        instance,
+        physical_device,
+        ash::ext::memory_budget::NAME,
+    )?;
+    let mut extension_names = vec![
         ash::khr::swapchain::NAME.as_ptr(),
         ash::khr::maintenance5::NAME.as_ptr(),
     ];
+    if memory_budget {
+        extension_names.push(ash::ext::memory_budget::NAME.as_ptr());
+    }
     let mut features = vk::PhysicalDeviceFeatures2::default().features(
         vk::PhysicalDeviceFeatures::default()
             .texture_compression_bc(true)
@@ -74,6 +105,20 @@ pub fn create(
 
     let device = unsafe { instance.create_device(physical_device, &create_info, None) }?;
     let graphics = queue::get(&device, family);
+    let memory = unsafe { instance.get_physical_device_memory_properties(physical_device) };
+    let mut memory_heap = 0u32;
+    let mut memory_heap_size = 0u64;
+    for index in 0..memory.memory_heap_count {
+        let heap = memory.memory_heaps[index as usize];
+        if heap
+            .flags
+            .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+            && heap.size > memory_heap_size
+        {
+            memory_heap = index;
+            memory_heap_size = heap.size;
+        }
+    }
 
     Ok(DeviceBundle {
         physical_device,
@@ -81,16 +126,25 @@ pub fn create(
         graphics,
         texture_capacity,
         anisotropy,
+        memory_budget,
+        memory_heap,
+        memory_heap_size,
     })
 }
 
 fn has_maintenance5(instance: &Instance, device: vk::PhysicalDevice) -> Result<bool, Error> {
+    has_extension(instance, device, ash::khr::maintenance5::NAME)
+}
+
+fn has_extension(
+    instance: &Instance,
+    device: vk::PhysicalDevice,
+    wanted: &std::ffi::CStr,
+) -> Result<bool, Error> {
     let extensions = unsafe { instance.enumerate_device_extension_properties(device)? };
-    Ok(extensions.iter().any(|extension| {
-        extension
-            .extension_name_as_c_str()
-            .is_ok_and(|name| name == ash::khr::maintenance5::NAME)
-    }))
+    Ok(extensions
+        .iter()
+        .any(|extension| extension.extension_name_as_c_str().is_ok_and(|name| name == wanted)))
 }
 
 fn device_type_rank(device_type: vk::PhysicalDeviceType) -> u8 {
@@ -104,7 +158,7 @@ fn device_type_rank(device_type: vk::PhysicalDeviceType) -> u8 {
 }
 
 pub(crate) const MIN_TEXTURE_CAPACITY: u32 = 64;
-const MAX_TEXTURE_CAPACITY: u32 = 1024;
+const MAX_TEXTURE_CAPACITY: u32 = 8192;
 
 pub(crate) fn texture_capacity(
     per_stage_images: u32,
@@ -279,7 +333,7 @@ mod tests {
 
     #[test]
     fn texture_capacity_uses_both_image_limits_and_the_stage_budget() {
-        assert_eq!(texture_capacity(4096, 8192, 2048), MAX_TEXTURE_CAPACITY);
+        assert_eq!(texture_capacity(65000, 65000, 65000), MAX_TEXTURE_CAPACITY);
         assert_eq!(texture_capacity(512, 256, 1024), 256);
         assert_eq!(texture_capacity(128, 4096, 64), 64);
         assert!(texture_capacity(32, 4096, 4096) < MIN_TEXTURE_CAPACITY);

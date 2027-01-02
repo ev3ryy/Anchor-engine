@@ -1020,7 +1020,12 @@ impl<P: game::Project> App<P> {
                     return u32::MAX;
                 }
             };
-            match render.request_texture(id, render::TextureClass::Linear, &cooked.ktx2) {
+            match render.request_texture(
+                id,
+                render::TextureClass::Linear,
+                &cooked.ktx2,
+                render::TexturePolicy::Pinned,
+            ) {
                 Ok(texture) => self.skybox_gpu = Some((id, texture)),
                 Err(err) => {
                     self.file_status.set(err.to_string());
@@ -1313,6 +1318,11 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                 let particle_statuses = self.particles.entity_statuses().to_vec();
                 let particle_instances = self.particles.entity_instances(self.game.particles());
                 let animator_statuses = self.animator_status_views();
+                let texture_stats = self
+                    .render
+                    .as_ref()
+                    .map(|render| render.texture_stats())
+                    .unwrap_or_default();
                 let particle_budget = {
                     let budget = self.game.particles().cpu.budget();
                     let metrics = self.game.particles().metrics();
@@ -1383,6 +1393,7 @@ impl<P: game::Project> ApplicationHandler for App<P> {
                                 particle_statuses: &particle_statuses,
                                 particle_instances: &particle_instances,
                                 particle_budget,
+                                texture_stats,
                                 animator_statuses: &animator_statuses,
                                 animation_restart_required: self.animation_restart_required,
                                 prefabs: &mut self.prefabs,

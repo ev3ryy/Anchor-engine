@@ -351,6 +351,42 @@ impl TextureStore {
         Ok(())
     }
 
+    /// Total device memory held by texture images, including pending and lease-retired images.
+    pub fn bytes(&self) -> u64 {
+        let mut total = 0u64;
+        for slot in &self.textures {
+            if let Some(image) = slot.image.as_ref() {
+                total += image.bytes();
+            }
+            if let Some(image) = slot.pending.as_ref() {
+                total += image.bytes();
+            }
+            for image in &slot.leased_old {
+                total += image.bytes();
+            }
+        }
+        for item in &self.pending {
+            total += item.image.bytes();
+        }
+        for item in &self.freed {
+            if let Some(image) = item.image.as_ref() {
+                total += image.bytes();
+            }
+            if let Some(image) = item.pending.as_ref() {
+                total += image.bytes();
+            }
+        }
+        total
+    }
+
+    /// Switches a live slot back to its class fallback view and drops its image once the frame
+    /// fence signals. The slot and its handle stay valid so the texture can be re-uploaded later.
+    pub fn release_image(&mut self, id: TextureId, class: TextureClass) -> Result<(), Error> {
+        self.require_live(id)?;
+        let view = self.fallback_views[class.fallback_index() as usize];
+        self.queue_view(id, view)
+    }
+
     pub fn reserve(&mut self, class: TextureClass) -> Result<TextureId, Error> {
         let index = self.allocate()?;
         let slot = &mut self.textures[index as usize];

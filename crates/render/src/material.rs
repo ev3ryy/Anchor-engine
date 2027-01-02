@@ -230,6 +230,22 @@ impl MaterialStore {
         Ok(())
     }
 
+    /// Texture slots used by a live material: `(albedo, normal, orm, type_id)`.
+    pub fn textures(&self, index: u32) -> Option<([u32; 3], u32)> {
+        let slot = self.slots.get(index as usize)?;
+        if !slot.live {
+            return None;
+        }
+        Some((
+            [
+                slot.header.textures[0],
+                slot.header.textures[1],
+                slot.header.textures[2],
+            ],
+            slot.header.type_id,
+        ))
+    }
+
     pub fn is_cutout(&self, index: u32) -> bool {
         let Some(slot) = self.slots.get(index as usize) else {
             return false;

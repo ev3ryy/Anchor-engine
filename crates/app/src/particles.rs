@@ -1098,7 +1098,12 @@ fn load_particle_texture(
         asset::ensure_cooked(&source).map_err(|err| err.to_string())?
     };
     let texture = render
-        .request_texture(cooked.id, render::TextureClass::Color, &cooked.ktx2)
+        .request_texture(
+            cooked.id,
+            render::TextureClass::Color,
+            &cooked.ktx2,
+            render::TexturePolicy::Pinned,
+        )
         .map_err(|err| err.to_string())?;
     let index = render
         .texture_index(texture)

@@ -22,6 +22,93 @@ const MODEL_BC4: u32 = 131;
 const MODEL_BC5: u32 = 132;
 const MODEL_BC7: u32 = 134;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub levels: u32,
+}
+
+/// Parses the KTX2 header without touching the payload. `bytes` must cover the header, the level
+/// index and the descriptor block.
+pub fn parse_header(bytes: &[u8]) -> Result<Header, Error> {
+    if bytes.len() < 80 || bytes[..12] != IDENTIFIER {
+        return Err(Error::Texture("not a ktx2 file".into()));
+    }
+    let format = read_u32(bytes, 12)?;
+    if format == 0 || model_of(format).is_err() {
+        return Err(Error::Texture(format!("unsupported vkFormat {format}")));
+    }
+    let width = read_u32(bytes, 20)?;
+    let height = read_u32(bytes, 24)?;
+    let levels = read_u32(bytes, 40)?;
+    let dfd_offset = read_u32(bytes, 48)? as usize;
+    let dfd_length = read_u32(bytes, 52)? as usize;
+    if width == 0 || height == 0 || levels == 0 || dfd_length == 0 {
+        return Err(Error::Texture("ktx2 header is empty".into()));
+    }
+    let dfd_end = dfd_offset
+        .checked_add(dfd_length)
+        .ok_or_else(|| Error::Texture("ktx2 dfd is out of range".into()))?;
+    if dfd_end > bytes.len() || dfd_length < 16 {
+        return Err(Error::Texture("ktx2 dfd is out of range".into()));
+    }
+    let transfer = bytes[dfd_offset + 4 + 10];
+    let model = bytes[dfd_offset + 4 + 8];
+    let (expected_transfer, expected_model, _) = model_of(format)?;
+    if transfer != expected_transfer as u8 || model != expected_model as u8 {
+        return Err(Error::Texture("ktx2 dfd does not match vkFormat".into()));
+    }
+    Ok(Header {
+        format,
+        width,
+        height,
+        levels,
+    })
+}
+
+/// Number of bytes needed to hold the header, level index and DFD block.
+pub fn prefix_len(bytes: &[u8]) -> Result<usize, Error> {
+    if bytes.len() < 80 || bytes[..12] != IDENTIFIER {
+        return Err(Error::Texture("not a ktx2 file".into()));
+    }
+    let levels = read_u32(bytes, 40)? as usize;
+    let dfd_offset = read_u32(bytes, 48)? as usize;
+    let dfd_length = read_u32(bytes, 52)? as usize;
+    let index_end = levels
+        .checked_mul(24)
+        .and_then(|size| size.checked_add(80))
+        .ok_or_else(|| Error::Texture("ktx2 index is out of range".into()))?;
+    let dfd_end = dfd_offset
+        .checked_add(dfd_length)
+        .ok_or_else(|| Error::Texture("ktx2 dfd is out of range".into()))?;
+    Ok(index_end.max(dfd_end))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LevelEntry {
+    pub offset: u64,
+    pub length: u64,
+}
+
+pub fn level_entries(bytes: &[u8]) -> Result<Vec<LevelEntry>, Error> {
+    let header = parse_header(bytes)?;
+    let mut entries = Vec::with_capacity(header.levels as usize);
+    for index in 0..header.levels as usize {
+        let entry = 80 + index * 24;
+        entries.push(LevelEntry {
+            offset: read_u64(bytes, entry)?,
+            length: read_u64(bytes, entry + 8)?,
+        });
+    }
+    Ok(entries)
+}
+
+pub fn level_extent_at(width: u32, height: u32, level: u32) -> (u32, u32) {
+    level_extent(width, height, level)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Decoded {
     pub format: u32,

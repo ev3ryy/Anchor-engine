@@ -56,6 +56,7 @@ pub(crate) struct Panels<'a> {
     pub particle_statuses: &'a [(scene::Entity, particles::InstanceStatus)],
     pub particle_instances: &'a [(scene::Entity, Option<particles::Backend>, u32)],
     pub particle_budget: crate::ParticleBudgetView,
+    pub texture_stats: render::TextureStats,
     pub animator_statuses: &'a [crate::AnimatorStatusView],
     pub animation_restart_required: bool,
     pub animation_preview: &'a mut crate::animation_preview::AnimationPreview,
@@ -473,6 +474,7 @@ impl TabViewer for Panels<'_> {
                         ui.colored_label(egui::Color32::RED, format!("{name}: {error}"));
                     }
                 }
+                texture_stats(ui, self.texture_stats);
                 particle_stats(ui, self.particle_budget, self.particle_statuses);
             }
             Tab::Console => {
@@ -2460,6 +2462,34 @@ fn flag_row<T: egui::emath::Numeric>(ui: &mut egui::Ui, label: &str, value: &mut
     });
 }
 
+fn texture_stats(ui: &mut egui::Ui, stats: render::TextureStats) {
+    let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+    ui.separator();
+    if !stats.streaming {
+        ui.label(format!(
+            "textures  streaming off · resident {:.0} MiB",
+            mb(stats.resident_bytes)
+        ));
+        return;
+    }
+    ui.label(format!(
+        "textures  resident {:.0} / target {:.0} MiB · pinned {:.0} MiB",
+        mb(stats.resident_bytes),
+        mb(stats.target),
+        mb(stats.pinned_bytes)
+    ));
+    ui.label(format!(
+        "          vram limit {:.0} MiB · other {:.0} MiB · pending {}",
+        mb(stats.driver_limit),
+        mb(stats.engine_other),
+        stats.pending_loads
+    ));
+    ui.label(format!(
+        "          live {} · load {} · demote {} · release {}",
+        stats.resident_count, stats.promotions, stats.demotions, stats.releases
+    ));
+}
+
 fn particle_stats(
     ui: &mut egui::Ui,
     budget: crate::ParticleBudgetView,
@@ -4270,6 +4300,10 @@ pub(crate) fn material_body(
             });
         draft.document.sampler = sampler;
     });
+    ui.checkbox(
+        &mut draft.document.pinned,
+        "Pinned to full resolution (first-person / hero assets)",
+    );
     for (label, usage, field) in [
         ("Albedo", asset::TextureUsage::Color, MapField::Albedo),
         ("Normal", asset::TextureUsage::Normal, MapField::Normal),

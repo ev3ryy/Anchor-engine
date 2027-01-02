@@ -12,6 +12,23 @@ use crate::material::{
 use crate::shader::layout::{FRAME_PUSH_BYTES, frame_push_stages};
 use crate::texture::{SamplerId, TextureId, TextureStore};
 
+pub const TEXTURE_STREAM_STRIDE: usize = 32;
+
+/// Mirrors `TextureStreamState` in `bindless_lib.slang`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TextureStreamState {
+    pub base_width: u32,
+    pub base_height: u32,
+    pub full_levels: u32,
+    pub resident_from: u32,
+    pub demand: u32,
+    pub pad: [u32; 3],
+}
+
+const _: () =
+    assert!(std::mem::size_of::<TextureStreamState>() == TEXTURE_STREAM_STRIDE);
+
 enum Resolved {
     Unlit {
         albedo: u32,
@@ -42,6 +59,7 @@ pub struct Bindless {
     worlds: GpuBuffer,
     lights: GpuBuffer,
     skin_matrices: GpuBuffer,
+    texture_streaming: GpuBuffer,
     textures: TextureStore,
     materials: MaterialStore,
 }
@@ -207,6 +225,30 @@ impl Bindless {
             }
         };
 
+        let stream_bytes =
+            texture_capacity as vk::DeviceSize * TEXTURE_STREAM_STRIDE as vk::DeviceSize;
+        let texture_streaming = match GpuBuffer::host_visible(
+            instance,
+            physical_device,
+            device,
+            stream_bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+        ) {
+            Ok(buffer) => buffer,
+            Err(err) => {
+                drop(skin_matrices);
+                drop(lights);
+                drop(worlds);
+                drop(params);
+                drop(headers);
+                unsafe {
+                    device.destroy_descriptor_pool(pool, None);
+                    device.destroy_pipeline_layout(pipeline_layout, None);
+                    device.destroy_descriptor_set_layout(set_layout, None);
+                }
+                return Err(err);
+            }
+        };
         let mut heap = Self {
             device: device.clone(),
             set_layout,
@@ -219,19 +261,35 @@ impl Bindless {
             worlds,
             lights,
             skin_matrices,
+            texture_streaming,
             textures: TextureStore::new(instance, physical_device, device, texture_capacity),
             materials: MaterialStore::new(MATERIAL_CAPACITY),
         };
+        let mapped = heap
+            .texture_streaming
+            .mapped()
+            .cast::<TextureStreamState>();
+        for index in 0..texture_capacity as usize {
+            // SAFETY: `index` is inside the mapped buffer of `texture_capacity` entries.
+            unsafe {
+                mapped.add(index).write(TextureStreamState {
+                    demand: u32::MAX,
+                    ..TextureStreamState::default()
+                });
+            }
+        }
         let header = heap.headers.buffer;
         let params = heap.params.buffer;
         let worlds = heap.worlds.buffer;
         let lights = heap.lights.buffer;
         let skin = heap.skin_matrices.buffer;
+        let streaming = heap.texture_streaming.buffer;
         heap.write_buffer(2, header)?;
         heap.write_buffer(3, params)?;
         heap.write_buffer(4, worlds)?;
         heap.write_buffer(5, lights)?;
         heap.write_buffer(6, skin)?;
+        heap.write_buffer(7, streaming)?;
         heap.create_samplers(anisotropy)?;
         Ok(heap)
     }
@@ -286,7 +344,72 @@ impl Bindless {
             let _ = self.textures.free(id);
             return Err(err);
         }
+        self.set_texture_stream(id.index, 0, 0, 0, 0);
         Ok(id)
+    }
+
+    pub fn texture_bytes(&self) -> u64 {
+        self.textures.bytes()
+    }
+
+    pub fn release_texture_image(
+        &mut self,
+        id: TextureId,
+        class: crate::texture::TextureClass,
+    ) -> Result<(), Error> {
+        self.textures.release_image(id, class)
+    }
+
+    pub fn set_texture_stream(
+        &mut self,
+        index: u32,
+        base_width: u32,
+        base_height: u32,
+        full_levels: u32,
+        resident_from: u32,
+    ) {
+        let count = (self.texture_streaming.size() as usize) / TEXTURE_STREAM_STRIDE;
+        if index as usize >= count {
+            return;
+        }
+        let entry = unsafe {
+            self.texture_streaming
+                .mapped()
+                .cast::<TextureStreamState>()
+                .add(index as usize)
+        };
+        // SAFETY: `index` is inside the mapped streaming table.
+        unsafe {
+            (*entry).base_width = base_width;
+            (*entry).base_height = base_height;
+            (*entry).full_levels = full_levels;
+            (*entry).resident_from = resident_from;
+            (*entry).demand = u32::MAX;
+        }
+    }
+
+    /// Reads and clears the shader demand table: `(texture slot, finest needed original level)`.
+    pub fn take_texture_demands(&mut self, out: &mut Vec<(u32, u32)>) {
+        out.clear();
+        let count = (self.texture_streaming.size() as usize) / TEXTURE_STREAM_STRIDE;
+        let mapped = self
+            .texture_streaming
+            .mapped()
+            .cast::<TextureStreamState>();
+        for index in 0..count {
+            // SAFETY: `index` is inside the mapped streaming table.
+            unsafe {
+                let entry = &mut *mapped.add(index);
+                if entry.demand != u32::MAX {
+                    out.push((index as u32, entry.demand));
+                    entry.demand = u32::MAX;
+                }
+            }
+        }
+    }
+
+    pub fn material_textures(&self, index: u32) -> Option<([u32; 3], u32)> {
+        self.materials.textures(index)
     }
 
     pub fn show_error(&mut self, id: TextureId) -> Result<(), Error> {
@@ -336,6 +459,7 @@ impl Bindless {
     }
 
     pub fn free_texture(&mut self, id: TextureId) -> Result<(), Error> {
+        self.set_texture_stream(id.index, 0, 0, 0, 0);
         self.textures.free(id)
     }
 
@@ -611,9 +735,15 @@ fn create_set_layout(
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(1)
             .stage_flags(mesh),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(7)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(stages),
     ];
     let flags = [
         vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND,
+        vk::DescriptorBindingFlags::empty(),
         vk::DescriptorBindingFlags::empty(),
         vk::DescriptorBindingFlags::empty(),
         vk::DescriptorBindingFlags::empty(),
@@ -666,7 +796,7 @@ fn create_pool(device: &Device, texture_capacity: u32) -> Result<vk::DescriptorP
         },
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_BUFFER,
-            descriptor_count: 5,
+            descriptor_count: 6,
         },
     ];
     let info = vk::DescriptorPoolCreateInfo::default()

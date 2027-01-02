@@ -16,6 +16,7 @@ const BINDLESS_PARAMS: u32 = 3;
 const BINDLESS_WORLDS: u32 = 4;
 const BINDLESS_LIGHTS: u32 = 5;
 const BINDLESS_SKIN_MATRICES: u32 = 6;
+const BINDLESS_TEXTURE_STREAMING: u32 = 7;
 const SAMPLER_COUNT: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -354,7 +355,8 @@ fn canonical(binding: &Binding) -> Result<(), String> {
         | BINDLESS_PARAMS
         | BINDLESS_WORLDS
         | BINDLESS_LIGHTS
-        | BINDLESS_SKIN_MATRICES => (vk::DescriptorType::STORAGE_BUFFER, false, 1),
+        | BINDLESS_SKIN_MATRICES
+        | BINDLESS_TEXTURE_STREAMING => (vk::DescriptorType::STORAGE_BUFFER, false, 1),
         other => {
             return Err(format!(
                 "descriptor set 0 binding {other} is not part of the bindless layout"
@@ -521,6 +523,8 @@ mod tests {
         assert_eq!(find_binding(set, 5).count, 1);
         assert_eq!(find_binding(set, 6).ty, vk::DescriptorType::STORAGE_BUFFER);
         assert_eq!(find_binding(set, 6).count, 1);
+        assert_eq!(find_binding(set, 7).ty, vk::DescriptorType::STORAGE_BUFFER);
+        assert_eq!(find_binding(set, 7).count, 1);
     }
 
     #[test]

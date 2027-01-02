@@ -51,6 +51,21 @@ StructuredBuffer<WorldMatrix> worlds;
 [[vk::binding(5, 0)]]
 StructuredBuffer<Light> lights;
 
+// Mirrors `TextureStreamState` in `bindless.rs`. `demand` is reset to 0xFFFFFFFF by the CPU.
+struct TextureStreamState {
+    uint base_width;
+    uint base_height;
+    uint full_levels;
+    uint resident_from;
+    uint demand;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+[[vk::binding(7, 0)]]
+RWStructuredBuffer<TextureStreamState> texture_streaming;
+
 struct UnlitParams {
     float4 color;
 };
@@ -72,6 +87,27 @@ float mip_bias_from_flags(uint flags) {
         quarters -= 256;
     }
     return float(quarters) * 0.25;
+}
+
+// Reports the finest original mip level the current screen-space footprint needs. Gradients are
+// analytic (V-buffer shading has no hardware derivatives); `mip_bias` matches sample_texture_grad.
+void report_texture_demand(uint texture_index, float2 uv_dx, float2 uv_dy, float mip_bias) {
+    uint slot = NonUniformResourceIndex(texture_index);
+    TextureStreamState state = texture_streaming[slot];
+    if (state.base_width == 0 || state.full_levels == 0 || state.resident_from == 0) {
+        return;
+    }
+    float2 size = float2(state.base_width, state.base_height);
+    float rho = max(length(uv_dx * size), length(uv_dy * size));
+    if (!(rho > 0.0) || !(rho < 1.0e18)) {
+        return;
+    }
+    float lod = log2(rho) + mip_bias;
+    float level = clamp(floor(lod), 0.0, float(state.full_levels - 1));
+    uint k = uint(level);
+    if (k < state.resident_from) {
+        InterlockedMin(texture_streaming[slot].demand, k);
+    }
 }
 
 float4 sample_texture(uint texture_index, uint sampler_index, float2 uv, float mip_bias) {

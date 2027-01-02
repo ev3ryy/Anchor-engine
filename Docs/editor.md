@@ -8,7 +8,7 @@ The editor is a dock of panels over one scene. `editor.ron` beside `project.ron`
 | Assets | The project's files, with previews |
 | Viewport | The scene, drawn from the free camera |
 | Inspector | The selected entity's components |
-| Stats | Frame time, camera pose, script failures, particle pools/backends/rejections and cooked format version |
+| Stats | Frame time, camera pose, script failures, texture streaming residency/budget, particle pools/backends/rejections and cooked format version |
 | Console | `print` output from scripts |
 | Timeline | Clip preview, scrub bar and event markers for the selected entity's `Animator` |
 
@@ -212,6 +212,7 @@ The rows below it edit the material file, and the same rows appear in the previe
 | Alpha Cutoff | A scalar above 0 makes the material a cut-out |
 | Sampler | One of `LinearRepeat`, `LinearClamp`, `NearestRepeat`, `NearestClamp` |
 | Albedo, Normal, ORM | A texture path relative to the material file, with a thumbnail |
+| Pinned | Keeps every map at full resolution regardless of screen texel density; used for first-person weapons, hands and equipment |
 
 A colour or scalar drag is one undo step and writes the file when the pointer is released. A map change writes the file immediately.
 

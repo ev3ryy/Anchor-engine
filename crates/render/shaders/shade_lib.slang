@@ -294,6 +294,7 @@ float3 shade_surface(uint2 id, float2 pixel, uint2 tile_pixel) {
 
     MaterialRef material = materials[NonUniformResourceIndex(instance.material_index)];
     float mip_bias = mip_bias_from_flags(material.flags);
+    report_texture_demand(material.textures[0], uv_dx, uv_dy, mip_bias);
     float4 albedo_tex = sample_texture_grad(material.textures[0], material.samplers[0], uv, uv_dx, uv_dy, mip_bias);
     if (material.type_id == 0) {
         return float3(1.0, 0.0, 1.0);
@@ -308,6 +309,8 @@ float3 shade_surface(uint2 id, float2 pixel, uint2 tile_pixel) {
 
     PbrParams params = material_params.Load<PbrParams>(material.param_offset);
     float3 albedo = albedo_tex.rgb * params.base_color.rgb;
+    report_texture_demand(material.textures[1], uv_dx, uv_dy, mip_bias);
+    report_texture_demand(material.textures[2], uv_dx, uv_dy, mip_bias);
     float4 orm = sample_texture_grad(material.textures[2], material.samplers[0], uv, uv_dx, uv_dy, mip_bias);
     float ao = orm.r;
     float roughness = clamp(orm.g * params.roughness, 0.045, 1.0);

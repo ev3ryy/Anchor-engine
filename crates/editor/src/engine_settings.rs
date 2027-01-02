@@ -131,6 +131,17 @@ fn render_section(
     ui.checkbox(&mut settings.vsync, "VSync");
 
     ui.add_space(8.0);
+    ui.label("Texture streaming");
+    ui.checkbox(&mut settings.texture_streaming, "Enabled");
+    ui.add_enabled(
+        settings.texture_streaming,
+        egui::DragValue::new(&mut settings.texture_budget_mb)
+            .speed(64.0)
+            .range(0..=65536)
+            .prefix("Budget MiB (0 = auto): "),
+    );
+
+    ui.add_space(8.0);
     ui.label("Anti-aliasing");
     let choices = msaa_choices(msaa_supported, settings.msaa);
     egui::ComboBox::from_id_salt("engine-msaa")

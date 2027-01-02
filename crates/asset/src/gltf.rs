@@ -981,6 +981,7 @@ impl<'a> Importer<'a> {
             alpha_cutoff,
             normal,
             orm,
+            pinned: false,
         };
         crate::material::save_material(&self.output.join(&relative), &file)?;
         self.material_paths.insert(guid.clone(), relative);
@@ -1005,6 +1006,7 @@ impl<'a> Importer<'a> {
             alpha_cutoff: 0.0,
             normal: None,
             orm: None,
+            pinned: false,
         };
         crate::material::save_material(&self.output.join(&relative), &file)?;
         self.material_paths.insert(guid.clone(), relative);

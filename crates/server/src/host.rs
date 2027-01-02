@@ -12,13 +12,13 @@ use replication::protocol::{
 };
 use replication::{
     ArchetypeId, Baseline, Change, ComponentDelta, ComponentFull, ControlMessage, EntityDelta,
-    EntitySpawn, Epoch, Interest, NetId, NetSchema, OwnerMotion, ReplicatedEvent,
+    EntitySpawn, Epoch, Interest, NetId, NetSchema, OwnerMode, OwnerMotion, ReplicatedEvent,
     ReplicationLimits, ResolvedSchema, Snapshot, WorldDescriptor, WorldState,
 };
 use scene::Scene;
 use sim::{
-    InputAccept, InputPacket, InputQueue, LagMetrics, MovementInput, NetState, SimWorld,
-    Simulation, UserCmd, ViewTime,
+    InputAccept, InputCommand, InputPacket, InputQueue, LagMetrics, NetState, SimWorld,
+    Simulation, TickInput, ViewTime,
 };
 
 use crate::Error;
@@ -148,7 +148,7 @@ struct SentSnapshot {
     tick: u64,
 }
 
-struct ClientReplica {
+struct ClientReplica<C: InputCommand> {
     owner: Option<NetId>,
     phase: ClientPhase,
     next_snapshot_id: u32,
@@ -162,12 +162,12 @@ struct ClientReplica {
     pending_ack: bool,
     last_progress_ms: u64,
     deferred_since: BTreeMap<NetId, u64>,
-    input: InputQueue,
+    input: InputQueue<C>,
     last_cmd_seq: u32,
     last_cmd_tick: u32,
 }
 
-impl ClientReplica {
+impl<C: InputCommand> ClientReplica<C> {
     fn new(now_ms: u64, config: &ReplicationConfig) -> Self {
         let bucket = if config.snapshot_budget_bytes_per_sec == 0 {
             TokenBucket::unlimited()
@@ -243,13 +243,13 @@ impl ClientReplica {
     }
 }
 
-pub struct ReplicationServer {
+pub struct ReplicationServer<C: InputCommand> {
     net: net::Server,
     schema: ResolvedSchema,
     config: ReplicationConfig,
     world: WorldDescriptor,
     interest: Box<dyn Interest>,
-    clients: BTreeMap<u32, ClientReplica>,
+    clients: BTreeMap<u32, ClientReplica<C>>,
     pending_owners: BTreeMap<u32, Option<NetId>>,
     last_frame: Option<(u64, WorldState)>,
     owner_motions: BTreeMap<NetId, OwnerMotion>,
@@ -259,7 +259,7 @@ pub struct ReplicationServer {
     metrics: ReplicationMetrics,
 }
 
-impl ReplicationServer {
+impl<C: InputCommand> ReplicationServer<C> {
     pub fn new(
         config: ReplicationHostConfig,
         identity: net::ServerIdentity,
@@ -610,7 +610,7 @@ impl ReplicationServer {
     }
 
     fn handle_input(&mut self, connection: ConnectionId, data: &[u8]) {
-        let packet = match InputPacket::decode(data) {
+        let packet = match InputPacket::<C>::decode(data) {
             Ok(packet) => packet,
             Err(_) => {
                 self.metrics.input_malformed += 1;
@@ -626,19 +626,22 @@ impl ReplicationServer {
         };
         self.metrics.input_packets_received += 1;
         self.metrics.input_commands_received += packet.commands.len() as u64;
-        for mut command in packet.commands {
-            command.sanitize(max_interp);
-            match client.input.accept(command) {
+        for entry in packet.commands {
+            match client.input.accept(entry.seq, entry.command, max_interp) {
                 InputAccept::Accepted => {}
                 _ => self.metrics.input_commands_dropped += 1,
             }
         }
     }
 
-    /// Drains each live client's reorder queue for `tick` into the world's [`MovementInput`].
-    /// At most one command per client and tick is applied; a client with no command gets an empty
-    /// command and consumes no sequence. The returned order is by owner `NetId`.
-    pub fn apply_inputs<S: Simulation>(&mut self, world: &mut SimWorld<S>, tick: u64) {
+    /// Drains each live client's reorder queue for `tick` into the world's [`TickInput`].
+    /// At most one command per client and tick is applied; a client with no command gets a
+    /// default command and consumes no sequence. The order is by owner `NetId`.
+    pub fn apply_inputs<S: Simulation<Command = C>>(
+        &mut self,
+        world: &mut SimWorld<S>,
+        tick: u64,
+    ) {
         world.configure_lag(lag_config(&self.config));
         let tick32 = tick.min(u64::from(u32::MAX)) as u32;
         let mut owners: Vec<(NetId, ConnectionId)> = self
@@ -652,7 +655,7 @@ impl ReplicationServer {
             .collect();
         owners.sort_by_key(|(owner, connection)| (*owner, connection.0));
 
-        let mut selected: Vec<(sim::NetId, UserCmd)> = Vec::with_capacity(owners.len());
+        let mut selected: Vec<(sim::NetId, C)> = Vec::with_capacity(owners.len());
         let mut seen = BTreeSet::new();
         let mut view_time_clamped = 0u64;
         for (owner, connection) in owners {
@@ -677,7 +680,7 @@ impl ReplicationServer {
                         last_delivered_tick: client.confirmed_tick,
                         delivery_interval_ticks: client.delivery_interval_ticks,
                         srtt_ms,
-                        claimed_interp_delay: command.interp_delay,
+                        claimed_interp_delay: command.interp_delay(),
                     };
                     if clamp_command_view_time(&mut command, &state, &self.config) {
                         view_time_clamped += 1;
@@ -687,7 +690,7 @@ impl ReplicationServer {
                 }
                 None => {
                     self.metrics.input_empty_ticks += 1;
-                    selected.push((sim::NetId(owner.0), UserCmd::default()));
+                    selected.push((sim::NetId(owner.0), C::default()));
                 }
             }
         }
@@ -705,7 +708,7 @@ impl ReplicationServer {
 
         let input = world
             .resources_mut()
-            .get_or_insert_with(MovementInput::new);
+            .get_or_insert_with(TickInput::<C>::new);
         input.clear();
         for (owner, command) in selected {
             input.set(owner, command);
@@ -914,9 +917,21 @@ impl ReplicationServer {
         for (id, entity) in state.iter() {
             let visible =
                 owner == Some(*id) || self.interest.relevance(owner, *id, entity).is_some();
-            if visible {
-                out.insert(*id, entity.clone());
+            if !visible {
+                continue;
             }
+            let mut entity = entity.clone();
+            if owner != Some(*id) {
+                // Owner-only components (private inventories, hidden stats) never leave the
+                // server for another client. Baselines and deltas both derive from this filtered
+                // state, so a removed component stays removed consistently.
+                entity.components.retain(|component_id, _| {
+                    self.schema
+                        .component(*component_id)
+                        .map_or(true, |component| component.owner != OwnerMode::Owner)
+                });
+            }
+            out.insert(*id, entity);
         }
         out
     }
@@ -1192,8 +1207,8 @@ impl ReplicationServer {
     }
 }
 
-fn update_deferred(
-    client: Option<&mut ClientReplica>,
+fn update_deferred<C: InputCommand>(
+    client: Option<&mut ClientReplica<C>>,
     all_changes: &BTreeSet<NetId>,
     selected: &BTreeSet<NetId>,
     tick: u64,

@@ -7,7 +7,10 @@ use physics::PhysicsSettings;
 use replication::{Epoch, NetId as RepNetId, NetSchema, WorldDescriptor};
 use scene::{Character, Collider, ColliderShape, Entity, RigidBody, Scene, Vec3};
 use server::{ReplicationConfig, ReplicationHostConfig, ReplicationServer};
-use sim::{BUTTON_JUMP, InputQueue, MovementSimulation, SimWorld, UserCmd};
+use sim::{BaseCommand, InputQueue, MovementConfig, MovementSimulation, SimWorld};
+
+const BUTTON_JUMP: u32 = 1 << 2;
+const BUTTON_SPRINT: u32 = 1 << 4;
 
 const TICK_MS: f64 = 1000.0 / 64.0;
 const BUILD: u8 = 7;
@@ -114,6 +117,11 @@ fn build_world(player_count: usize) -> (SimWorld<MovementSimulation>, Vec<Entity
         players.push(player);
     }
     world.sync();
+    world.resources_mut().insert(MovementConfig {
+        sprint_button: BUTTON_SPRINT,
+        jump_button: BUTTON_JUMP,
+        ..MovementConfig::default()
+    });
     (world, players)
 }
 
@@ -129,23 +137,28 @@ fn build_prediction_world(index: usize) -> (SimWorld<MovementSimulation>, Entity
     floor_positions(world.scene_mut());
     let player = add_player(world.scene_mut(), player_start(index));
     world.sync();
+    world.resources_mut().insert(MovementConfig {
+        sprint_button: BUTTON_SPRINT,
+        jump_button: BUTTON_JUMP,
+        ..MovementConfig::default()
+    });
     (world, player)
 }
 
-fn command(forward: i16, strafe: i16, jump: bool) -> UserCmd {
-    UserCmd {
+fn command(forward: i16, strafe: i16, jump: bool) -> BaseCommand {
+    BaseCommand {
         r#move: [strafe, forward],
         yaw: 0,
         pitch: 0,
         buttons: if jump { BUTTON_JUMP } else { 0 },
         pressed: if jump { BUTTON_JUMP } else { 0 },
         interp_delay: 2,
-        ..UserCmd::default()
+        ..BaseCommand::default()
     }
 }
 
 struct ClientHarness {
-    client: Client,
+    client: Client<BaseCommand>,
     addr: SocketAddr,
     prediction_attached: bool,
     bound: bool,
@@ -154,7 +167,7 @@ struct ClientHarness {
 
 struct Harness {
     net: VirtualNetwork,
-    server: ReplicationServer,
+    server: ReplicationServer<BaseCommand>,
     world: SimWorld<MovementSimulation>,
     server_players: Vec<Entity>,
     clients: Vec<ClientHarness>,
@@ -479,11 +492,11 @@ fn duplicate_input_packets_do_not_execute_a_command_twice() {
     harness.run_until_world(2_000);
     harness.run_ms(500);
     let mut queue = InputQueue::new();
-    let mut cmd = command(32767, 0, false);
-    cmd.seq = 1;
-    let _ = queue.accept(cmd);
-    let _ = queue.accept(cmd);
-    assert_eq!(queue.poll(0).map(|c| c.seq), Some(1));
+    let cmd = command(32767, 0, false);
+    let _ = queue.accept(1, cmd, 8);
+    let _ = queue.accept(1, cmd, 8);
+    assert!(queue.poll(0).is_some());
+    assert_eq!(queue.last_cmd_seq(), 1);
     assert!(queue.poll(1).is_none());
 }
 
@@ -494,9 +507,9 @@ fn empty_input_ticks_do_not_advance_command_sequence() {
         assert!(queue.poll(tick).is_none());
     }
     assert_eq!(queue.last_cmd_seq(), 0);
-    let mut cmd = command(32767, 0, false);
-    cmd.seq = 1;
-    queue.accept(cmd);
-    assert_eq!(queue.poll(5).unwrap().seq, 1);
+    let cmd = command(32767, 0, false);
+    queue.accept(1, cmd, 8);
+    assert!(queue.poll(5).is_some());
+    assert_eq!(queue.last_cmd_seq(), 1);
     assert_eq!(queue.last_cmd_tick(), 5);
 }

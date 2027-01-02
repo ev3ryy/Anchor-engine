@@ -1,8 +1,11 @@
 use physics::PhysicsSettings;
 use scene::{Character, Collider, ColliderShape, RigidBody, Vec3};
 use sim::{
-    BUTTON_JUMP, BUTTON_SPRINT, MovementInput, MovementSimulation, SimWorld, UserCmd,
+    BaseCommand, MovementConfig, MovementSimulation, SimWorld, TickInput,
 };
+
+const BUTTON_JUMP: u32 = 1 << 2;
+const BUTTON_SPRINT: u32 = 1 << 4;
 
 fn world() -> SimWorld<MovementSimulation> {
     let mut world = SimWorld::new(
@@ -75,12 +78,16 @@ fn world() -> SimWorld<MovementSimulation> {
     world.scene_mut().insert(player, Character::default()).unwrap();
     world.insert_net_id(sim::NetId(1), player);
     world.sync();
+    world.resources_mut().insert(MovementConfig {
+        sprint_button: BUTTON_SPRINT,
+        jump_button: BUTTON_JUMP,
+        ..MovementConfig::default()
+    });
     world
 }
 
-fn command(seq: u32, forward: i16, strafe: i16, jump: bool) -> UserCmd {
-    UserCmd {
-        seq,
+fn command(forward: i16, strafe: i16, jump: bool) -> BaseCommand {
+    BaseCommand {
         r#move: [strafe, forward],
         yaw: 0,
         pitch: 0,
@@ -91,14 +98,14 @@ fn command(seq: u32, forward: i16, strafe: i16, jump: bool) -> UserCmd {
         },
         pressed: if jump { BUTTON_JUMP } else { 0 },
         interp_delay: 2,
-        ..UserCmd::default()
+        ..BaseCommand::default()
     }
 }
 
-fn run(world: &mut SimWorld<MovementSimulation>, command: UserCmd) -> u64 {
+fn run(world: &mut SimWorld<MovementSimulation>, command: BaseCommand) -> u64 {
     world
         .resources_mut()
-        .get_or_insert_with(MovementInput::new)
+        .get_or_insert_with(TickInput::new)
         .set(sim::NetId(1), command);
     world.step().unwrap();
     world.state_hash()
@@ -113,7 +120,7 @@ fn movement_replay_is_deterministic_with_obstacles_and_jumping() {
         let forward = if seq < 60 { 32_767 } else { 0 };
         let strafe = if (60..90).contains(&seq) { 32_767 } else { 0 };
         let jump = seq == 10 || seq == 30;
-        let cmd = command(seq, forward, strafe, jump);
+        let cmd = command(forward, strafe, jump);
         let server_hash = run(&mut server, cmd);
         let client_hash = run(&mut client, cmd);
         assert_eq!(server_hash, client_hash, "diverged at tick {}", seq - 1);
@@ -138,7 +145,7 @@ fn different_commands_change_the_hash() {
     let mut second = world();
     let base = first.state_hash();
     assert_eq!(base, second.state_hash());
-    run(&mut first, command(1, 32_767, 0, false));
-    let _ = run(&mut second, command(1, 0, 0, false));
+    run(&mut first, command(32_767, 0, false));
+    let _ = run(&mut second, command(0, 0, false));
     assert_ne!(first.state_hash(), second.state_hash());
 }

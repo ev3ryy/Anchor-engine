@@ -7,7 +7,6 @@ edition = "2024"
 tracy = ["profile/tracy", "net/tracy", "replication/tracy", "scene/tracy", "sim/tracy"]
 
 [dependencies]
-input = { path = "../input" }
 net = { path = "../net" }
 replication = { path = "../replication" }
 scene = { path = "../scene" }

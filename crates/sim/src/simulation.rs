@@ -3,7 +3,7 @@
 use physics::{Physics, Tick};
 use scene::{Registry, Scene};
 
-use crate::{Epoch, Schedule};
+use crate::{Epoch, InputCommand, Schedule};
 
 /// Shared deterministic simulation of a project, compiled into both the server and the client.
 ///
@@ -11,6 +11,9 @@ use crate::{Epoch, Schedule};
 /// runs only systems explicitly marked predicted in the schedule. A `Simulation` is stateless
 /// outside [`crate::Resources`] and scene components, so the same value can drive both sides.
 pub trait Simulation: Sized + 'static {
+    /// Project-defined command carried by input packets and fed to the shared tick.
+    type Command: InputCommand;
+
     /// Registers project components before the first scene exists. Idempotent.
     fn register_components(&self, registry: &mut Registry) {
         let _ = registry;

@@ -27,9 +27,9 @@ use replication::{
     ReplicationLimits, ResolvedSchema, Snapshot, TransformState, WorldState, write_entity,
 };
 use scene::{Entity, Scene};
-use sim::{UserCmd, encode_input_packet};
+use sim::{InputCommand, SequencedCommand, encode_input_packet};
 
-pub use input::{CommandSampler, InputClock, TICK_INTERVAL_MS};
+pub use input::{InputClock, TICK_INTERVAL_MS};
 pub use interpolation::{Interpolation, InterpolationConfig, TICK_MS};
 pub use prediction::{
     PredictionConfig, PredictionOutcome, PredictionSink, PredictionWorld, states_close,
@@ -195,7 +195,7 @@ struct ChunkAssembly {
     received: usize,
 }
 
-pub struct Client {
+pub struct Client<C: InputCommand> {
     transport: net::Client,
     schema: ResolvedSchema,
     limits: ReplicationLimits,
@@ -224,17 +224,17 @@ pub struct Client {
     commands_per_packet: usize,
     max_input_catchup: u32,
     input_seq: u32,
-    recent_commands: VecDeque<UserCmd>,
+    recent_commands: VecDeque<SequencedCommand<C>>,
     input_packet_scratch: Vec<u8>,
     last_confirmed_cmd: u32,
     input_clock: InputClock,
     interpolation: Interpolation,
     owner_id: Option<NetId>,
-    prediction: Option<Box<dyn PredictionSink>>,
+    prediction: Option<Box<dyn PredictionSink<C>>>,
     prediction_state: Option<EntityState>,
 }
 
-impl Client {
+impl<C: InputCommand> Client<C> {
     pub fn new(config: ClientConfig) -> Result<Self, Error> {
         if config.max_baseline_ring == 0 {
             return Err(Error::Protocol("zero baseline ring"));
@@ -363,8 +363,11 @@ impl Client {
 
     /// Installs the shared-simulation predictor used for the local owner. Must be called before
     /// the first command is sent for prediction to cover it.
-    pub fn attach_prediction(&mut self, mut sink: Box<dyn PredictionSink>) {
+    pub fn attach_prediction(&mut self, mut sink: Box<dyn PredictionSink<C>>) {
         sink.configure(&self.schema);
+        if let Some((_, state)) = &self.owner_state {
+            sink.seed_owner_state(state);
+        }
         let state = sink.current_state();
         self.prediction = Some(sink);
         self.prediction_state = state;
@@ -443,14 +446,13 @@ impl Client {
 
     /// Assigns the next session sequence, predicts the command locally, repeats the recent
     /// command window and sends it on the unreliable input lane.
-    pub fn send_command(&mut self, mut command: UserCmd, now_ms: u64) -> Result<u32, Error> {
+    pub fn send_command(&mut self, command: C, now_ms: u64) -> Result<u32, Error> {
         let Some(epoch) = self.epoch else {
             return Err(Error::NotConnected);
         };
         let seq = self.input_seq.wrapping_add(1).max(1);
         self.input_seq = seq;
-        command.seq = seq;
-        self.recent_commands.push_back(command);
+        self.recent_commands.push_back(SequencedCommand { seq, command });
         while self.recent_commands.len() > self.commands_per_packet {
             self.recent_commands.pop_front();
         }
@@ -481,12 +483,8 @@ impl Client {
         if self.recent_commands.is_empty() {
             return Ok(());
         }
-        let mut commands = [UserCmd::default(); sim::MAX_COMMANDS_PER_PACKET];
-        let count = self.recent_commands.len().min(commands.len());
-        for (slot, command) in commands.iter_mut().zip(self.recent_commands.iter()) {
-            *slot = *command;
-        }
-        encode_input_packet(epoch.0, &commands[..count], &mut self.input_packet_scratch);
+        let commands = self.recent_commands.make_contiguous();
+        encode_input_packet(epoch.0, commands, &mut self.input_packet_scratch);
         self.transport.send_latest(
             INPUT_LANE,
             Priority::High,

@@ -9,10 +9,12 @@
 use physics::Physics;
 use scene::{Character, Collider, Entity, Vec3};
 use sim::{
-    ActionClock, BUTTON_FIRE, BUTTON_INTERACT, HitShape, Hitbox, HitscanRequest, LagCompMode,
-    LagHistory, MovementInput, NetState, Schedule, ShotOutcome, Simulation, TickContext, TickPhase,
-    UserCmd,
+    ActionClock, BaseCommand, HitShape, Hitbox, HitscanRequest, LagCompMode, LagHistory, NetState,
+    Schedule, ShotOutcome, Simulation, TickContext, TickInput, TickPhase,
 };
+
+pub const BUTTON_FIRE: u32 = 1 << 0;
+pub const BUTTON_INTERACT: u32 = 1 << 1;
 
 pub const ZONE_HEAD: u16 = 0;
 pub const ZONE_BODY: u16 = 1;
@@ -118,7 +120,7 @@ impl CombatEvents {
 
 struct Scratch {
     ids: Vec<(sim::NetId, Entity)>,
-    commands: Vec<(sim::NetId, UserCmd)>,
+    commands: Vec<(sim::NetId, BaseCommand)>,
 }
 
 impl Default for Scratch {
@@ -133,6 +135,8 @@ impl Default for Scratch {
 pub struct ProjectShared;
 
 impl Simulation for ProjectShared {
+    type Command = BaseCommand;
+
     fn register_components(&self, registry: &mut scene::Registry) {
         let _ = registry.register::<Health>();
         let _ = registry.register::<Weapon>();
@@ -258,8 +262,8 @@ pub fn combat_actions(ctx: &mut TickContext<'_>) {
         .map(|scratch| std::mem::take(&mut scratch.commands))
         .unwrap_or_default();
     commands.clear();
-    if let Some(input) = ctx.resources.get::<MovementInput>() {
-        commands.extend(input.iter());
+    if let Some(input) = ctx.resources.get::<TickInput<BaseCommand>>() {
+        commands.extend(input.iter().map(|(id, command)| (id, *command)));
     }
 
     for (actor, command) in commands.iter().copied() {

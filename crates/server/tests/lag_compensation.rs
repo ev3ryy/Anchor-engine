@@ -11,9 +11,11 @@ use replication::{
 };
 use scene::{Character, Collider, ColliderShape, Entity, RigidBody, Scene, Vec3};
 use server::{ReplicationConfig, ReplicationHostConfig, ReplicationServer};
-use sim::{BUTTON_FIRE, NetId, SimWorld, UserCmd, ViewTime};
+use sim::{BaseCommand, NetId, SimWorld, ViewTime};
+
 use project_shared::{
-    CombatEvent, CombatEvents, Health, ProjectShared, Weapon, prepare_resources, register_project,
+    BUTTON_FIRE, CombatEvent, CombatEvents, Health, ProjectShared, Weapon, prepare_resources,
+    register_project,
 };
 
 const TICK_MS: f64 = 1000.0 / 64.0;
@@ -141,7 +143,7 @@ fn build_world() -> (SimWorld<ProjectShared>, Entity, Entity) {
 
 fn publish_combat_events(
     world: &mut SimWorld<ProjectShared>,
-    server: &mut ReplicationServer,
+    server: &mut ReplicationServer<BaseCommand>,
     tick: u64,
 ) {
     let events = world
@@ -178,14 +180,14 @@ fn publish_combat_events(
 }
 
 struct NetClient {
-    client: Client,
+    client: Client<BaseCommand>,
     addr: SocketAddr,
     bound: bool,
 }
 
 struct Harness {
     net: VirtualNetwork,
-    server: ReplicationServer,
+    server: ReplicationServer<BaseCommand>,
     world: SimWorld<ProjectShared>,
     clients: Vec<NetClient>,
     server_addr: SocketAddr,
@@ -316,12 +318,12 @@ fn forged_view_time_is_clamped_and_damage_replicates_as_state_and_events() {
     // Let both clients confirm a live baseline/snapshot before the shot.
     harness.run_ms(300);
 
-    let command = UserCmd {
+    let command = BaseCommand {
         buttons: BUTTON_FIRE,
         pressed: BUTTON_FIRE,
         view_time: ViewTime::new(99_999, 0xFFFF),
         interp_delay: 2,
-        ..UserCmd::default()
+        ..BaseCommand::default()
     };
     harness.clients[0]
         .client
@@ -387,12 +389,12 @@ fn shot_over_lossy_link_still_resolves_on_server_and_replicates() {
     harness.run_until_world(4_000);
     harness.run_ms(500);
 
-    let command = UserCmd {
+    let command = BaseCommand {
         buttons: BUTTON_FIRE,
         pressed: BUTTON_FIRE,
         view_time: ViewTime::new(harness.tick.min(u64::from(u32::MAX)) as u32, 0),
         interp_delay: 3,
-        ..UserCmd::default()
+        ..BaseCommand::default()
     };
     harness.clients[0]
         .client
@@ -444,12 +446,12 @@ fn peeker_stand_measures_confirmed_shot_latency_across_rtt_and_jitter() {
         harness.run_until_world(5_000);
         harness.run_ms(400);
         let sent_ms = harness.now;
-        let command = UserCmd {
+        let command = BaseCommand {
             buttons: BUTTON_FIRE,
             pressed: BUTTON_FIRE,
             view_time: ViewTime::new(harness.client_render_tick(), 0),
             interp_delay: 2,
-            ..UserCmd::default()
+            ..BaseCommand::default()
         };
         harness.clients[0]
             .client

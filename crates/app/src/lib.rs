@@ -796,7 +796,7 @@ impl<P: game::Project> App<P> {
             let Some(rt) = self.online.as_mut() else {
                 return;
             };
-            std::mem::swap(&mut self.scene, rt.session_mut().scene_mut());
+            std::mem::swap(&mut self.scene, rt.scene_mut());
             rt.apply_camera(&mut self.view.free, now_ms);
         }
         self.scene.update();
@@ -907,7 +907,7 @@ impl<P: game::Project> App<P> {
             let Some(rt) = self.online.as_mut() else {
                 return;
             };
-            std::mem::swap(&mut self.scene, rt.session_mut().scene_mut());
+            std::mem::swap(&mut self.scene, rt.scene_mut());
         }
         let scene_ui = if self.hud.frame_active() {
             let out = self.hud.output();
@@ -2193,7 +2193,7 @@ pub fn run_online<S: online::OnlineSetup>(setup: S, mut launch: Launch) -> Resul
         persist_engine: false,
     };
     launch.mode = Mode::Game;
-    let runtime = online::OnlineRuntime::new_with_scene(server, Box::new(setup), Some(local_scene))
+    let runtime = online::OnlineRuntime::new_with_scene(server, setup, Some(local_scene))
         .map_err(|err| RunError::Online(err.to_string()))?;
     let init = Box::new(online::OnlineInit {
         session,

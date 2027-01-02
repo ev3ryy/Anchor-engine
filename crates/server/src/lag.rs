@@ -5,7 +5,7 @@
 //! tolerance and the hard `max_rewind` window. Forged future times clamp back to the delivered
 //! snapshot, forged old times clamp to the rewind limit; neither can select an arbitrary pose.
 
-use sim::{UserCmd, ViewTime};
+use sim::{InputCommand, ViewTime};
 
 const FIXED_ONE: i64 = 65_536;
 const PHASE_CORRECTION_TICKS: f64 = 0.5;
@@ -99,14 +99,17 @@ pub(crate) fn clamp_view_time(
     ViewTime::new(tick, fraction)
 }
 
-pub(crate) fn clamp_command_view_time(
-    command: &mut UserCmd,
+pub(crate) fn clamp_command_view_time<C: InputCommand>(
+    command: &mut C,
     state: &ViewTimeState,
     config: &crate::ReplicationConfig,
 ) -> bool {
-    let effective = clamp_view_time(state, command.view_time, config);
-    let clamped = effective != command.view_time;
-    command.view_time = effective;
+    let Some(requested) = command.view_time() else {
+        return false;
+    };
+    let effective = clamp_view_time(state, requested, config);
+    let clamped = effective != requested;
+    command.set_view_time(effective);
     clamped
 }
 

@@ -1,12 +1,7 @@
-use client::{
-    CommandSampler, InputClock, Interpolation, InterpolationConfig,
-};
-use input::{Input, Key, MouseButton};
-use replication::{
-    ArchetypeId, EntityState, NetId, TransformState, WorldState,
-};
+use client::{InputClock, Interpolation, InterpolationConfig};
+use replication::{ArchetypeId, EntityState, NetId, TransformState, WorldState};
 use scene::{Quat, Vec3};
-use sim::{BUTTON_JUMP, ViewTime, UserCmd};
+use sim::{BaseCommand, SequencedCommand, ViewTime};
 
 fn state(entities: &[(u32, Vec3)]) -> WorldState {
     let mut world = WorldState::new();
@@ -36,38 +31,6 @@ fn input_clock_keeps_64_hz_and_drops_catchup_bursts() {
     assert_eq!(stalled.take_steps(500), 4);
     assert_eq!(stalled.take_steps(500), 0);
     assert_eq!(stalled.take_steps(516), 1);
-}
-
-#[test]
-fn command_sampler_consumes_press_edges_once() {
-    let mut input = Input::default();
-    input.set_focused(true);
-    input.set_key(Key::W, true, false);
-    input.set_key(Key::Space, true, false);
-    input.set_mouse_button(MouseButton::Left, true);
-    input.add_mouse_delta(100.0, -50.0);
-    let mut sampler = CommandSampler::new(0.002);
-    sampler.observe(&input);
-
-    let first = sampler.build_command(ViewTime::new(10, 0));
-    assert_eq!(first.r#move, [0, 32_767]);
-    assert_ne!(first.buttons & BUTTON_JUMP, 0);
-    assert_ne!(first.buttons & sim::BUTTON_FIRE, 0);
-    assert_ne!(first.pressed & BUTTON_JUMP, 0);
-    assert!(first.yaw != 0 && first.pitch > 0);
-
-    input.end_frame();
-    sampler.observe(&input);
-    let second = sampler.build_command(ViewTime::new(11, 0));
-    assert_eq!(second.pressed & BUTTON_JUMP, 0);
-    assert_ne!(second.buttons & BUTTON_JUMP, 0);
-    assert_eq!(second.r#move, [0, 32_767]);
-
-    input.set_focused(false);
-    sampler.observe(&input);
-    let third = sampler.build_command(ViewTime::new(12, 0));
-    assert_eq!(third.buttons, 0);
-    assert_eq!(third.r#move, [0, 0]);
 }
 
 #[test]
@@ -177,9 +140,8 @@ fn interpolation_clock_is_derived_from_latest_sample() {
 }
 
 #[test]
-fn user_cmd_quantization_roundtrips_through_view_time() {
-    let mut command = UserCmd {
-        seq: 4,
+fn base_command_quantization_roundtrips_through_view_time() {
+    let mut command = BaseCommand {
         r#move: [32_767, -32_767],
         yaw: 32_768,
         pitch: -8192,
@@ -190,11 +152,12 @@ fn user_cmd_quantization_roundtrips_through_view_time() {
     };
     let packet = sim::InputPacket {
         epoch: 1,
-        commands: vec![command],
+        commands: vec![SequencedCommand { seq: 4, command }],
     };
     let bytes = packet.encode();
-    let decoded = sim::InputPacket::decode(&bytes).unwrap();
-    assert_eq!(decoded.commands[0], command);
+    let decoded = sim::InputPacket::<BaseCommand>::decode(&bytes).unwrap();
+    assert_eq!(decoded.commands[0].seq, 4);
+    assert_eq!(decoded.commands[0].command, command);
     command.view_time.fraction = 0xC000;
     assert!((command.view_time.fraction_f32() - 0.75).abs() < 1.0e-4);
 }

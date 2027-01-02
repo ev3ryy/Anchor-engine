@@ -20,9 +20,16 @@ struct Probe {
     flag: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, scene::Component)]
+#[component(name = "secret_probe", default = true)]
+struct Secret {
+    value: u32,
+}
+
 fn schema() -> NetSchema {
     scene::with_registry_mut(|registry| {
         let _ = registry.register::<Probe>();
+        let _ = registry.register::<Secret>();
     });
     let mut schema = NetSchema::new();
     schema
@@ -39,6 +46,12 @@ fn schema() -> NetSchema {
                     },
                 )
                 .field(2, "flag", Quantizer::Bool),
+        )
+        .unwrap();
+    schema
+        .add_component(
+            NetComponentDef::new(2, "secret_probe", DeltaMode::Fields, OwnerMode::Owner)
+                .field(0, "value", Quantizer::U32),
         )
         .unwrap();
     schema
@@ -75,14 +88,14 @@ fn addr(port: u16) -> SocketAddr {
 }
 
 struct TestClient {
-    client: Client,
+    client: Client<()>,
     addr: SocketAddr,
     bound: bool,
 }
 
 struct Fixture {
     net: VirtualNetwork,
-    server: ReplicationServer,
+    server: ReplicationServer<()>,
     clients: Vec<TestClient>,
     scene: Scene,
     entities: Vec<(NetId, Entity, ArchetypeId)>,
@@ -934,6 +947,77 @@ fn owner_state_is_always_in_snapshot_and_owner_stays_visible() {
         replication::NetValue::U32(111)
     );
     let _ = hidden;
+}
+
+#[test]
+fn owner_only_components_never_reach_other_clients() {
+    let mut fx = Fixture::new(replication_config(), LinkProfile::with_latency(5), 2);
+    for id in 1..=2u32 {
+        let entity = fx.scene.spawn();
+        fx.scene
+            .set_local_position(entity, Vec3::new(id as f32, 0.0, 0.0))
+            .unwrap();
+        fx.scene
+            .insert(
+                entity,
+                Probe {
+                    health: id * 10,
+                    heat: 0.0,
+                    flag: false,
+                },
+            )
+            .unwrap();
+        fx.scene.insert(entity, Secret { value: id * 100 }).unwrap();
+        fx.entities.push((NetId(id), entity, ArchetypeId(0)));
+    }
+    fx.connect_all();
+    let owners = [NetId(1), NetId(2)];
+    let mut bound = [false; 2];
+    for _ in 0..600 {
+        let now = fx.now;
+        fx.tick(now);
+        fx.now = now + 1;
+        for index in 0..2 {
+            if !bound[index]
+                && let Some(info) = fx.clients[index].client.connected_info()
+            {
+                fx.server.bind_owner(info.connection, Some(owners[index]));
+                bound[index] = true;
+            }
+        }
+        let ready = (0..2).all(|index| {
+            let client = &fx.clients[index].client;
+            client.has_world()
+                && client.owner_state().is_some()
+                && client.entity(NetId(1)).is_some()
+                && client.entity(NetId(2)).is_some()
+        });
+        if bound.iter().all(|value| *value) && ready {
+            break;
+        }
+    }
+    assert!(bound.iter().all(|value| *value));
+    for index in 0..2 {
+        let own = owners[index];
+        let other = owners[1 - index];
+        let client = &fx.clients[index].client;
+        let own_entity = client.entity(own).expect("own entity mirrored");
+        let other_entity = client.entity(other).expect("other entity mirrored");
+        assert_eq!(
+            client.scene().get::<Secret>(own_entity).unwrap().unwrap().value,
+            own.0 * 100,
+            "client {index} must see its own owner-only component"
+        );
+        assert!(
+            client.scene().get::<Secret>(other_entity).unwrap().is_none(),
+            "client {index} received another player's owner-only component"
+        );
+        let (_, state) = client.owner_state().unwrap();
+        assert!(
+            state.components.contains_key(&replication::NetComponentId(2)),
+            "owner snapshot state must carry the owner-only component"
+        );
+    }
 }
 
 #[test]

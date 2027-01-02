@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use scene::{ColliderShape, Quat, Vec3};
 
-use crate::{NetId, UserCmd};
+use crate::NetId;
 
 const EPSILON: f32 = 1.0e-5;
 
@@ -240,15 +240,7 @@ impl ActionClock {
     }
 }
 
-impl UserCmd {
-    /// Unit look direction from the sanitized command angles. Yaw 0 points toward -Z.
-    pub fn look_direction(self) -> Vec3 {
-        let yaw = self.yaw_radians();
-        let pitch = self.pitch_radians();
-        let horizontal = pitch.cos();
-        Vec3::new(yaw.sin() * horizontal, pitch.sin(), -yaw.cos() * horizontal)
-    }
-}
+
 
 pub(crate) fn normalize_quat(value: Quat) -> Quat {
     let length_squared = value.length_squared();

@@ -84,6 +84,8 @@ fn server_rule_system(ctx: &mut TickContext<'_>) {
 struct Ordered;
 
 impl Simulation for Ordered {
+    type Command = ();
+
     fn build_schedule(&self) -> Schedule {
         // Registered out of order; phase order must still win.
         Schedule::new()
@@ -113,7 +115,9 @@ fn phases_run_in_fixed_order_and_prediction_runs_only_whitelisted_systems() {
 
 struct Empty;
 
-impl Simulation for Empty {}
+impl Simulation for Empty {
+    type Command = ();
+}
 
 #[test]
 fn state_hashes_match_for_identical_worlds_and_change_with_state() {

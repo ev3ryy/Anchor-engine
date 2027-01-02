@@ -2,11 +2,10 @@ mod project_shared;
 
 use physics::PhysicsSettings;
 use scene::{Character, Collider, ColliderShape, Entity, RigidBody, Scene, Vec3};
-use sim::{
-    BUTTON_FIRE, BUTTON_INTERACT, LagConfig, MovementInput, NetId, SimWorld, UserCmd, ViewTime,
-};
+use sim::{BaseCommand, LagConfig, NetId, SimWorld, TickInput, ViewTime};
 use project_shared::{
-    CombatEvent, Door, Health, ProjectShared, Weapon, ZONE_BODY, ZONE_HEAD, prepare_resources,
+    BUTTON_FIRE, BUTTON_INTERACT, CombatEvent, Door, Health, ProjectShared, Weapon, ZONE_BODY,
+    ZONE_HEAD, prepare_resources,
 };
 
 fn settings() -> PhysicsSettings {
@@ -151,17 +150,17 @@ impl Arena {
     fn step_idle(&mut self) -> u64 {
         self.world
             .resources_mut()
-            .get_or_insert_with(MovementInput::new)
+            .get_or_insert_with(TickInput::<BaseCommand>::new)
             .clear();
         let tick = self.world.step().unwrap().0;
         tick
     }
 
-    fn step_command(&mut self, actor: NetId, command: UserCmd) -> u64 {
+    fn step_command(&mut self, actor: NetId, command: BaseCommand) -> u64 {
         let input = self
             .world
             .resources_mut()
-            .get_or_insert_with(MovementInput::new);
+            .get_or_insert_with(TickInput::new);
         input.clear();
         input.set(actor, command);
         self.world.step().unwrap().0
@@ -185,14 +184,14 @@ impl Arena {
     }
 }
 
-fn fire_command(pitch: i16, view_time: ViewTime) -> UserCmd {
-    UserCmd {
+fn fire_command(pitch: i16, view_time: ViewTime) -> BaseCommand {
+    BaseCommand {
         buttons: BUTTON_FIRE,
         pressed: BUTTON_FIRE,
         pitch,
         view_time,
         interp_delay: 2,
-        ..UserCmd::default()
+        ..BaseCommand::default()
     }
 }
 
@@ -582,11 +581,11 @@ fn cooldown_range_and_interactive_door_are_enforced() {
         .unwrap();
     interact.world.sync();
     interact.step_idle();
-    let command = UserCmd {
+    let command = BaseCommand {
         pressed: BUTTON_INTERACT,
         buttons: BUTTON_INTERACT,
         view_time: ViewTime::new(0, 0),
-        ..UserCmd::default()
+        ..BaseCommand::default()
     };
     interact.step_command(NetId(1), command);
     assert!(

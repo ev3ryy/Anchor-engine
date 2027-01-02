@@ -12,9 +12,7 @@ use replication::{
     TransformState, WorldState, write_entity,
 };
 use scene::Entity;
-use sim::{
-    InputPacket, MovementInput, NetId as SimNetId, SimWorld, Simulation, UserCmd,
-};
+use sim::{InputCommand, InputPacket, NetId as SimNetId, SimWorld, Simulation, TickInput};
 
 #[derive(Clone, Copy, Debug)]
 pub struct PredictionConfig {
@@ -56,14 +54,17 @@ pub struct PredictionOutcome {
 }
 
 /// Object-safe bridge between the generic mirror client and a project's shared simulation.
-pub trait PredictionSink {
+pub trait PredictionSink<C: InputCommand> {
     fn configure(&mut self, schema: &ResolvedSchema);
     fn reset(&mut self);
     /// The full replicated world state of the snapshot being applied, delivered before
     /// reconciliation and replay. Projects mirror server-authoritative obstacles (doors, moving
     /// platforms) into their prediction world here; the default keeps owner-only prediction.
     fn apply_world(&mut self, _world: &WorldState, _schema: &ResolvedSchema) {}
-    fn predict(&mut self, seq: u32, command: &UserCmd) -> Option<EntityState>;
+    /// Seeds the predictor with the current authoritative owner state when it is attached, so
+    /// the first predicted command starts from the server's components instead of defaults.
+    fn seed_owner_state(&mut self, _state: &EntityState) {}
+    fn predict(&mut self, seq: u32, command: &C) -> Option<EntityState>;
     fn reconcile(
         &mut self,
         last_cmd_seq: u32,
@@ -87,7 +88,7 @@ pub struct PredictionWorld<S: Simulation> {
     config: PredictionConfig,
     schema: Option<ResolvedSchema>,
     history: VecDeque<(u32, EntityState, Option<OwnerMotion>)>,
-    pending: VecDeque<(u32, UserCmd)>,
+    pending: VecDeque<(u32, S::Command)>,
     current: Option<EntityState>,
     overflowed: bool,
 }
@@ -128,7 +129,7 @@ impl<S: Simulation> PredictionWorld<S> {
         &self.config
     }
 
-    pub fn pending_commands(&self) -> &VecDeque<(u32, UserCmd)> {
+    pub fn pending_commands(&self) -> &VecDeque<(u32, S::Command)> {
         &self.pending
     }
 
@@ -181,12 +182,12 @@ impl<S: Simulation> PredictionWorld<S> {
         true
     }
 
-    fn step_world(&mut self, command: Option<&UserCmd>) {
+    fn step_world(&mut self, command: Option<&S::Command>) {
         let owner = self.owner;
         let input = self
             .world
             .resources_mut()
-            .get_or_insert_with(MovementInput::new);
+            .get_or_insert_with(TickInput::<S::Command>::new);
         input.clear();
         input.set(owner, command.copied().unwrap_or_default());
         let _ = self.world.step_predicted();
@@ -211,7 +212,7 @@ impl<S: Simulation> PredictionWorld<S> {
     fn replay_pending(
         &mut self,
         schema: &ResolvedSchema,
-        pending: Vec<(u32, UserCmd)>,
+        pending: Vec<(u32, S::Command)>,
     ) -> Option<EntityState> {
         self.pending.clear();
         for (seq, command) in pending {
@@ -230,10 +231,19 @@ impl<S: Simulation> PredictionWorld<S> {
     }
 }
 
-impl<S: Simulation> PredictionSink for PredictionWorld<S> {
+impl<S: Simulation> PredictionSink<S::Command> for PredictionWorld<S> {
     fn configure(&mut self, schema: &ResolvedSchema) {
         self.schema = Some(schema.clone());
         self.current = self.capture(schema);
+    }
+
+    fn seed_owner_state(&mut self, state: &EntityState) {
+        let Some(schema) = self.schema.clone() else {
+            return;
+        };
+        if self.set_state(state, None, &schema) {
+            self.current = self.capture(&schema);
+        }
     }
 
     fn reset(&mut self) {
@@ -247,7 +257,7 @@ impl<S: Simulation> PredictionSink for PredictionWorld<S> {
         }
     }
 
-    fn predict(&mut self, seq: u32, command: &UserCmd) -> Option<EntityState> {
+    fn predict(&mut self, seq: u32, command: &S::Command) -> Option<EntityState> {
         let schema = self.schema.clone()?;
         if self.pending.len() >= self.config.max_pending.max(1) {
             self.pending.clear();
@@ -278,7 +288,7 @@ impl<S: Simulation> PredictionSink for PredictionWorld<S> {
             return PredictionOutcome::default();
         };
         let had_current = self.current.is_some();
-        let pending_after: Vec<(u32, UserCmd)> = self
+        let pending_after: Vec<(u32, S::Command)> = self
             .pending
             .iter()
             .filter(|(seq, _)| *seq > last_cmd_seq)
@@ -461,7 +471,7 @@ pub fn states_close(a: &EntityState, b: &EntityState, config: &PredictionConfig)
 }
 
 /// Helper used by tests and simple clients to build the input packet for an epoch.
-pub fn input_packet(epoch: u32, commands: &[UserCmd]) -> Vec<u8> {
+pub fn input_packet<C: InputCommand>(epoch: u32, commands: &[sim::SequencedCommand<C>]) -> Vec<u8> {
     InputPacket {
         epoch,
         commands: commands.to_vec(),

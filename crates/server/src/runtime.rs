@@ -78,7 +78,7 @@ pub trait ServerHooks<S: Simulation> {
     fn after_step(
         &mut self,
         _world: &mut SimWorld<S>,
-        _host: &mut ReplicationServer,
+        _host: &mut ReplicationServer<S::Command>,
         _tick: u64,
     ) -> Result<(), Error> {
         Ok(())
@@ -93,7 +93,7 @@ struct Owner {
 
 pub struct ServerRuntime<S: Simulation, H: ServerHooks<S>> {
     world: SimWorld<S>,
-    host: ReplicationServer,
+    host: ReplicationServer<S::Command>,
     hooks: H,
     endpoint: UdpEndpoint,
     identity: IdentityFingerprint,
@@ -138,11 +138,11 @@ impl<S: Simulation, H: ServerHooks<S>> ServerRuntime<S, H> {
         self.identity
     }
 
-    pub fn host(&self) -> &ReplicationServer {
+    pub fn host(&self) -> &ReplicationServer<S::Command> {
         &self.host
     }
 
-    pub fn host_mut(&mut self) -> &mut ReplicationServer {
+    pub fn host_mut(&mut self) -> &mut ReplicationServer<S::Command> {
         &mut self.host
     }
 

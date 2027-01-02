@@ -331,6 +331,7 @@ mod tests {
             project: Some(root.join("project.ron")),
             mode: Mode::Server,
             ticks: Some(3),
+            connect: None,
         };
         run(ProbeProject(Arc::clone(&probe)), launch).unwrap();
         assert_eq!(probe.play.load(Ordering::Relaxed), 1);

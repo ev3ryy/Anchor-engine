@@ -120,6 +120,19 @@ immutable `TickBoundary`. `game::ClientGame` is the client frame layer (`update`
 `play`, `stop`, `bridge`, `debug_draw`). The legacy `game::Project` remains the temporary combined
 wrapper and implements `ClientGame` through a blanket adapter.
 
+Player commands are project-defined too. The engine owns only the envelope: sequence numbers,
+packet framing, bounded repetition, ordering and deduplication in `sim::InputPacket` /
+`sim::InputQueue`. `Simulation::Command` names the project payload, which implements
+`sim::InputCommand` (`encode`, `decode`, `sanitize`, optional view-time hooks). Systems read the
+current tick's commands from `sim::TickInput<Command>`. `sim::BaseCommand` is an optional
+ready-made payload for humanoid controls with raw `buttons`/`pressed` bits and no engine-defined
+key bindings; projects sample their own input and build commands through
+`app::online::OnlineSetup::sample_input` / `build_command`. Prediction, replication and the
+server runtime are generic over the project command, so adding a new action needs no engine
+change. `OwnerMode::Owner` components are filtered out of baselines and snapshots for every
+client except their owner, and an attached predictor is seeded from the current authoritative
+owner state.
+
 The engine does not name concrete games. A game is its own Cargo project outside the engine
 repository; its binary passes `Launch` to `app::run` and can select the headless server mode with
 `--server`: `cargo run --release -- "D:/ProjectA/project.ron" --server` runs the project without a

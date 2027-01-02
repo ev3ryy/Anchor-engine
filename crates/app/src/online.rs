@@ -10,14 +10,12 @@ use std::net::SocketAddr;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use client::{
-    Client, ClientConfig, ClientMetrics, CommandSampler, PredictionSink, TICK_INTERVAL_MS,
-};
+use client::{Client, ClientConfig, ClientMetrics, PredictionSink, TICK_INTERVAL_MS};
 use net::udp::UdpEndpoint;
 use net::{NetConfig, ServerPin};
 use replication::{NetId, NetSchema, ReplicatedEvent};
 use scene::{AssetId, Entity, Quat, Scene, Vec3};
-use sim::{UserCmd, ViewTime};
+use sim::{InputCommand, ViewTime};
 
 #[derive(Debug)]
 pub enum OnlineError {
@@ -59,6 +57,14 @@ pub struct CameraView {
     pub now_ms: u64,
 }
 
+/// Engine-provided values available when a project builds one 64 Hz command.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CommandContext {
+    pub now_ms: u64,
+    pub view_time: ViewTime,
+    pub interp_delay_ticks: u32,
+}
+
 /// A one-shot sound requested by the project's online presentation layer.
 pub struct SoundRequest {
     pub clip: AssetId,
@@ -71,6 +77,9 @@ pub struct SoundRequest {
 }
 
 pub trait OnlineSetup: 'static {
+    /// Project-owned command payload carried over the input lane and shared with prediction.
+    type Command: InputCommand;
+
     fn net_config(&self) -> NetConfig;
     fn schema(&self) -> NetSchema;
 
@@ -80,27 +89,47 @@ pub trait OnlineSetup: 'static {
     fn register_components(&self, _registry: &mut scene::Registry) {}
 
     /// Registers client archetypes and adds local static scene content (map geometry, lights).
-    fn configure_client(&mut self, client: &mut Client);
+    fn configure_client(&mut self, client: &mut Client<Self::Command>);
 
     /// Builds the shared-simulation predictor for the authoritative local owner.
-    fn build_prediction(&mut self, _owner: NetId) -> Option<Box<dyn PredictionSink>> {
+    fn build_prediction(
+        &mut self,
+        _owner: NetId,
+    ) -> Option<Box<dyn PredictionSink<Self::Command>>> {
         None
     }
 
+    /// Samples frame input once before the command clock generates commands for this frame.
+    fn sample_input(&mut self, _input: &input::Input, _now_ms: u64) {}
+
+    /// Builds the command for one due 64 Hz step. The engine assigns its sequence number,
+    /// repeats it for loss recovery and feeds it to prediction.
+    fn build_command(&mut self, _context: CommandContext) -> Self::Command {
+        Self::Command::default()
+    }
+
+    /// Project view angles used for the engine's optional `CameraView` helper.
+    fn look_angles(&self) -> (f32, f32) {
+        (0.0, 0.0)
+    }
+
+    /// Called once when the authoritative owner state first arrives, with its facing.
+    fn set_look_angles(&mut self, _yaw: f32, _pitch: f32) {}
+
     /// Updates local presentation entities (camera rig, viewmodel) for the current view.
-    fn on_camera(&mut self, _client: &mut Client, _view: &CameraView) {}
+    fn on_camera(&mut self, _client: &mut Client<Self::Command>, _view: &CameraView) {}
 
     /// Places the render camera from the predicted local player state and the sampled look.
     fn update_camera(&mut self, _camera: &mut render::Camera, _view: CameraView) {}
 
     /// Receives replicated presentation events once per frame.
-    fn on_event(&mut self, _client: &mut Client, _event: &ReplicatedEvent) {}
+    fn on_event(&mut self, _client: &mut Client<Self::Command>, _event: &ReplicatedEvent) {}
 
     /// Called after each network pump with the client for project-specific presentation.
-    fn on_frame(&mut self, _client: &mut Client, _input: &input::Input) {}
+    fn on_frame(&mut self, _client: &mut Client<Self::Command>, _input: &input::Input) {}
 
     /// Draws the online HUD into the frame's UI paint list.
-    fn draw_hud(&mut self, _ui: &mut ui::Ui<'_>, _client: &Client) {}
+    fn draw_hud(&mut self, _ui: &mut ui::Ui<'_>, _client: &Client<Self::Command>) {}
 
     /// One-shot presentation sounds queued since the previous frame.
     fn take_sounds(&mut self) -> Vec<SoundRequest> {
@@ -126,10 +155,9 @@ pub struct OnlineInit {
 }
 
 /// Live client session for a windowed game. The caller feeds frame input and draws its scene.
-pub struct OnlineSession {
+pub struct OnlineSession<C: InputCommand> {
     server: SocketAddr,
-    client: Client,
-    sampler: CommandSampler,
+    client: Client<C>,
     last_now_ms: u64,
     started: Instant,
     connected: bool,
@@ -137,7 +165,7 @@ pub struct OnlineSession {
     outgoing: Sender<Vec<u8>>,
 }
 
-impl OnlineSession {
+impl<C: InputCommand> OnlineSession<C> {
     pub fn new(
         server: SocketAddr,
         config: ClientConfig,
@@ -176,7 +204,6 @@ impl OnlineSession {
         Ok(Self {
             server,
             client,
-            sampler: CommandSampler::default(),
             last_now_ms: now_ms,
             started,
             connected: false,
@@ -189,7 +216,7 @@ impl OnlineSession {
         self.started.elapsed().as_millis() as u64
     }
 
-    pub fn attach_prediction(&mut self, sink: Box<dyn PredictionSink>) {
+    pub fn attach_prediction(&mut self, sink: Box<dyn PredictionSink<C>>) {
         self.client.attach_prediction(sink);
     }
 
@@ -201,20 +228,12 @@ impl OnlineSession {
         self.client.scene_mut()
     }
 
-    pub fn client(&self) -> &Client {
+    pub fn client(&self) -> &Client<C> {
         &self.client
     }
 
-    pub fn client_mut(&mut self) -> &mut Client {
+    pub fn client_mut(&mut self) -> &mut Client<C> {
         &mut self.client
-    }
-
-    pub fn sampler(&self) -> &CommandSampler {
-        &self.sampler
-    }
-
-    pub fn sampler_mut(&mut self) -> &mut CommandSampler {
-        &mut self.sampler
     }
 
     pub fn metrics(&self) -> ClientMetrics {
@@ -237,13 +256,13 @@ impl OnlineSession {
         self.client.last_disconnect()
     }
 
-    /// Receives available datagrams, advances the client, generates due 64 Hz commands, sends
-    /// audio-free client packets and writes interpolated remote poses into the mirror scene.
-    pub fn pump(
-        &mut self,
-        now_ms: u64,
-        input: Option<&input::Input>,
-    ) -> Result<(), OnlineError> {
+    /// Receives available datagrams, advances the client, generates due 64 Hz commands through
+    /// the caller's builder, sends client packets and writes interpolated remote poses into the
+    /// mirror scene.
+    pub fn pump<F>(&mut self, now_ms: u64, mut build_command: F) -> Result<(), OnlineError>
+    where
+        F: FnMut(CommandContext) -> C,
+    {
         // Translate the next render frame into a command deadline horizon: a command due before
         // the next frame must be generated and sent now, or a high refresh rate would deliver it
         // after the server tick it belongs to.
@@ -258,21 +277,19 @@ impl OnlineSession {
         }
         self.client.update(now_ms);
 
-        if let Some(input) = input {
-            self.sampler.observe(input);
-        }
         if self.client.has_world() {
-            let delay = self
-                .client
-                .interpolation_delay_ticks()
-                .min(u32::from(u8::MAX)) as u8;
-            self.sampler.set_interp_delay(delay);
+            let interp_delay_ticks = self.client.interpolation_delay_ticks();
             let steps = self.client.take_input_steps_until(now_ms, horizon_ms);
             for _ in 0..steps {
                 let estimated = self.client.render_tick(now_ms).max(0.0);
                 let tick = estimated.floor() as u32;
                 let fraction = ((estimated.fract() * 65_536.0) as u32).min(65_535) as u16;
-                let command: UserCmd = self.sampler.build_command(ViewTime::new(tick, fraction));
+                let context = CommandContext {
+                    now_ms,
+                    view_time: ViewTime::new(tick, fraction),
+                    interp_delay_ticks,
+                };
+                let command = build_command(context);
                 self.client.send_command(command, now_ms)?;
             }
             self.sync_remote_poses(now_ms);
@@ -325,23 +342,31 @@ impl OnlineSession {
     }
 }
 
-/// Owns the live client session plus the project setup: prediction attachment, camera and
-/// presentation callback. The application renders `session.scene()`.
-pub struct OnlineRuntime {
-    session: OnlineSession,
-    setup: Box<dyn OnlineSetup>,
+trait OnlineRuntimeOps {
+    fn now_ms(&self) -> u64;
+    fn pump(&mut self, now_ms: u64, input: &input::Input) -> Result<(), OnlineError>;
+    fn draw_hud(&mut self, ui: &mut ui::Ui<'_>);
+    fn take_sounds(&mut self) -> Vec<SoundRequest>;
+    fn take_animation_commands(&mut self) -> Vec<sim::AnimationCommand>;
+    fn scene_mut(&mut self) -> &mut Scene;
+    fn apply_camera(&mut self, camera: &mut render::Camera, now_ms: u64);
+    fn title(&self) -> Option<String>;
+    fn metrics(&self) -> ClientMetrics;
+    fn is_closed(&self) -> bool;
+    fn last_disconnect(&self) -> Option<net::DisconnectReason>;
+}
+
+struct OnlineRuntimeInner<S: OnlineSetup> {
+    session: OnlineSession<S::Command>,
+    setup: S,
     prediction_key: Option<(u32, u32)>,
     look_key: Option<(u32, u32)>,
 }
 
-impl OnlineRuntime {
-    pub fn new(server: SocketAddr, setup: Box<dyn OnlineSetup>) -> Result<Self, OnlineError> {
-        Self::new_with_scene(server, setup, None)
-    }
-
-    pub fn new_with_scene(
+impl<S: OnlineSetup> OnlineRuntimeInner<S> {
+    fn new_with_scene(
         server: SocketAddr,
-        mut setup: Box<dyn OnlineSetup>,
+        mut setup: S,
         local_scene: Option<Scene>,
     ) -> Result<Self, OnlineError> {
         let net = setup.net_config();
@@ -359,33 +384,31 @@ impl OnlineRuntime {
             look_key: None,
         })
     }
+}
 
-    pub fn now_ms(&self) -> u64 {
+impl<S: OnlineSetup> OnlineRuntimeOps for OnlineRuntimeInner<S> {
+    fn now_ms(&self) -> u64 {
         self.session.now_ms()
     }
 
-    pub fn session(&self) -> &OnlineSession {
-        &self.session
-    }
-
-    pub fn session_mut(&mut self) -> &mut OnlineSession {
-        &mut self.session
-    }
-
-    pub fn metrics(&self) -> ClientMetrics {
+    fn metrics(&self) -> ClientMetrics {
         self.session.metrics()
     }
 
-    pub fn is_closed(&self) -> bool {
+    fn is_closed(&self) -> bool {
         self.session.is_closed()
     }
 
-    pub fn last_disconnect(&self) -> Option<net::DisconnectReason> {
+    fn last_disconnect(&self) -> Option<net::DisconnectReason> {
         self.session.last_disconnect()
     }
 
-    pub fn pump(&mut self, now_ms: u64, input: &input::Input) -> Result<(), OnlineError> {
-        self.session.pump(now_ms, Some(input))?;
+    fn pump(&mut self, now_ms: u64, input: &input::Input) -> Result<(), OnlineError> {
+        self.setup.sample_input(input, now_ms);
+        {
+            let Self { session, setup, .. } = self;
+            session.pump(now_ms, |context| setup.build_command(context))?;
+        }
         let key = match (
             self.session.client().epoch(),
             self.session.client().owner_net_id(),
@@ -411,50 +434,130 @@ impl OnlineRuntime {
                 let forward = state.transform.rotation * Vec3::NEG_Z;
                 let yaw = forward.x.atan2(-forward.z);
                 let pitch = forward.y.clamp(-1.0, 1.0).asin();
-                self.session.sampler_mut().set_look(yaw, pitch);
+                self.setup.set_look_angles(yaw, pitch);
             }
         }
         let events = self.session.client_mut().take_events();
         for event in &events {
             self.setup.on_event(self.session.client_mut(), event);
         }
-        let (yaw, pitch) = self.session.sampler().look();
         {
             let Self { session, setup, .. } = self;
             setup.on_frame(session.client_mut(), input);
         }
+        let (yaw, pitch) = self.setup.look_angles();
         let view = camera_view(self.session.client(), yaw, pitch, now_ms);
-        let Self { session, setup, .. } = self;
-        setup.on_camera(session.client_mut(), &view);
+        {
+            let Self { session, setup, .. } = self;
+            setup.on_camera(session.client_mut(), &view);
+        }
         Ok(())
     }
 
-    pub fn draw_hud(&mut self, ui: &mut ui::Ui<'_>) {
+    fn draw_hud(&mut self, ui: &mut ui::Ui<'_>) {
         let Self { session, setup, .. } = self;
         setup.draw_hud(ui, session.client());
     }
 
-    pub fn take_sounds(&mut self) -> Vec<SoundRequest> {
+    fn take_sounds(&mut self) -> Vec<SoundRequest> {
         self.setup.take_sounds()
     }
 
-    pub fn take_animation_commands(&mut self) -> Vec<sim::AnimationCommand> {
+    fn take_animation_commands(&mut self) -> Vec<sim::AnimationCommand> {
         self.setup.take_animation_commands()
     }
 
-    pub fn apply_camera(&mut self, camera: &mut render::Camera, now_ms: u64) {
-        let Self { session, setup, .. } = self;
-        let (yaw, pitch) = session.sampler().look();
-        let view = camera_view(session.client(), yaw, pitch, now_ms);
-        setup.update_camera(camera, view);
+    fn scene_mut(&mut self) -> &mut Scene {
+        self.session.scene_mut()
     }
 
-    pub fn title(&self) -> Option<String> {
+    fn apply_camera(&mut self, camera: &mut render::Camera, now_ms: u64) {
+        let (yaw, pitch) = self.setup.look_angles();
+        let view = camera_view(self.session.client(), yaw, pitch, now_ms);
+        self.setup.update_camera(camera, view);
+    }
+
+    fn title(&self) -> Option<String> {
         self.setup.title()
     }
 }
 
-fn camera_view(client: &Client, yaw: f32, pitch: f32, now_ms: u64) -> CameraView {
+/// Owns the live client session plus the project setup: prediction attachment, camera and
+/// presentation callback. The application renders its scene.
+pub struct OnlineRuntime {
+    inner: Box<dyn OnlineRuntimeOps>,
+}
+
+impl OnlineRuntime {
+    pub fn new<S: OnlineSetup>(server: SocketAddr, setup: S) -> Result<Self, OnlineError> {
+        Self::new_with_scene(server, setup, None)
+    }
+
+    pub fn new_with_scene<S: OnlineSetup>(
+        server: SocketAddr,
+        setup: S,
+        local_scene: Option<Scene>,
+    ) -> Result<Self, OnlineError> {
+        Ok(Self {
+            inner: Box::new(OnlineRuntimeInner::new_with_scene(
+                server,
+                setup,
+                local_scene,
+            )?),
+        })
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        self.inner.now_ms()
+    }
+
+    pub fn metrics(&self) -> ClientMetrics {
+        self.inner.metrics()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+
+    pub fn last_disconnect(&self) -> Option<net::DisconnectReason> {
+        self.inner.last_disconnect()
+    }
+
+    pub fn pump(&mut self, now_ms: u64, input: &input::Input) -> Result<(), OnlineError> {
+        self.inner.pump(now_ms, input)
+    }
+
+    pub fn draw_hud(&mut self, ui: &mut ui::Ui<'_>) {
+        self.inner.draw_hud(ui);
+    }
+
+    pub fn scene_mut(&mut self) -> &mut Scene {
+        self.inner.scene_mut()
+    }
+
+    pub fn take_sounds(&mut self) -> Vec<SoundRequest> {
+        self.inner.take_sounds()
+    }
+
+    pub fn take_animation_commands(&mut self) -> Vec<sim::AnimationCommand> {
+        self.inner.take_animation_commands()
+    }
+
+    pub fn apply_camera(&mut self, camera: &mut render::Camera, now_ms: u64) {
+        self.inner.apply_camera(camera, now_ms);
+    }
+
+    pub fn title(&self) -> Option<String> {
+        self.inner.title()
+    }
+}
+
+fn camera_view<C: InputCommand>(
+    client: &Client<C>,
+    yaw: f32,
+    pitch: f32,
+    now_ms: u64,
+) -> CameraView {
     let state = client
         .prediction_state()
         .or_else(|| client.owner_state().map(|(_, state)| state));

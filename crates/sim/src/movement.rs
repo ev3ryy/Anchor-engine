@@ -1,10 +1,10 @@
-//! Deterministic character movement from [`UserCmd`] shared by server and client prediction.
+//! Generic character movement helper driven by a project command payload.
 //!
-//! The system runs in [`crate::TickPhase::Movement`] and is part of the prediction whitelist when
-//! a project registers it with [`crate::Schedule::add_predicted_tick_in`]. It only reads the
-//! player's command, the character's previous velocity and grounding from physics, and writes one
-//! `CharacterVelocity` per character in ascending `NetId` order. No wall-clock time, hash iteration
-//! or allocation enters the tick. Not scriptable: movement is shared Rust simulation, not Lua.
+//! The project command type lives in [`crate::TickInput`], filled once per tick from each live
+//! client's queue on the server and with the local owner command in prediction. [`movement_system`]
+//! is an optional helper for commands built on [`crate::BaseCommand`]: it uses configurable raw
+//! button masks and has no hard-coded game bindings. Projects with their own controller can ignore
+//! this module and read their own command type from [`crate::TickInput`].
 
 use std::collections::BTreeMap;
 
@@ -12,40 +12,25 @@ use physics::{BodyCommand, TICK_INTERVAL};
 use scene::Vec3;
 
 use crate::{
-    BUTTON_JUMP, BUTTON_SPRINT, NetId, NetState, Schedule, Simulation, TickContext, TickPhase,
-    UserCmd,
+    BaseCommand, NetId, NetState, Schedule, Simulation, TickContext, TickPhase,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MovementConfig {
-    pub walk_speed: f32,
-    pub sprint_speed: f32,
-    pub jump_speed: f32,
-    pub gravity: f32,
-    /// Downward velocity pressed on grounded characters so they stay glued to slopes.
-    pub ground_stick: f32,
+/// Commands for the current tick keyed by player `NetId`. The server fills it once per tick from
+/// each live client's input queue; prediction fills it with the local owner's command.
+#[derive(Clone, Debug)]
+pub struct TickInput<C> {
+    commands: BTreeMap<NetId, C>,
 }
 
-impl Default for MovementConfig {
+impl<C> Default for TickInput<C> {
     fn default() -> Self {
         Self {
-            walk_speed: 5.0,
-            sprint_speed: 8.0,
-            jump_speed: 5.0,
-            gravity: 9.81,
-            ground_stick: 0.25,
+            commands: BTreeMap::new(),
         }
     }
 }
 
-/// Commands for the current tick keyed by player `NetId`. The server fills it once per tick from
-/// each live client's input queue; prediction fills it with the local owner's command.
-#[derive(Clone, Debug, Default)]
-pub struct MovementInput {
-    commands: BTreeMap<NetId, UserCmd>,
-}
-
-impl MovementInput {
+impl<C> TickInput<C> {
     pub fn new() -> Self {
         Self::default()
     }
@@ -54,11 +39,11 @@ impl MovementInput {
         self.commands.clear();
     }
 
-    pub fn set(&mut self, id: NetId, command: UserCmd) {
+    pub fn set(&mut self, id: NetId, command: C) {
         self.commands.insert(id, command);
     }
 
-    pub fn get(&self, id: NetId) -> Option<&UserCmd> {
+    pub fn get(&self, id: NetId) -> Option<&C> {
         self.commands.get(&id)
     }
 
@@ -74,14 +59,42 @@ impl MovementInput {
         self.commands.len()
     }
 
-    /// Commands in ascending `NetId` order; deterministic iteration for action systems.
-    pub fn iter(&self) -> impl Iterator<Item = (NetId, UserCmd)> + '_ {
-        self.commands.iter().map(|(id, command)| (*id, *command))
+    /// Commands in ascending `NetId` order; deterministic iteration for systems.
+    pub fn iter(&self) -> impl Iterator<Item = (NetId, &C)> + '_ {
+        self.commands.iter().map(|(id, command)| (*id, command))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MovementConfig {
+    pub walk_speed: f32,
+    pub sprint_speed: f32,
+    pub jump_speed: f32,
+    pub gravity: f32,
+    /// Downward velocity pressed on grounded characters so they stay glued to slopes.
+    pub ground_stick: f32,
+    /// Raw command button bit that requests sprinting; zero disables sprinting.
+    pub sprint_button: u32,
+    /// Raw command button bit that requests a jump; zero disables jumping.
+    pub jump_button: u32,
+}
+
+impl Default for MovementConfig {
+    fn default() -> Self {
+        Self {
+            walk_speed: 5.0,
+            sprint_speed: 8.0,
+            jump_speed: 5.0,
+            gravity: 9.81,
+            ground_stick: 0.25,
+            sprint_button: 0,
+            jump_button: 0,
+        }
     }
 }
 
 fn command_velocity(
-    command: UserCmd,
+    command: BaseCommand,
     previous: Vec3,
     on_ground: bool,
     config: &MovementConfig,
@@ -95,14 +108,18 @@ fn command_velocity(
     if horizontal > 1.0 {
         direction /= horizontal;
     }
-    let speed = if command.buttons & BUTTON_SPRINT != 0 {
+    let sprinting =
+        config.sprint_button != 0 && command.buttons & config.sprint_button != 0;
+    let speed = if sprinting {
         config.sprint_speed
     } else {
         config.walk_speed
     };
     let mut velocity = direction * speed;
 
-    let wants_jump = command.pressed & BUTTON_JUMP != 0 || command.buttons & BUTTON_JUMP != 0;
+    let wants_jump = config.jump_button != 0
+        && (command.pressed & config.jump_button != 0
+            || command.buttons & config.jump_button != 0);
     let vertical = if on_ground {
         if wants_jump {
             config.jump_speed
@@ -129,7 +146,7 @@ pub fn movement_system(ctx: &mut TickContext<'_>) {
     let Some(state) = ctx.resources.get::<NetState>() else {
         return;
     };
-    let input = ctx.resources.get::<MovementInput>();
+    let input = ctx.resources.get::<TickInput<BaseCommand>>();
     for (id, entity) in state.ids().iter() {
         if !ctx
             .scene
@@ -138,7 +155,10 @@ pub fn movement_system(ctx: &mut TickContext<'_>) {
         {
             continue;
         }
-        let command = input.and_then(|input| input.get(id)).copied().unwrap_or_default();
+        let command = input
+            .and_then(|input| input.get(id))
+            .copied()
+            .unwrap_or_default();
         let previous = ctx
             .physics
             .character_velocity(entity)
@@ -156,6 +176,8 @@ pub fn movement_system(ctx: &mut TickContext<'_>) {
 pub struct MovementSimulation;
 
 impl Simulation for MovementSimulation {
+    type Command = BaseCommand;
+
     fn build_schedule(&self) -> Schedule {
         Schedule::new().add_predicted_tick_in(TickPhase::Movement, movement_system)
     }

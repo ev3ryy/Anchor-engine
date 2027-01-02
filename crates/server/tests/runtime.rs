@@ -7,7 +7,8 @@ use physics::PhysicsSettings;
 use replication::{NetId as RepNetId, NetSchema};
 use scene::{Character, Collider, ColliderShape, Entity, RigidBody, Vec3};
 use server::runtime::{ServerHooks, ServerRuntime, ServerRuntimeConfig};
-use sim::{MovementSimulation, SimWorld, UserCmd};
+use sim::{BaseCommand, MovementSimulation, SimWorld};
+
 
 const BUILD: [u8; 32] = [9; 32];
 
@@ -115,10 +116,10 @@ fn real_udp_runtime_connects_replicates_and_moves_the_owner() {
         if client.has_world() {
             let steps = client.take_input_steps(now);
             for _ in 0..steps {
-                let command = UserCmd {
+                let command = BaseCommand {
                     r#move: [0, 32_767],
                     interp_delay: 2,
-                    ..UserCmd::default()
+                    ..BaseCommand::default()
                 };
                 client.send_command(command, now).unwrap();
                 sent += 1;

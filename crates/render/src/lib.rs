@@ -1973,29 +1973,40 @@ fn record_shadows(
     meshes: &[primitive::DrawMesh],
     frame: &mut material::FramePush,
 ) {
-    let (csm_image, csm_layers, csm_layout) = {
-        let (image, layers, layout) = targets.csm_target();
-        (image, layers.to_vec(), layout)
-    };
-    let (spot_image, spot_layers, spot_layout) = {
-        let (image, layers, layout) = targets.spot_target();
-        (image, layers.to_vec(), layout)
-    };
-    let (point_image, point_layers, point_layout) = {
-        let (image, layers, layout) = targets.point_target();
-        (image, layers.to_vec(), layout)
-    };
-    let to_depth = |image, layout| {
+    let mut csm_active = [false; lighting::CASCADE_COUNT];
+    let mut spot_active = [false; lighting::SPOT_CAPACITY];
+    let mut point_active = [false; lighting::POINT_CAPACITY * 6];
+    for light in prepared.lights.iter().take(prepared.count as usize) {
+        if light.shadow_index < 0 {
+            continue;
+        }
+        let index = light.shadow_index as usize;
+        match light.light_type {
+            material::LIGHT_DIRECTIONAL => csm_active.fill(true),
+            material::LIGHT_SPOT if index < lighting::SPOT_CAPACITY => spot_active[index] = true,
+            material::LIGHT_POINT if index < lighting::POINT_CAPACITY => {
+                point_active[index * 6..index * 6 + 6].fill(true);
+            }
+            _ => {}
+        }
+    }
+    let csm_used = csm_active.contains(&true);
+    let spot_used = spot_active.contains(&true);
+    let point_used = point_active.contains(&true);
+    if !csm_used && !spot_used && !point_used {
+        return;
+    }
+    let (csm_image, csm_layers, csm_layout) = targets.csm_target();
+    let (spot_image, spot_layers, spot_layout) = targets.spot_target();
+    let (point_image, point_layers, point_layout) = targets.point_target();
+    let csm_count = csm_layers.len() as u32;
+    let spot_count = spot_layers.len() as u32;
+    let point_count = point_layers.len() as u32;
+    let to_depth = |image, layers: u32, layout| {
         let (stage, access) = depth_source(layout);
         image_barrier(
             image,
-            depth_range_layers(if image == point_image {
-                point_layers.len() as u32
-            } else if image == spot_image {
-                spot_layers.len() as u32
-            } else {
-                csm_layers.len() as u32
-            }),
+            depth_range_layers(layers),
             stage,
             access,
             vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
@@ -2006,47 +2017,20 @@ fn record_shadows(
             vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
         )
     };
-    cmd_barriers(
-        device,
-        command_buffer,
-        &[
-            to_depth(csm_image, csm_layout),
-            to_depth(spot_image, spot_layout),
-            to_depth(point_image, point_layout),
-        ],
-    );
-    let mut jobs = Vec::new();
-    for light in prepared.lights.iter().take(prepared.count as usize) {
-        if light.shadow_index < 0 {
-            continue;
-        }
-        let index = light.shadow_index as u32;
-        match light.light_type {
-            material::LIGHT_DIRECTIONAL => {
-                for cascade in 0..lighting::CASCADE_COUNT as u32 {
-                    jobs.push((0u8, cascade, cascade));
-                }
-            }
-            material::LIGHT_SPOT => jobs.push((1, index, lighting::CASCADE_COUNT as u32 + index)),
-            material::LIGHT_POINT => {
-                for face in 0..6 {
-                    jobs.push((
-                        2,
-                        index * 6 + face,
-                        (lighting::CASCADE_COUNT + lighting::SPOT_CAPACITY) as u32
-                            + index * 6
-                            + face,
-                    ));
-                }
-            }
-            _ => {}
-        }
+    let mut to_attachment = Vec::with_capacity(3);
+    if csm_used {
+        to_attachment.push(to_depth(csm_image, csm_count, csm_layout));
     }
+    if spot_used {
+        to_attachment.push(to_depth(spot_image, spot_count, spot_layout));
+    }
+    if point_used {
+        to_attachment.push(to_depth(point_image, point_count, point_layout));
+    }
+    cmd_barriers(device, command_buffer, &to_attachment);
     let frame_set = targets.descriptor_set();
-    let mut draw_layer = |view: vk::ImageView, extent: u32, matrix: Option<u32>, ordinal: usize| {
-        if let Some(matrix) = matrix {
-            frame.pad2 = matrix;
-        }
+    let mut draw_layer = |view: vk::ImageView, extent: u32, matrix: u32, ordinal: usize| {
+        frame.pad2 = matrix;
         let attachment = vk::RenderingAttachmentInfo::default()
             .image_view(view)
             .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
@@ -2069,65 +2053,64 @@ fn record_shadows(
             .layer_count(1)
             .depth_attachment(&attachment);
         unsafe { device.cmd_begin_rendering(command_buffer, &rendering) };
-        if matrix.is_some() {
-            let (layer_batches, layer_cutout, layer_meshes) =
-                list_range(list, cutout, meshes, 1 + ordinal);
-            if !layer_batches.is_empty() {
-                draw_geometry(
-                    device,
-                    command_buffer,
-                    GeometrySet {
-                        opaque: drawn.shadow,
-                        opaque_skinned: drawn.shadow_skinned,
-                        cutout: drawn.shadow_cutout,
-                        cutout_skinned: drawn.shadow_cutout_skinned,
-                    },
-                    descriptor_set,
-                    frame_set,
-                    layer_batches,
-                    layer_cutout,
-                    layer_meshes,
-                    frame,
-                    vk::Extent2D {
-                        width: extent,
-                        height: extent,
-                    },
-                    true,
-                );
-            }
+        let (layer_batches, layer_cutout, layer_meshes) =
+            list_range(list, cutout, meshes, 1 + ordinal);
+        if !layer_batches.is_empty() {
+            draw_geometry(
+                device,
+                command_buffer,
+                GeometrySet {
+                    opaque: drawn.shadow,
+                    opaque_skinned: drawn.shadow_skinned,
+                    cutout: drawn.shadow_cutout,
+                    cutout_skinned: drawn.shadow_cutout_skinned,
+                },
+                descriptor_set,
+                frame_set,
+                layer_batches,
+                layer_cutout,
+                layer_meshes,
+                frame,
+                vk::Extent2D {
+                    width: extent,
+                    height: extent,
+                },
+                true,
+            );
         }
         unsafe { device.cmd_end_rendering(command_buffer) };
     };
-    for (layer, view) in csm_layers.iter().enumerate() {
-        let matrix = jobs
-            .iter()
-            .find(|job| job.0 == 0 && job.1 == layer as u32)
-            .map(|job| job.2);
-        draw_layer(*view, lighting::CSM_SIZE as u32, matrix, layer);
+    for (layer, &active) in csm_active.iter().enumerate() {
+        if active {
+            draw_layer(
+                csm_layers[layer],
+                lighting::CSM_SIZE as u32,
+                layer as u32,
+                layer,
+            );
+        }
     }
-    for (layer, view) in spot_layers.iter().enumerate() {
-        let matrix = jobs
-            .iter()
-            .find(|job| job.0 == 1 && job.1 == layer as u32)
-            .map(|job| job.2);
-        draw_layer(
-            *view,
-            lighting::SPOT_SIZE as u32,
-            matrix,
-            lighting::CASCADE_COUNT + layer,
-        );
+    for (layer, &active) in spot_active.iter().enumerate() {
+        if active {
+            let ordinal = lighting::CASCADE_COUNT + layer;
+            draw_layer(
+                spot_layers[layer],
+                lighting::SPOT_SIZE as u32,
+                ordinal as u32,
+                ordinal,
+            );
+        }
     }
-    for (layer, view) in point_layers.iter().enumerate() {
-        let matrix = jobs
-            .iter()
-            .find(|job| job.0 == 2 && job.1 == layer as u32)
-            .map(|job| job.2);
-        draw_layer(
-            *view,
-            lighting::POINT_SIZE as u32,
-            matrix,
-            lighting::CASCADE_COUNT + lighting::SPOT_CAPACITY + layer,
-        );
+    for (layer, &active) in point_active.iter().enumerate() {
+        if active {
+            let ordinal = lighting::CASCADE_COUNT + lighting::SPOT_CAPACITY + layer;
+            draw_layer(
+                point_layers[layer],
+                lighting::POINT_SIZE as u32,
+                ordinal as u32,
+                ordinal,
+            );
+        }
     }
     let to_sample = |image, layers: u32| {
         image_barrier(
@@ -2141,16 +2124,26 @@ fn record_shadows(
             vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL,
         )
     };
-    cmd_barriers(
-        device,
-        command_buffer,
-        &[
-            to_sample(csm_image, csm_layers.len() as u32),
-            to_sample(spot_image, spot_layers.len() as u32),
-            to_sample(point_image, point_layers.len() as u32),
-        ],
-    );
-    targets.set_shadow_layouts(vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL);
+    let mut to_sample_barriers = Vec::with_capacity(3);
+    if csm_used {
+        to_sample_barriers.push(to_sample(csm_image, csm_count));
+    }
+    if spot_used {
+        to_sample_barriers.push(to_sample(spot_image, spot_count));
+    }
+    if point_used {
+        to_sample_barriers.push(to_sample(point_image, point_count));
+    }
+    cmd_barriers(device, command_buffer, &to_sample_barriers);
+    if csm_used {
+        targets.set_csm_layout(vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL);
+    }
+    if spot_used {
+        targets.set_spot_layout(vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL);
+    }
+    if point_used {
+        targets.set_point_layout(vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL);
+    }
 }
 
 fn record_visibility(
@@ -2559,68 +2552,36 @@ fn record_bloom(
     outline: &Outline,
     grain_time: f32,
 ) -> Result<(), Error> {
-    let mips = targets.bloom_views().len();
-    for index in 0..mips {
-        let source_extent = if index == 0 {
-            scene.extent
-        } else {
-            targets.bloom_extent(index - 1)
-        };
-        let dest = targets.bloom_extent(index);
-        let layout = targets.bloom_layout(index);
-        transition_mip(
-            device,
-            command_buffer,
-            targets.bloom_image(),
-            index as u32,
-            layout,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-        );
-        targets.set_bloom_layout(index, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-        let mut push = bloom_push(source_extent, index == 0, settings, grain_time);
-        draw_fullscreen(
-            device,
-            command_buffer,
-            drawn.bloom_down,
-            targets.down_set(index),
-            dest,
-            &mut push,
-            targets.bloom_views()[index],
-            vk::AttachmentLoadOp::DONT_CARE,
-        )?;
-        transition_mip(
-            device,
-            command_buffer,
-            targets.bloom_image(),
-            index as u32,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-        );
-        targets.set_bloom_layout(index, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-    }
-    if mips > 1 {
-        for index in (0..mips - 1).rev() {
-            let source = targets.bloom_extent(index + 1);
+    // `post` skips sampling the bloom texture when the intensity is zero, so the whole chain can be skipped.
+    if settings.bloom_enabled {
+        let mips = targets.bloom_views().len();
+        for index in 0..mips {
+            let source_extent = if index == 0 {
+                scene.extent
+            } else {
+                targets.bloom_extent(index - 1)
+            };
             let dest = targets.bloom_extent(index);
+            let layout = targets.bloom_layout(index);
             transition_mip(
                 device,
                 command_buffer,
                 targets.bloom_image(),
                 index as u32,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                layout,
                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             );
             targets.set_bloom_layout(index, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-            let mut push = bloom_push(source, false, settings, grain_time);
+            let mut push = bloom_push(source_extent, index == 0, settings, grain_time);
             draw_fullscreen(
                 device,
                 command_buffer,
-                drawn.bloom_up,
-                targets.up_set(index),
+                drawn.bloom_down,
+                targets.down_set(index),
                 dest,
                 &mut push,
                 targets.bloom_views()[index],
-                vk::AttachmentLoadOp::LOAD,
+                vk::AttachmentLoadOp::DONT_CARE,
             )?;
             transition_mip(
                 device,
@@ -2631,6 +2592,41 @@ fn record_bloom(
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             );
             targets.set_bloom_layout(index, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        }
+        if mips > 1 {
+            for index in (0..mips - 1).rev() {
+                let source = targets.bloom_extent(index + 1);
+                let dest = targets.bloom_extent(index);
+                transition_mip(
+                    device,
+                    command_buffer,
+                    targets.bloom_image(),
+                    index as u32,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                );
+                targets.set_bloom_layout(index, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+                let mut push = bloom_push(source, false, settings, grain_time);
+                draw_fullscreen(
+                    device,
+                    command_buffer,
+                    drawn.bloom_up,
+                    targets.up_set(index),
+                    dest,
+                    &mut push,
+                    targets.bloom_views()[index],
+                    vk::AttachmentLoadOp::LOAD,
+                )?;
+                transition_mip(
+                    device,
+                    command_buffer,
+                    targets.bloom_image(),
+                    index as u32,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                );
+                targets.set_bloom_layout(index, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            }
         }
     }
     let mut push = bloom_push(scene.extent, false, settings, grain_time);

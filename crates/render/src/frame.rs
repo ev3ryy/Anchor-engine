@@ -552,9 +552,15 @@ impl FrameTargets {
         (self.point.image, &self.point.layers, self.point.layout)
     }
 
-    pub fn set_shadow_layouts(&mut self, layout: vk::ImageLayout) {
+    pub fn set_csm_layout(&mut self, layout: vk::ImageLayout) {
         self.csm.layout = layout;
+    }
+
+    pub fn set_spot_layout(&mut self, layout: vk::ImageLayout) {
         self.spot.layout = layout;
+    }
+
+    pub fn set_point_layout(&mut self, layout: vk::ImageLayout) {
         self.point.layout = layout;
     }
 
